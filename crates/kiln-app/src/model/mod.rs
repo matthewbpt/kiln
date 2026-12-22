@@ -1340,7 +1340,7 @@ impl AppState {
             Update::QueueLoaded { thread_id, queue } => self.set_queue(thread_id, queue),
             Update::LinkedRead { thread_id, read } => {
                 self.set_linked_read(&thread_id, read);
-                self.citation_thread_changed(&thread_id, false);
+                self.citation_read_changed(&thread_id);
             }
             Update::ActionFailed { message } => {
                 // A refused delete leaves its thread where it was.
@@ -1449,7 +1449,7 @@ impl AppState {
                 self.transcripts
                     .insert(thread_id.clone(), Transcript::new(items));
                 self.sync_pending_approval(&thread_id);
-                self.citation_thread_changed(&thread_id, true);
+                self.citation_transcript_read(&thread_id);
                 out.transcript_changes
                     .push((thread_id, TranscriptChange::Reset));
             }

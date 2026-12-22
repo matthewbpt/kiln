@@ -20,12 +20,13 @@ use gpui_kit::component::text::{RangeHighlight, TextViewState};
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use kiln_protocol::assistant_citation::{MAX_COMMENT_UTF16, collect};
+use kiln_protocol::assistant_citation::{collect, comment_too_long};
 
+use super::context_chips::{AddedSpaces, message_chip};
 use super::{CiteSelectionFocus, EditCitationComment, Workspace};
-use crate::model::citations::{AssistantCitation, CitationStep, quotable_text};
+use crate::model::ItemId;
+use crate::model::citations::{AssistantCitation, CitationStep, quotable_text, response_markdown};
 use crate::model::files::TabId;
-use crate::model::{ItemId, ItemKind};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 /// What the ids of quote chips in the composer start with.
@@ -52,7 +53,8 @@ pub(super) struct Citations {
     editor: Option<CommentEditor>,
     /// A response being scrolled to, until its text is there to light the quote up in.
     arriving: Option<(ItemId, AssistantCitation)>,
-    _highlight: Option<Task<()>>,
+    /// The response with words lit up, and what puts them out.
+    lit: Option<(WeakEntity<TextViewState>, Task<()>)>,
 }
 
 /// Words selected in one response.
@@ -80,9 +82,8 @@ struct CommentEditor {
     chip: SharedString,
     /// The quote as it was before editing.
     original: AssistantCitation,
-    /// For a quote just cited, whether a space was put before and after it. Cancelling takes
-    /// it all out again.
-    inserted: Option<(bool, bool)>,
+    /// For a quote just cited, the spaces put around it. Cancelling takes it all out again.
+    inserted: Option<AddedSpaces>,
     comment: Entity<TextareaState>,
     _changes: Subscription,
 }
@@ -98,7 +99,7 @@ impl Citations {
             cite_focus: cx.focus_handle(),
             editor: None,
             arriving: None,
-            _highlight: None,
+            lit: None,
         }
     }
 
@@ -138,10 +139,6 @@ pub(super) fn chip_label(token: &InlineToken) -> String {
 
 pub(super) fn quote_icon() -> Icon {
     Icon::new(AssetIcon::MessageSquareQuote)
-}
-
-fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
 }
 
 impl Workspace {
@@ -416,7 +413,10 @@ impl Workspace {
         else {
             return;
         };
-        self.close_comment_editor();
+        // One being written stays, saying so, while it is too long.
+        if !self.finish_comment(cx) {
+            return;
+        }
         let token = citation_token(&citation);
         let chip = token.id().clone();
         let Some(spaces) = self.insert_composer_token(token, window, cx) else {
@@ -485,7 +485,7 @@ impl Workspace {
         &mut self,
         chip: SharedString,
         citation: AssistantCitation,
-        inserted: Option<(bool, bool)>,
+        inserted: Option<AddedSpaces>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -525,17 +525,14 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Writes the comment as typed so far into its chip. One that is too long waits until it is
-    /// short enough (and [`Self::finish_comment`] refuses until then).
+    /// Writes the comment as typed so far into its chip. The chip takes what fits of one that is
+    /// too long, and [`Self::finish_comment`] refuses until it is shorter.
     fn write_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
         let Some(editor) = &self.citations.editor else {
             return;
         };
         let comment = editor.comment.read(cx).value().to_string();
-        if utf16_len(&comment) > MAX_COMMENT_UTF16 {
-            return;
-        }
         let citation = editor.original.clone().with_comment(&comment);
         let chip = editor.chip.clone();
         self.replace_chip(&chip, &citation, window, cx);
@@ -595,7 +592,7 @@ impl Workspace {
         self.citations
             .editor
             .as_ref()
-            .is_some_and(|editor| utf16_len(&editor.comment.read(cx).value()) > MAX_COMMENT_UTF16)
+            .is_some_and(|editor| comment_too_long(&editor.comment.read(cx).value()))
     }
 
     fn close_comment_editor(&mut self) {
@@ -609,7 +606,7 @@ impl Workspace {
         };
         match editor.inserted {
             None => self.replace_chip(&editor.chip, &editor.original, window, cx),
-            Some((before, after)) => {
+            Some(AddedSpaces { before, after }) => {
                 self.composer.update(cx, |composer, cx| {
                     let Some(chip) = composer
                         .tokens()
@@ -776,37 +773,21 @@ impl Workspace {
                     .max_w_full()
                     .gap_1()
                     .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "citation-chip-{}",
-                                key.as_str()
-                            )))
-                            .test_support()
-                            .role(Role::Button)
-                            .aria_label(format!(
+                        message_chip(
+                            format!("citation-chip-{}", key.as_str()),
+                            quote_icon(),
+                            &label,
+                            format!(
                                 "Cited response: {label}, {} quote",
                                 if open { "hide" } else { "show" }
-                            ))
-                            .aria_expanded(open)
-                            .tab_index(0)
-                            .flex()
-                            .items_center()
-                            .max_w_full()
-                            .gap_1()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(tokens.border)
-                            .bg(tokens.muted)
-                            .text_xs()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.toggle_item_expanded(&toggle);
-                                cx.notify();
-                            }))
-                            .child(quote_icon().xsmall().flex_none())
-                            .child(div().min_w_0().truncate().child(label)),
+                            ),
+                            open,
+                            tokens,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.toggle_item_expanded(&toggle);
+                            cx.notify();
+                        })),
                     )
                     .when(open, |d| {
                         let source = citation.clone();
@@ -900,14 +881,11 @@ impl Workspace {
             .as_ref()
             .and_then(|thread| self.state.transcript(thread).get(&item))
             .map(|item| item.kind.clone());
-        let Some(kind @ (ItemKind::AssistantMessage { .. } | ItemKind::ProposedPlan { .. })) = kind
+        let Some((kind, markdown)) = kind
+            .as_ref()
+            .and_then(|kind| Some((kind, response_markdown(kind)?)))
         else {
             self.citations.arriving = None;
-            return;
-        };
-        let (ItemKind::AssistantMessage { markdown, .. } | ItemKind::ProposedPlan { markdown, .. }) =
-            &kind
-        else {
             return;
         };
         let source = self.response_source(&item, markdown);
@@ -917,25 +895,31 @@ impl Workspace {
             return; // Its parse tells us when it is done.
         }
         self.citations.arriving = None;
-        let (offset, quotable) = quotable_text(&kind, rendered.as_str());
+        let (offset, quotable) = quotable_text(kind, rendered.as_str());
         let Some(found) = citation.find_in(quotable) else {
             self.state.citation_text_changed(&citation);
             return;
         };
         let range = found.start + offset..found.end + offset;
         let color = cx.tokens().warning.opacity(0.4);
+        if let Some((before, _)) = self.citations.lit.take() {
+            before
+                .update(cx, |text, cx| text.clear_range_highlights(cx))
+                .ok();
+        }
         text.update(cx, |text, cx| {
             let lit = text.set_range_highlights([RangeHighlight::new(range.clone(), color)], cx);
             if let Err(error) = lit.and_then(|()| text.reveal_range(range, cx)) {
                 tracing::warn!(%error, "could not light up a cited response");
             }
         });
-        let text = text.downgrade();
-        self.citations._highlight = Some(cx.spawn(async move |_, cx| {
+        let lit = text.downgrade();
+        let put_out = cx.spawn(async move |_, cx| {
             cx.background_executor().timer(HIGHLIGHT_TIME).await;
-            text.update(cx, |text, cx| text.clear_range_highlights(cx))
+            lit.update(cx, |text, cx| text.clear_range_highlights(cx))
                 .ok();
-        }));
+        });
+        self.citations.lit = Some((text.downgrade(), put_out));
     }
 
     /// Why a quote could not be shown at its source, with the words it saved.
@@ -1019,11 +1003,17 @@ fn selected_range(
     words: &str,
     mapped: Option<Range<usize>>,
 ) -> Option<Range<usize>> {
+    // Every place, overlapping ones too: "ha ha" is twice in "ha ha ha".
     let mut found = rendered
-        .match_indices(words)
+        .char_indices()
+        .filter(|(at, _)| rendered[*at..].starts_with(words))
         .map(|(at, _)| at..at + words.len());
     match mapped {
-        Some(mapped) => found.find(|range| range.start < mapped.end && mapped.start < range.end),
+        Some(mapped) => found
+            .filter(|range| range.start < mapped.end && mapped.start < range.end)
+            .min_by_key(|range| {
+                range.start.abs_diff(mapped.start) + range.end.abs_diff(mapped.end)
+            }),
         // Without a position, only words that are there once can be told apart.
         None => found.next().filter(|_| found.next().is_none()),
     }

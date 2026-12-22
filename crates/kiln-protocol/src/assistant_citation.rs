@@ -18,7 +18,7 @@ use url::form_urlencoded;
 const HREF_PREFIX: &str = "t3-citation://v1/";
 /// The longest quote and the longest comment, in UTF-16 units.
 pub const MAX_TEXT_UTF16: usize = 8_000;
-pub const MAX_COMMENT_UTF16: usize = 8_000;
+const MAX_COMMENT_UTF16: usize = 8_000;
 const CONTEXT_UTF16: usize = 32;
 const MAX_ID_UTF16: usize = 4_096;
 const MAX_HREF_LENGTH: usize =
@@ -54,6 +54,11 @@ pub struct Occurrence {
 
 fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
+}
+
+/// Whether a comment has more than one may hold (8,000 UTF-16 code units).
+pub fn comment_too_long(comment: &str) -> bool {
+    utf16_len(comment) > MAX_COMMENT_UTF16
 }
 
 /// JavaScript's `\s`, which `trim` uses too.
@@ -138,10 +143,16 @@ impl AssistantCitation {
         utf16_len(&self.text) > MAX_TEXT_UTF16
     }
 
-    /// The same quote with another comment; a blank one removes it.
+    /// The same quote with another comment, cut to what one may hold; a blank one removes it.
     pub fn with_comment(mut self, comment: &str) -> Self {
         let comment = comment.trim_matches(is_space);
-        self.comment = (!comment.is_empty()).then(|| comment.to_owned());
+        let mut room = MAX_COMMENT_UTF16;
+        let kept = comment.chars().take_while(|c| {
+            let fits = c.len_utf16() <= room;
+            room = room.saturating_sub(c.len_utf16());
+            fits
+        });
+        self.comment = (!comment.is_empty()).then(|| kept.collect());
         self
     }
 
@@ -241,10 +252,7 @@ impl AssistantCitation {
             .all(|id| !id.is_empty() && utf16_len(id) <= MAX_ID_UTF16)
             && !self.text.chars().all(is_space)
             && !self.too_long()
-            && self
-                .comment
-                .as_deref()
-                .is_none_or(|c| utf16_len(c) <= MAX_COMMENT_UTF16)
+            && self.comment.as_deref().is_none_or(|c| !comment_too_long(c))
             && self.start < self.end
             && self.end <= MAX_OFFSET
             && utf16_len(&self.prefix) <= CONTEXT_UTF16

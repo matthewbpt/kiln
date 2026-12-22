@@ -3,7 +3,7 @@ use std::sync::Arc;
 use chrono::Utc;
 
 use super::*;
-use crate::model::{ItemId, LinkedRead, TranscriptItem, Update};
+use crate::model::{ConnectionState, Environment, ItemId, LinkedRead, TranscriptItem, Update};
 
 const HERE: &str = "t-sidebar";
 const THERE: &str = "t-relay";
@@ -132,6 +132,45 @@ fn a_quote_opens_its_response_in_another_thread_once_it_has_loaded() {
         }
     );
     assert_eq!(s.step_citation(), CitationStep::Wait, "shown once");
+}
+
+#[test]
+fn a_response_already_held_is_shown_at_once_and_again_after_its_thread_is_read() {
+    let mut s = state();
+    let quote = citation(&environment(&s, THERE), THERE, "m-1");
+    load(&mut s, THERE, vec![reply("m-1", "a")]);
+    s.open_citation(&quote);
+    let show = CitationStep::Show {
+        item: 0,
+        citation: quote,
+    };
+    assert_eq!(s.step_citation(), show);
+    assert_eq!(s.step_citation(), CitationStep::Wait);
+    // Opening the thread reads it again, which starts its list over at the end.
+    load(&mut s, THERE, vec![reply("m-0", "z"), reply("m-1", "a")]);
+    assert!(matches!(
+        s.step_citation(),
+        CitationStep::Show { item: 1, .. }
+    ));
+    load(&mut s, THERE, vec![reply("m-1", "a")]);
+    assert_eq!(s.step_citation(), CitationStep::Wait);
+}
+
+#[test]
+fn a_response_on_a_machine_that_is_offline_says_so_unless_it_is_held() {
+    let mut s = state();
+    let here = environment(&s, THERE);
+    let offline = Environment {
+        connection: ConnectionState::Disconnected,
+        ..s.environment_of(&ThreadId::new(THERE)).unwrap().clone()
+    };
+    s.apply(Update::EnvironmentUpserted(offline));
+    s.open_citation(&citation(&here, THERE, "m-late"));
+    s.step_citation();
+    assert_eq!(
+        s.citation_notice().unwrap().title,
+        "Could not load the cited response"
+    );
 }
 
 #[test]

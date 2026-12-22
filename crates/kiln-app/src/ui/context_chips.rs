@@ -17,6 +17,45 @@ use crate::theme::Tokens;
 
 const QUESTION_PENDING: &str = "Terminal output can't be added to a question answer. Answer or dismiss the question first, then add it to chat.";
 
+/// The spaces that were put around a chip because the text around it had none.
+#[derive(Clone, Copy)]
+pub(super) struct AddedSpaces {
+    pub(super) before: bool,
+    pub(super) after: bool,
+}
+
+/// A chip of a sent message that opens what the message quotes. `name` is its accessible name.
+pub(super) fn message_chip(
+    id: String,
+    icon: Icon,
+    label: &str,
+    name: String,
+    open: bool,
+    tokens: &Tokens,
+) -> impl StatefulInteractiveElement + IntoElement + use<> {
+    div()
+        .id(SharedString::from(id))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(name)
+        .aria_expanded(open)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .max_w_full()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(tokens.border)
+        .bg(tokens.muted)
+        .text_xs()
+        .cursor_pointer()
+        .child(icon.xsmall().flex_none())
+        .child(div().min_w_0().truncate().child(label.to_owned()))
+}
+
 impl Workspace {
     /// Adds the selected output of `pane` to the thread's draft. `expected` is what the
     /// selection said when the menu opened: if output moved it since, nothing is added.
@@ -44,7 +83,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if !self.state.can_add_terminal_to_chat() {
+        if !self.state.can_add_to_message() {
             return;
         }
         let (title, snapshot) = {
@@ -103,7 +142,7 @@ impl Workspace {
         token: InlineToken,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(bool, bool)> {
+    ) -> Option<AddedSpaces> {
         let spaces = self.composer.update(cx, |composer, cx| {
             let text = composer.value().to_string();
             let at = composer.cursor().min(text.len());
@@ -119,7 +158,7 @@ impl Workspace {
             if after {
                 composer.insert(" ", window, cx);
             }
-            Some((before, after))
+            Some(AddedSpaces { before, after })
         });
         self.composer_text_replaced(cx);
         spaces
@@ -235,32 +274,21 @@ impl Workspace {
                 .items_end()
                 .gap_1()
                 .child(
-                    div()
-                        .id(SharedString::from(format!("context-chip-{}", key.as_str())))
-                        .test_support()
-                        .role(Role::Button)
-                        .aria_label(format!(
+                    message_chip(
+                        format!("context-chip-{}", key.as_str()),
+                        Icon::new(IconName::SquareTerminal),
+                        &label,
+                        format!(
                             "{label}, {} captured output",
                             if open { "hide" } else { "show" }
-                        ))
-                        .tab_index(0)
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(tokens.border)
-                        .bg(tokens.muted)
-                        .text_xs()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.toggle_item_expanded(&toggle);
-                            cx.notify();
-                        }))
-                        .child(Icon::new(IconName::SquareTerminal).xsmall())
-                        .child(label),
+                        ),
+                        open,
+                        tokens,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.toggle_item_expanded(&toggle);
+                        cx.notify();
+                    })),
                 )
                 .when(open, |d| {
                     d.child(code_block(&numbered_lines(excerpt), tokens).max_w_full())

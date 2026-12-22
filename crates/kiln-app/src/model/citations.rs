@@ -9,7 +9,7 @@
 pub use kiln_protocol::assistant_citation::AssistantCitation;
 
 use super::linked::LinkedHistory;
-use super::{AppState, Command, ItemKind, ThreadId};
+use super::{AppState, Command, ConnectionState, ItemKind, ThreadId};
 
 /// How many pages of earlier turns opening one quote may load (T3's `MAX_CITATION_PAGES`).
 const MAX_PAGES: usize = 20;
@@ -25,6 +25,9 @@ pub(super) struct CitationJump {
     citation: AssistantCitation,
     /// The thread, or the page asked for, has yet to answer.
     waiting: bool,
+    /// It was shown from what is held of the thread. Once the thread is read, which starts its
+    /// list over, it is shown once more.
+    shown: bool,
     pages: usize,
 }
 
@@ -65,7 +68,7 @@ impl AppState {
     /// Whether responses of the open thread can be cited: there is a composer to put the quote
     /// in, and no question is waiting (its answer is plain text).
     pub fn can_cite(&self) -> bool {
-        self.can_add_terminal_to_chat()
+        self.can_add_to_message()
             && self
                 .selected
                 .as_ref()
@@ -85,9 +88,7 @@ impl AppState {
         }
         let thread = self.selected.as_ref()?;
         let kind = &self.transcript(thread).get(item)?.kind;
-        if !is_response(kind) {
-            return None;
-        }
+        response_markdown(kind)?;
         let (offset, text) = quotable_text(kind, rendered);
         let within = |at: usize| at.saturating_sub(offset).min(text.len());
         AssistantCitation::from_selection(
@@ -118,6 +119,7 @@ impl AppState {
             waiting: previous.as_ref() != Some(&thread),
             thread,
             citation: citation.clone(),
+            shown: false,
             pages: 0,
         });
     }
@@ -136,7 +138,7 @@ impl AppState {
             .iter()
             .position(|item| item.id.as_str() == jump.citation.message_id)
         {
-            if !is_response(&items[item].kind) {
+            if response_markdown(&items[item].kind).is_none() {
                 self.citation_failed(
                     &jump.citation,
                     "The citation does not refer to an assistant response",
@@ -144,10 +146,15 @@ impl AppState {
                 );
                 return CitationStep::Wait;
             }
-            return CitationStep::Show {
-                item,
-                citation: jump.citation,
-            };
+            let citation = jump.citation.clone();
+            if jump.waiting {
+                let shown = std::mem::replace(&mut jump.shown, true);
+                self.citation_jump = Some(jump);
+                if shown {
+                    return CitationStep::Wait;
+                }
+            }
+            return CitationStep::Show { item, citation };
         }
         let mut load = None;
         if let Some(linked) = self.linked(&jump.thread) {
@@ -158,9 +165,8 @@ impl AppState {
                 && read.history != LinkedHistory::Loading
                 && !(jump.waiting && jump.pages > 0);
             if failed || (settled && read.more_history && jump.pages >= MAX_PAGES) {
-                self.citation_failed(
+                self.citation_not_loaded(
                     &jump.citation,
-                    "Could not load the cited response",
                     "Load earlier turns, then open the citation to try again. Your saved quote is unchanged.",
                 );
                 return CitationStep::Wait;
@@ -174,6 +180,12 @@ impl AppState {
                 jump.pages += 1;
                 jump.waiting = true;
             }
+        } else if self.offline(&jump.thread) {
+            self.citation_not_loaded(
+                &jump.citation,
+                "Its machine is not connected. Your saved quote is unchanged.",
+            );
+            return CitationStep::Wait;
         } else if !jump.waiting && self.transcripts.contains_key(&jump.thread) {
             // Our own threads are held whole.
             self.citation_unavailable(&jump.citation);
@@ -183,19 +195,29 @@ impl AppState {
         load.map_or(CitationStep::Wait, CitationStep::Load)
     }
 
-    /// `thread` was read again (`transcript`), or how its read is going changed.
-    pub(super) fn citation_thread_changed(&mut self, thread: &ThreadId, transcript: bool) {
+    /// One of our own threads was read. A linked one is in once its read says so, after its turns
+    /// ([`Self::citation_read_changed`]).
+    pub(super) fn citation_transcript_read(&mut self, thread: &ThreadId) {
+        if !self.is_linked(thread) {
+            self.citation_answered(thread);
+        }
+    }
+
+    /// How reading a linked thread is going changed.
+    pub(super) fn citation_read_changed(&mut self, thread: &ThreadId) {
         let loading = self
             .linked(thread)
-            .map(|linked| linked.read.history == LinkedHistory::Loading);
+            .is_some_and(|linked| linked.read.history == LinkedHistory::Loading);
+        if !loading {
+            self.citation_answered(thread);
+        }
+    }
+
+    fn citation_answered(&mut self, thread: &ThreadId) {
         if let Some(jump) = &mut self.citation_jump
             && &jump.thread == thread
         {
-            jump.waiting &= match loading {
-                // A page's turns come first, then its read saying it is in.
-                Some(loading) => loading,
-                None => !transcript,
-            };
+            jump.waiting = false;
         }
     }
 
@@ -206,6 +228,19 @@ impl AppState {
             "The quoted text has changed",
             "Showing the source response. The saved quote is unchanged.",
         );
+    }
+
+    fn offline(&self, thread: &ThreadId) -> bool {
+        self.environment_of(thread).is_some_and(|env| {
+            !matches!(
+                env.connection,
+                ConnectionState::Connected | ConnectionState::Connecting
+            )
+        })
+    }
+
+    fn citation_not_loaded(&mut self, citation: &AssistantCitation, detail: &'static str) {
+        self.citation_failed(citation, "Could not load the cited response", detail);
     }
 
     fn citation_unavailable(&mut self, citation: &AssistantCitation) {
@@ -238,11 +273,14 @@ impl AppState {
     }
 }
 
-fn is_response(kind: &ItemKind) -> bool {
-    matches!(
-        kind,
-        ItemKind::AssistantMessage { .. } | ItemKind::ProposedPlan { .. }
-    )
+/// The Markdown of an item that is an assistant response, which is what can be cited.
+pub fn response_markdown(kind: &ItemKind) -> Option<&str> {
+    match kind {
+        ItemKind::AssistantMessage { markdown, .. } | ItemKind::ProposedPlan { markdown, .. } => {
+            Some(markdown)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

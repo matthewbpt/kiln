@@ -8971,6 +8971,49 @@ fn cancelling_a_new_citation_leaves_the_message_as_it_was(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn a_repeat_that_overlaps_itself_is_cited_where_it_was_selected(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    converse(cx, window, &pushed, vec![response("m-1", "ha ha ha")]);
+    // From past the end back to the second word.
+    step_in(cx, window, &|window, cx| {
+        let row = window.find("message-m-1").bounds();
+        let y = row.top() + px(11.);
+        let end = gpui_kit::point(row.left() + px(200.), y);
+        window.drag(end, gpui_kit::point(row.left() + px(20.), y), cx);
+        click_label(window, "Cite selection in composer", cx);
+    });
+    let made = quotes(&workspace, cx).remove(0);
+    assert_eq!((made.text.as_str(), made.start), ("ha ha", 3));
+    assert_eq!(made.prefix, "ha ");
+}
+
+#[gpui_kit::test]
+fn a_comment_that_is_too_long_is_kept_open_and_holds_back_sending(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    converse(cx, window, &pushed, vec![response("m-1", RESPONSE)]);
+    select_in(cx, window, "message-m-1", 500.);
+    let long = "x".repeat(8_001);
+    step_in(cx, window, &|window, cx| {
+        click_label(window, "Cite selection in composer", cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(long.clone()));
+        window.press("secondary-v", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.press("secondary-enter", cx);
+    });
+    // Neither sending nor citing something else throws it away.
+    select_in(cx, window, "message-m-1", 60.);
+    step_in(cx, window, &|window, cx| {
+        click_label(window, "Cite selection in composer", cx);
+        assert!(window.try_find("citation-comment-error").is_some());
+    });
+    assert!(commands.borrow().is_empty());
+    let made = quotes(&workspace, cx);
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].comment.as_ref().unwrap().len(), 8_000);
+}
+
+#[gpui_kit::test]
 fn escape_dismisses_the_offer_until_something_else_is_selected(cx: &mut TestAppContext) {
     let (window, _, _, _, pushed) = open_with_hooks(cx);
     converse(cx, window, &pushed, vec![response("m-1", RESPONSE)]);
