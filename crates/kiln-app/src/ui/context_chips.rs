@@ -24,7 +24,8 @@ pub(super) struct AddedSpaces {
     pub(super) after: bool,
 }
 
-/// A chip of a sent message that opens what the message quotes. `name` is its accessible name.
+/// A chip of a sent message that opens what the message quotes (`on_click`). `name` is its
+/// accessible name.
 pub(super) fn message_chip(
     id: String,
     icon: Icon,
@@ -32,12 +33,14 @@ pub(super) fn message_chip(
     name: String,
     open: bool,
     tokens: &Tokens,
-) -> impl StatefulInteractiveElement + IntoElement + use<> {
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     div()
         .id(SharedString::from(id))
         .test_support()
         .role(Role::Button)
         .aria_label(name)
+        .on_click(on_click)
         .aria_expanded(open)
         .tab_index(0)
         .flex()
@@ -273,23 +276,21 @@ impl Workspace {
                 .flex_col()
                 .items_end()
                 .gap_1()
-                .child(
-                    message_chip(
-                        format!("context-chip-{}", key.as_str()),
-                        Icon::new(IconName::SquareTerminal),
-                        &label,
-                        format!(
-                            "{label}, {} captured output",
-                            if open { "hide" } else { "show" }
-                        ),
-                        open,
-                        tokens,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                .child(message_chip(
+                    format!("context-chip-{}", key.as_str()),
+                    Icon::new(IconName::SquareTerminal),
+                    &label,
+                    format!(
+                        "{label}, {} captured output",
+                        if open { "hide" } else { "show" }
+                    ),
+                    open,
+                    tokens,
+                    cx.listener(move |this, _, _, cx| {
                         this.state.toggle_item_expanded(&toggle);
                         cx.notify();
-                    })),
-                )
+                    }),
+                ))
                 .when(open, |d| {
                     d.child(code_block(&numbered_lines(excerpt), tokens).max_w_full())
                 })

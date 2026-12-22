@@ -772,23 +772,21 @@ impl Workspace {
                     .items_end()
                     .max_w_full()
                     .gap_1()
-                    .child(
-                        message_chip(
-                            format!("citation-chip-{}", key.as_str()),
-                            quote_icon(),
-                            &label,
-                            format!(
-                                "Cited response: {label}, {} quote",
-                                if open { "hide" } else { "show" }
-                            ),
-                            open,
-                            tokens,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    .child(message_chip(
+                        format!("citation-chip-{}", key.as_str()),
+                        quote_icon(),
+                        &label,
+                        format!(
+                            "Cited response: {label}, {} quote",
+                            if open { "hide" } else { "show" }
+                        ),
+                        open,
+                        tokens,
+                        cx.listener(move |this, _, _, cx| {
                             this.state.toggle_item_expanded(&toggle);
                             cx.notify();
-                        })),
-                    )
+                        }),
+                    ))
                     .when(open, |d| {
                         let source = citation.clone();
                         d.child(

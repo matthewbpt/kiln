@@ -42,4 +42,4 @@ Not done: citing in linked threads and subagents (no composer there), T3's side 
 
 Not verified: the `agent-desktop` accessibility check on a running Kiln (macOS Accessibility permission denied). The headless UI tests check names and pointer and keyboard activation.
 
-Screenshots: `cargo run -p kiln-app --example screenshot -- out.png --demo --select-thread t-sidebar --cite offer|comment|sent`.
+Screenshots: `docs/reference/img/cite-offer.png`, `cite-comment.png`, `cite-sent.png` (`cargo run -p kiln-app --example screenshot -- out.png --demo --select-thread t-sidebar --cite offer|comment|sent`).
