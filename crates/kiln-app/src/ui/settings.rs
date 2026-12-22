@@ -550,6 +550,7 @@ impl Workspace {
                 div()
                     .id("settings-content")
                     .test_support()
+                    .track_scroll(&self.settings_scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()

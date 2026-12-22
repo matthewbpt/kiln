@@ -22,6 +22,7 @@ kiln-tailnet = { path = "../kiln-tailnet" }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+semver = "1"
 tokio.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true

@@ -123,6 +123,13 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
         },
     );
 
+    let update_state = state.clone();
+    registry.register_unary(
+        "server.updateProvider",
+        AuthScope::ProvidersManage,
+        move |_, input| crate::providers::maintenance::update(update_state.clone(), input),
+    );
+
     // T3's Settings switches (Labs → Linked environments, …): patch, save, tell subscribers.
     // With `providerInstanceMutation`, Settings → Providers: the registry follows at once, so
     // the next new thread already runs with the change.

@@ -95,6 +95,14 @@ pub struct EnvironmentAccess {
 }
 
 impl EnvironmentAccess {
+    pub fn can_manage_providers(&self) -> Option<bool> {
+        self.scopes.as_ref().map(|scopes| {
+            scopes
+                .iter()
+                .any(|s| s == kiln_protocol::auth::AuthScope::ProvidersManage.as_str())
+        })
+    }
+
     /// This app's session there may create pairing codes and links (`access:write`).
     pub fn can_manage_links(&self) -> Option<bool> {
         self.scopes
