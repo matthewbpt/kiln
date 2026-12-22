@@ -4,7 +4,9 @@
 //! for extra instances, and the refresh that checks the CLIs again. Every edit goes to this
 //! computer's server at once as a `providerInstanceMutation` ([`crate::model::providers`]).
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::Sizable as _;
@@ -835,6 +837,9 @@ impl Workspace {
         } else {
             let label = format!("Update {} on {}", row.name, environment.label);
             let pointer_target = target.clone();
+            // The accessibility action needs this button's laid-out bounds to reveal it.
+            let position = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+            let scroll = self.settings_scroll.clone();
             controls = controls.child(
                 div().child(
                     div()
@@ -843,6 +848,7 @@ impl Workspace {
                         .role(Role::Button)
                         .aria_label(label)
                         .tab_index(0)
+                        .relative()
                         .cursor_pointer()
                         .rounded_md()
                         .border_1()
@@ -862,7 +868,29 @@ impl Workspace {
                             });
                             move |_, window, cx| activate(&(), window, cx)
                         })
-                        .child("Update"),
+                        .on_a11y_action(AccessibleAction::ScrollIntoView, {
+                            let position = position.clone();
+                            move |_, window, _| {
+                                let Some(button) = position.get() else {
+                                    return;
+                                };
+                                let viewport = scroll.bounds();
+                                let mut offset = scroll.offset();
+                                offset.y = (offset.y + viewport.center().y - button.center().y)
+                                    .clamp(-scroll.max_offset().y, px(0.));
+                                scroll.set_offset(offset);
+                                window.refresh();
+                            }
+                        })
+                        .child("Update")
+                        .child(
+                            canvas(
+                                move |bounds, _, _| position.set(Some(bounds)),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
                 ),
             );
         }
@@ -975,6 +1003,7 @@ impl Workspace {
     ) -> impl IntoElement {
         let id = row.instance_id.clone();
         let switch_id = row.instance_id.clone();
+        let accessible_id = row.instance_id.clone();
         let needs_attention = matches!(row.status, StatusKey::Error | StatusKey::Warning);
         let status_line = match (&row.detail, needs_attention) {
             (Some(detail), true) => format!("{} · {detail}", row.headline),
@@ -999,6 +1028,19 @@ impl Workspace {
             .on_click(cx.listener(move |this, _, _, cx| this.select_provider(&id, cx)))
             .child(
                 div()
+                    .id(SharedString::from(format!(
+                        "provider-select-{}",
+                        row.instance_id
+                    )))
+                    .role(Role::Button)
+                    .aria_label(format!("Select {}", row.name))
+                    .tab_index(0)
+                    .on_a11y_action(AccessibleAction::Click, {
+                        let select = cx.listener(move |this, _: &(), _, cx| {
+                            this.select_provider(&accessible_id, cx)
+                        });
+                        move |_, window, cx| select(&(), window, cx)
+                    })
                     .flex()
                     .flex_col()
                     .flex_1()

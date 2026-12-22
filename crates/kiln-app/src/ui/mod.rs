@@ -240,6 +240,7 @@ pub struct Workspace {
     settings_nav: crate::model::settings_nav::SettingsNav,
     /// Settings' own focus, so its nav takes the arrow keys.
     settings_focus: FocusHandle,
+    settings_scroll: ScrollHandle,
     /// The image viewer's controls, and what had focus before it opened (`Some` while open; the
     /// inner `None` when nothing had).
     viewer_focus: image_viewer::ViewerFocus,
@@ -476,6 +477,7 @@ impl Workspace {
             settings_open: false,
             settings_nav: Default::default(),
             settings_focus: cx.focus_handle(),
+            settings_scroll: ScrollHandle::new(),
             viewer_focus: image_viewer::ViewerFocus::new(cx),
             viewer_return_focus: None,
             thumbnail_focus: HashMap::new(),
