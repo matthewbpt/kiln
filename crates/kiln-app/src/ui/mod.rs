@@ -670,8 +670,17 @@ impl Workspace {
             }
             other => other,
         };
+        if let Update::ProviderUpdateFinished { target, error } = &update {
+            self.provider_update_finished(target.clone(), error.clone());
+        }
         let is_snapshot = matches!(update, Update::Snapshot(_));
-        if matches!(update, Update::ProviderSettings(_)) {
+        if let Update::ProviderSettings { environment_id, .. } = &update
+            && self
+                .state
+                .environments()
+                .iter()
+                .any(|e| e.id == *environment_id && e.kind == crate::model::EnvironmentKind::Local)
+        {
             self.providers_refreshed();
         }
         let environments_changed =

@@ -182,6 +182,8 @@ struct Hub {
     worktrunk: Option<bool>,
     text_generation: Option<crate::model::TextGenerationSettings>,
     editors: HashMap<EnvironmentId, crate::model::editor::EditorConfig>,
+    providers: HashMap<EnvironmentId, crate::model::providers::ProviderSettings>,
+    access: HashMap<EnvironmentId, crate::model::EnvironmentAccess>,
 }
 
 impl Hub {
@@ -213,8 +215,23 @@ impl Hub {
             } => {
                 self.editors.insert(environment_id.clone(), config.clone());
             }
+            Update::ProviderSettings {
+                environment_id,
+                settings,
+            } => {
+                self.providers
+                    .insert(environment_id.clone(), settings.clone());
+            }
+            Update::MachineAccess {
+                environment_id,
+                access,
+            } => {
+                self.access.insert(environment_id.clone(), access.clone());
+            }
             Update::EnvironmentRemoved(id) => {
                 self.editors.remove(id);
+                self.providers.remove(id);
+                self.access.remove(id);
                 s.environments.retain(|e| &e.id != id);
                 s.catalogs.retain(|(env, _)| env != id);
                 let gone: Vec<ProjectId> = s
@@ -605,7 +622,9 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
             == kiln_client::supervisor::ConnectionState::Ready
             && client.config().read().is_some();
         let seen = (ready, linked_environments_setting(&client));
-        if ready && read_access_for != Some(seen) {
+        if !ready {
+            read_access_for = None;
+        } else if read_access_for != Some(seen) {
             read_access_for = Some(seen);
             let (shared, client) = (shared.clone(), client.clone());
             tokio::spawn(async move { read_machine_access(&shared, &client).await });
@@ -698,13 +717,15 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
                 shared.broadcast(Update::TextGenerationSettings(next));
             }
         }
-        // Settings → Providers shows its provider instances.
-        if kind == EnvironmentKind::Local
-            && let Some(settings) = provider_settings(&client)
+        // Settings → Providers keeps a snapshot for each environment.
+        if let Some(settings) = provider_settings(&client)
             && provider_state.as_ref() != Some(&settings)
         {
             provider_state = Some(settings.clone());
-            shared.broadcast(Update::ProviderSettings(settings));
+            shared.broadcast(Update::ProviderSettings {
+                environment_id: EnvironmentId::new(id.as_str()),
+                settings,
+            });
         }
         shared.ensure_subscription();
         tokio::select! {
@@ -1267,7 +1288,10 @@ impl ClientBackend {
                     message: format!("Could not change the provider: {error}"),
                 });
                 if let Some(held) = provider_settings(&client) {
-                    shared.broadcast(Update::ProviderSettings(held));
+                    shared.broadcast(Update::ProviderSettings {
+                        environment_id: EnvironmentId::new(client.environment_id()),
+                        settings: held,
+                    });
                 }
             }
         });
@@ -1292,13 +1316,53 @@ impl ClientBackend {
                         (provider_settings(&client), answer["providers"].as_array())
                     {
                         held.providers = providers.clone();
-                        shared.broadcast(Update::ProviderSettings(held));
+                        shared.broadcast(Update::ProviderSettings {
+                            environment_id: EnvironmentId::new(client.environment_id()),
+                            settings: held,
+                        });
                     }
                 }
                 Err(error) => shared.broadcast(Update::ActionFailed {
                     message: format!("Could not refresh providers: {error}"),
                 }),
             }
+        });
+    }
+
+    fn update_provider(&self, target: crate::model::providers::ProviderUpdateTarget) {
+        let client = self.shared.registry.get(target.environment_id.as_str());
+        let shared = self.shared.clone();
+        shared.handle.clone().spawn(async move {
+            let result = async {
+                let client = client.ok_or_else(|| "Environment is offline".to_owned())?;
+                let session = client
+                    .session()
+                    .ok_or_else(|| "Environment is offline".to_owned())?;
+                let scopes = kiln_client::peer_links::session_scopes(&client)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !scopes.contains(&kiln_protocol::auth::AuthScope::ProvidersManage) {
+                    return Err("Requires providers:manage".into());
+                }
+                // Provider snapshots arrive on the live config stream, including the final result.
+                // Keep that stream authoritative so a late reply cannot replace a newer snapshot.
+                session
+                    .call(
+                        "server.updateProvider",
+                        serde_json::json!({
+                            "provider": target.driver,
+                            "instanceId": target.instance_id,
+                        }),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            }
+            .await;
+            shared.broadcast(Update::ProviderUpdateFinished {
+                target,
+                error: result.err(),
+            });
         });
     }
 
@@ -2493,6 +2557,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::MutateProviderInstance { .. }
         | Command::UpdateModelFavorites { .. }
         | Command::RefreshProviders
+        | Command::UpdateProvider(_)
         | Command::RefreshUsageLimits { .. }
         | Command::ReadUsage { .. }
         | Command::RefreshLimits { .. }
@@ -2731,6 +2796,18 @@ impl Backend for ClientBackend {
                 config: config.clone(),
             });
         }
+        for (environment_id, settings) in &hub.providers {
+            let _ = tx.try_send(Update::ProviderSettings {
+                environment_id: environment_id.clone(),
+                settings: settings.clone(),
+            });
+        }
+        for (environment_id, access) in &hub.access {
+            let _ = tx.try_send(Update::MachineAccess {
+                environment_id: environment_id.clone(),
+                access: access.clone(),
+            });
+        }
         hub.subscribers.push(tx);
         rx
     }
@@ -2816,6 +2893,7 @@ impl Backend for ClientBackend {
                 });
             }
             Command::RefreshProviders => self.refresh_providers(),
+            Command::UpdateProvider(target) => self.update_provider(target),
             Command::RefreshUsageLimits {
                 thread_id,
                 instance_id,

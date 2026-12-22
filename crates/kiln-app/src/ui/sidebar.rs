@@ -393,6 +393,8 @@ impl Workspace {
                 div()
                     .id("open-settings")
                     .test_support()
+                    .role(Role::Button)
+                    .aria_label("Settings")
                     .flex()
                     .flex_none()
                     .items_center()

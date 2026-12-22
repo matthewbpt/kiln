@@ -4,6 +4,9 @@
 //! for extra instances, and the refresh that checks the CLIs again. Every edit goes to this
 //! computer's server at once as a `providerInstanceMutation` ([`crate::model::providers`]).
 
+use std::collections::HashMap;
+
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -13,11 +16,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
-use crate::model::Command;
 use crate::model::providers::{
-    self, DRIVERS, ProviderRow, ProviderSettings, StatusKey, derive_instance_id, looks_secret,
-    runtime_fields,
+    self, DRIVERS, ProviderMaintenance, ProviderRow, ProviderSettings, ProviderUpdateTarget,
+    StatusKey, derive_instance_id, looks_secret, runtime_fields,
 };
+use crate::model::{Command, ConnectionState, Environment, EnvironmentKind};
 use crate::theme::{self, ActiveTokens as _};
 
 /// The page's own state: which instance is selected and the inputs of its editor.
@@ -34,6 +37,8 @@ pub(super) struct ProvidersUi {
     confirm_delete: bool,
     error: Option<String>,
     refreshing: bool,
+    /// An outstanding request has no error. Progress and completion come from the server.
+    updates: HashMap<ProviderUpdateTarget, Option<String>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -58,6 +63,7 @@ impl ProvidersUi {
             confirm_delete: false,
             error: None,
             refreshing: false,
+            updates: HashMap::new(),
             _subscriptions: Vec::new(),
         }
     }
@@ -426,13 +432,47 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = *cx.tokens();
+        let environments = self.state.environments().to_vec();
+        let mut page = div()
+            .id("settings-providers")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(section_title("Providers"));
+        for environment in environments
+            .iter()
+            .filter(|e| e.kind == EnvironmentKind::Local)
+        {
+            page = page.child(self.render_local_providers(environment, window, cx));
+        }
+        for environment in environments
+            .iter()
+            .filter(|e| e.kind == EnvironmentKind::Remote)
+        {
+            page = page.child(self.render_linked_providers(environment, &tokens, cx));
+        }
+        if environments.is_empty() {
+            page = page.child("No connected or saved environments.");
+        }
+        page.into_any_element()
+    }
+
+    fn render_local_providers(
+        &mut self,
+        environment: &Environment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tokens = *cx.tokens();
         let Some(settings) = self.state.provider_settings().cloned() else {
             return div()
-                .id("settings-providers")
-                .test_support()
                 .text_sm()
                 .text_color(tokens.muted_foreground)
-                .child("Waiting for this computer's server…")
+                .flex()
+                .flex_col()
+                .child(section_title(environment.label.clone()))
+                .child(provider_environment_status(environment, None))
                 .into_any_element();
         };
         let rows = settings.rows();
@@ -447,7 +487,7 @@ impl Workspace {
             .flex()
             .items_center()
             .gap_2()
-            .child(section_title("Providers"))
+            .child(section_title(environment.label.clone()))
             .child(
                 Button::new("providers-add-icon")
                     .ghost()
@@ -486,8 +526,12 @@ impl Workspace {
             .border_r_1()
             .border_color(tokens.border);
         for row in &rows {
+            let latest = settings
+                .provider(&row.instance_id)
+                .and_then(|provider| ProviderMaintenance::new(provider).latest());
             list = list.child(self.render_provider_row(
                 row,
+                latest,
                 !adding && selected.as_deref() == Some(&row.instance_id),
                 &tokens,
                 cx,
@@ -515,7 +559,17 @@ impl Workspace {
             self.render_add_provider(&settings, &tokens, cx)
                 .into_any_element()
         } else if let Some(id) = &selected {
-            self.render_provider_editor(id, &settings, &rows, &tokens, cx)
+            let row = rows
+                .iter()
+                .find(|row| row.instance_id == *id)
+                .expect("selected provider");
+            div()
+                .children(settings.provider(id).map(|provider| {
+                    self.render_provider_maintenance(environment, row, provider, &tokens, cx)
+                        .px_4()
+                        .pt_3()
+                }))
+                .child(self.render_provider_editor(id, &settings, &rows, &tokens, cx))
                 .into_any_element()
         } else {
             div()
@@ -527,12 +581,13 @@ impl Workspace {
         };
 
         div()
-            .id("settings-providers")
-            .test_support()
             .flex()
             .flex_col()
             .gap_2()
             .child(header)
+            .when(environment.connection != ConnectionState::Connected, |d| {
+                d.child(provider_environment_status(environment, Some(&settings)))
+            })
             .child(
                 card(&tokens)
                     .flex_row()
@@ -543,9 +598,240 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn render_linked_providers(
+        &self,
+        environment: &Environment,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let settings = self.state.provider_settings_for(&environment.id);
+        let mut group = card(tokens)
+            .id(SharedString::from(format!(
+                "provider-environment-{}",
+                environment.id.as_str()
+            )))
+            .role(Role::Group)
+            .aria_label(format!("Providers on {}", environment.label))
+            .child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .child(section_title(environment.label.clone())),
+            );
+        if environment.connection != ConnectionState::Connected
+            || settings.is_none_or(|s| s.providers.is_empty())
+        {
+            group = group.child(
+                div()
+                    .px_4()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(tokens.muted_foreground)
+                    .child(provider_environment_status(environment, settings)),
+            );
+        }
+        if let Some(settings) = settings {
+            for row in settings.rows() {
+                let version = row.version_label.as_deref().unwrap_or("Version unknown");
+                let info = format!("{} · {version} · {}", row.name, row.headline);
+                group = group.child(
+                    div()
+                        .border_t_1()
+                        .border_color(tokens.border)
+                        .px_4()
+                        .py_2()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "provider-info-{}-{}",
+                                    environment.id.as_str(),
+                                    row.instance_id
+                                )))
+                                .min_w_0()
+                                .role(Role::Group)
+                                .aria_label(info.clone())
+                                .child(div().text_sm().test_text(info.clone()).child(info))
+                                .children(row.detail.clone().map(|detail| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(tokens.muted_foreground)
+                                        .child(detail)
+                                })),
+                        )
+                        .children(settings.provider(&row.instance_id).map(|provider| {
+                            self.render_provider_maintenance(
+                                environment,
+                                &row,
+                                provider,
+                                tokens,
+                                cx,
+                            )
+                        })),
+                );
+            }
+        }
+        group
+    }
+
+    fn render_provider_maintenance(
+        &self,
+        environment: &Environment,
+        row: &ProviderRow,
+        provider: &serde_json::Value,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let target = ProviderUpdateTarget {
+            environment_id: environment.id.clone(),
+            driver: row.driver.clone(),
+            instance_id: row.instance_id.clone(),
+        };
+        let request = self
+            .providers_ui
+            .as_ref()
+            .and_then(|ui| ui.updates.get(&target));
+        let pending = request.is_some_and(Option::is_none);
+        let maintenance = ProviderMaintenance::new(provider);
+        let blocker = maintenance.update_blocker(
+            environment.connection,
+            self.provider_update_access(environment),
+        );
+        let status = maintenance.update_status();
+        let latest = maintenance.latest();
+        let id = format!(
+            "provider-update-{}-{}",
+            environment.id.as_str(),
+            row.instance_id
+        );
+        let mut controls = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_xs()
+            .text_color(tokens.muted_foreground);
+        let updating = blocker == Some("Update in progress");
+        if let Some(message) = latest.map(|v| format!("Available version {v}")) {
+            controls = controls.child(maintenance_text("available", &id, message));
+        }
+        if let Some(message) = status {
+            controls = controls.child(maintenance_text("outcome", &id, message));
+        }
+        if let Some(Some(error)) = request {
+            let message = format!("Update request failed · {error}");
+            controls = controls.child(div().text_color(tokens.error).child(maintenance_text(
+                "request-error",
+                &id,
+                message,
+            )));
+        }
+        if pending {
+            controls = controls.when(!updating, |d| {
+                d.child(maintenance_text("requesting", &id, "Requesting update"))
+            });
+        } else if let Some(reason) = blocker {
+            if reason != "Update in progress" {
+                controls = controls.child(maintenance_text("unavailable", &id, reason));
+            }
+        } else {
+            let label = format!("Update {} on {}", row.name, environment.label);
+            let pointer_target = target.clone();
+            controls = controls.child(
+                div().child(
+                    div()
+                        .id(SharedString::from(id))
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(tokens.border)
+                        .px_2()
+                        .py_1()
+                        .text_color(tokens.foreground)
+                        .hover(|style| style.bg(tokens.accent))
+                        .focus_visible(|style| style.border_color(tokens.primary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.request_provider_update(pointer_target.clone(), cx)
+                        }))
+                        // A provider below the scroll viewport still has a named action.
+                        .on_a11y_action(AccessibleAction::Click, {
+                            let activate = cx.listener(move |this, _: &(), _, cx| {
+                                this.request_provider_update(target.clone(), cx)
+                            });
+                            move |_, window, cx| activate(&(), window, cx)
+                        })
+                        .child("Update"),
+                ),
+            );
+        }
+        controls
+    }
+
+    fn provider_update_access(&self, environment: &Environment) -> Option<bool> {
+        self.state
+            .environment_access(environment.id.as_str())?
+            .can_manage_providers()
+    }
+
+    fn request_provider_update(&mut self, target: ProviderUpdateTarget, cx: &mut Context<Self>) {
+        let Some(environment) = self
+            .state
+            .environments()
+            .iter()
+            .find(|e| e.id == target.environment_id)
+        else {
+            return;
+        };
+        let Some(provider) = self
+            .state
+            .provider_settings_for(&environment.id)
+            .and_then(|settings| settings.provider(&target.instance_id))
+        else {
+            return;
+        };
+        if provider["driver"] != target.driver
+            || ProviderMaintenance::new(provider)
+                .update_blocker(
+                    environment.connection,
+                    self.provider_update_access(environment),
+                )
+                .is_some()
+        {
+            return;
+        }
+        let updates = &mut self.providers_ui().updates;
+        if updates.get(&target).is_some_and(Option::is_none) {
+            return;
+        }
+        updates.insert(target.clone(), None);
+        self.backend.execute(Command::UpdateProvider(target));
+        cx.notify();
+    }
+
+    pub(super) fn provider_update_finished(
+        &mut self,
+        target: ProviderUpdateTarget,
+        error: Option<String>,
+    ) {
+        if let Some(ui) = self.providers_ui.as_mut() {
+            if let Some(error) = error {
+                ui.updates.insert(target, Some(error));
+            } else {
+                ui.updates.remove(&target);
+            }
+        }
+    }
+
     fn render_provider_row(
         &self,
         row: &ProviderRow,
+        latest: Option<String>,
         selected: bool,
         tokens: &theme::Tokens,
         cx: &mut Context<Self>,
@@ -601,6 +887,12 @@ impl Workspace {
                                     .child(v)
                             })),
                     )
+                    .children(latest.map(|version| {
+                        div()
+                            .text_xs()
+                            .text_color(tokens.muted_foreground)
+                            .child(format!("{version} available"))
+                    }))
                     .child(
                         div()
                             .flex()
@@ -1212,4 +1504,28 @@ fn row_with_status(status: Div, tokens: &theme::Tokens) -> Div {
         .border_color(tokens.border)
         .child(div().w(px(120.)).text_sm().child("Status"))
         .child(div().flex_1().min_w_0().child(status))
+}
+
+fn provider_environment_status(
+    environment: &Environment,
+    settings: Option<&ProviderSettings>,
+) -> impl IntoElement {
+    let label = if environment.connection != ConnectionState::Connected {
+        environment.connection.label()
+    } else if settings.is_none() {
+        "Waiting for provider status…"
+    } else {
+        "No providers reported"
+    };
+    maintenance_text("environment-status", environment.id.as_str(), label)
+}
+
+fn maintenance_text(kind: &str, id: &str, message: impl Into<SharedString>) -> impl IntoElement {
+    let message = message.into();
+    div()
+        .id(SharedString::from(format!("{id}-{kind}")))
+        .role(Role::Group)
+        .aria_label(message.clone())
+        .test_text(message.clone())
+        .child(message)
 }

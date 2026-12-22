@@ -534,7 +534,10 @@ impl Backend for DemoBackend {
         let _ = tx.try_send(Update::LinkedEnvironmentsSetting(inner.linked_environments));
         let _ = tx.try_send(Update::LimitRecoverySettings(inner.limit_recovery));
         let _ = tx.try_send(Update::WorktrunkSetting(inner.worktrunk));
-        let _ = tx.try_send(Update::ProviderSettings(demo_provider_settings()));
+        let _ = tx.try_send(Update::ProviderSettings {
+            environment_id: EnvironmentId::new("env-local"),
+            settings: demo_provider_settings(),
+        });
         inner.subscribers.push(tx);
         rx
     }
@@ -583,6 +586,7 @@ impl Backend for DemoBackend {
             // The demo has no server whose providers could change.
             Command::SetTextGenerationModel { .. }
             | Command::MutateProviderInstance { .. }
+            | Command::UpdateProvider(_)
             | Command::RefreshProviders
             | Command::RefreshUsageLimits { .. }
             | Command::UpdateModelFavorites { .. } => {}

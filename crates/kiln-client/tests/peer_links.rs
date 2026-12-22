@@ -73,12 +73,9 @@ async fn a_client_on_both_machines_links_them_both_ways_with_t3_wire_only() {
         wait_for(client.connection_state(), |s| *s == ConnectionState::Ready).await;
         wait_for(client.config(), |c| c.is_some()).await;
     }
-    assert!(
-        session_scopes(&there)
-            .await
-            .unwrap()
-            .contains(&AuthScope::AccessWrite)
-    );
+    let scopes = session_scopes(&there).await.unwrap();
+    assert!(scopes.contains(&AuthScope::AccessWrite));
+    assert!(scopes.contains(&AuthScope::ProvidersManage));
 
     // Agents here can use it: the code is minted on the T3 stand-in, the link made here.
     let forward = link_with_minted_code(&here, target(&there), McpClientAccess::Auto)
@@ -138,6 +135,7 @@ async fn a_session_that_cannot_create_pairing_codes_says_so_and_links_nothing() 
     }
     let scopes = session_scopes(&there).await.unwrap();
     assert!(!scopes.contains(&AuthScope::AccessWrite), "{scopes:?}");
+    assert!(!scopes.contains(&AuthScope::ProvidersManage), "{scopes:?}");
     let error = link_with_minted_code(
         &here,
         LinkTarget {
