@@ -34,7 +34,7 @@ pub struct TelegramBot {
     pub topics_enabled: bool,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelegramAccount {
     pub user_id: i64,
     pub chat_id: i64,
@@ -49,11 +49,13 @@ pub struct TelegramOffset {
 impl Store {
     pub fn telegram_configuration(&self) -> Result<TelegramConfiguration> {
         self.read(|conn| {
-            let config = conn.query_row(
-                "SELECT configuration FROM telegram_connection WHERE singleton = 1",
-                [],
-                |row| row.get::<_, String>(0),
-            ).optional()?;
+            let config = conn
+                .query_row(
+                    "SELECT configuration FROM telegram_connection WHERE singleton = 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
             match config {
                 Some(config) => Ok(serde_json::from_str(&config)?),
                 None => Ok(TelegramConfiguration::default()),
@@ -63,11 +65,18 @@ impl Store {
 
     pub fn telegram_offset(&self, bot_id: i64) -> Result<Option<TelegramOffset>> {
         self.read(|conn| {
-            Ok(conn.query_row(
-                "SELECT update_id, handled_at FROM telegram_offsets WHERE bot_id = ?1",
-                [bot_id],
-                |row| Ok(TelegramOffset { update_id: row.get(0)?, handled_at: row.get(1)? }),
-            ).optional()?)
+            Ok(conn
+                .query_row(
+                    "SELECT update_id, handled_at FROM telegram_offsets WHERE bot_id = ?1",
+                    [bot_id],
+                    |row| {
+                        Ok(TelegramOffset {
+                            update_id: row.get(0)?,
+                            handled_at: row.get(1)?,
+                        })
+                    },
+                )
+                .optional()?)
         })
     }
 

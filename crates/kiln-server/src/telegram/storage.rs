@@ -11,7 +11,10 @@ pub(super) struct Storage {
 
 impl Storage {
     pub(super) fn new(store: Store, home: &std::path::Path) -> Self {
-        Self { store, secrets: home.join("secrets") }
+        Self {
+            store,
+            secrets: home.join("secrets"),
+        }
     }
 
     pub(super) fn token(&self, bot: &TelegramBot) -> Option<String> {
@@ -19,7 +22,9 @@ impl Storage {
     }
 
     pub(super) fn replace(
-        &self, config: &TelegramConfiguration, token: &str,
+        &self,
+        config: &TelegramConfiguration,
+        token: &str,
     ) -> Result<(), &'static str> {
         let bot = config.bot.as_ref().expect("replacing a bot");
         write_secret(&self.secrets, &bot.secret_name, token)

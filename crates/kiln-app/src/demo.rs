@@ -510,6 +510,10 @@ impl DemoBackend {
 }
 
 impl Backend for DemoBackend {
+    fn telegram_session(&self, _: &EnvironmentId) -> Option<kiln_client::session::RpcSession> {
+        None
+    }
+
     fn subscribe(&self) -> async_channel::Receiver<Update> {
         let (tx, rx) = async_channel::unbounded();
         let mut inner = self.inner.lock().unwrap();

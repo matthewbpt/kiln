@@ -225,9 +225,6 @@ impl Workspace {
         if self.settings_nav.selected() == SettingsSection::Telegram && !self.has_telegram() {
             self.settings_nav.key(key);
         }
-        if self.settings_nav.selected() != before {
-            self.telegram = None;
-        }
         self.settings_rename = None;
         if self.settings_nav.selected() != before {
             self.usage_shown(cx);
@@ -419,6 +416,10 @@ impl Workspace {
         let mut selected = self.settings_nav.selected();
         if selected == SettingsSection::Telegram && !show_telegram {
             selected = SettingsSection::General;
+        }
+        // Leaving the section drops its status stream and whatever was typed into the token box.
+        if selected != SettingsSection::Telegram {
+            self.telegram = None;
         }
         let content = match selected {
             SettingsSection::General => self.settings_general(cx),

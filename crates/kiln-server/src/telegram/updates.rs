@@ -1,23 +1,70 @@
-//! Authenticate incoming messages and decide what to do with them.
+//! Parses updates and decides who sent them. Everything that acts on an update goes through
+//! [`Update::authenticate`], so the paired-user and private-chat check is made in one place.
 
-use kiln_protocol::telegram::Mode;
 use kiln_store::TelegramAccount;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use serde_json::Value;
 
-use super::pairing::Challenge;
-
+/// One `getUpdates` entry. A shape this build cannot read still has an id, so it is confirmed
+/// and skipped instead of blocking the updates behind it.
 #[derive(Deserialize)]
 pub(super) struct Update {
     pub update_id: i64,
+    #[serde(default, deserialize_with = "lenient")]
     message: Option<Message>,
 }
 
+fn lenient<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Message>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
+}
+
 #[derive(Deserialize)]
-struct Message {
+pub(super) struct Message {
     chat: Chat,
     from: Option<User>,
-    text: Option<String>,
-    message_thread_id: Option<i64>,
+    pub text: Option<String>,
+    pub message_thread_id: Option<i64>,
+    // What makes a message something a person sent, not a service notice.
+    photo: Option<IgnoredAny>,
+    voice: Option<IgnoredAny>,
+    audio: Option<IgnoredAny>,
+    video: Option<IgnoredAny>,
+    video_note: Option<IgnoredAny>,
+    document: Option<IgnoredAny>,
+    sticker: Option<IgnoredAny>,
+    animation: Option<IgnoredAny>,
+    location: Option<IgnoredAny>,
+    contact: Option<IgnoredAny>,
+    poll: Option<IgnoredAny>,
+    venue: Option<IgnoredAny>,
+    dice: Option<IgnoredAny>,
+    story: Option<IgnoredAny>,
+    rich_message: Option<IgnoredAny>,
+}
+
+impl Message {
+    fn has_content(&self) -> bool {
+        self.text.is_some()
+            || [
+                &self.photo,
+                &self.voice,
+                &self.audio,
+                &self.video,
+                &self.video_note,
+                &self.document,
+                &self.sticker,
+                &self.animation,
+                &self.location,
+                &self.contact,
+                &self.poll,
+                &self.venue,
+                &self.dice,
+                &self.story,
+                &self.rich_message,
+            ]
+            .iter()
+            .any(|content| content.is_some())
+    }
 }
 
 #[derive(Deserialize)]
@@ -34,43 +81,42 @@ struct User {
     is_bot: bool,
 }
 
-pub(super) struct Reply {
-    pub chat_id: i64,
-    pub topic: Option<i64>,
-    pub text: &'static str,
-}
-
-pub(super) enum Handled {
-    Ignore,
-    Pair(TelegramAccount, Reply),
-    Reply(Reply),
+/// An update by who it is from.
+pub(super) enum Incoming<'a> {
+    /// The paired user, in their private chat with the bot.
+    Paired(&'a Message),
+    /// A private chat while nobody is paired: all it can do is offer a pairing code.
+    Unpaired {
+        account: TelegramAccount,
+        message: &'a Message,
+    },
+    /// Strangers, groups, channels, other bots, service notices and unknown update kinds.
+    Ignored,
 }
 
 impl Update {
-    pub(super) fn handle(
-        &self, paired: Option<TelegramAccount>, mode: Mode, challenge: Option<&mut Challenge>, now: i64,
-    ) -> Handled {
-        let Some(message) = &self.message else { return Handled::Ignore };
+    pub(super) fn authenticate(&self, paired: Option<TelegramAccount>) -> Incoming<'_> {
+        let Some(message) = self
+            .message
+            .as_ref()
+            .filter(|message| message.has_content())
+        else {
+            return Incoming::Ignored;
+        };
         let Some(user) = message.from.as_ref().filter(|user| !user.is_bot) else {
-            return Handled::Ignore;
+            return Incoming::Ignored;
         };
         if message.chat.kind != "private" {
-            return Handled::Ignore;
+            return Incoming::Ignored;
         }
-        let Some(text) = message.text.as_deref() else { return Handled::Ignore };
-        let reply = |text| Reply { chat_id: message.chat.id, topic: message.message_thread_id, text };
+        let account = TelegramAccount {
+            user_id: user.id,
+            chat_id: message.chat.id,
+        };
         match paired {
-            Some(account) if account.user_id == user.id && account.chat_id == message.chat.id => {
-                Handled::Reply(reply(match mode {
-                    Mode::FullContent => "Kiln is connected. Telegram thread chat is not available yet.",
-                    Mode::AlertsOnly => "Kiln is in alerts-only mode and takes no messages or commands.",
-                }))
-            }
-            None if challenge.is_some_and(|challenge| challenge.attempt(text, now)) => Handled::Pair(
-                TelegramAccount { user_id: user.id, chat_id: message.chat.id },
-                reply("Telegram is paired with Kiln."),
-            ),
-            _ => Handled::Ignore,
+            None => Incoming::Unpaired { account, message },
+            Some(paired) if paired == account => Incoming::Paired(message),
+            Some(_) => Incoming::Ignored,
         }
     }
 }

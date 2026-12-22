@@ -640,8 +640,12 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
                 Some(root.to_owned())
             }),
             telegram: client.config().read().as_ref().is_some_and(|c| {
-                c.environment.capabilities.other.get(kiln_protocol::telegram::CAPABILITY)
-                    .and_then(serde_json::Value::as_bool) == Some(true)
+                c.environment
+                    .capabilities
+                    .other
+                    .get(kiln_protocol::telegram::CAPABILITY)
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
             }),
             pull_request_watch: client.config().read().as_ref().is_some_and(|c| {
                 c.environment
@@ -2742,7 +2746,10 @@ async fn watch_title_outcome(
 }
 
 impl Backend for ClientBackend {
-    fn telegram_session(&self, environment: &EnvironmentId) -> Option<kiln_client::session::RpcSession> {
+    fn telegram_session(
+        &self,
+        environment: &EnvironmentId,
+    ) -> Option<kiln_client::session::RpcSession> {
         self.shared.registry.get(environment.as_str())?.session()
     }
 
@@ -3147,6 +3154,13 @@ async fn run_terminal(
 
 /// Lets the UI and the launcher share one backend.
 impl Backend for Arc<ClientBackend> {
+    fn telegram_session(
+        &self,
+        environment: &EnvironmentId,
+    ) -> Option<kiln_client::session::RpcSession> {
+        (**self).telegram_session(environment)
+    }
+
     fn subscribe(&self) -> async_channel::Receiver<Update> {
         (**self).subscribe()
     }

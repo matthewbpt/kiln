@@ -50,7 +50,6 @@ pub mod rpc;
 pub mod runtime_state;
 pub mod scheduled_tasks;
 mod secrets;
-mod telegram;
 pub mod server_settings;
 mod session;
 mod sessions;
@@ -58,6 +57,7 @@ pub mod settings_store;
 pub mod settle_scripts;
 pub mod settlement;
 pub mod tailnet;
+pub mod telegram;
 pub mod terminal;
 mod text_writer;
 mod thread_search;
@@ -91,6 +91,15 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 pub const DEFAULT_PORT: u16 = 3774;
 pub use home::{HOME_ENV, default_home, env_var};
 pub use tailnet::TailscaleOptions;
+
+/// The log filter for Kiln's binaries: `RUST_LOG`, else `default`. `tungstenite` is capped at
+/// `info` whatever `RUST_LOG` says, because below that it logs whole WebSocket frames, and RPC
+/// frames carry secrets such as a Telegram bot token.
+pub fn log_filter(default: &str) -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| default.into())
+        .add_directive("tungstenite=info".parse().expect("a static log directive"))
+}
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -133,10 +142,8 @@ pub struct ServerOptions {
     pub branch_name_timeout: std::time::Duration,
     /// What scheduled tasks read time and their zone from. `None`: the system's.
     pub scheduler: Option<scheduled_tasks::SchedulerOptions>,
-    /// Telegram Bot API origin. Tests point this at an isolated fake.
-    pub telegram_api_base: String,
-    /// Time source for Telegram pairing and update checkpoints.
-    pub telegram_clock: Option<Arc<kiln_store::ManualClock>>,
+    /// The Telegram bot's API origin, clock and retry waits.
+    pub telegram: telegram::Options,
     /// How long one settle script holds the server-wide settle slot before the next may start.
     pub settle_script_slot_timeout: Duration,
     /// The environment terminal shells start from. `None`: the server's own.
@@ -177,9 +184,7 @@ impl ServerOptions {
             text_generation: None,
             branch_name_timeout: branch_names::TIMEOUT,
             scheduler: None,
-            telegram_api_base: std::env::var("KILN_TELEGRAM_API_BASE")
-                .unwrap_or_else(|_| "https://api.telegram.org".into()),
-            telegram_clock: None,
+            telegram: telegram::Options::default(),
             settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
             terminal_env: None,
             usage_roots: None,
@@ -382,7 +387,11 @@ impl App {
             state.orchestrator.clone(),
             options.scheduler.clone().unwrap_or_default(),
         );
-        let telegram = telegram::Service::new(state.orchestrator.store().clone(), &options);
+        let telegram = telegram::Service::new(
+            state.orchestrator.store().clone(),
+            &options.home,
+            options.telegram.clone(),
+        );
         Ok(App {
             state,
             options,
