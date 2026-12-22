@@ -52,8 +52,11 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
+
+      - name: Format
+        run: cargo fmt --all --check
 
       # libghostty-vt is built from source on Linux; ghostty-vt-sys 0.9.0 needs Zig 0.17.
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -67,6 +70,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # Includes the repository rules (crates/kiln-repo-lints).
       - name: Test
         timeout-minutes: 60
         run: cargo test --workspace --no-fail-fast

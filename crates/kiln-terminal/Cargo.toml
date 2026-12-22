@@ -3,6 +3,7 @@ name = "kiln-terminal"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "PTY and libghostty VT state, UI-agnostic grid model."
 
 [dependencies]
 ghostty-vt.workspace = true

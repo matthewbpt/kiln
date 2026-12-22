@@ -3,6 +3,7 @@ name = "kiln-providers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Provider trait and adapters: Claude (CLI stream-json), Codex (app-server), ACP (Antigravity, Vibe)."
 
 [dependencies]
 async-trait.workspace = true

@@ -23,12 +23,12 @@ pub(super) fn sessions(root: &Path) -> (Vec<PathBuf>, u64) {
         }
     };
     let mut sessions = Vec::new();
-    let mut unread = 0;
+    let mut unread = 0_u64;
     for entry in entries {
         match entry.and_then(|entry| Ok((entry.path(), entry.file_type()?))) {
             Ok((path, ty)) if ty.is_dir() => sessions.push(path),
             Ok(_) => {}
-            Err(_) => unread += 1,
+            Err(_) => unread = unread.saturating_add(1),
         }
     }
     sessions.sort();
@@ -51,18 +51,20 @@ pub(super) fn read(path: &Path) -> Option<Transcript> {
         .filter(|entry| entry.path().extension().is_some_and(|ex| ex == "jsonl"))
     {
         let Ok(text) = std::fs::read_to_string(entry.path()) else {
-            out.malformed += 1;
+            out.malformed = out.malformed.saturating_add(1);
             continue;
         };
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
             let Ok(event) = serde_json::from_str::<Value>(line) else {
-                out.malformed += u64::from(text.ends_with('\n') || !text.ends_with(line));
+                out.malformed = out
+                    .malformed
+                    .saturating_add(u64::from(text.ends_with('\n') || !text.ends_with(line)));
                 continue;
             };
             if let Some(next) = event["sequence"].as_u64() {
                 if next > sequence.saturating_add(1) {
                     // A retained suffix cannot account for the requests pruned before it.
-                    out.malformed += 1;
+                    out.malformed = out.malformed.saturating_add(1);
                     model.clear();
                 }
                 sequence = next;
@@ -88,7 +90,7 @@ pub(super) fn read(path: &Path) -> Option<Transcript> {
                             out.records.push(record);
                         }
                     } else {
-                        out.malformed += 1;
+                        out.malformed = out.malformed.saturating_add(1);
                     }
                 }
                 _ => {}

@@ -253,6 +253,9 @@ pub struct App {
 
 impl App {
     pub fn open(options: ServerOptions) -> anyhow::Result<App> {
+        if let Some(user_home) = std::env::home_dir() {
+            home::refuse_t3_home(&options.home, &user_home).map_err(anyhow::Error::msg)?;
+        }
         let environment_id = environment::load_or_create_environment_id(&options.home)
             .with_context(|| format!("reading environment id in {}", options.home.display()))?;
         let label = options

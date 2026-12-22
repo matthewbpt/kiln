@@ -3,6 +3,7 @@ name = "kiln-domain"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Orchestrator: commands -> events -> projections. Pure, no I/O."
 
 [dependencies]
 kiln-protocol = { path = "../kiln-protocol" }

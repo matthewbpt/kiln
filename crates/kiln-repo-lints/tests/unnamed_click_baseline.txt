@@ -1,0 +1,32 @@
+# <unnamed on_click count> <file>: the ratchet for clickable_elements_have_accessible_names.
+# Only ever lower these.
+1 crates/kiln-app/src/ui/attachments.rs
+2 crates/kiln-app/src/ui/available.rs
+1 crates/kiln-app/src/ui/background.rs
+3 crates/kiln-app/src/ui/branch_picker.rs
+1 crates/kiln-app/src/ui/context_chips.rs
+3 crates/kiln-app/src/ui/diff_panel.rs
+1 crates/kiln-app/src/ui/draft.rs
+5 crates/kiln-app/src/ui/files.rs
+2 crates/kiln-app/src/ui/git_actions.rs
+4 crates/kiln-app/src/ui/import_wizard.rs
+1 crates/kiln-app/src/ui/link_card.rs
+1 crates/kiln-app/src/ui/machines.rs
+2 crates/kiln-app/src/ui/model_picker.rs
+2 crates/kiln-app/src/ui/network.rs
+1 crates/kiln-app/src/ui/notifications.rs
+1 crates/kiln-app/src/ui/palette.rs
+1 crates/kiln-app/src/ui/project_dialog.rs
+1 crates/kiln-app/src/ui/project_settings.rs
+1 crates/kiln-app/src/ui/question_card.rs
+4 crates/kiln-app/src/ui/queue.rs
+2 crates/kiln-app/src/ui/right_panel.rs
+2 crates/kiln-app/src/ui/scheduled_tasks.rs
+2 crates/kiln-app/src/ui/settings.rs
+2 crates/kiln-app/src/ui/settings_providers.rs
+14 crates/kiln-app/src/ui/sidebar.rs
+4 crates/kiln-app/src/ui/terminal_dock.rs
+4 crates/kiln-app/src/ui/thread_view.rs
+4 crates/kiln-app/src/ui/usage_page.rs
+3 crates/kiln-app/src/ui/window_frame.rs
+1 crates/kiln-app/src/ui/worktree_picker.rs

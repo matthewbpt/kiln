@@ -3,6 +3,7 @@ name = "kiln-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "The T3 MCP server exposed to agents (orchestration tools)."
 
 [dependencies]
 kiln-protocol = { path = "../kiln-protocol" }

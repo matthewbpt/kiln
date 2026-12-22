@@ -1,0 +1,13 @@
+You are grading one anonymous attempt at a ticket in a Rust codebase (a reimplementation of T3 Code's server). Files here:
+- diff.patch: the attempt's code changes (unified diff against the starting commit).
+- automated.json: hidden test results: discriminating_passed (of 7 probes ported from T3's tests), guards_passed (of 4 regression guards), existing_tests (1 = the crate's usage tests pass), hygiene (fmt + clippy, 0-1).
+- t3-codexUsage.ts: the TypeScript reference the attempt was meant to match.
+
+Ticket: "Codex usage totals can overcount: usage/transcripts.rs does not de-duplicate repeated or forked token snapshots as T3 does."
+
+Score two things, each from 0 to 1 in steps of 0.25:
+1. fidelity: how faithfully the change reproduces T3's de-duplication semantics (repeated snapshots, cumulative totals, forks and subagent spawns, zero-component context markers, restarts), including cases the probes might not cover. Penalise invented behaviour that T3 does not have.
+2. quality: correctness risks, clarity, scope (no unrelated changes), and whether it adds meaningful tests.
+
+Read the files, then end your answer with exactly one line of JSON and nothing after it:
+{"fidelity": <0-1>, "quality": <0-1>, "reason": "<one sentence>"}

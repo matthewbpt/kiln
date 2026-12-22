@@ -3,6 +3,7 @@ name = "kiln-git"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Git worktrees, checkpoints (hidden refs), diffs."
 
 [dependencies]
 serde.workspace = true
