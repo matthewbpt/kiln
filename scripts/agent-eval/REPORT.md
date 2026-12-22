@@ -3,10 +3,10 @@
 Protocol: `PREREGISTRATION.md` (commit `8f78617`, before any run). Raw scores:
 `results/scores.json`. Harness: `run.sh`, `sequential.sh`, `grade.sh`, `judge.sh`, `audit.py`.
 
-> **Outcome (2026-12-22): the checks and the short `AGENTS.md` were adopted; the deletions in section 4
-> were not.** All three conditions scored 9.5 on one task that had a T3 source file to port, so the
+> **Outcome (2026-12-22): the checks and the short `AGENTS.md` were adopted; deleting the
+> reference docs (section 4) was not.** All three conditions scored 9.5 on one task that had a T3 source file to port, so the
 > eval could not show whether the reference docs help where there is no such file (section 5). They
-> stay, along with `docs/DONE.md`. `AGENTS.md` is the C text plus pointers to the docs, GitHub issues
+> stay. `docs/DONE.md` was deleted: finished work is tracked in GitHub issues. `AGENTS.md` is the C text plus pointers to the docs, GitHub issues
 > and `docs/agents/`, within the same 2,500-byte budget. The specs and `docs/PLAN.md` moved to GitHub issues
 > (USE2 is issue #16).
 

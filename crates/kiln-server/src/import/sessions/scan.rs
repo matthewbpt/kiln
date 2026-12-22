@@ -1,5 +1,5 @@
-//! Finding the CLI sessions on this computer (spec: IMP2 (see `docs/DONE.md`),
-//! "What is listed").
+//! Finding the CLI sessions on this computer (IMP2; see
+//! `docs/reference/import.md`, "CLI sessions").
 //!
 //! Reads run on a blocking thread. A file is parsed once and kept until its size or time changes,
 //! as the usage page does. No file path leaves this module's callers: they hold session ids and

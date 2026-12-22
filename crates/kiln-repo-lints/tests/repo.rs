@@ -285,13 +285,14 @@ fn agent_instructions_stay_small() {
 /// Specs are skipped: they name files still to be written. `docs/` paths other than ours are T3's.
 #[test]
 fn markdown_names_only_files_that_exist() {
-    const OURS: [&str; 7] = [
+    const OURS: [&str; 8] = [
         "crates/",
         "scripts/",
         "docs/reference/",
         "docs/specs/",
         "docs/img/",
         "docs/agents/",
+        "docs/PLAN.md",
         "docs/DONE.md",
     ];
     let mut docs = vec![root().join("AGENTS.md"), root().join("README.md")];

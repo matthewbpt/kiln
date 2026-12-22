@@ -215,7 +215,7 @@ impl SettingsReport {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Claude Code and Codex CLI sessions (IMP2, spec: IMP2 (see `docs/DONE.md`)).
+// Claude Code and Codex CLI sessions (IMP2; see `docs/reference/import.md`).
 
 /// `import.scanSessions` (scope `orchestration:operate`): the CLI sessions on this computer.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

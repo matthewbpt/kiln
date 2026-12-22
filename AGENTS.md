@@ -20,7 +20,7 @@ client, libghostty terminals; macOS and Linux. `cargo metadata` lists what each 
   in the accessibility tree with headless `agent-desktop` against an isolated Kiln.
 - Done means `scripts/check.sh` passes. Commit on your branch; do not merge to main or push.
 - Tickets are GitHub issues (`gh issue view <n>`); the body is the spec. When one is merged, close
-  it and add its row to `docs/DONE.md` (long: search it by ticket id, don't read it whole).
+  it; closed issues and git history are the record of finished work.
 
 ## Agent skills
 

@@ -222,8 +222,7 @@ The wizard is reachable from three places:
 
 ## 8. CLI sessions (IMP2)
 
-A third source for the wizard: the Claude Code and Codex sessions on this computer. The spec is
-IMP2 (`docs/DONE.md`); T3's own version is
+A third source for the wizard: the Claude Code and Codex sessions on this computer. T3's own version is
 `agentSessions.scan` / `import` (by project, not by session), which Kiln does not serve.
 
 Code: `kiln-server/src/import/sessions/` (`parse`, `scan`, `place`, `build`, and the two RPCs in
