@@ -117,6 +117,20 @@ async fn a_scoped_update_finishes_on_its_own_host_after_disconnect() {
     assert_eq!(codex["versionAdvisory"]["status"], "behind_latest");
     assert_eq!(codex["versionAdvisory"]["latestVersion"], "2.0.0");
     assert_eq!(codex["versionAdvisory"]["canUpdate"], true);
+    let command = codex["versionAdvisory"]["updateCommand"].as_str().unwrap();
+    assert!(
+        command.contains(&format!(
+            "'--prefix' '{}'",
+            linked
+                .home
+                .path()
+                .join("global")
+                .canonicalize()
+                .unwrap()
+                .display()
+        )),
+        "{command}"
+    );
     assert!(codex["installationId"].is_string());
     assert_eq!(
         codex["installationId"],
@@ -137,7 +151,10 @@ async fn a_scoped_update_finishes_on_its_own_host_after_disconnect() {
         .call("server.updateProvider", input.clone())
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("providers:manage"), "{error}");
+    let denial = &error["cause"][0]["error"];
+    assert_eq!(denial["_tag"], "EnvironmentAuthorizationError");
+    assert_eq!(denial["requiredScope"], "orchestration:operate");
+    assert_eq!(denial["requiredPermission"], "providers:manage");
     let manual = request
         .call(
             "server.updateProvider",
@@ -147,9 +164,13 @@ async fn a_scoped_update_finishes_on_its_own_host_after_disconnect() {
         )
         .await
         .unwrap_err();
-    assert!(
-        manual.to_string().contains("ServerProviderUpdateError"),
-        "{manual}"
+    assert_eq!(
+        manual["cause"][0]["error"],
+        json!({
+            "_tag": "ServerProviderUpdateError",
+            "provider": "codex",
+            "reason": "This provider does not support one-click updates."
+        })
     );
 
     for invalid in [

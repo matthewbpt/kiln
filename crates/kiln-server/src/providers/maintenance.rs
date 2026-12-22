@@ -116,6 +116,24 @@ impl Installation {
         command
     }
 
+    fn install_command(&self) -> Command {
+        let mut command = self.npm("install");
+        command
+            .arg(format!("--allow-scripts={}", self.package))
+            .arg(format!("{}@latest", self.package));
+        command
+    }
+
+    fn display_command(&self) -> Option<String> {
+        let command = self.install_command();
+        let command = command.as_std();
+        std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| Some(format!("'{}'", arg.to_str()?.replace('\'', "'\\''"))))
+            .collect::<Option<Vec<_>>>()
+            .map(|args| args.join(" "))
+    }
+
     async fn latest(&self, registry: &ProviderRegistry, current: &Version) -> Option<Version> {
         let mut command = self.npm("outdated");
         command.args([
@@ -342,7 +360,7 @@ fn advisory(
         "currentVersion": raw,
         "latestVersion": latest.map(ToString::to_string),
         "canUpdate": updater.is_some(),
-        "updateCommand": updater.map(|updater| format!("npm install -g {}@latest", updater.package)),
+        "updateCommand": updater.and_then(Installation::display_command),
         "checkedAt": release.map(|release| &release.checked_at),
         "message": message,
     })
@@ -493,11 +511,7 @@ async fn perform_update(
             "Installing the latest release with npm.",
         ),
     );
-    let mut command = expected.npm("install");
-    command
-        .arg(format!("--allow-scripts={}", expected.package))
-        .arg(format!("{}@latest", expected.package));
-    let result = run(registry, command, false).await;
+    let result = run(registry, expected.install_command(), false).await;
 
     maintenance.set_state(
         registry,
