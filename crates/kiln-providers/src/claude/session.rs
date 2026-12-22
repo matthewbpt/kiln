@@ -21,7 +21,7 @@ use crate::background::{
 };
 use crate::error::{ProviderError, Result};
 use crate::events::{ItemStatus, ProviderEvent, ProviderSessionState, SessionStatus, TurnStatus};
-use crate::models::ProviderModel;
+use crate::models::{ModelOption, ModelSelection, ProviderModel};
 use base64::Engine as _;
 
 use crate::provider::{
@@ -36,6 +36,8 @@ const DRIVER: &str = crate::provider::driver_kind::CLAUDE_AGENT;
 pub(crate) struct ClaudeSession {
     native_thread_id: String,
     models: Arc<Mutex<Vec<ProviderModel>>>,
+    /// The model options the CLI was launched with.
+    options: Vec<ModelOption>,
     commands: mpsc::Sender<Command>,
     actor: JoinHandle<()>,
 }
@@ -50,6 +52,8 @@ enum Command {
     ApplyPolicy(RuntimePolicy, oneshot::Sender<Result<()>>),
     /// A control request whose reply the caller wants (`mcp_authenticate`, …).
     Control(Value, oneshot::Sender<Result<Value>>),
+    /// The CLI took `set_model`: later turns report this model.
+    ModelChanged(String),
 }
 
 /// How long the CLI gets to answer a control request a caller waits on.
@@ -96,6 +100,7 @@ impl ClaudeSession {
             Ok(Ok(Ok(()))) => Ok(Self {
                 native_thread_id,
                 models,
+                options: input.model_selection.options.clone(),
                 commands,
                 actor,
             }),
@@ -180,6 +185,29 @@ impl ProviderSession for ClaudeSession {
 
     async fn start_turn(&self, input: TurnInput) -> Result<()> {
         self.call(|tx| Command::StartTurn(input, tx)).await
+    }
+
+    async fn apply_model_selection(&self, selection: ModelSelection) -> Result<()> {
+        let unsupported = || ProviderError::Unsupported {
+            driver: DRIVER,
+            operation: "apply_model_selection",
+        };
+        // Options are launch arguments (`claude/args.rs`); only the model changes in place.
+        let same_options = selection.options.len() == self.options.len()
+            && selection.options.iter().all(|o| self.options.contains(o));
+        if !same_options || selection.model.is_empty() {
+            return Err(unsupported());
+        }
+        self.control(json!({"subtype": "set_model", "model": selection.model}))
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "Claude did not take the new model");
+                unsupported()
+            })?;
+        self.commands
+            .send(Command::ModelChanged(selection.model))
+            .await
+            .map_err(|_| ProviderError::SessionClosed)
     }
 
     async fn start_wake_turn(&self, input: TurnInput) -> Result<()> {
@@ -493,6 +521,11 @@ impl Actor {
             }
             Command::ApplyPolicy(policy, reply) => {
                 let _ = reply.send(self.apply_policy(policy).await);
+            }
+            Command::ModelChanged(model) => {
+                self.model = Some(model);
+                // The window a result reported was the old model's.
+                self.context_window = None;
             }
             Command::Control(request, reply) => {
                 // Callers that gave up (a timeout) leave their entry behind.

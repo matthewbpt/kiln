@@ -25,6 +25,9 @@ use serde_json::{Value, json};
 
 use crate::provider_settings::{self, ResolvedInstance};
 
+pub(crate) mod maintenance;
+use maintenance::{Installation, Maintenance};
+
 /// An instance's id, driver and own environment variables.
 pub type InstanceEnv = (String, String, Vec<(String, String)>);
 
@@ -119,6 +122,8 @@ struct Entry {
     failure: Option<String>,
     /// The binary the settings or the driver name, for messages.
     binary: String,
+    installation: Option<Installation>,
+    maintenance_id: Option<String>,
 }
 
 impl Entry {
@@ -274,6 +279,8 @@ pub(crate) struct ProviderRegistry {
     changes: tokio::sync::watch::Sender<u64>,
     /// What every process of every instance runs under.
     processes: Supervisor,
+    maintenance: Maintenance,
+    probe_gate: tokio::sync::Mutex<()>,
 }
 
 impl ProviderRegistry {
@@ -295,6 +302,8 @@ impl ProviderRegistry {
                         version: spec.version.clone(),
                         failure: None,
                         binary: String::new(),
+                        installation: None,
+                        maintenance_id: None,
                     })
                     .collect(),
             ),
@@ -314,6 +323,8 @@ impl ProviderRegistry {
             usage: RwLock::new(HashMap::new()),
             auth: RwLock::new(HashMap::new()),
             processes: Supervisor::persistent(home.join("processes")),
+            maintenance: Maintenance::default(),
+            probe_gate: tokio::sync::Mutex::new(()),
             changes: tokio::sync::watch::channel(0).0,
         };
         registry.reconfigure();
@@ -322,6 +333,10 @@ impl ProviderRegistry {
 
     pub fn processes(&self) -> &Supervisor {
         &self.processes
+    }
+
+    fn notify_providers_changed(&self) {
+        self.changes.send_modify(|revision| *revision += 1);
     }
 
     /// Fires when provider statuses (models, usage limits) change.
@@ -734,22 +749,49 @@ impl ProviderRegistry {
     /// Checks each enabled instance's binary (`--version`) and asks it what it offers (models,
     /// slash commands, skills), keeping what answers.
     pub async fn probe_models(&self, cwd: PathBuf) {
+        self.probe(cwd, None).await;
+    }
+
+    async fn probe_installation(&self, cwd: PathBuf, installation: &Installation) {
+        self.probe(cwd, Some(installation)).await;
+    }
+
+    async fn probe(&self, cwd: PathBuf, installation: Option<&Installation>) {
+        let _gate = self.probe_gate.lock().await;
         let mut changed = false;
         let entries: Vec<Entry> = self.entries.read().unwrap().clone();
-        for entry in entries.iter().filter(|e| e.enabled) {
+        for entry in entries.iter().filter(|entry| entry.enabled) {
+            let include = match installation {
+                Some(target) => entry.maintenance_id.as_deref() == Some(target.id()),
+                None => entry
+                    .installation
+                    .as_ref()
+                    .is_none_or(|target| !self.maintenance.busy(target)),
+            };
+            if !include {
+                continue;
+            }
             if let Some(config) = &entry.config
                 && self.locates(&entry.driver)
             {
                 let (version, failure) = check_version(config, &cwd).await;
-                let mut current = self.entries.write().unwrap();
-                if let Some(slot) = current
-                    .iter_mut()
-                    .find(|e| e.instance_id == entry.instance_id && e.config == entry.config)
-                    && (slot.version != version || slot.failure != failure)
+                let checked_version = version.clone().filter(|_| failure.is_none());
                 {
-                    slot.version = version;
-                    slot.failure = failure;
-                    changed = true;
+                    let mut current = self.entries.write().unwrap();
+                    if let Some(slot) = current
+                        .iter_mut()
+                        .find(|e| e.instance_id == entry.instance_id && e.config == entry.config)
+                        && (slot.version != version || slot.failure != failure)
+                    {
+                        slot.version = version;
+                        slot.failure = failure;
+                        changed = true;
+                    }
+                }
+                if let Some(installation) = &entry.installation {
+                    self.maintenance
+                        .refresh_release(self, installation, checked_version.as_deref())
+                        .await;
                 }
             }
             let Some(spec) = entry.usable() else {
@@ -900,6 +942,9 @@ impl ProviderRegistry {
                 if let Some(usage) = self.usage.read().unwrap().get(&entry.instance_id) {
                     provider["usageLimits"] = usage.to_value();
                 }
+                if self.locates(&entry.driver) {
+                    self.maintenance.decorate(&mut provider, entry);
+                }
                 provider
             })
             .collect()
@@ -1031,7 +1076,23 @@ fn entry_for(
         launch_args: instance.launch_args.clone(),
         processes: processes.clone(),
     };
-    let reuse = previous.filter(|p| p.config.as_ref() == Some(&config) && p.spec.is_some());
+    let installation = located
+        .as_deref()
+        .filter(|_| driver.locate)
+        .and_then(|path| Installation::resolve(&instance.driver, path));
+    let maintenance_id = installation
+        .as_ref()
+        .map(|target| target.id().to_owned())
+        .or_else(|| {
+            previous
+                .filter(|old| {
+                    located.is_none() && old.binary == binary && old.driver == instance.driver
+                })?
+                .maintenance_id
+                .clone()
+        });
+    let reuse = previous
+        .filter(|p| located.is_some() && p.config.as_ref() == Some(&config) && p.spec.is_some());
     let (spec, version, failure) = match (reuse, located) {
         (Some(previous), _) => {
             let mut spec = previous.spec.clone().expect("checked");
@@ -1083,6 +1144,8 @@ fn entry_for(
         version,
         failure,
         binary,
+        installation,
+        maintenance_id,
     }
 }
 
@@ -1099,6 +1162,8 @@ fn same_entries(a: &[Entry], b: &[Entry]) -> bool {
                 && a.custom_models == b.custom_models
                 && a.version == b.version
                 && a.failure == b.failure
+                && a.installation == b.installation
+                && a.maintenance_id == b.maintenance_id
         })
 }
 

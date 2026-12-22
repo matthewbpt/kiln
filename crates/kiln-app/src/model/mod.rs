@@ -402,8 +402,16 @@ pub enum Update {
         thread_id: ThreadId,
         message: String,
     },
-    /// This computer's server's provider instances and their statuses (Settings → Providers).
-    ProviderSettings(providers::ProviderSettings),
+    /// An environment's provider instances and their statuses (Settings → Providers).
+    ProviderSettings {
+        environment_id: EnvironmentId,
+        settings: providers::ProviderSettings,
+    },
+    /// The update RPC returned. The config stream reports the update itself.
+    ProviderUpdateFinished {
+        target: providers::ProviderUpdateTarget,
+        error: Option<String>,
+    },
 }
 
 /// An intent for the backend, produced by [`AppState`] methods.
@@ -942,6 +950,8 @@ pub enum Command {
     },
     /// Settings → Providers' refresh (`server.refreshProviders` on this computer's server).
     RefreshProviders,
+    UpdateProvider(providers::ProviderUpdateTarget),
+    UpdateAllProviders(Vec<providers::ProviderUpdateTarget>),
     /// Re-read the allowance of the provider instance a thread runs on (`server.refreshProviders`
     /// with `limitsOnly` on the thread's environment). The answer arrives as `providerStatuses`.
     RefreshUsageLimits {
@@ -1175,8 +1185,8 @@ pub struct AppState {
     last_base_branch: HashMap<String, String>,
     /// Each thread folder's git status and the action running in it.
     git: HashMap<ThreadId, ThreadGit>,
-    /// Settings → Providers: the local server's provider instances; `None` until it reports.
-    provider_settings: Option<providers::ProviderSettings>,
+    /// Settings → Providers: the last provider snapshot from each environment.
+    provider_settings: HashMap<EnvironmentId, providers::ProviderSettings>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1289,6 +1299,8 @@ impl AppState {
             },
             Update::EnvironmentRemoved(id) => {
                 self.editor.configs.remove(&id);
+                self.provider_settings.remove(&id);
+                self.environment_access.remove(id.as_str());
                 self.forget_linked_via(&id);
                 self.environments.retain(|e| e.id != id);
                 self.pending_project_workspaces
@@ -1590,7 +1602,13 @@ impl AppState {
                 self.text_generation_error = Some(error)
             }
             Update::TitleRegenerationNotice(message) => out.action_error = Some(message),
-            Update::ProviderSettings(settings) => self.provider_settings = Some(settings),
+            Update::ProviderSettings {
+                environment_id,
+                settings,
+            } => {
+                self.provider_settings.insert(environment_id, settings);
+            }
+            Update::ProviderUpdateFinished { .. } => {}
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
             Update::MachinesDiscovered(machines) => {
                 self.available_machines = machines;
@@ -1841,7 +1859,18 @@ impl AppState {
 
     /// Settings → Providers: `None` until this computer's server reports.
     pub fn provider_settings(&self) -> Option<&providers::ProviderSettings> {
-        self.provider_settings.as_ref()
+        let local = self
+            .environments
+            .iter()
+            .find(|e| e.kind == EnvironmentKind::Local)?;
+        self.provider_settings_for(&local.id)
+    }
+
+    pub fn provider_settings_for(
+        &self,
+        id: &EnvironmentId,
+    ) -> Option<&providers::ProviderSettings> {
+        self.provider_settings.get(id)
     }
 
     /// Flips one usage-limit switch at once and asks the server to change the setting.

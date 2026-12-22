@@ -7,6 +7,134 @@
 
 use serde_json::{Map, Value, json};
 
+use super::{ConnectionState, EnvironmentId};
+
+/// A provider update runs on the environment that reported this instance.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProviderUpdateTarget {
+    pub environment_id: EnvironmentId,
+    pub driver: String,
+    pub instance_id: String,
+}
+
+pub struct ProviderMaintenance<'a> {
+    provider: &'a Value,
+}
+
+impl<'a> ProviderMaintenance<'a> {
+    pub fn new(provider: &'a Value) -> Self {
+        Self { provider }
+    }
+
+    pub fn latest(&self) -> Option<String> {
+        let advisory = &self.provider["versionAdvisory"];
+        (advisory["status"] == "behind_latest")
+            .then(|| version_label(advisory["latestVersion"].as_str()))
+            .flatten()
+    }
+
+    pub fn update_state(&self) -> &Value {
+        &self.provider["updateState"]
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.update_state()["status"].as_str(),
+            Some("queued" | "running")
+        )
+    }
+
+    pub fn update_status(&self) -> Option<String> {
+        let state = self.update_state();
+        let label = match state["status"].as_str()? {
+            "queued" => "Update queued",
+            "running" => "Updating",
+            "succeeded" => "Update succeeded",
+            "unchanged" => "Version unchanged",
+            "failed" => "Update failed",
+            _ => return None,
+        };
+        Some(match state["message"].as_str() {
+            Some(message) => format!("{label} · {message}"),
+            None => label.to_owned(),
+        })
+    }
+
+    pub fn individual_update_blocker(
+        &self,
+        connection: ConnectionState,
+        can_manage: Option<bool>,
+    ) -> Option<&'static str> {
+        self.update_blocker_for(connection, can_manage, true)
+    }
+
+    pub fn update_blocker(
+        &self,
+        connection: ConnectionState,
+        can_manage: Option<bool>,
+    ) -> Option<&'static str> {
+        self.update_blocker_for(connection, can_manage, false)
+    }
+
+    fn update_blocker_for(
+        &self,
+        connection: ConnectionState,
+        can_manage: Option<bool>,
+        allow_retry: bool,
+    ) -> Option<&'static str> {
+        if connection != ConnectionState::Connected {
+            return Some(connection.label());
+        }
+        if self.provider["enabled"] != true {
+            return Some("Provider disabled");
+        }
+        if self.provider["installed"] != true {
+            return Some("CLI not installed");
+        }
+        if self.is_active() {
+            return Some("Update in progress");
+        }
+        match can_manage {
+            Some(true) => {}
+            Some(false) => return Some("Requires providers:manage"),
+            None => return Some("Provider update access unverified"),
+        }
+        let advisory = &self.provider["versionAdvisory"];
+        let status = advisory["status"].as_str();
+        let retry = allow_retry
+            && status == Some("unknown")
+            && self.update_state()["status"] == "failed"
+            && advisory["canUpdate"] == true;
+        match status {
+            Some("current") => Some("Up to date"),
+            _ if status == Some("behind_latest") || retry => {
+                let latest_compatibility =
+                    self.provider["compatibilityAdvisory"]["latestVersionStatus"].as_str();
+                if matches!(latest_compatibility, Some("broken" | "unsupported")) {
+                    Some("Latest version is incompatible")
+                } else if advisory["canUpdate"] != true {
+                    Some("Manual update required")
+                } else {
+                    None
+                }
+            }
+            Some("unknown")
+                if advisory["canUpdate"] == false && advisory["updateCommand"].is_null() =>
+            {
+                Some("Manual update required")
+            }
+            _ => Some("Update availability unknown"),
+        }
+    }
+}
+
+fn installed_version(provider: &Value) -> Option<&str> {
+    provider
+        .get("installedVersion")
+        .unwrap_or(&provider["version"])
+        .as_str()
+}
+
 /// The providers part of a server's config.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProviderSettings {
@@ -375,7 +503,7 @@ impl ProviderSettings {
                 || instance["enabled"].as_bool().unwrap_or(false),
                 |p| p["enabled"] == true,
             ),
-            version_label: version_label(provider.and_then(|p| p["version"].as_str())),
+            version_label: version_label(provider.and_then(installed_version)),
             status: if supported {
                 status_key(provider)
             } else {

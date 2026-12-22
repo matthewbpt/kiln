@@ -26,6 +26,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::orchestrator::{DispatchError, EventMapper, Orchestrator, failure};
 use crate::sessions::LiveSession;
+use kiln_providers::error::ProviderError;
 
 /// How long another worker must wait after a claim or renewal to take the effect.
 const LEASE_SECONDS: i64 = 120;
@@ -699,7 +700,11 @@ impl OrchestratorEffects {
         } else {
             &projection
         };
-        let live = self.session_for(for_session, &run, &cwd).await?;
+        // A message the provider made for a turn it began itself (`dispatch_wake`) is not sent:
+        // the turn shows what the provider already does.
+        let wake =
+            message.creation_source == CreationSource::Provider && message.notification.is_some();
+        let live = self.session_for(for_session, &run, &cwd, wake).await?;
         let driver = orchestrator
             .inner
             .providers
@@ -759,11 +764,7 @@ impl OrchestratorEffects {
             provider_turn_id: provider_turn_id.to_string(),
             message: turn_message,
         };
-        // A message the provider made for a turn it began itself (`dispatch_wake`) is not sent:
-        // the turn shows what the provider already does.
-        let started = if message.creation_source == CreationSource::Provider
-            && message.notification.is_some()
-        {
+        let started = if wake {
             live.start_wake_turn(input).await
         } else {
             live.start_turn(input).await
@@ -821,12 +822,17 @@ impl OrchestratorEffects {
         projection: &kiln_protocol::orchestration::ThreadProjection,
         run: &kiln_protocol::orchestration::Run,
         cwd: &std::path::Path,
+        wake: bool,
     ) -> Result<Arc<LiveSession>, String> {
         let orchestrator = &self.orchestrator;
         let thread = &projection.thread;
         let instance_id = run.provider_instance_id.to_string();
         if let Some(live) = orchestrator.inner.sessions.get(thread.id.as_str()) {
-            if live.instance_id == instance_id && live.cwd == cwd {
+            // A wake shows what the open session already did: reopening would lose it.
+            if live.instance_id == instance_id
+                && live.cwd == cwd
+                && (wake || follow_selection(&live, projection, &run.model_selection).await?)
+            {
                 return Ok(live);
             }
             orchestrator
@@ -895,10 +901,11 @@ impl OrchestratorEffects {
             NativeThread::Start(_) => crate::import::transcript::preamble(projection, run),
             NativeThread::Resume(_) => None,
         };
+        let selection = provider_model_selection(&run.model_selection);
         let input = OpenSessionInput {
             thread_id: thread.id.to_string(),
             cwd: cwd.to_path_buf(),
-            model_selection: provider_model_selection(&run.model_selection),
+            model_selection: selection.clone(),
             runtime_policy: RuntimePolicy {
                 runtime_mode: runtime_mode(thread.runtime_mode),
                 interaction_mode: interaction_mode(thread.interaction_mode),
@@ -940,6 +947,7 @@ impl OrchestratorEffects {
             instance_id,
             provider_session_id,
             cwd.to_path_buf(),
+            selection,
             session,
             mapper,
         ));
@@ -1707,6 +1715,52 @@ fn interaction_mode(
     match mode {
         Wire::Default => Provider::Default,
         Wire::Plan => Provider::Plan,
+    }
+}
+
+/// Brings the open session to the run's model and options. `false`: it must be reopened.
+async fn follow_selection(
+    live: &LiveSession,
+    projection: &kiln_protocol::orchestration::ThreadProjection,
+    selection: &kiln_protocol::orchestration::ModelSelection,
+) -> Result<bool, String> {
+    let wanted = provider_model_selection(selection);
+    let current = live.selection();
+    if wanted == current {
+        return Ok(true);
+    }
+    match live.apply_model_selection(wanted.clone()).await {
+        Ok(()) => Ok(true),
+        Err(ProviderError::Unsupported { .. }) => {
+            let working = projection.provider_threads.iter().any(|provider| {
+                provider.provider_instance_id.as_str() == live.instance_id
+                    && provider
+                        .pending_background_tasks
+                        .as_ref()
+                        .is_some_and(|tasks| !tasks.is_empty())
+            });
+            if !working {
+                return Ok(false);
+            }
+            // Reopening would end the background work: the old options stay for this turn, with
+            // the new model if the session takes that alone.
+            let model_only = kiln_providers::models::ModelSelection {
+                model: wanted.model,
+                options: current.options.clone(),
+            };
+            if model_only != current
+                && let Err(error) = live.apply_model_selection(model_only).await
+            {
+                tracing::debug!(%error, "the model changes once the background work ends");
+            }
+            Ok(true)
+        }
+        // The session may have taken part of the change, so what it runs with is unknown: a
+        // reopened one is not.
+        Err(error) => {
+            tracing::warn!(%error, "could not change the open session's model; reopening it");
+            Ok(false)
+        }
     }
 }
 

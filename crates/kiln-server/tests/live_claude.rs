@@ -392,3 +392,88 @@ async fn a_real_delegated_task_finishing_wakes_its_parent() {
     assert!(said.contains("PARENT_WOKE"), "{said}");
     harness.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn a_real_claude_session_takes_a_new_model_between_turns() {
+    use kiln_providers::events::{ProviderEvent, TurnItemKind, TurnStatus};
+    use kiln_providers::models::ModelSelection;
+    use kiln_providers::provider::{
+        InteractionMode, NativeThread, OpenSessionInput, RuntimeMode, RuntimePolicy, TurnInput,
+        TurnMessage,
+    };
+
+    let instance = kiln_providers::claude::ClaudeDriver
+        .create(InstanceConfig {
+            instance_id: "claudeAgent".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let (session, mut events) = instance
+        .adapter()
+        .open_session(OpenSessionInput {
+            thread_id: "live-set-model".into(),
+            cwd: cwd.path().to_path_buf(),
+            model_selection: ModelSelection::new("haiku"),
+            runtime_policy: RuntimePolicy {
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                interaction_mode: InteractionMode::Default,
+            },
+            native_thread: NativeThread::start_new(),
+            mcp: None,
+            additional_directories: Vec::new(),
+            append_system_prompt: None,
+            title: None,
+            resume_session_at: None,
+        })
+        .await
+        .unwrap();
+    for (turn, model) in [("live-1", "haiku"), ("live-2", "sonnet")] {
+        if model != "haiku" {
+            session
+                .apply_model_selection(ModelSelection::new(model))
+                .await
+                .expect("the CLI takes set_model");
+        }
+        session
+            .start_turn(TurnInput {
+                provider_turn_id: turn.into(),
+                message: TurnMessage {
+                    message_id: turn.into(),
+                    text: "Reply with only your exact model ID.".into(),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(120), async {
+            let mut reply = String::new();
+            while let Some(event) = events.recv().await {
+                match event {
+                    ProviderEvent::TurnItemUpdated { turn_item } => {
+                        if let TurnItemKind::AssistantMessage {
+                            text,
+                            streaming: false,
+                        } = turn_item.kind
+                        {
+                            reply = text;
+                        }
+                    }
+                    ProviderEvent::TurnTerminal(terminal) => {
+                        assert_eq!(terminal.status, TurnStatus::Completed, "{terminal:?}");
+                        return reply;
+                    }
+                    _ => {}
+                }
+            }
+            panic!("the session ended");
+        })
+        .await
+        .expect("turn finished in time");
+        println!("{model}: {reply}");
+        assert!(reply.contains(model), "{model}: {reply}");
+    }
+    session.close().await;
+}

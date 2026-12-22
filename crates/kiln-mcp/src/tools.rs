@@ -44,6 +44,7 @@ enum ToolId {
     ThreadWait,
     ThreadInterrupt,
     ThreadSearch,
+    ThreadConfigure,
     EnvironmentLinks,
     EnvironmentLink,
     EnvironmentUnlink,
@@ -194,6 +195,14 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
     (
         "t3_thread_search",
         ToolId::ThreadSearch,
+        Access::Reads,
+        Visibility::Everyone,
+        Some(Capability::Orchestration),
+    ),
+    // `Access::Reads` is the default; setting `modelSelection` writes ([`Tool::access_for`]).
+    (
+        "t3_thread_configure",
+        ToolId::ThreadConfigure,
         Access::Reads,
         Visibility::Everyone,
         Some(Capability::Orchestration),
@@ -512,25 +521,24 @@ impl Tool {
         )
     }
 
-    /// The access this call needs. Most tools have one level; `t3_pending_request` and
-    /// `t3_queue` read or write by their `action` (`McpToolAccess.either`).
+    /// The access this call needs. Most tools have one level; `t3_pending_request` reads except
+    /// when it responds, `t3_thread_configure` except when it sets a model, and `t3_queue`
+    /// except for `list` and `read` (`McpToolAccess.either`).
     fn access_for(&self, arguments: &Map<String, Value>) -> Access {
-        match self.id {
-            _ if self.writes_by_action(arguments) => Access::WritesThreads,
-            _ => self.access,
+        if self.needs_live_write(arguments) {
+            Access::WritesThreads
+        } else {
+            self.access
         }
     }
 
-    fn chooses_access(&self) -> bool {
-        matches!(self.id, ToolId::PendingRequest | ToolId::Queue)
-    }
-
-    /// Whether this call of a tool that [`Tool::chooses_access`] is one that writes, which also
-    /// requires a live calling thread.
-    fn writes_by_action(&self, arguments: &Map<String, Value>) -> bool {
-        let action = arguments.get("action").and_then(Value::as_str);
+    /// The writing side of an `either` tool, which also needs a live calling thread.
+    fn needs_live_write(&self, arguments: &Map<String, Value>) -> bool {
         match self.id {
-            ToolId::PendingRequest => action == Some("respond"),
+            ToolId::PendingRequest => {
+                arguments.get("action").and_then(Value::as_str) == Some("respond")
+            }
+            ToolId::ThreadConfigure => arguments.contains_key("modelSelection"),
             ToolId::Queue => arguments
                 .get("action")
                 .and_then(|action| QueueAction::deserialize(action).ok())
@@ -624,6 +632,8 @@ impl Tool {
         let arguments_value = if writes_project {
             crate::project_args::validation_input(self.name, schema, &mut arguments)
                 .map_err(invalid)?
+        } else if self.id == ToolId::ThreadConfigure {
+            crate::configure_args::validation_input(&mut arguments).map_err(invalid)?
         } else {
             // The advertised schema does not say which arguments take `null`.
             let mut checked = arguments.clone();
@@ -661,12 +671,11 @@ impl Tool {
             } else {
                 self.access_for(&arguments)
             };
-            if self.writes_by_action(&arguments)
-                && let Err(denied) = check_live_write(api, caller, access, self.capability).await
-            {
-                return Ok(Err(denied));
-            }
-            if !self.chooses_access()
+            if self.needs_live_write(&arguments) {
+                if let Err(denied) = check_live_write(api, caller, access, self.capability).await {
+                    return Ok(Err(denied));
+                }
+            } else if self.id != ToolId::PendingRequest
                 && let Err(denied) = access::check(caller, access, self.capability)
             {
                 return Ok(Err(denied));
@@ -705,7 +714,7 @@ impl Tool {
             return Ok(Err(denied));
         }
         let access = self.access_for(&arguments);
-        if self.writes_by_action(&arguments) {
+        if self.needs_live_write(&arguments) {
             if let Err(denied) = check_live_write(api, caller, access, self.capability).await {
                 return Ok(Err(denied));
             }
@@ -814,6 +823,7 @@ impl Tool {
                 api.thread_read(caller, input).await
             }
             ToolId::ThreadSearch => api.thread_search(caller, parse(arguments)?).await,
+            ToolId::ThreadConfigure => api.thread_configure(caller, parse(arguments)?).await,
             ToolId::ThreadLaunch => {
                 let input: ThreadLaunchInput = parse(arguments)?;
                 let modes = match access::resolve_modes(
@@ -1101,8 +1111,8 @@ pub fn tool_result(result: ToolResult) -> Value {
     }
 }
 
-/// What a writing `t3_pending_request` or `t3_queue` call checks before its handler: the access
-/// level, then that the calling thread still owns a live run.
+/// What the writing side of an `either` tool checks before its handler: the access level, then
+/// that the calling thread still owns a live run.
 async fn check_live_write(
     api: &dyn T3Api,
     caller: &CallerContext,
@@ -1147,6 +1157,7 @@ mod tests {
                 "t3_environment_link",
                 "t3_environment_unlink",
                 "t3_thread_search",
+                "t3_thread_configure",
                 "t3_thread_organize",
                 "t3_pending_request",
                 "t3_queue",

@@ -1096,3 +1096,51 @@ async fn a_wake_run_ahead_of_a_queued_prompt_does_not_end_the_prompts_turn() {
     replay.script.finished().await.unwrap();
     session.close().await;
 }
+
+#[tokio::test]
+async fn a_new_model_reaches_the_running_cli_with_set_model() {
+    use kiln_providers::models::{ModelSelection, OptionValue};
+    let path = format!(
+        "{}/tests/fixtures/claude/multi_turn.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let set_model = r#"{"type":"expect_outbound","label":"query.set_model","frame":{"type":"query.set_model","model":"claude-opus-5-5"}}"#;
+    let lines: Vec<String> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .flat_map(|line| {
+            let before = line
+                .contains(r#""label":"prompt.offer:2""#)
+                .then(|| set_model.to_string());
+            before.into_iter().chain([line.to_string()])
+        })
+        .collect();
+    let replay =
+        kiln_providers::claude::replay::ClaudeReplay::parse(&lines.join("\n"), WORKSPACE).unwrap();
+    let (session, mut events) = open(&replay, RuntimeMode::FullAccess).await;
+    let prompts = replay.prompts();
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    // Options are launch arguments, so changing them takes a new process.
+    let with_effort = ModelSelection::new("claude-opus-5-5")
+        .with_option("effort", OptionValue::Text("high".into()));
+    assert!(matches!(
+        session.apply_model_selection(with_effort).await,
+        Err(kiln_providers::error::ProviderError::Unsupported { .. })
+    ));
+    session
+        .apply_model_selection(ModelSelection::new("claude-opus-5-5"))
+        .await
+        .unwrap();
+    session
+        .start_turn(turn("turn-2", "msg-2", &prompts[1]))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}

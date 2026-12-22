@@ -726,8 +726,8 @@ impl AppState {
             .collect()
     }
 
-    /// Moves the draft to the same repository on another machine, keeping the message, the
-    /// runtime mode and a workspace the user picked.
+    /// Moves the draft to the same repository on another machine, keeping the message, its
+    /// attachments, the runtime mode and a workspace the user picked.
     pub fn set_draft_machine(&mut self, environment_id: &EnvironmentId) -> Option<Command> {
         let draft = self.new_draft.as_ref()?;
         if &draft.environment_id == environment_id {
@@ -752,6 +752,10 @@ impl AppState {
         if let Some(draft) = &mut self.new_draft {
             draft.text = std::mem::take(&mut moved.text);
             draft.branch_name = std::mem::take(&mut moved.branch_name);
+            // A draft set aside on that machine keeps its files unless this one brings some.
+            if !moved.attachments.is_empty() {
+                draft.attachments = moved.attachments;
+            }
             draft.runtime_mode = moved.runtime_mode;
             if moved.workspace == WorkspaceMode::ExistingWorktree {
                 draft.workspace = WorkspaceMode::CurrentCheckout;

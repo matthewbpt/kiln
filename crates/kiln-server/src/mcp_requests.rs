@@ -11,11 +11,10 @@ use kiln_protocol::orchestration::{
 use serde_json::{Map, Value, json};
 
 use crate::mcp_api::OrchestratorApi;
-use crate::mcp_manage::{target_thread, within_limits};
+use crate::mcp_manage::{UNAVAILABLE, dispatch_failure, target_thread, within_limits};
 use crate::orchestrator::DispatchError;
 
 const NOT_FOUND: &str = "The pending user-input request was not found.";
-const UNAVAILABLE: &str = "The operation could not be completed.";
 
 impl OrchestratorApi {
     pub(crate) async fn pending_request_impl(
@@ -82,14 +81,13 @@ impl OrchestratorApi {
             .map_err(|_| McpFailure::orchestration_error(UNAVAILABLE))?;
         match self.orchestrator.dispatch(command).await {
             Ok(done) => Ok(json!({"sequence": done.sequence})),
+            // Invalid answers get the generic text, not the rejection's.
             Err(DispatchError::Rejected(text))
-                if text != kiln_domain::Rejection::InvalidAnswers.to_string() =>
+                if text == kiln_domain::Rejection::InvalidAnswers.to_string() =>
             {
-                Err(McpFailure::orchestration_error(
-                    text.chars().take(1000).collect::<String>(),
-                ))
+                Err(McpFailure::orchestration_error(UNAVAILABLE))
             }
-            Err(_) => Err(McpFailure::orchestration_error(UNAVAILABLE)),
+            Err(error) => Err(dispatch_failure(error)),
         }
     }
 

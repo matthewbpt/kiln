@@ -36,7 +36,8 @@ pub enum LinkWithCodeError {
     Link(String),
 }
 
-/// The scopes this client's session holds on `client`'s environment.
+/// The exact permissions this client's session holds on `client`'s environment.
+/// Older servers only expose the legacy `scopes` field.
 pub async fn session_scopes(client: &EnvironmentClient) -> Result<Vec<AuthScope>, MutationError> {
     let record = client.record();
     let url = format!(
@@ -58,7 +59,7 @@ pub async fn session_scopes(client: &EnvironmentClient) -> Result<Vec<AuthScope>
         .await
         .map_err(|error| MutationError::Decode(error.to_string()))?;
     Ok(if state.authenticated {
-        state.scopes.unwrap_or_default()
+        state.permissions.or(state.scopes).unwrap_or_default()
     } else {
         Vec::new()
     })

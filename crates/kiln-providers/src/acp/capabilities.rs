@@ -6,7 +6,7 @@ use crate::capabilities::*;
 pub const ACP_BASE: ProviderCapabilities = ProviderCapabilities {
     sessions: SessionCapabilities {
         supports_multiple_provider_threads_per_session: false,
-        supports_model_switch_in_session: false,
+        supports_model_switch_in_session: true,
         supports_provider_switching_via_handoff: true,
         supports_runtime_mode_switch_in_session: false,
         pending_requests_survive_restart: false,

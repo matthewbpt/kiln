@@ -317,21 +317,14 @@ fn same_kind(default: &Value, value: &Value) -> bool {
     }
 }
 
-/// Migrate the provider key and object-shaped options that older T3 settings used.
+/// Migrate the provider key and object-shaped options that older T3 settings used
+/// (`ModelSelection` decoding does both).
 fn stored_model_selection(value: &Value) -> Option<Value> {
     let selection: kiln_protocol::orchestration::ModelSelection =
         serde_json::from_value(value.clone()).ok()?;
     let mut patch = json!({"instanceId": selection.instance_id, "model": selection.model});
     if let Some(options) = selection.options {
-        patch["options"] = match options {
-            Value::Object(options) => Value::Array(
-                options
-                    .into_iter()
-                    .map(|(id, value)| json!({"id": id, "value": value}))
-                    .collect(),
-            ),
-            other => other,
-        };
+        patch["options"] = options;
     }
     patch_model_selection(&Value::Null, &patch).ok()
 }

@@ -1441,6 +1441,14 @@ impl T3Api for OrchestratorApi {
         self.pending_request_impl(caller, input).await
     }
 
+    async fn thread_configure(
+        &self,
+        caller: &CallerContext,
+        input: ThreadConfigureInput,
+    ) -> ToolResult {
+        self.thread_configure_impl(caller, input).await
+    }
+
     async fn thread_update(&self, caller: &CallerContext, input: ThreadUpdateInput) -> ToolResult {
         self.thread_update_impl(caller, input).await
     }

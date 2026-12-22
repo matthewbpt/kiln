@@ -1253,10 +1253,42 @@ ProviderSettingsPanel.tsx`, `ProviderInstanceCard.tsx`, `ProviderModelsSection.t
 `shadowHomePath` and managed setup, Claude `autoCompactWindow` / `idleCompaction` per instance,
 Antigravity `authMethod` / `apiKey` / GCP fields (kept in `config`, not applied); `usageAccess`;
 accent colour picker; hidden models / model order / favourites (`providerModelPreferences`);
-provider updates (`versionAdvisory`, update / reinstall buttons); in-app sign-in
+provider reinstall and explicit target versions on Kiln servers; in-app sign-in
 (`ProviderAuthenticationSection`, `setup.canAuthenticate`); Codex and Antigravity auth probes;
 project-level overrides (`projectSettingsOverrides.providerInstances`); managed policies;
 drivers Kiln has no adapter for (Cursor, Grok, OpenCode, ACP registry, …: their instances are
 kept and shown as "not available in this build"); configuring a *remote* environment's providers
 from the app (T3 clients can configure Kiln, and the protocol lets Kiln's client configure a T3
 server, but the page edits this computer's server only).
+
+## 9. Provider updates
+
+Settings → Providers uses `server.updateProvider` on the selected environment.
+The request selects a `provider` driver and optionally an `instanceId` (which
+defaults to that driver's default instance). The server requires
+`providers:manage` and resolves the CLI from its own provider configuration.
+Kiln supports updating to the latest eligible release.
+
+Kiln initially supports Unix global npm installs of Claude Code
+(`@anthropic-ai/claude-code`) and Codex (`@openai/codex`). The configured
+executable must resolve to the package manifest's CLI under
+`<prefix>/lib/node_modules`, and the corresponding global shim in
+`<prefix>/bin` must resolve to the same executable. Kiln verifies npm's own
+launcher and resolves Node before advertising the update. It uses npm from the
+installation prefix when available, or a verified npm and Node on the server's
+PATH, and passes the verified provider prefix explicitly. The updater runs with
+the server's environment. Native installs, Homebrew formulas, other package
+managers, and custom wrappers require manual updates. Linked T3 environments
+advertise their own supported methods.
+
+For verified installations, Kiln checks releases with `npm outdated -g` against
+the same prefix and reports the result through T3's `versionAdvisory`. The
+optional Kiln `installationId` on a provider snapshot is an opaque,
+environment-local identifier shared by instances using the same verified
+installation. Compare it within the owning environment when grouping requests.
+
+Queued, running, and terminal results are reported as T3 `updateState` values
+on provider snapshots for the installation's enabled instances. The server
+keeps accepted work running through WebSocket disconnects, refreshes the
+installed version and provider catalog, and includes the result on reconnect
+for the lifetime of that server process.

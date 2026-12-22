@@ -53,6 +53,7 @@ enum Command {
     Interrupt(String, oneshot::Sender<Result<()>>),
     Respond(RuntimeRequestResponse, oneshot::Sender<Result<()>>),
     ApplyPolicy(RuntimePolicy, oneshot::Sender<Result<()>>),
+    ApplyModel(ModelSelection, oneshot::Sender<Result<()>>),
 }
 
 struct Ready {
@@ -88,6 +89,8 @@ pub(super) async fn open(
         config_options: Vec::new(),
         models: models.clone(),
         model: Some(input.model_selection.model.clone()).filter(|m| !m.is_empty()),
+        available_models: Vec::new(),
+        current_model: None,
         instructions_carried: false,
         instruction_state: None,
         append_prompt: input.append_system_prompt.clone(),
@@ -155,6 +158,10 @@ impl ProviderSession for AcpSessionHandle {
         self.call(|tx| Command::ApplyPolicy(policy, tx)).await
     }
 
+    async fn apply_model_selection(&self, selection: ModelSelection) -> Result<()> {
+        self.call(|tx| Command::ApplyModel(selection, tx)).await
+    }
+
     async fn close(self: Box<Self>) {
         let Self {
             commands, actor, ..
@@ -182,6 +189,9 @@ struct Actor {
     /// Shared with the handle; see [AcpSessionHandle::models].
     models: Arc<Mutex<Vec<ProviderModel>>>,
     model: Option<String>,
+    /// `models.availableModels` ids and the current one, for `session/set_model` agents.
+    available_models: Vec<String>,
+    current_model: Option<String>,
     /// The system prompt append travelled in `session/new._meta`, not in prompts.
     instructions_carried: bool,
     instruction_state: Option<(InteractionMode, bool)>,
@@ -430,20 +440,15 @@ impl Actor {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let available_models: Vec<String> = setup["models"]["availableModels"]
+        self.available_models = setup["models"]["availableModels"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|m| m["modelId"].as_str().map(String::from))
             .collect();
-        let current_model = setup["models"]["currentModelId"].as_str().map(String::from);
+        self.current_model = setup["models"]["currentModelId"].as_str().map(String::from);
         *self.models.lock().expect("models") = provider_models(&setup);
-        self.apply_model_selection(
-            &input.model_selection,
-            &available_models,
-            current_model.as_deref(),
-        )
-        .await?;
+        self.apply_model_selection(&input.model_selection).await?;
         self.apply_runtime_mode(input.runtime_policy.runtime_mode)
             .await?;
         self.apply_interaction_mode(input.runtime_policy.interaction_mode)
@@ -471,17 +476,12 @@ impl Actor {
         json!([{"type": "http", "name": "t3-code", "url": mcp.endpoint, "headers": headers}])
     }
 
-    async fn apply_model_selection(
-        &mut self,
-        selection: &ModelSelection,
-        available_models: &[String],
-        current_model: Option<&str>,
-    ) -> Result<()> {
+    async fn apply_model_selection(&mut self, selection: &ModelSelection) -> Result<()> {
         let writes = (self.flavor.resolve_model)(&ModelRequest {
             requested: &selection.model,
             config_options: &self.config_options,
-            available_models,
-            current_model,
+            available_models: &self.available_models,
+            current_model: self.current_model.as_deref(),
         })
         .map_err(ProviderError::Protocol)?;
         for write in writes {
@@ -493,6 +493,7 @@ impl Actor {
                         json!({"sessionId": self.session_id, "modelId": model}),
                     )
                     .await?;
+                    self.current_model = Some(model);
                 }
             }
         }
@@ -501,7 +502,11 @@ impl Actor {
             let Some(config) = self
                 .config_options
                 .iter()
-                .find(|c| c["id"] == option.id && option.id != "model" && option.id != "mode")
+                .find(|c| {
+                    c["id"] == option.id
+                        && !matches!(option.id.as_str(), "model" | "mode")
+                        && c["category"] != "mode"
+                })
                 .cloned()
             else {
                 continue;
@@ -644,6 +649,13 @@ impl Actor {
             }
             Command::Respond(response, reply) => {
                 let _ = reply.send(self.respond(response).await);
+            }
+            Command::ApplyModel(selection, reply) => {
+                let applied = self.apply_model_selection(&selection).await;
+                if applied.is_ok() {
+                    self.model = Some(selection.model).filter(|m| !m.is_empty());
+                }
+                let _ = reply.send(applied);
             }
             Command::ApplyPolicy(policy, reply) => {
                 let result = async {
