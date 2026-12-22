@@ -37,9 +37,13 @@ pub(super) struct ProvidersUi {
     confirm_delete: bool,
     error: Option<String>,
     refreshing: bool,
-    /// An outstanding request has no error. Progress and completion come from the server.
-    updates: HashMap<ProviderUpdateTarget, Option<String>>,
+    updates: HashMap<ProviderUpdateTarget, ProviderUpdateRequest>,
     _subscriptions: Vec<Subscription>,
+}
+
+struct ProviderUpdateRequest {
+    previous_state: serde_json::Value,
+    error: Option<String>,
 }
 
 struct AddForm {
@@ -490,8 +494,8 @@ impl Workspace {
         let mut targets = Vec::new();
         for environment in self.state.environments() {
             if self.providers_ui.as_ref().is_some_and(|ui| {
-                ui.updates.iter().any(|(target, error)| {
-                    target.environment_id == environment.id && error.is_none()
+                ui.updates.iter().any(|(target, request)| {
+                    target.environment_id == environment.id && request.error.is_none()
                 })
             }) {
                 continue;
@@ -521,9 +525,20 @@ impl Workspace {
         if targets.is_empty() {
             return;
         }
-        let updates = &mut self.providers_ui().updates;
         for target in &targets {
-            updates.insert(target.clone(), None);
+            let previous_state = self
+                .state
+                .provider_settings_for(&target.environment_id)
+                .and_then(|settings| settings.provider(&target.instance_id))
+                .map(|provider| ProviderMaintenance::new(provider).update_state().clone())
+                .unwrap_or_default();
+            self.providers_ui().updates.insert(
+                target.clone(),
+                ProviderUpdateRequest {
+                    previous_state,
+                    error: None,
+                },
+            );
         }
         self.backend.execute(Command::UpdateAllProviders(targets));
         cx.notify();
@@ -602,12 +617,14 @@ impl Workspace {
                 .map(ProviderMaintenance::new);
             let selected = !adding && selected.as_deref() == Some(&row.instance_id);
             let progress = (!selected)
-                .then(|| match self.provider_update_request(environment, row) {
-                    Some(Some(error)) => Some(format!("Update request failed · {error}")),
-                    request => maintenance
-                        .as_ref()
-                        .and_then(ProviderMaintenance::update_status)
-                        .or_else(|| request.map(|_| "Requesting update".to_owned())),
+                .then(|| {
+                    match self.provider_update_request(environment, row, maintenance.as_ref()) {
+                        Some(Some(error)) => Some(format!("Update request failed · {error}")),
+                        request => maintenance
+                            .as_ref()
+                            .and_then(ProviderMaintenance::update_status)
+                            .or_else(|| request.map(|_| "Requesting update".to_owned())),
+                    }
                 })
                 .flatten();
             list = list.child(self.render_provider_row(
@@ -772,10 +789,10 @@ impl Workspace {
             driver: row.driver.clone(),
             instance_id: row.instance_id.clone(),
         };
-        let request = self.provider_update_request(environment, row);
-        let pending = request.is_some_and(Option::is_none);
         let maintenance = ProviderMaintenance::new(provider);
-        let blocker = maintenance.update_blocker(
+        let request = self.provider_update_request(environment, row, Some(&maintenance));
+        let pending = request.is_some_and(Option::is_none);
+        let blocker = maintenance.individual_update_blocker(
             environment.connection,
             self.provider_update_access(environment),
         );
@@ -792,7 +809,7 @@ impl Workspace {
             .gap_1()
             .text_xs()
             .text_color(tokens.muted_foreground);
-        let updating = blocker == Some("Update in progress");
+        let updating = maintenance.is_active();
         if let Some(message) = latest.map(|v| format!("Available version {v}")) {
             controls = controls.child(maintenance_text("available", &id, message));
         }
@@ -812,7 +829,7 @@ impl Workspace {
                 d.child(maintenance_text("requesting", &id, "Requesting update"))
             });
         } else if let Some(reason) = blocker {
-            if reason != "Update in progress" {
+            if !updating {
                 controls = controls.child(maintenance_text("unavailable", &id, reason));
             }
         } else {
@@ -856,15 +873,27 @@ impl Workspace {
         &self,
         environment: &Environment,
         row: &ProviderRow,
+        maintenance: Option<&ProviderMaintenance<'_>>,
     ) -> Option<&Option<String>> {
-        self.providers_ui
+        let request = self
+            .providers_ui
             .as_ref()?
             .updates
             .get(&ProviderUpdateTarget {
                 environment_id: environment.id.clone(),
                 driver: row.driver.clone(),
                 instance_id: row.instance_id.clone(),
+            })?;
+        // A newer server state can arrive even if the request socket was lost.
+        if request.error.is_some()
+            && maintenance.is_some_and(|maintenance| {
+                maintenance.update_status().is_some()
+                    && maintenance.update_state() != &request.previous_state
             })
+        {
+            return None;
+        }
+        Some(&request.error)
     }
 
     fn provider_update_access(&self, environment: &Environment) -> Option<bool> {
@@ -889,9 +918,10 @@ impl Workspace {
         else {
             return;
         };
+        let maintenance = ProviderMaintenance::new(provider);
         if provider["driver"] != target.driver
-            || ProviderMaintenance::new(provider)
-                .update_blocker(
+            || maintenance
+                .individual_update_blocker(
                     environment.connection,
                     self.provider_update_access(environment),
                 )
@@ -899,11 +929,21 @@ impl Workspace {
         {
             return;
         }
+        let previous_state = maintenance.update_state().clone();
         let updates = &mut self.providers_ui().updates;
-        if updates.get(&target).is_some_and(Option::is_none) {
+        if updates
+            .get(&target)
+            .is_some_and(|request| request.error.is_none())
+        {
             return;
         }
-        updates.insert(target.clone(), None);
+        updates.insert(
+            target.clone(),
+            ProviderUpdateRequest {
+                previous_state,
+                error: None,
+            },
+        );
         self.backend.execute(Command::UpdateProvider(target));
         cx.notify();
     }
@@ -915,7 +955,9 @@ impl Workspace {
     ) {
         if let Some(ui) = self.providers_ui.as_mut() {
             if let Some(error) = error {
-                ui.updates.insert(target, Some(error));
+                if let Some(request) = ui.updates.get_mut(&target) {
+                    request.error = Some(error);
+                }
             } else {
                 ui.updates.remove(&target);
             }

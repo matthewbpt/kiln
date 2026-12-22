@@ -152,7 +152,28 @@ async fn a_scoped_update_finishes_on_its_own_host_after_disconnect() {
         "{manual}"
     );
 
-    request.start("server.updateProvider", input).await;
+    for invalid in [
+        json!({"provider": "codex!", "instanceId": "codex_work"}),
+        json!({"provider": "codex", "instanceId": null}),
+        json!({"provider": "codex", "targetVersion": null}),
+        json!({"provider": "codex", "targetVersion": "  "}),
+    ] {
+        let error = request
+            .call("server.updateProvider", invalid)
+            .await
+            .unwrap_err();
+        assert!(
+            !error.to_string().contains("ServerProviderUpdateError"),
+            "{error}"
+        );
+    }
+
+    request
+        .start(
+            "server.updateProvider",
+            json!({"provider": " codex ", "instanceId": " codex_work "}),
+        )
+        .await;
     let running = watcher
         .next_matching(stream, |item| {
             item["type"] == "providerStatuses"

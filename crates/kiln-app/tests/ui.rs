@@ -7084,12 +7084,41 @@ fn linked_provider_updates_follow_access_installation_and_live_status(cx: &mut T
     publish(cx, provider.clone());
     check(cx, "Running claude update", false);
 
+    provider["updateState"] =
+        serde_json::json!({"status": "failed", "message": "Could not check the release"});
+    publish(cx, provider.clone());
+    check(cx, "Could not check the release", true);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click(update_button, cx);
+    });
+    let target = kiln_app::model::providers::ProviderUpdateTarget {
+        environment_id: environment_id.clone(),
+        driver: "claudeAgent".into(),
+        instance_id: "claudeAgent".into(),
+    };
+    tx.try_send(Update::ProviderUpdateFinished {
+        target,
+        error: Some("Connection lost".into()),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    check(cx, "Update request failed · Connection lost", true);
+
     provider["versionAdvisory"]["status"] = "current".into();
     provider["installedVersion"] = "2.1.333".into();
     provider["updateState"] = serde_json::json!({"status": "succeeded"});
     publish(cx, provider);
     check(cx, "Update succeeded", false);
     check(cx, "v2.1.333", false);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|entry| entry.visible() && entry.text().contains("Connection lost"))
+        );
+    });
 }
 
 fn mutations(commands: &RefCell<Vec<Command>>) -> Vec<serde_json::Value> {

@@ -33,8 +33,19 @@ impl<'a> ProviderMaintenance<'a> {
             .flatten()
     }
 
+    pub fn update_state(&self) -> &Value {
+        &self.provider["updateState"]
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.update_state()["status"].as_str(),
+            Some("queued" | "running")
+        )
+    }
+
     pub fn update_status(&self) -> Option<String> {
-        let state = &self.provider["updateState"];
+        let state = self.update_state();
         let label = match state["status"].as_str()? {
             "queued" => "Update queued",
             "running" => "Updating",
@@ -49,10 +60,27 @@ impl<'a> ProviderMaintenance<'a> {
         })
     }
 
+    pub fn individual_update_blocker(
+        &self,
+        connection: ConnectionState,
+        can_manage: Option<bool>,
+    ) -> Option<&'static str> {
+        self.update_blocker_for(connection, can_manage, true)
+    }
+
     pub fn update_blocker(
         &self,
         connection: ConnectionState,
         can_manage: Option<bool>,
+    ) -> Option<&'static str> {
+        self.update_blocker_for(connection, can_manage, false)
+    }
+
+    fn update_blocker_for(
+        &self,
+        connection: ConnectionState,
+        can_manage: Option<bool>,
+        allow_retry: bool,
     ) -> Option<&'static str> {
         if connection != ConnectionState::Connected {
             return Some(connection.label());
@@ -63,10 +91,7 @@ impl<'a> ProviderMaintenance<'a> {
         if self.provider["installed"] != true {
             return Some("CLI not installed");
         }
-        if matches!(
-            self.provider["updateState"]["status"].as_str(),
-            Some("queued" | "running")
-        ) {
+        if self.is_active() {
             return Some("Update in progress");
         }
         match can_manage {
@@ -75,9 +100,14 @@ impl<'a> ProviderMaintenance<'a> {
             None => return Some("Provider update access unverified"),
         }
         let advisory = &self.provider["versionAdvisory"];
-        match advisory["status"].as_str() {
+        let status = advisory["status"].as_str();
+        let retry = allow_retry
+            && status == Some("unknown")
+            && self.update_state()["status"] == "failed"
+            && advisory["canUpdate"] == true;
+        match status {
             Some("current") => Some("Up to date"),
-            Some("behind_latest") => {
+            _ if status == Some("behind_latest") || retry => {
                 let latest_compatibility =
                     self.provider["compatibilityAdvisory"]["latestVersionStatus"].as_str();
                 if matches!(latest_compatibility, Some("broken" | "unsupported")) {

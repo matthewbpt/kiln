@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -23,9 +23,38 @@ use crate::rpc::{RpcError, RpcResult};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UpdateInput {
+    #[serde(deserialize_with = "provider_slug")]
     provider: String,
+    #[serde(default, deserialize_with = "optional_instance_slug")]
     instance_id: Option<String>,
+    #[serde(default, deserialize_with = "optional_target_version")]
     target_version: Option<String>,
+}
+
+fn provider_slug<'de, D: Deserializer<'de>>(decoder: D) -> Result<String, D::Error> {
+    let value = String::deserialize(decoder)?;
+    let trimmed = value.trim();
+    if !crate::provider_settings::is_slug(trimmed) {
+        return Err(D::Error::custom("expected a provider slug"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn optional_instance_slug<'de, D: Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<String>, D::Error> {
+    provider_slug(decoder).map(Some)
+}
+
+fn optional_target_version<'de, D: Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<String>, D::Error> {
+    let value = String::deserialize(decoder)?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(D::Error::custom("expected a nonempty target version"));
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 /// The updater and prefix are derived independently of instance env and launch arguments.

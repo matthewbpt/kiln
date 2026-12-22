@@ -1253,7 +1253,7 @@ ProviderSettingsPanel.tsx`, `ProviderInstanceCard.tsx`, `ProviderModelsSection.t
 `shadowHomePath` and managed setup, Claude `autoCompactWindow` / `idleCompaction` per instance,
 Antigravity `authMethod` / `apiKey` / GCP fields (kept in `config`, not applied); `usageAccess`;
 accent colour picker; hidden models / model order / favourites (`providerModelPreferences`);
-provider updates (`versionAdvisory`, update / reinstall buttons); in-app sign-in
+provider reinstall and explicit target versions on Kiln servers; in-app sign-in
 (`ProviderAuthenticationSection`, `setup.canAuthenticate`); Codex and Antigravity auth probes;
 project-level overrides (`projectSettingsOverrides.providerInstances`); managed policies;
 drivers Kiln has no adapter for (Cursor, Grok, OpenCode, ACP registry, …: their instances are
