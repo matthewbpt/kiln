@@ -41,7 +41,7 @@ fn activity_at(thread: &ThreadShell) -> DateTime<Utc> {
 
 /// T3's `backgroundWorkHoldsCompletion`: subagents and background tasks hold; commands and
 /// monitors only when the agent marked them awaited (they are as often a dev server).
-fn background_work_holds(tasks: &[PendingBackgroundTask]) -> bool {
+pub fn background_work_holds(tasks: &[PendingBackgroundTask]) -> bool {
     tasks.iter().any(|task| {
         task.awaited == Some(true)
             || matches!(
