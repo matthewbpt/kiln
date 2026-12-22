@@ -991,6 +991,29 @@ fn lines_name_what_a_call_did() {
 }
 
 #[test]
+fn a_skill_call_names_its_skill() {
+    let label = |tool: &str, input| line(dynamic(tool, input), ToolStatus::Running, &no_title);
+    assert_eq!(
+        label(
+            "Skill",
+            json!({"skill": "tools:code-review", "args": "main"})
+        ),
+        "Skill tools:code-review"
+    );
+    assert_eq!(label("skill", json!({"name": "tdd"})), "Skill tdd");
+    assert!(tools::is_skill(&dynamic("Skill", json!({}))));
+    assert!(!tools::is_skill(&dynamic("mcp__x__skill", json!({}))));
+    assert!(!tools::is_skill(&dynamic("ToolSearch", json!({}))));
+    // The input may not have arrived yet.
+    assert_eq!(label("Skill", json!({})), "Skill");
+    // Another server's tool keeps its own name.
+    assert_eq!(
+        label("mcp__x__skill", json!({"name": "tdd"})),
+        "mcp__x__skill"
+    );
+}
+
+#[test]
 fn t3_tools_get_friendly_lines_never_raw_json() {
     let done = ToolStatus::Completed;
     assert_eq!(

@@ -537,6 +537,13 @@ impl Workspace {
         }
         use timeline::tools::Action;
         let icon = match timeline::tools::action(call) {
+            // The composer menu's icon for a skill.
+            _ if timeline::tools::is_skill(call) => {
+                return Icon::new(AssetIcon::Sparkles)
+                    .xsmall()
+                    .text_color(tokens.muted_foreground)
+                    .into_any_element();
+            }
             Action::Command => IconName::SquareTerminal,
             Action::Read => IconName::Eye,
             Action::Edit => IconName::FileText,
