@@ -98,8 +98,10 @@ pub struct ThreadState<Id = ThreadId> {
     pub monitor_holds_wake: bool,
 }
 
-impl From<&ThreadShell> for ThreadState {
-    fn from(shell: &ThreadShell) -> Self {
+impl ThreadState {
+    /// Not public: the shell omits pending guest messages and background wakes, so callers
+    /// convert the projection.
+    fn from_shell(shell: &ThreadShell) -> Self {
         use ShellThreadStatus as Status;
 
         let lineage = &shell.lineage;
@@ -167,11 +169,11 @@ impl From<&ThreadShell> for ThreadState {
 }
 
 impl From<&ThreadProjection> for ThreadState {
-    /// Full server projections also carry guest messages and the triggering message of a
-    /// background wake, which Kiln's stored shell may omit.
+    /// The server's view of a thread. Guest messages and the triggering message of a
+    /// background wake are only in the projection. Leave deleted threads out of the snapshot.
     fn from(projection: &ThreadProjection) -> Self {
         let shell = crate::thread_shell(projection);
-        let mut state = Self::from(&shell);
+        let mut state = Self::from_shell(&shell);
         state.pending_guest_messages = projection
             .thread
             .guest_share
@@ -341,7 +343,9 @@ fn observe_thread<Id>(
         background_wake: thread.background_wake,
     };
     // Snoozes suppress completions, including a completion observed after the snooze ended.
-    // T3's attention alerts can still wake the thread.
+    // T3's attention alerts can still wake the thread. T3's `effectiveSnoozed` also ends a
+    // snooze early when the thread raises its hand; that thread has no completion to suppress,
+    // so it makes no difference here.
     let snoozed = thread.snoozed_until.is_some_and(|until| {
         now < until
             || completed_at
