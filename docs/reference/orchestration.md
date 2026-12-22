@@ -1585,7 +1585,9 @@ What the desktop sidebar (`crates/kiln-app/src/model/sidebar.rs`) takes from the
 
 - **Working** = a run is going or the thread has unfinished subagent work, and the thread has no
   request for the user. The sidebar reads the shell's `runningSubagentCount`, with child shells
-  and the open thread's task projection as a fallback for servers that omit the field. The
+  and the open thread's task projection as a fallback when the field is absent (older servers,
+  and any server once nothing is running). An idle provider-created child does not count there:
+  it never has a run, so idle says nothing about whether it is still going. The
   thread stays in Working for 2 s when work ends to cover short gaps before a continuation.
 - **Settled** = `settledOverride == "settled"`; ordered by `settledAt` desc. `thread.settle` (refused while a
   run is going, a request is pending or a message is queued) and `thread.unsettle {reason:"user"}` are the

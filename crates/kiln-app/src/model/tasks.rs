@@ -152,6 +152,9 @@ impl TaskStatus {
                 Self::Cancelled
             }
             ThreadStatus::Idle if shell.activity.run_completed_at.is_some() => Self::Done,
+            // A provider's own subagent never has a run, so having none does not mean it is about
+            // to start. While it works, the parent's `runningSubagentCount` says so.
+            ThreadStatus::Idle if shell.lineage.provider_created => Self::Idle,
             ThreadStatus::Idle => Self::Working,
         }
     }

@@ -322,6 +322,29 @@ fn an_idle_parent_is_working_until_its_delegated_child_finishes() {
 }
 
 #[test]
+fn a_finished_native_subagent_does_not_keep_its_parent_working() {
+    let mut parent = finished("parent", "app-mac", 1, 2);
+    parent.activity.running_subagent_count = Some(1);
+    // Claude's own subagents have no run: their shell reads idle before, during and after.
+    let mut child = thread("child", "app-mac");
+    child.lineage.subagent = true;
+    child.lineage.provider_created = true;
+    child.lineage.parent = Some(parent.id.clone());
+    let mut s = world(vec![parent.clone(), child]);
+    s.tick(t(10));
+    assert_eq!(s.sidebar_list_at(t(10)).working.count, 1);
+
+    // The server omits the count once nothing is running.
+    parent.activity.running_subagent_count = None;
+    s.apply(Update::ThreadUpserted(parent));
+    s.tick(t(11));
+    s.tick(t(14));
+    let list = s.sidebar_list_at(t(14));
+    assert_eq!(list.working.count, 0);
+    assert_eq!(row_ids(&list.groups[0].rows), ids(&["parent"]));
+}
+
+#[test]
 fn the_shell_tally_keeps_an_unopened_parent_working_without_a_child_shell() {
     let mut parent = finished("parent", "app-mac", 1, 2);
     parent.activity.running_subagent_count = Some(1);
