@@ -4,6 +4,8 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde_json::json;
 
 use crate::model::composer_menu::{MenuItem, TriggerKind};
+use crate::model::diff::{DiffScope, DiffState};
+use crate::model::diff_comment::LineSelection;
 use crate::model::files::{EntryKind, FileEntry};
 use crate::model::*;
 
@@ -589,14 +591,13 @@ fn a_pick_whose_word_has_moved_on_is_dropped_not_misapplied() {
 
 // ---- quoted terminal output ----------------------------------------------------------------
 
-fn excerpt(id: &str) -> TerminalExcerpt {
-    TerminalExcerpt::new(id, "term-1", "Build", (12, 13), "error: one\nerror: two")
+fn excerpt(id: &str) -> Excerpt {
+    let text = "error: one\nerror: two";
+    Excerpt::Terminal(TerminalExcerpt::new(id, "term-1", "Build", (12, 13), text))
 }
 
 fn quote(s: &mut AppState, id: &str, before: &str) -> String {
-    let reference = s
-        .add_terminal_excerpt(&ThreadId::new("t1"), excerpt(id))
-        .unwrap();
+    let reference = s.add_excerpt(&ThreadId::new("t1"), excerpt(id)).unwrap();
     s.set_draft(format!("{before}{reference}"));
     reference
 }
@@ -622,7 +623,7 @@ fn a_quoted_excerpt_is_sent_as_context_and_the_draft_is_left_empty() {
     let ItemKind::UserMessage { context, .. } = &items.last().unwrap().kind else {
         panic!()
     };
-    assert_eq!(context[0].text, "error: one\nerror: two");
+    assert_eq!(context[..], [excerpt("a")]);
 }
 
 #[test]
@@ -648,10 +649,7 @@ fn excerpts_stay_with_their_own_thread_draft() {
     quote(&mut s, "a", "");
     assert_eq!(s.composer_excerpts().len(), 1);
     // Output quoted for a thread that is not on screen is refused.
-    assert!(
-        s.add_terminal_excerpt(&ThreadId::new("t2"), excerpt("b"))
-            .is_none()
-    );
+    assert!(s.add_excerpt(&ThreadId::new("t2"), excerpt("b")).is_none());
     assert_eq!(s.composer_excerpts().len(), 1);
 }
 
@@ -671,9 +669,7 @@ fn editing_a_queued_message_keeps_its_excerpt_and_the_stashed_drafts() {
     let mut s = state();
     running(&mut s);
     quote(&mut s, "mine", "draft ");
-    let first = s
-        .add_terminal_excerpt(&ThreadId::new("t1"), excerpt("q"))
-        .unwrap();
+    let first = s.add_excerpt(&ThreadId::new("t1"), excerpt("q")).unwrap();
     let context = wire_context(&[excerpt("q")]);
     s.set_queue(
         ThreadId::new("t1"),
@@ -699,8 +695,128 @@ fn editing_a_queued_message_keeps_its_excerpt_and_the_stashed_drafts() {
     assert_eq!(s.composer_excerpts().len(), 1);
 }
 
-fn wire_context(excerpts: &[TerminalExcerpt]) -> serde_json::Value {
-    kiln_protocol::composer_context::message_context(
-        excerpts.iter().map(TerminalExcerpt::record).collect(),
+fn wire_context(excerpts: &[Excerpt]) -> serde_json::Value {
+    kiln_protocol::composer_context::message_context(excerpts.iter().map(Excerpt::record).collect())
+}
+
+// ---- a comment on a diff -------------------------------------------------------------------
+
+const DIFF: &str = "\
+diff --git a/src/app.ts b/src/app.ts
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -1,4 +1,4 @@
+ one
+-two
++TWO
+ three
+ four
+";
+
+/// A comment on lines `from..=to` of the thread's changes as they are now.
+fn comment(s: &AppState, id: &str, from: usize, to: usize, text: &str) -> Excerpt {
+    let thread = ThreadId::new("t1");
+    let Some(DiffState::Loaded(diff)) = s.diffs().state(&thread) else {
+        panic!("no diff")
+    };
+    let selection = LineSelection {
+        file: 0,
+        anchor: from,
+        head: to,
+    };
+    Excerpt::Review(
+        selection
+            .comment(id, s.diffs().scope(&thread), diff)
+            .unwrap()
+            .with_text(text),
     )
+}
+
+fn show_diff(s: &mut AppState, text: &str) {
+    s.apply(Update::DiffLoaded {
+        thread_id: ThreadId::new("t1"),
+        scope: DiffScope::FullThread,
+        result: Ok(text.to_owned()),
+    });
+}
+
+#[test]
+fn a_diff_comment_is_sent_as_captured_though_the_diff_has_changed() {
+    let mut s = state();
+    show_diff(&mut s, DIFF);
+    // Selected upwards: the same lines.
+    let made = comment(&s, "c", 2, 1, "Keep this compatible.");
+    let reference = s.add_excerpt(&ThreadId::new("t1"), made.clone()).unwrap();
+    s.set_draft(format!("see {reference}"));
+    show_diff(&mut s, "");
+    let Some(Command::SendMessage { text, context, .. }) = s.submit_composer(t(1)) else {
+        panic!("sent")
+    };
+    assert_eq!(
+        text,
+        "see [app.ts L2](t3-context://v1/review-comment/review-comment_c)"
+    );
+    let record = &context.unwrap()["records"][0];
+    assert_eq!(record["filePath"], "src/app.ts");
+    assert_eq!(record["sectionTitle"], "All turns");
+    assert_eq!(
+        (&record["startIndex"], &record["endIndex"]),
+        (&1.into(), &2.into())
+    );
+    assert_eq!(record["text"], "Keep this compatible.");
+    assert_eq!(record["diff"], "@@ -2,1 +2,1 @@\n-two\n+TWO");
+    let items = s.transcript(&ThreadId::new("t1")).items();
+    let ItemKind::UserMessage { context, .. } = &items.last().unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(context[..], [made]);
+}
+
+#[test]
+fn removing_one_of_two_chips_sends_the_other() {
+    let mut s = state();
+    show_diff(&mut s, DIFF);
+    let thread = ThreadId::new("t1");
+    let made = comment(&s, "c", 1, 1, "why?");
+    let review = s.add_excerpt(&thread, made).unwrap();
+    let output = s.add_excerpt(&thread, excerpt("a")).unwrap();
+    s.set_draft(format!("{review} {output}"));
+    assert_eq!(s.composer_excerpts().len(), 2);
+    s.set_draft(output);
+    assert_eq!(s.composer_excerpts(), [excerpt("a")]);
+}
+
+#[test]
+fn editing_a_queued_message_keeps_its_diff_comment_and_what_kiln_cannot_make() {
+    let mut s = state();
+    running(&mut s);
+    show_diff(&mut s, DIFF);
+    let made = comment(&s, "q", 1, 1, "why?");
+    let link = made.reference();
+    let skill = serde_json::json!({
+        "version": 1, "kind": "skill", "contextId": "s", "label": "$x", "name": "x",
+    });
+    let context =
+        kiln_protocol::composer_context::message_context(vec![skill.clone(), made.record()]);
+    s.set_queue(
+        ThreadId::new("t1"),
+        ThreadQueue {
+            messages: vec![QueuedMessage {
+                text: format!("again {link}"),
+                context: Some(context),
+                ..queued("r1", "")
+            }],
+            ..ThreadQueue::default()
+        },
+    );
+    s.begin_edit_queued("r1").unwrap();
+    s.set_draft(format!("edited {link}"));
+    let Some(Command::EditQueuedRun { text, context, .. }) = s.submit_composer(t(2)) else {
+        panic!("saved")
+    };
+    assert_eq!(text, format!("edited {link}"));
+    assert_eq!(
+        context.unwrap()["records"],
+        serde_json::json!([skill, made.record()])
+    );
 }

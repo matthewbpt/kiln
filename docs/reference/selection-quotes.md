@@ -20,12 +20,22 @@ The `t3-citation://v1/…` Markdown link encodes the quote directly in the messa
 
 The file tree's **Add to chat** appends a path mention. The diff gutter lets you select lines and add a review comment with the file, line range, diff excerpt and comment carried as structured context. These actions share the composer with terminal excerpts and citations, with behavior specific to what the surface captures. [File tree action](https://github.com/pingdotgg/t3code/blob/1068d8a6c6902353630c825fb45878b9c0ac43f1/apps/web/src/components/files/FileBrowserPanel.tsx#L303-L321) · [Diff selection](https://github.com/pingdotgg/t3code/blob/1068d8a6c6902353630c825fb45878b9c0ac43f1/apps/web/src/components/diffs/AnnotatableCodeView.tsx) · [Review-comment projection](https://github.com/pingdotgg/t3code/blob/1068d8a6c6902353630c825fb45878b9c0ac43f1/packages/shared/src/composerContextReferences.ts#L368-L396)
 
-## Where this fits in Kiln
+## Excerpts in Kiln
 
-- **Terminal capture.** [The terminal pane](../../crates/kiln-app/src/ui/terminal_pane.rs#L275) already exposes selected text. [Ghostty selection](../../crates/kiln-terminal/src/terminal.rs#L275) handles copy semantics, including soft wraps. Capturing a line range alongside the text needs a terminal-side selection snapshot and a deliberate mapping to T3's row convention. Check scrollback, wraps and output arriving while the menu is open.
-- **Assistant capture.** Built: see [Cite in Kiln](#cite-in-kiln).
-- **Composer.** [File mention rendering](../../crates/kiln-app/src/ui/composer_menu.rs#L34) provides an existing pattern for marking inline text as an atomic token. A shared insertion path could handle the caret and focus for both quote actions while each surface supplies its own payload. Verify removal, per-thread drafts, failed sends, and queued-message edits preserve the relationship between the chip and its excerpt.
-- **Interop.** Kiln's [message dispatch shape](../../crates/kiln-protocol/src/orchestration/command.rs#L587) already has an optional JSON `context` field. [The app's outgoing mapping](../../crates/kiln-app/src/client/map.rs#L1880) sets it to `None` today, and [the server's provider message builder](../../crates/kiln-server/src/effects.rs#L729) passes through the stored message text. Implementing compatible chips therefore also needs provider-side projection on Kiln, including start and steer. Cross-check the incoming and outgoing forms against T3's [projection fixtures](https://github.com/pingdotgg/t3code/blob/1068d8a6c6902353630c825fb45878b9c0ac43f1/packages/shared/src/composerContextReferences.test.ts) and an isolated T3 server.
+Terminal output ([#22](https://github.com/matthewbpt/kiln/issues/22)) and commented diff lines ([#25](https://github.com/matthewbpt/kiln/issues/25)) are both a `composer_context::Excerpt`, so they share the chip, the thread's draft, sending, queued edits and `project_for_provider` (start, queued start and steer).
+
+### Diff comments
+
+- **The record** is `kiln_protocol::composer_context::review_comment`: T3's v1 `review-comment` with `sectionId`, `sectionTitle`, `filePath`, `startIndex`, `endIndex`, `rangeLabel`, `text` and `diff`. The indexes are places among the file's diff lines, not line numbers. A range label is `-2` for removed lines, `+2 to +3` for added ones and `4 to 6` when mixed. One turn's section is `turn:N` / "Turn N", as T3 mobile has it; the whole thread's, `all-turns` / "All turns", is Kiln's own. A `pullRequest` on a record T3 made is checked and kept; Kiln writes none.
+- **Choosing lines** (`ui/diff_comment.rs`, rules in `model/diff_comment.rs`): each line's numbers are a button. Press one, drag, or Shift-click for a range within one file. Tab reaches the list, where Up and Down choose a line, Shift extends and Enter comments. In the field, Cmd/Ctrl-Enter adds and Escape cancels.
+- **The lines are captured when the field opens**, so a diff that changes while the comment is written, or after, changes neither. The selection and the unfinished comment belong to their thread and are not saved across restarts.
+- **In the message**, a press on the chip, or Alt-Enter beside it, shows the comment and the captured lines, before and after sending.
+- **Checked against T3**: expected values in the protocol tests came from running T3's own functions, and `kiln-client/tests/real_t3.rs` sends a comment through an isolated `t3 serve`.
+- **Checked with headless `agent-desktop`** on an isolated demo Kiln: line numbers, the comment field and its buttons, and the chips have names, and their accessibility Click works from choosing a line to reading the sent excerpt. Dragging and typing are covered by `kiln-app/tests/ui.rs`, because headless mode does neither.
+
+Not done: importing pull request conversations, and publishing comments to a forge.
+
+Screenshots: `docs/reference/img/diff-comment-written.png`, `diff-comment-added.png`, `diff-comment-sent.png` (`cargo run -p kiln-app --example screenshot -- out.png --demo --select-thread t-diff --diff --diff-comment written|added|sent`).
 
 ## Cite in Kiln
 

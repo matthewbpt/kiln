@@ -132,7 +132,7 @@ impl Workspace {
                     .on_action(cx.listener(Self::composer_menu_accept))
                     .on_action(cx.listener(Self::composer_menu_dismiss))
             })
-            .when(!menu_open && self.caret_touches_citation(cx), |card| {
+            .when(!menu_open && self.caret_touches_quote(cx), |card| {
                 card.key_context("ComposerCitation")
                     .on_action(cx.listener(Self::edit_citation_at_caret))
             })
@@ -150,19 +150,9 @@ impl Workspace {
                         .on_token_click({
                             let entity = entity.clone();
                             move |event, window, cx| {
-                                if super::citations::is_citation_chip(event.token()) {
-                                    let _ = entity.update(cx, |this, cx| {
-                                        this.toggle_citation_chip(event.token(), window, cx)
-                                    });
-                                    return;
-                                }
-                                if let Some((_, id)) =
-                                    kiln_protocol::composer_context::parse_href(event.token().id())
-                                {
-                                    let _ = entity.update(cx, |this, cx| {
-                                        this.inspect_composer_context(id, cx)
-                                    });
-                                }
+                                let _ = entity.update(cx, |this, cx| {
+                                    this.open_composer_chip(event.token(), window, cx)
+                                });
                             }
                         })
                         .aria_label("Message")

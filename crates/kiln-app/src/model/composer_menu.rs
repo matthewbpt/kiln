@@ -330,13 +330,13 @@ pub fn mentions_as_names(text: &str) -> (String, Vec<Range<usize>>) {
     let mut out = String::with_capacity(text.len());
     let mut marks = Vec::new();
     let mut cursor = 0;
-    // Quoted terminal output and quoted responses read as their labels, as a mention reads as its
+    // Excerpts and quoted responses read as their labels, as a mention reads as its
     // file's name.
     let mut names: Vec<(Range<usize>, String)> = find_mentions(text)
         .into_iter()
         .map(|m| (m.range.clone(), basename(&m.path).to_owned()))
         .chain(
-            super::composer_context::terminal_links(text)
+            super::composer_context::excerpt_links(text)
                 .into_iter()
                 .map(|l| (l.range, l.label)),
         )

@@ -16,6 +16,7 @@ use gpui_kit::*;
 
 use super::Workspace;
 use super::citations::{chip_label, citation_token, is_citation_chip, quote_icon};
+use super::context_chips::excerpt_icon;
 use super::files::file_icon;
 use super::{ComposerMenuAccept, ComposerMenuDismiss, ComposerMenuNext, ComposerMenuPrevious};
 use crate::model::composer_menu::TriggerKind;
@@ -43,13 +44,13 @@ pub(super) fn content_with_mentions(text: &str) -> InputContent {
             (mention.range, token)
         })
         .collect();
-    // Quoted terminal output is a chip too; its token is named by the link's destination.
+    // An excerpt is a chip too; its token is named by the link's destination.
     tokens.extend(
-        crate::model::composer_context::terminal_links(text)
+        crate::model::composer_context::excerpt_links(text)
             .into_iter()
             .map(|link| {
                 let token = InlineToken::new(
-                    kiln_protocol::composer_context::href("terminal", &link.context_id),
+                    kiln_protocol::composer_context::href(&link.kind, &link.context_id),
                     text[link.range.clone()].to_owned(),
                 )
                 .with_label(link.label);
@@ -80,9 +81,9 @@ pub(super) fn mention_chip(
         return citation_chip(context, &tokens);
     }
     let path = context.token().id().to_string();
-    if path.starts_with("t3-context://") {
+    if let Some((kind, _)) = kiln_protocol::composer_context::parse_href(&path) {
         return InputToken::new(context)
-            .icon(Icon::new(IconName::SquareTerminal).text_color(tokens.muted_foreground))
+            .icon(excerpt_icon(&kind).text_color(tokens.muted_foreground))
             .into_any_element();
     }
     let (icon, color) = file_icon(icon_kind(&path), false, &tokens);

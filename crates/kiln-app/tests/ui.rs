@@ -8784,7 +8784,7 @@ fn an_image_that_cannot_be_decoded_says_so_instead_of_showing_a_blank_screen(
 
 // ---- citing assistant responses ----
 
-use gpui_kit::test::TestQueryExt as _;
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _};
 
 fn chat_item(id: &str, kind: kiln_app::model::ItemKind) -> Arc<kiln_app::model::TranscriptItem> {
     Arc::new(kiln_app::model::TranscriptItem {
@@ -9244,5 +9244,293 @@ fn a_quote_whose_words_changed_shows_the_response_and_the_saved_words(cx: &mut T
                 .try_find_by_label("The quoted text has changed. Showing the source response. The saved quote is unchanged.")
                 .is_some()
         );
+    });
+}
+
+// ---- commenting on the diff ----
+
+/// Opens the changes view of the first thread on the demo's diff.
+fn show_changes(cx: &mut TestAppContext, window: WindowHandle<Root>, pushed: &Pushed) {
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-d", cx);
+    });
+    push_diff(cx, window, pushed, kiln_app::demo::DEMO_DIFF);
+}
+
+fn push_diff(cx: &mut TestAppContext, window: WindowHandle<Root>, pushed: &Pushed, diff: &str) {
+    push(
+        pushed,
+        Update::DiffLoaded {
+            thread_id: ThreadId::new("t-sidebar"),
+            scope: kiln_app::model::diff::DiffScope::FullThread,
+            result: Ok(diff.to_owned()),
+        },
+    );
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+/// The comments on diffs in the open thread's draft.
+fn diff_comments(
+    workspace: &Entity<Workspace>,
+    cx: &mut TestAppContext,
+) -> Vec<kiln_app::model::ReviewComment> {
+    cx.update(|cx| {
+        let excerpts = workspace.read(cx).state().composer_excerpts().iter();
+        excerpts
+            .filter_map(|e| match e {
+                kiln_app::model::Excerpt::Review(comment) => Some(comment.clone()),
+                kiln_app::model::Excerpt::Terminal(_) => None,
+            })
+            .collect()
+    })
+}
+
+const REMOVED: &str = "Comment on removed line 4 of sidebar.rs";
+const ADDED: &str = "Comment on added line 4 of sidebar.rs";
+
+#[gpui_kit::test]
+fn a_comment_on_a_removed_line_goes_to_the_message_and_is_sent_with_it(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    show_changes(cx, window, &pushed);
+    step_in(cx, window, &|window, cx| {
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.input("Look:", cx);
+        click_label(window, REMOVED, cx);
+    });
+    frame(cx, window);
+    let on = "sidebar.rs L4 (before)";
+    step_in(cx, window, &|window, cx| {
+        // Nothing said yet, so nothing to add.
+        let add = window.find_by_label(&format!("Add the comment on {on} to chat"));
+        assert_eq!(add.disabled(), Some(true));
+        // The field has the focus, and Enter is a line of the comment.
+        window.input("Why drop", cx);
+        window.press("enter", cx);
+        window.input("this?", cx);
+    });
+    // The agent goes on working: what was captured stays.
+    push_diff(cx, window, &pushed, "");
+    step_in(cx, window, &|window, cx| {
+        assert!(window.try_find_by_label(REMOVED).is_none());
+        click_label(window, &format!("Add the comment on {on} to chat"), cx);
+    });
+    frame(cx, window);
+    let made = diff_comments(&workspace, cx).remove(0);
+    assert_eq!(made.text, "Why drop\nthis?");
+    assert_eq!(made.file_path, "crates/kiln-app/src/ui/sidebar.rs");
+    assert_eq!(
+        made.diff,
+        "@@ -4,1 +3,0 @@\n-use gpui_kit::component::{Icon, IconName};"
+    );
+    step_in(cx, window, &|window, cx| {
+        assert!(window.try_find("diff-comment").is_none());
+        assert_eq!(workspace.read(cx).composer_chips(cx), [on]);
+        // Back in the message.
+        window.input("thanks", cx);
+        window.press("enter", cx);
+    });
+    let sent = commands.borrow().iter().find_map(|c| match c {
+        Command::SendMessage { text, context, .. } => Some((text.clone(), context.clone())),
+        _ => None,
+    });
+    let (text, context) = sent.unwrap();
+    assert_eq!(text, format!("Look: {} thanks", made.reference()));
+    assert_eq!(context.unwrap()["records"][0], made.record());
+    // The sent chip opens the comment and lines it was sent with.
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        click_label(
+            window,
+            &format!("{on}, show comment and captured lines"),
+            cx,
+        );
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, _| {
+        assert!(
+            window
+                .try_find_by_label("Comment: Why drop\nthis?")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find_by_label(&format!("Lines: {}", made.diff))
+                .is_some()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn dragging_and_shift_clicking_the_numbers_choose_a_range(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    show_changes(cx, window, &pushed);
+    // Upwards, let go beside the numbers.
+    step_in(cx, window, &|window, cx| {
+        let from = window.find_by_label(ADDED).bounds().center();
+        let to = window.find_by_label(REMOVED).bounds().center();
+        window.drag(from, to + gpui_kit::point(px(120.), px(0.)), cx);
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        assert!(
+            window
+                .try_find_by_label("Comment on sidebar.rs L4")
+                .is_some()
+        );
+        window.input("why both?", cx);
+        // Two lines further: the comment moves to them with its words.
+        let further = "Comment on added line 6 of sidebar.rs";
+        let at = window.find_by_label(further).bounds().center();
+        window.change_modifiers(gpui_kit::Modifiers::shift(), cx);
+        window.drag(at, at, cx);
+        window.change_modifiers(gpui_kit::Modifiers::none(), cx);
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        window.press("secondary-enter", cx);
+    });
+    let made = diff_comments(&workspace, cx).remove(0);
+    // The drag began on the added line 4, so that is where the range starts.
+    assert_eq!(made.label, "sidebar.rs L4 to L6");
+    assert_eq!(made.text, "why both?");
+    assert_eq!(
+        made.diff,
+        "@@ -5,1 +4,3 @@\n+use gpui_kit::component::{Icon, IconName, Sizable as _};\n use gpui_kit::*;\n+use gpui_kit::prelude::FluentBuilder as _;"
+    );
+}
+
+#[gpui_kit::test]
+fn the_keyboard_chooses_lines_comments_and_backs_out(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    show_changes(cx, window, &pushed);
+    let focus_lines = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        for _ in 0..400 {
+            if window.find("diff-lines").focused() == Some(true) {
+                return;
+            }
+            window.press("tab", cx);
+            window.render_frame(cx);
+        }
+        panic!("Tab never reached the changed lines");
+    };
+    step_in(cx, window, &|window, cx| {
+        focus_lines(window, cx);
+        for key in ["down", "down", "down", "down", "shift-down"] {
+            window.press(key, cx);
+        }
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        let lines = window.find("diff-lines");
+        assert_eq!(
+            lines.label(),
+            Some("Changed lines, sidebar.rs L4 selected"),
+            "a removed line and the one that replaced it"
+        );
+        // The other thread is not selected by the arrows.
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+        window.press("enter", cx);
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        window.input("never mind", cx);
+        window.press("escape", cx);
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        assert!(window.try_find("diff-comment").is_none());
+        assert_eq!(window.find("diff-lines").focused(), Some(true));
+        window.press("down", cx);
+        window.press("enter", cx);
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        window.input("kept", cx);
+        window.press("secondary-enter", cx);
+    });
+    frame(cx, window);
+    let made = diff_comments(&workspace, cx);
+    assert_eq!(made.len(), 1);
+    assert_eq!((&*made[0].label, &*made[0].text), ("sidebar.rs L1", "kept"));
+    // Alt-Enter beside the chip reads it; deleting the chip drops the comment.
+    step_in(cx, window, &|window, cx| {
+        window.press("left", cx);
+        window.render_frame(cx);
+        window.press("alt-enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Comment: kept").is_some());
+        window.press("backspace", cx);
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, _| {
+        assert!(window.try_find("composer-excerpt").is_none());
+    });
+    assert!(diff_comments(&workspace, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_comment_being_written_stays_with_its_thread(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    show_changes(cx, window, &pushed);
+    step_in(cx, window, &|window, cx| click_label(window, ADDED, cx));
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        window.input("half", cx);
+        window.click("thread-t-relay", cx);
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        assert!(window.try_find("diff-comment").is_none());
+        window.click("thread-t-sidebar", cx);
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        click_label(window, "Add the comment on sidebar.rs L4 to chat", cx);
+    });
+    let made = diff_comments(&workspace, cx);
+    assert_eq!(made[0].text, "half");
+}
+
+#[gpui_kit::test]
+fn a_comment_waits_while_the_agent_has_a_question(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click("thread-t-flaky", cx);
+        window.render_frame(cx);
+        window.press("secondary-d", cx);
+    });
+    push(
+        &pushed,
+        Update::DiffLoaded {
+            thread_id: ThreadId::new("t-flaky"),
+            scope: kiln_app::model::diff::DiffScope::FullThread,
+            result: Ok(kiln_app::demo::DEMO_DIFF.to_owned()),
+        },
+    );
+    cx.run_until_parked();
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| click_label(window, ADDED, cx));
+    frame(cx, window);
+    let add = "Add the comment on sidebar.rs L4 to chat";
+    step_in(cx, window, &|window, cx| {
+        assert!(window.try_find("question-card").is_some());
+        window.input("Why?", cx);
+        window.render_frame(cx);
+        click_label(window, add, cx);
+    });
+    frame(cx, window);
+    assert!(diff_comments(&workspace, cx).is_empty());
+    step_in(cx, window, &|window, _| {
+        // Still there to add once the question is answered.
+        assert!(window.try_find_by_label(add).is_some());
     });
 }

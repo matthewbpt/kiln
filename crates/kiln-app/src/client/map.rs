@@ -30,7 +30,7 @@ use crate::model::{
     DelegatedFrom, Lineage, QueuedMessage, RemoteTask, SendMode, Task, TaskStatus, ThreadQueue,
 };
 use crate::model::{IssueRef, IssueStatus, IssueTone, ThreadIssues};
-use kiln_protocol::composer_context::TerminalExcerpt;
+use kiln_protocol::composer_context::Excerpt;
 
 // ---- environments, projects, threads ---------------------------------------------------
 
@@ -1228,7 +1228,7 @@ fn transcript_item(
             ItemKind::UserMessage {
                 text: m.text.clone(),
                 attachments: m.attachments.iter().map(Into::into).collect(),
-                context: TerminalExcerpt::in_context(m.context.as_ref()),
+                context: Excerpt::in_context(m.context.as_ref()),
             },
         ),
         B::AssistantMessage(m) => {

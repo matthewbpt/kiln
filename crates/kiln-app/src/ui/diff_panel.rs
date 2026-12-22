@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
+use super::diff_comment::line_name;
 use super::right_panel::TOOLBAR_HEIGHT;
 use super::thread_view::mono_font;
 use crate::model::diff::{
@@ -126,6 +127,7 @@ impl Workspace {
                 let collapsed = |path: &str| self.state.diffs().is_collapsed(&thread, path);
                 let rows = flatten(&parsed.files, &collapsed);
                 let count = rows.len();
+                self.sync_diff_selection(&thread, parsed);
                 self.diff_rows = DiffRows {
                     diff: parsed.clone(),
                     rows: Rc::new(rows),
@@ -139,17 +141,14 @@ impl Workspace {
                         range
                             .filter_map(|ix| {
                                 let row = data.rows.get(ix)?;
-                                Some(render_row(ix, row, &data.diff.files, &tokens, cx))
+                                Some(this.render_diff_row(ix, row, &data.diff.files, &tokens, cx))
                             })
                             .collect::<Vec<_>>()
                     }),
                 )
                 .track_scroll(&self.diff_scroll)
                 .size_full();
-                (
-                    summary,
-                    div().flex_1().min_h_0().child(list).into_any_element(),
-                )
+                (summary, self.commentable_lines(&thread, list, &tokens, cx))
             }
         };
 
@@ -217,6 +216,16 @@ impl Workspace {
                     },
                 )),
             );
+        // A comment being written stays through a reload, or a look at another scope.
+        let comment = self.render_diff_comment(&thread, &tokens, cx);
+        let body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(body)
+            .children(comment)
+            .into_any_element();
         (Some(toolbar), body)
     }
 }
@@ -260,165 +269,194 @@ fn status_badge(status: FileStatus, tokens: &Tokens) -> (&'static str, Hsla) {
     }
 }
 
-fn render_row(
-    ix: usize,
-    row: &DiffRow,
-    files: &[FileDiff],
-    tokens: &Tokens,
-    cx: &mut Context<Workspace>,
-) -> AnyElement {
-    let base = div()
-        .id(ElementId::named_usize("diff-row", ix))
-        .flex()
-        .flex_row()
-        .items_center()
-        .h(px(ROW_HEIGHT))
-        .w_full();
-    let mono = |d: Div| d.font_family(mono_font()).text_size(px(12.));
-    match row {
-        DiffRow::File { index, collapsed } => {
-            let file = &files[*index];
-            let (badge, color) = status_badge(file.status, tokens);
-            let path = file.path.clone();
-            let open_path = file.path.clone();
-            let deleted = file.status == FileStatus::Deleted;
-            let title = match &file.old_path {
-                Some(old) => format!("{old} → {}", file.path),
-                None => file.path.clone(),
-            };
-            base.h(px(ROW_HEIGHT + 8.))
-                .gap_2()
-                .px_3()
-                .mt(px(if *index == 0 { 0. } else { 6. }))
-                .bg(tokens.muted)
-                .border_y_1()
-                .border_color(tokens.border)
-                .cursor_pointer()
-                .hover(|s| s.bg(tokens.accent))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(thread) = this.state.selected().cloned() {
-                        this.state.diffs_mut().toggle_collapsed(&thread, &path);
-                        cx.notify();
-                    }
-                }))
-                .child(
-                    Icon::new(if *collapsed {
-                        IconName::ChevronRight
-                    } else {
-                        IconName::ChevronDown
-                    })
-                    .xsmall()
-                    .text_color(tokens.muted_foreground),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(color)
-                        .child(badge),
-                )
-                .child(mono(div()).flex_1().min_w_0().truncate().child(title))
-                // Open the file in a tab (a deleted file has nothing to open).
-                .when(!deleted, |d| {
-                    d.child(
+impl Workspace {
+    fn render_diff_row(
+        &self,
+        ix: usize,
+        row: &DiffRow,
+        files: &[FileDiff],
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let base = div()
+            .id(ElementId::named_usize("diff-row", ix))
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(ROW_HEIGHT))
+            .w_full();
+        let mono = |d: Div| d.font_family(mono_font()).text_size(px(12.));
+        match row {
+            DiffRow::File { index, collapsed } => {
+                let file = &files[*index];
+                let (badge, color) = status_badge(file.status, tokens);
+                let path = file.path.clone();
+                let open_path = file.path.clone();
+                let deleted = file.status == FileStatus::Deleted;
+                let title = match &file.old_path {
+                    Some(old) => format!("{old} → {}", file.path),
+                    None => file.path.clone(),
+                };
+                base.h(px(ROW_HEIGHT + 8.))
+                    .gap_2()
+                    .px_3()
+                    .mt(px(if *index == 0 { 0. } else { 6. }))
+                    .bg(tokens.muted)
+                    .border_y_1()
+                    .border_color(tokens.border)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(tokens.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(thread) = this.state.selected().cloned() {
+                            this.state.diffs_mut().toggle_collapsed(&thread, &path);
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        Icon::new(if *collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .xsmall()
+                        .text_color(tokens.muted_foreground),
+                    )
+                    .child(
                         div()
-                            .id(ElementId::named_usize("diff-open-file", ix))
-                            .test_support()
-                            .flex_none()
-                            .p_0p5()
-                            .rounded_sm()
-                            .text_color(tokens.muted_foreground)
-                            .hover(|s| s.bg(tokens.border).text_color(tokens.foreground))
-                            .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new("Open file")
-                                    .build(window, cx)
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.open_file(&open_path, cx);
-                            }))
-                            .child(Icon::new(IconName::ExternalLink).xsmall()),
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(color)
+                            .child(badge),
                     )
-                })
-                .when(file.additions > 0, |d| {
-                    d.child(
-                        mono(div())
-                            .text_color(tokens.success_foreground)
-                            .child(format!("+{}", file.additions)),
-                    )
-                })
-                .when(file.deletions > 0, |d| {
-                    d.child(
-                        mono(div())
-                            .text_color(tokens.error_foreground)
-                            .child(format!("−{}", file.deletions)),
-                    )
-                })
-                .into_any_element()
-        }
-        DiffRow::Note { file } => {
-            let note = match files[*file].status {
-                FileStatus::Binary => "Binary file changed",
-                FileStatus::Renamed => "Renamed without changes",
-                _ => "No textual changes",
-            };
-            base.px_4()
-                .text_xs()
-                .text_color(tokens.muted_foreground)
-                .child(note)
-                .into_any_element()
-        }
-        DiffRow::Hunk { file, hunk } => base
-            .font_family(mono_font())
-            .text_size(px(12.))
-            .px_3()
-            .bg(tokens.info.opacity(0.08))
-            .text_color(tokens.muted_foreground)
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .child(files[*file].hunks[*hunk].header.clone())
-            .into_any_element(),
-        DiffRow::Line { file, hunk, line } => {
-            let l = &files[*file].hunks[*hunk].lines[*line];
-            let (bg, sign, fg) = match l.kind {
-                LineKind::Added => (
-                    Some(tokens.success.opacity(0.13)),
-                    "+",
-                    tokens.success_foreground,
-                ),
-                LineKind::Removed => (
-                    Some(tokens.error.opacity(0.13)),
-                    "−",
-                    tokens.error_foreground,
-                ),
-                LineKind::Context => (None, " ", tokens.foreground),
-                LineKind::Marker => (None, " ", tokens.muted_foreground),
-            };
-            let number = |n: Option<u32>| {
-                mono(div())
-                    .flex_none()
-                    .w(px(40.))
-                    .pr_2()
-                    .text_right()
-                    .text_color(tokens.muted_foreground.opacity(0.7))
-                    .child(n.map(|n| n.to_string()).unwrap_or_default())
-            };
-            base.font_family(mono_font())
+                    .child(mono(div()).flex_1().min_w_0().truncate().child(title))
+                    // Open the file in a tab (a deleted file has nothing to open).
+                    .when(!deleted, |d| {
+                        d.child(
+                            div()
+                                .id(ElementId::named_usize("diff-open-file", ix))
+                                .test_support()
+                                .flex_none()
+                                .p_0p5()
+                                .rounded_sm()
+                                .text_color(tokens.muted_foreground)
+                                .hover(|s| s.bg(tokens.border).text_color(tokens.foreground))
+                                .tooltip(|window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new("Open file")
+                                        .build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_file(&open_path, cx);
+                                }))
+                                .child(Icon::new(IconName::ExternalLink).xsmall()),
+                        )
+                    })
+                    .when(file.additions > 0, |d| {
+                        d.child(
+                            mono(div())
+                                .text_color(tokens.success_foreground)
+                                .child(format!("+{}", file.additions)),
+                        )
+                    })
+                    .when(file.deletions > 0, |d| {
+                        d.child(
+                            mono(div())
+                                .text_color(tokens.error_foreground)
+                                .child(format!("−{}", file.deletions)),
+                        )
+                    })
+                    .into_any_element()
+            }
+            DiffRow::Note { file } => {
+                let note = match files[*file].status {
+                    FileStatus::Binary => "Binary file changed",
+                    FileStatus::Renamed => "Renamed without changes",
+                    _ => "No textual changes",
+                };
+                base.px_4()
+                    .text_xs()
+                    .text_color(tokens.muted_foreground)
+                    .child(note)
+                    .into_any_element()
+            }
+            DiffRow::Hunk { file, hunk } => base
+                .font_family(mono_font())
                 .text_size(px(12.))
-                .when_some(bg, |d, bg| d.bg(bg))
-                .child(number(l.old_no))
-                .child(number(l.new_no))
-                .child(div().flex_none().w(px(14.)).text_color(fg).child(sign))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .when(l.kind == LineKind::Marker, |d| d.italic())
-                        .child(l.text.replace('\t', "    ")),
-                )
-                .into_any_element()
+                .px_3()
+                .bg(tokens.info.opacity(0.08))
+                .text_color(tokens.muted_foreground)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(files[*file].hunks[*hunk].header.clone())
+                .into_any_element(),
+            DiffRow::Line { file, hunk, line } => {
+                let l = &files[*file].hunks[*hunk].lines[*line];
+                let (bg, sign, fg) = match l.kind {
+                    LineKind::Added => (
+                        Some(tokens.success.opacity(0.13)),
+                        "+",
+                        tokens.success_foreground,
+                    ),
+                    LineKind::Removed => (
+                        Some(tokens.error.opacity(0.13)),
+                        "−",
+                        tokens.error_foreground,
+                    ),
+                    LineKind::Context => (None, " ", tokens.foreground),
+                    LineKind::Marker => (None, " ", tokens.muted_foreground),
+                };
+                let number = |n: Option<u32>| {
+                    mono(div())
+                        .flex_none()
+                        .w(px(40.))
+                        .pr_2()
+                        .text_right()
+                        .text_color(tokens.muted_foreground.opacity(0.7))
+                        .child(n.map(|n| n.to_string()).unwrap_or_default())
+                };
+                let numbers = div()
+                    .flex()
+                    .flex_none()
+                    .h_full()
+                    .items_center()
+                    .child(number(l.old_no))
+                    .child(number(l.new_no));
+                let at = self.comment_line(*file, *hunk, *line);
+                let numbers = match at {
+                    Some(at) => self
+                        .line_numbers_button(
+                            ix,
+                            at,
+                            line_name(&files[*file], l),
+                            numbers,
+                            tokens,
+                            cx,
+                        )
+                        .into_any_element(),
+                    None => numbers.into_any_element(),
+                };
+                base.font_family(mono_font())
+                    .text_size(px(12.))
+                    .when_some(bg, |d, bg| d.bg(bg))
+                    .when_some(at, |d, at| {
+                        d.when(at.selected, |d| d.bg(tokens.primary.opacity(0.22)))
+                            .on_mouse_move(cx.listener(move |this, event, _, cx| {
+                                this.diff_line_hovered(at, event, cx)
+                            }))
+                    })
+                    .child(numbers)
+                    .child(div().flex_none().w(px(14.)).text_color(fg).child(sign))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .when(l.kind == LineKind::Marker, |d| d.italic())
+                            .child(l.text.replace('\t', "    ")),
+                    )
+                    .into_any_element()
+            }
         }
     }
 }

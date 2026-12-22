@@ -18,6 +18,7 @@ pub mod composer_context;
 pub mod composer_menu;
 mod composer_state;
 pub mod diff;
+pub mod diff_comment;
 pub mod discovery;
 pub mod draft;
 pub mod editor;
@@ -1093,7 +1094,7 @@ pub struct AppState {
     /// The files waiting in each thread's composer.
     composer_attachments: HashMap<ThreadId, ComposerAttachments>,
     /// The terminal output quoted in each thread's draft (see `composer_context`).
-    composer_excerpts: HashMap<ThreadId, Vec<TerminalExcerpt>>,
+    composer_excerpts: HashMap<ThreadId, Vec<Excerpt>>,
     /// What Enter does while the agent runs.
     follow_up: FollowUp,
     /// The messages waiting behind each thread's running agent.
@@ -2540,7 +2541,7 @@ impl AppState {
                     kind: ItemKind::UserMessage {
                         text: text.clone(),
                         attachments: shown,
-                        context: TerminalExcerpt::in_context(context.as_ref()),
+                        context: Excerpt::in_context(context.as_ref()),
                     },
                 });
             if let Some(shell) = self.threads.get_mut(&thread_id) {

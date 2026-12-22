@@ -11,6 +11,7 @@
 //!       [--attach] [--send-attached] [--view-image N] [--compose TEXT] [--send TEXT]... [--queue] [--usage strip]
 //!       [--settings-section usage --usage cost|tokens|limits|day|24h|model:NAME]
 //!       [--import PATH [--import-steps N]] [--cite offer|comment|sent] [--hold SECS]
+//!       [--diff-comment written|added|sent]
 //! `--import PATH` opens the import wizard on a T3 data folder; `--import-steps N` presses
 //! Continue N times (2 s apart) before the capture.
 //! `--settle SECS` waits that long after opening the thread before the shot (default 3; an
@@ -22,6 +23,8 @@
 //! `--hold SECS` keeps the window open that long after the shot, for `agent-desktop`.
 //! `--cite offer` selects words of the demo's first thread's response, so **Cite** shows;
 //! `comment` also cites them, `sent` sends the quote and opens its chip.
+//! `--diff-comment written` (with `--diff --demo`) writes a comment on lines 4 to 6 of the demo's
+//! diff; `added` adds it to the message and opens its chip, `sent` sends it and opens that one.
 //! `--compose TEXT` types TEXT in the composer (`@ma` and `/` open the suggestion popup); `--queue`
 //! shows the thread working with two messages queued behind it.
 //! `--diff` / `--files` / `--tasks` open the right panel on Changes / Files / Subagents;
@@ -128,6 +131,7 @@ fn main() {
     let (mut compose, mut queue) = (None::<String>, false);
     let mut sends: Vec<String> = Vec::new();
     let mut cite = None::<String>;
+    let mut diff_comment = None::<String>;
     let mut hold = 0u64;
     let mut usage: Vec<String> = Vec::new();
     let (mut open_links, mut expand_tools) = (Vec::<String>::new(), false);
@@ -176,6 +180,7 @@ fn main() {
             "--view-image" => view_image = args.next().and_then(|s| s.parse().ok()),
             "--compose" => compose = args.next(),
             "--cite" => cite = args.next(),
+            "--diff-comment" => diff_comment = args.next(),
             "--hold" => hold = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             "--send" => sends.extend(args.next()),
             "--queue" => queue = true,
@@ -418,6 +423,44 @@ fn main() {
                         step(cx, &|window, cx| {
                             let chip = window
                                 .find_by_label("Cited response: Is this still true?, show quote")
+                                .bounds()
+                                .center();
+                            window.drag(chip, chip, cx);
+                        });
+                    }
+                }
+                if let Some(until) = &diff_comment {
+                    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+                    let step = |cx: &mut AsyncApp, act: &dyn Fn(&mut Window, &mut App)| {
+                        let _ = window.update(cx, |_, window, cx| {
+                            act(window, cx);
+                            window.render_frame(cx);
+                        });
+                    };
+                    step(cx, &|window, cx| {
+                        let line = |label| window.find_by_label(label).bounds().center();
+                        let from = line("Comment on removed line 4 of sidebar.rs");
+                        let to = line("Comment on added line 6 of sidebar.rs");
+                        window.drag(from, to, cx);
+                    });
+                    step(cx, &|window, cx| {
+                        window.input("Is the prelude import needed here?", cx)
+                    });
+                    if until != "written" {
+                        step(cx, &|window, cx| window.press("secondary-enter", cx));
+                    }
+                    if until == "added" {
+                        step(cx, &|window, cx| window.press("left", cx));
+                        step(cx, &|window, cx| window.press("alt-enter", cx));
+                    }
+                    if until == "sent" {
+                        step(cx, &|window, cx| window.press("enter", cx));
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        step(cx, &|window, cx| {
+                            let chip = window
+                                .find_by_label(
+                                    "sidebar.rs L4 to L6, show comment and captured lines",
+                                )
                                 .bounds()
                                 .center();
                             window.drag(chip, chip, cx);

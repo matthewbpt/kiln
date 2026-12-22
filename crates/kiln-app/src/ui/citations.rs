@@ -21,6 +21,7 @@ use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use kiln_protocol::assistant_citation::{collect, comment_too_long};
+use kiln_protocol::composer_context::parse_href;
 
 use super::context_chips::{AddedSpaces, message_chip};
 use super::{CiteSelectionFocus, EditCitationComment, Workspace};
@@ -452,14 +453,16 @@ impl Workspace {
         }
     }
 
-    /// The quote chip the composer's caret touches, or has selected.
+    /// The quote's or excerpt's chip the composer's caret touches, or has selected.
     fn chip_at_caret(&self, cx: &App) -> Option<InlineToken> {
         let composer = self.composer.read(cx);
         let caret = composer.selected_range();
         composer
             .tokens()
             .iter()
-            .filter(|span| is_citation_chip(span.token()))
+            .filter(|span| {
+                is_citation_chip(span.token()) || parse_href(span.token().id()).is_some()
+            })
             .find(|span| {
                 let chip = span.range();
                 caret.start <= chip.end && chip.start <= caret.end
@@ -467,7 +470,7 @@ impl Workspace {
             .map(|span| span.token().clone())
     }
 
-    pub(super) fn caret_touches_citation(&self, cx: &App) -> bool {
+    pub(super) fn caret_touches_quote(&self, cx: &App) -> bool {
         self.chip_at_caret(cx).is_some()
     }
 
@@ -478,7 +481,21 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(token) = self.chip_at_caret(cx) {
-            self.toggle_citation_chip(&token, window, cx);
+            self.open_composer_chip(&token, window, cx);
+        }
+    }
+
+    /// Shows what a quote's or an excerpt's chip holds, or puts it away.
+    pub(super) fn open_composer_chip(
+        &mut self,
+        token: &InlineToken,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_citation_chip(token) {
+            self.toggle_citation_chip(token, window, cx);
+        } else if let Some((_, id)) = parse_href(token.id()) {
+            self.inspect_composer_context(id, cx);
         }
     }
 

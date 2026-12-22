@@ -641,7 +641,7 @@ impl Backend for DemoBackend {
                 runtime_mode,
                 model,
                 attachments,
-                context: _,
+                context,
                 mode,
             } => {
                 let shown_attachments: Vec<MessageAttachment> = attachments
@@ -670,7 +670,7 @@ impl Backend for DemoBackend {
                             message_id,
                             text,
                             attachments: shown_attachments,
-                            context: None,
+                            context,
                         });
                     inner.publish_queue(&thread_id);
                     return;
@@ -686,7 +686,7 @@ impl Backend for DemoBackend {
                             kind: ItemKind::UserMessage {
                                 text: text.clone(),
                                 attachments: shown_attachments,
-                                context: Vec::new(),
+                                context: crate::model::Excerpt::in_context(context.as_ref()),
                             },
                         }),
                     });
@@ -708,7 +708,7 @@ impl Backend for DemoBackend {
                 thread_id,
                 run_id,
                 text,
-                context: _,
+                context,
             } => {
                 let mut inner = self.inner.lock().unwrap();
                 if let Some(queued) = inner
@@ -717,6 +717,7 @@ impl Backend for DemoBackend {
                     .and_then(|q| q.iter_mut().find(|m| m.run_id == run_id))
                 {
                     queued.text = text;
+                    queued.context = context;
                 }
                 inner.publish_queue(&thread_id);
             }

@@ -13,6 +13,7 @@ mod composer;
 mod composer_menu;
 mod confirm_settings;
 mod context_chips;
+mod diff_comment;
 mod diff_panel;
 mod draft;
 mod editor;
@@ -87,6 +88,11 @@ actions!(
         ToggleCommandPalette,
         CiteSelectionFocus,
         EditCitationComment,
+        CommentOnDiffLines,
+        DiffLineNext,
+        DiffLinePrevious,
+        DiffLinesExtendDown,
+        DiffLinesExtendUp,
         OpenFilePalette,
         OpenSettings,
         PaletteNext,
@@ -188,6 +194,8 @@ pub struct Workspace {
     right_panel_width: Pixels,
     diff_rows: diff_panel::DiffRows,
     diff_scroll: UniformListScrollHandle,
+    /// Lines selected in the changes view, and comments being written about them.
+    diff_comments: diff_comment::DiffComments,
     /// The text and editors of the files open as tabs, as far as they have been shown.
     file_viewers: HashMap<crate::model::FileRef, files::FileViewer>,
     /// A line to scroll a file to once its text is in the editor (a path clicked in the
@@ -439,6 +447,7 @@ impl Workspace {
             right_panel_width: right_panel::default_width(),
             diff_rows: Default::default(),
             diff_scroll: UniformListScrollHandle::new(),
+            diff_comments: diff_comment::DiffComments::new(cx),
             file_viewers: HashMap::new(),
             reveal_line: None,
             linkified: HashMap::new(),
@@ -590,6 +599,9 @@ impl Workspace {
     }
 
     fn apply_update(&mut self, update: Update, cx: &App) {
+        if let Update::ThreadRemoved(thread) = &update {
+            self.diff_comments.forget(thread);
+        }
         self.apply_update_inner(update, cx);
         // A thread opened from a search lands on its message once the transcript has loaded.
         self.jump_to_find_target();
@@ -1096,7 +1108,10 @@ impl Workspace {
             self.close_branch_picker(window, cx);
         } else if self.palette.is_some() {
             self.close_palette(window, cx);
-        } else if !self.dismiss_cite(window, cx) && !self.escape_comment(window, cx) {
+        } else if !self.escape_diff_comment(window, cx)
+            && !self.dismiss_cite(window, cx)
+            && !self.escape_comment(window, cx)
+        {
             cx.propagate();
         }
     }

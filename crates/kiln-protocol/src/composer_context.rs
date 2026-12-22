@@ -8,8 +8,9 @@
 //! marker and the records follow in a `<t3_context>` block. Quotes of assistant responses in the
 //! text ([`crate::assistant_citation`]) are expanded on the way.
 //!
-//! Terminal excerpts are built here; other kinds a client sends are projected from their
-//! records too (a kind with no formatter of its own shows its record as JSON).
+//! Terminal excerpts are built here and comments on a diff in [`review_comment`]; other kinds a
+//! client sends are projected from their records too (a kind with no formatter of its own shows
+//! its record as JSON).
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -17,6 +18,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use unicode_segmentation::UnicodeSegmentation as _;
+
+pub mod review_comment;
+
+use review_comment::ReviewComment;
 
 const HREF_PREFIX: &str = "t3-context://v1/";
 const LABEL_MAX_UTF16: usize = 200;
@@ -218,17 +223,6 @@ impl TerminalExcerpt {
         })
     }
 
-    /// The terminal excerpts in a message's `context`, in order.
-    pub fn in_context(context: Option<&Value>) -> Vec<Self> {
-        context
-            .filter(|c| c.get("version") == Some(&json!(1)))
-            .and_then(|c| c.get("records")?.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(Self::from_record)
-            .collect()
-    }
-
     /// "Build line 3" or "Build lines 12-14" (what T3 labels the chip).
     pub fn label(&self) -> String {
         if self.line_start == self.line_end {
@@ -262,6 +256,70 @@ impl TerminalExcerpt {
             "lineEnd": self.line_end,
             "text": clamp_text(normalized, TERMINAL_TEXT_MAX_UTF16),
         })
+    }
+}
+
+// ---- everything a draft can quote ------------------------------------------------------
+
+/// Something a person captured into a message: a chip in its text, a record in its `context`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Excerpt {
+    Terminal(TerminalExcerpt),
+    Review(ReviewComment),
+}
+
+impl Excerpt {
+    /// Whether records and links of `kind` are excerpts.
+    pub fn is_kind(kind: &str) -> bool {
+        matches!(kind, "terminal" | review_comment::KIND)
+    }
+
+    /// The excerpt a valid record of either kind holds.
+    pub fn from_record(record: &Value) -> Option<Self> {
+        TerminalExcerpt::from_record(record)
+            .map(Self::Terminal)
+            .or_else(|| ReviewComment::from_record(record).map(Self::Review))
+    }
+
+    /// The excerpts in a message's `context`, in order.
+    pub fn in_context(context: Option<&Value>) -> Vec<Self> {
+        context
+            .filter(|c| c.get("version") == Some(&json!(1)))
+            .and_then(|c| c.get("records")?.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Self::from_record)
+            .collect()
+    }
+
+    pub fn context_id(&self) -> &str {
+        match self {
+            Self::Terminal(excerpt) => &excerpt.context_id,
+            Self::Review(comment) => &comment.context_id,
+        }
+    }
+
+    /// What its chip says.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Terminal(excerpt) => excerpt.label(),
+            Self::Review(comment) => comment.label.clone(),
+        }
+    }
+
+    /// The link a message carries in its text.
+    pub fn reference(&self) -> String {
+        match self {
+            Self::Terminal(excerpt) => excerpt.reference(),
+            Self::Review(comment) => comment.reference(),
+        }
+    }
+
+    pub fn record(&self) -> Value {
+        match self {
+            Self::Terminal(excerpt) => excerpt.record(),
+            Self::Review(comment) => comment.record(),
+        }
     }
 }
 
@@ -570,6 +628,7 @@ fn valid_record(value: &Value) -> Option<&Map<String, Value>> {
                 && string("mimeType", 100).is_some()
                 && count("sizeBytes").is_some()
         }
+        review_comment::KIND => review_comment::valid_fields(record),
         "mention" => string("path", 2048).is_some(),
         "skill" => string("name", 255).is_some(),
         "thread" => {
@@ -612,6 +671,7 @@ fn record_payload(record: &Map<String, Value>) -> String {
             );
             lines.join("\n")
         }
+        review_comment::KIND => review_comment::payload(record),
         "mention" => format!("path: {}", text("path")),
         "skill" => format!("name: {}", text("name")),
         "thread" => format!(

@@ -263,13 +263,13 @@ fn excerpt_builds_label_reference_and_record() {
     assert_eq!(record["label"], "Build lines 12-14");
     assert!(valid_record(&record).is_some());
     // What a client sends is what a reader reads back.
-    let read = TerminalExcerpt::in_context(Some(&message_context(vec![record.clone()])));
+    let read = Excerpt::in_context(Some(&message_context(vec![record.clone()])));
     assert_eq!(
         read,
-        [TerminalExcerpt {
+        [Excerpt::Terminal(TerminalExcerpt {
             text: "line\nmore".into(),
             ..excerpt.clone()
-        }]
+        })]
     );
     let single = TerminalExcerpt {
         line_end: 12,
