@@ -197,6 +197,10 @@ impl AppState {
             Ok(page) => page,
             Err(error) => {
                 let message = match pending.purpose {
+                    // With the picker shut this was the recheck that sending waits for.
+                    Purpose::List(_) if !read.visible => format!(
+                        "Could not list worktrees. Choose “Existing worktree…” again to retry. {error}"
+                    ),
                     Purpose::List(_) => format!("Could not list worktrees. {error}"),
                     Purpose::Confirm(pick) => {
                         format!("Could not confirm worktree at {}. {error}", pick.path)
