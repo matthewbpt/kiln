@@ -88,6 +88,11 @@ impl<'a> ProviderMaintenance<'a> {
                     None
                 }
             }
+            Some("unknown")
+                if advisory["canUpdate"] == false && advisory["updateCommand"].is_null() =>
+            {
+                Some("Manual update required")
+            }
             _ => Some("Update availability unknown"),
         }
     }

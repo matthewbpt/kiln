@@ -6974,7 +6974,9 @@ fn linked_provider_updates_follow_access_installation_and_live_status(cx: &mut T
     check(cx, "Offline", false);
     tx.try_send(Update::EnvironmentUpserted(environment))
         .unwrap();
-    provider["versionAdvisory"]["canUpdate"] = false.into();
+    provider["versionAdvisory"] = serde_json::json!({
+        "status": "unknown", "latestVersion": null, "updateCommand": null, "canUpdate": false
+    });
     publish(cx, provider.clone());
     check(cx, "Manual update required", false);
 

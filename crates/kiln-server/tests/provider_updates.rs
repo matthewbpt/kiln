@@ -1,0 +1,206 @@
+mod support;
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+
+use kiln_protocol::auth::AuthScope;
+use kiln_server::App;
+use kiln_server::providers::ProviderSetup;
+use serde_json::{Value, json};
+use support::{Harness, options, rpc::Rpc, ws_schema_validator};
+
+fn executable(path: &Path, script: &str) {
+    fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+async fn host() -> Harness {
+    let home = tempfile::tempdir().unwrap();
+    let prefix = home.path().join("global");
+    let bin = prefix.join("bin");
+    let package = prefix.join("lib/node_modules/@openai/codex");
+    let npm = prefix.join("lib/node_modules/npm");
+    for dir in [&bin, &package, &npm.join("bin")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(
+        package.join("package.json"),
+        r#"{"name":"@openai/codex","bin":{"codex":"cli"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        npm.join("package.json"),
+        r#"{"name":"npm","bin":{"npm":"bin/npm-cli.js"}}"#,
+    )
+    .unwrap();
+    fs::write(prefix.join("version"), "1.0.0").unwrap();
+    executable(
+        &package.join("cli"),
+        r#"if [ "$1" = --version ]; then cat "$(dirname "$0")/../version"; fi"#,
+    );
+    executable(&bin.join("node"), r#"exec "$@""#);
+    symlink(package.join("cli"), bin.join("codex")).unwrap();
+    symlink(npm.join("bin/npm-cli.js"), bin.join("npm")).unwrap();
+    executable(
+        &npm.join("bin/npm-cli.js"),
+        r#"
+[ "$2" = -g ] && [ "$3" = --prefix ] || exit 2
+prefix=$4
+case "$1" in
+  outdated)
+    if [ "$(cat "$prefix/version")" = 1.0.0 ]; then
+      echo '{"@openai/codex":{"current":"1.0.0","wanted":"2.0.0","latest":"2.0.0"}}'
+      exit 1
+    fi
+    echo '{}'
+    ;;
+  install)
+    [ "$5" = --allow-scripts=@openai/codex ] && [ "$6" = @openai/codex@latest ] || exit 3
+    echo started >> "$prefix/runs"
+    while [ ! -f "$prefix/proceed" ]; do sleep 0.05; done
+    echo 2.0.0 > "$prefix/version"
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
+    let manual = home.path().join("manual");
+    executable(&manual, "echo 1.0.0");
+    fs::write(
+        home.path().join("settings.json"),
+        json!({"providerInstances": {
+            "codex": {"driver": "codex", "config": {"binaryPath": bin.join("codex")}},
+            "codex_work": {"driver": "codex", "config": {"binaryPath": bin.join("codex")}},
+            "codex_manual": {"driver": "codex", "config": {"binaryPath": manual}}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let mut options = options(home.path());
+    let fake = support::fake_provider::FakeProvider::new();
+    let mut driver = fake.driver_spec("codex");
+    driver.locate = true;
+    options.providers = ProviderSetup::Drivers(vec![driver]);
+    let app = App::open(options).unwrap();
+    let registry = app.default_registry();
+    let server = app.serve(registry).await.unwrap();
+    Harness {
+        home,
+        base: format!("http://{}", server.local_addr()),
+        server,
+        http: reqwest::Client::new(),
+    }
+}
+
+fn provider<'a>(payload: &'a Value, id: &str) -> &'a Value {
+    payload["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["instanceId"] == id)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_scoped_update_finishes_on_its_own_host_after_disconnect() {
+    let local = host().await;
+    let linked = host().await;
+    let mut local_rpc = local.rpc().await;
+    let mut request = linked.rpc().await;
+    let mut watcher = linked.rpc().await;
+    let stream = watcher.subscribe("subscribeServerConfig", json!({})).await;
+    watcher.next(stream).await;
+    let initial = request.ok("server.refreshProviders", json!({})).await;
+    let codex = provider(&initial, "codex");
+    assert_eq!(codex["version"], "1.0.0");
+    assert_eq!(codex["versionAdvisory"]["status"], "behind_latest");
+    assert_eq!(codex["versionAdvisory"]["latestVersion"], "2.0.0");
+    assert_eq!(codex["versionAdvisory"]["canUpdate"], true);
+    assert!(codex["installationId"].is_string());
+    assert_eq!(
+        codex["installationId"],
+        provider(&initial, "codex_work")["installationId"]
+    );
+    assert_eq!(
+        provider(&initial, "codex_manual")["versionAdvisory"]["canUpdate"],
+        false
+    );
+
+    let input = json!({"provider": "codex", "instanceId": "codex_work"});
+    let token = linked
+        .exchange(&linked.pair(Some(vec![AuthScope::OrchestrationRead])))
+        .await;
+    let ticket = linked.ticket(&token).await;
+    let mut denied = Rpc::new(linked.connect(&ticket, "").await);
+    let error = denied
+        .call("server.updateProvider", input.clone())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("providers:manage"), "{error}");
+    let manual = request
+        .call(
+            "server.updateProvider",
+            json!({
+                "provider": "codex", "instanceId": "codex_manual"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        manual.to_string().contains("ServerProviderUpdateError"),
+        "{manual}"
+    );
+
+    request.start("server.updateProvider", input).await;
+    let running = watcher
+        .next_matching(stream, |item| {
+            item["type"] == "providerStatuses"
+                && provider(&item["payload"], "codex")["updateState"]["status"] == "running"
+        })
+        .await;
+    assert_eq!(
+        provider(&running["payload"], "codex")["updateState"],
+        provider(&running["payload"], "codex_work")["updateState"]
+    );
+    drop(request);
+    let prefix = linked.home.path().join("global");
+    fs::write(prefix.join("proceed"), "").unwrap();
+    let finished = watcher
+        .next_matching(stream, |item| {
+            item["type"] == "providerStatuses"
+                && provider(&item["payload"], "codex")["updateState"]["status"] == "succeeded"
+        })
+        .await;
+    assert_eq!(
+        provider(&finished["payload"], "codex_work")["version"],
+        "2.0.0"
+    );
+    assert_eq!(
+        fs::read_to_string(prefix.join("runs")).unwrap(),
+        "started\n"
+    );
+    let mut reconnected = linked.rpc().await;
+    let stream = reconnected
+        .subscribe("subscribeServerConfig", json!({}))
+        .await;
+    let snapshot = reconnected.next(stream).await;
+    let after = provider(&snapshot["config"], "codex");
+    assert_eq!(after["version"], "2.0.0");
+    assert_eq!(after["versionAdvisory"]["status"], "current");
+    assert_eq!(after["updateState"]["status"], "succeeded");
+    assert_eq!(after["installationId"], codex["installationId"]);
+    assert!(
+        ws_schema_validator("ServerProvider").is_valid(after),
+        "{after}"
+    );
+    let untouched = local_rpc.ok("server.refreshProviders", json!({})).await;
+    assert_eq!(provider(&untouched, "codex")["version"], "1.0.0");
+    assert!(!local.home.path().join("global/runs").exists());
+
+    fs::write(local.home.path().join("global/proceed"), "").unwrap();
+    let updated = local_rpc
+        .ok("server.updateProvider", json!({"provider": "codex"}))
+        .await;
+    assert_eq!(provider(&updated, "codex")["version"], "2.0.0");
+}
