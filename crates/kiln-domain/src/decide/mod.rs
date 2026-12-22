@@ -222,6 +222,16 @@ pub fn decide(
         Command::QueuedRunStart { run_id, .. } => queue::start(&mut ctx, run_id)?,
         Command::QueuedRunEdit { .. } => queue::edit(&mut ctx, command)?,
         Command::QueueResume { .. } => queue::resume(&mut ctx)?,
+        Command::QueuedMessagePromoteToSteer {
+            queued_run_id,
+            target_run_id,
+            ..
+        } => queue::promote_to_steer(&mut ctx, queued_run_id, target_run_id)?,
+        Command::QueuedRunReorder {
+            run_id,
+            before_run_id,
+            ..
+        } => queue::reorder(&mut ctx, run_id, before_run_id.as_ref())?,
         Command::DelegatedTaskWakePolicy { .. } => {
             crate::delegation::wake_policy(&mut ctx, command)?
         }
@@ -426,6 +436,16 @@ fn target(
             ..
         }
         | QueuedRunEdit {
+            command_id,
+            thread_id,
+            ..
+        }
+        | QueuedMessagePromoteToSteer {
+            command_id,
+            thread_id,
+            ..
+        }
+        | QueuedRunReorder {
             command_id,
             thread_id,
             ..

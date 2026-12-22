@@ -1,9 +1,14 @@
 //! Read-only questions about a projection that commands, provider inputs and the shell share.
 
+use kiln_protocol::ids::{
+    ProviderInstanceId, ProviderSessionId, ProviderThreadId, ProviderTurnId, RunId,
+};
 use kiln_protocol::orchestration::{
     ChatAttachment, ConversationMessage, ProviderTurn, ProviderTurnStatus, Run, RunStatus,
     ThreadProjection, TurnItemBody,
 };
+
+use crate::Rejection;
 
 /// A run that still owns the thread's provider turn (`isActiveRun`).
 pub(crate) fn is_active(run: &Run) -> bool {
@@ -78,16 +83,53 @@ pub(crate) fn queue_position(run: &Run) -> u64 {
     run.queue_position.flatten().unwrap_or(run.ordinal)
 }
 
-/// Queued runs in the order they will start (`queuedRunsInDeliveryOrder`, without the
-/// delegated-completion interleaving, which is deferred).
-pub(crate) fn queued_in_delivery_order(projection: &ThreadProjection) -> Vec<&Run> {
+/// The message the run was started for.
+pub(crate) fn run_message<'a>(
+    projection: &'a ThreadProjection,
+    run: &Run,
+) -> Option<&'a ConversationMessage> {
+    projection
+        .messages
+        .iter()
+        .find(|message| message.id == run.user_message_id)
+}
+
+/// A delivery the server queued by itself, which the user may not edit, move or steer. Wider
+/// than [`is_automatic_completion`], as upstream keeps the two apart.
+pub(crate) fn is_automatic_delivery(message: &ConversationMessage) -> bool {
+    message.delegated_completion.is_some() || message.notification.is_some()
+}
+
+/// A delegated task's result waking its parent (`isAutomaticCompletionRun`).
+pub(crate) fn is_automatic_completion(projection: &ThreadProjection, run: &Run) -> bool {
+    run_message(projection, run).is_some_and(|message| message.delegated_completion.is_some())
+}
+
+/// Queued runs in the order they will start (`queuedRunsInDeliveryOrder`). Completions and
+/// messages each keep their queue order and interleave by request time, a completion first on a
+/// tie, so neither kind holds the other back.
+pub fn queued_in_delivery_order(projection: &ThreadProjection) -> Vec<&Run> {
     let mut queued: Vec<&Run> = projection
         .runs
         .iter()
         .filter(|run| run.status == RunStatus::Queued)
         .collect();
     queued.sort_by_key(|run| (queue_position(run), run.ordinal));
-    queued
+    let (completions, messages): (Vec<&Run>, Vec<&Run>) = queued
+        .into_iter()
+        .partition(|run| is_automatic_completion(projection, run));
+    let mut completions = completions.into_iter().peekable();
+    let mut messages = messages.into_iter().peekable();
+    std::iter::from_fn(|| match (completions.peek(), messages.peek()) {
+        (Some(completion), Some(message))
+            if completion.requested_at.as_datetime() <= message.requested_at.as_datetime() =>
+        {
+            completions.next()
+        }
+        (_, Some(_)) => messages.next(),
+        _ => completions.next(),
+    })
+    .collect()
 }
 
 pub(crate) fn next_queued_run(projection: &ThreadProjection) -> Option<&Run> {
@@ -174,4 +216,196 @@ pub(crate) fn status_name(status: RunStatus) -> String {
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_default()
+}
+
+/// The provider instance a queued run starts on (`queuedRunModelSelection`): the thread's pick
+/// for a message that named no model, else its own.
+pub(crate) fn queued_instance(projection: &ThreadProjection, run: &Run) -> ProviderInstanceId {
+    let follows_thread = projection
+        .messages
+        .iter()
+        .find(|message| message.id == run.user_message_id)
+        .is_some_and(|message| message.follows_thread_selection == Some(true));
+    if follows_thread {
+        projection.thread.model_selection.instance_id.clone()
+    } else {
+        run.model_selection.instance_id.clone()
+    }
+}
+
+/// A run and the provider turn a steer would go into.
+pub(crate) struct SteerTarget {
+    pub run: Run,
+    pub provider_session_id: ProviderSessionId,
+    pub provider_thread_id: ProviderThreadId,
+    pub provider_turn_id: ProviderTurnId,
+}
+
+/// What stands in the way of steering `run_id`, short of the provider's own capabilities
+/// (`dispatchSteerIntoRun`).
+pub(crate) fn steer_target(
+    projection: &ThreadProjection,
+    run_id: &RunId,
+) -> Result<SteerTarget, Rejection> {
+    let run = projection
+        .runs
+        .iter()
+        .find(|run| &run.id == run_id)
+        .ok_or_else(|| Rejection::Invalid(format!("Target run {run_id} was not found.")))?;
+    if let Some(message) = run_message(projection, run).filter(|m| is_native_maintenance(m)) {
+        let wait = if message.text.trim().eq_ignore_ascii_case("/compact") {
+            "context compaction"
+        } else {
+            "sign-out"
+        };
+        return Err(Rejection::Invalid(format!(
+            "Wait for {wait} to finish before steering the thread."
+        )));
+    }
+    if run.root_node_id.is_none() {
+        return Err(Rejection::Invalid(format!(
+            "Target run {} has no root node.",
+            run.id
+        )));
+    }
+    if run.status != RunStatus::Running {
+        return Err(Rejection::CannotSteer {
+            run: run.id.clone(),
+            status: status_name(run.status),
+        });
+    }
+    if stop_reached(projection, run) {
+        return Err(Rejection::Invalid(format!(
+            "Target run {} is stopping and cannot be steered.",
+            run.id
+        )));
+    }
+    let provider_thread = run
+        .provider_thread_id
+        .as_ref()
+        .and_then(|id| projection.provider_threads.iter().find(|pt| &pt.id == id));
+    let Some((provider_thread_id, provider_session_id)) =
+        provider_thread.and_then(|pt| Some((pt.id.clone(), pt.provider_session_id.clone()?)))
+    else {
+        return Err(Rejection::Invalid(format!(
+            "Provider thread {} has no active provider session for steering.",
+            run.provider_thread_id.as_ref().map_or("", |id| id.as_str())
+        )));
+    };
+    let turn = running_turn(projection, run).ok_or_else(|| {
+        Rejection::Invalid(format!(
+            "No running provider turn found for active run {}.",
+            run.id
+        ))
+    })?;
+    Ok(SteerTarget {
+        run: run.clone(),
+        provider_session_id,
+        provider_thread_id,
+        provider_turn_id: turn.id.clone(),
+    })
+}
+
+/// What `queued-message.promote-to-steer` does when it is not refused.
+pub(crate) enum PromoteRoute {
+    /// The message can't join a turn, so it runs next; `interrupt` names a compaction to skip.
+    MoveFirst {
+        interrupt: Option<RunId>,
+    },
+    Steer(Box<SteerTarget>),
+}
+
+/// Every check of a promote that reads only the projection, in upstream's order.
+pub(crate) fn promote_route(
+    projection: &ThreadProjection,
+    queued_run_id: &RunId,
+    target_run_id: &RunId,
+) -> Result<PromoteRoute, Rejection> {
+    let thread = &projection.thread;
+    if thread.archived_at.is_some() || thread.deleted_at.is_some() {
+        return Err(Rejection::ThreadNotActive(thread.id.clone()));
+    }
+    let queued = projection
+        .runs
+        .iter()
+        .find(|run| &run.id == queued_run_id && run.status == RunStatus::Queued)
+        .ok_or_else(|| Rejection::Invalid(format!("Queued run {queued_run_id} is not queued.")))?;
+    let has_node = queued
+        .root_node_id
+        .as_ref()
+        .is_some_and(|id| projection.nodes.iter().any(|node| &node.id == id));
+    let has_attempt = queued
+        .active_attempt_id
+        .as_ref()
+        .is_some_and(|id| projection.attempts.iter().any(|a| &a.id == id));
+    let Some(message) = run_message(projection, queued).filter(|_| has_node && has_attempt) else {
+        return Err(Rejection::Invalid(format!(
+            "Queued run {} is missing message or execution state.",
+            queued.id
+        )));
+    };
+    if is_automatic_delivery(message) {
+        return Err(Rejection::Invalid(
+            "Automatic completion deliveries cannot be promoted to Steer.".into(),
+        ));
+    }
+    let target = projection.runs.iter().find(|run| &run.id == target_run_id);
+    let unstopped = target.filter(|run| !stop_reached(projection, run));
+    let compacting = target
+        .and_then(|run| run_message(projection, run))
+        .is_some_and(|m| {
+            m.attachments.is_empty() && m.text.trim().eq_ignore_ascii_case("/compact")
+        });
+    if compacting {
+        let interrupt = unstopped
+            .filter(|run| {
+                matches!(
+                    run.status,
+                    RunStatus::Preparing | RunStatus::Starting | RunStatus::Running
+                )
+            })
+            .map(|run| run.id.clone());
+        return Ok(PromoteRoute::MoveFirst { interrupt });
+    }
+    if queued.fresh_context == Some(true) {
+        return Err(Rejection::Invalid(
+            "A message that starts a fresh session can't steer the current turn.".into(),
+        ));
+    }
+    if queued.output_schema.is_some() {
+        return Err(Rejection::Invalid(
+            "A message that asks for a result can't steer the current turn.".into(),
+        ));
+    }
+    if is_slash_command(&message.text, &message.attachments) {
+        return Ok(PromoteRoute::MoveFirst { interrupt: None });
+    }
+    let not_ready = unstopped.is_some_and(|run| match run.status {
+        RunStatus::Preparing | RunStatus::Starting => true,
+        RunStatus::Running => running_turn(projection, run).is_none(),
+        _ => false,
+    });
+    if not_ready {
+        return Err(Rejection::Invalid(
+            "The current turn is not running yet. Try again once it is.".into(),
+        ));
+    }
+    let target = steer_target(projection, target_run_id)?;
+    if queued_instance(projection, queued) != target.run.provider_instance_id {
+        return Err(Rejection::Unsupported("provider switching".into()));
+    }
+    Ok(PromoteRoute::Steer(Box::new(target)))
+}
+
+/// Whether promoting this queued run would steer it into the target, given a provider that
+/// can steer. The server asks before it checks the target turn's modes.
+pub fn promote_steers(
+    projection: &ThreadProjection,
+    queued_run_id: &RunId,
+    target_run_id: &RunId,
+) -> bool {
+    matches!(
+        promote_route(projection, queued_run_id, target_run_id),
+        Ok(PromoteRoute::Steer(_))
+    )
 }

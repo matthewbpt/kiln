@@ -64,6 +64,11 @@ impl McpFailure {
         Self::new(FailureCode::TargetRequired, message)
     }
 
+    /// An action was called without an argument it requires.
+    pub fn needs(argument: &str) -> Self {
+        Self::invalid_request(format!("This action needs `{argument}`."))
+    }
+
     /// The JSON the tool result's text carries.
     pub fn to_json(&self) -> Value {
         json!({

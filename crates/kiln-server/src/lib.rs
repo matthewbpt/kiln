@@ -32,6 +32,7 @@ mod mcp_issues;
 mod mcp_manage;
 mod mcp_projects;
 mod mcp_pull_requests;
+mod mcp_queue;
 mod mcp_requests;
 mod mcp_secrets;
 mod mcp_sign_in;

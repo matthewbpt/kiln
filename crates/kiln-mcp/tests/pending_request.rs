@@ -9,31 +9,6 @@ use serde_json::{Value, json};
 use support::*;
 
 const TOOL: &str = "t3_pending_request";
-const READ_ONLY_TOKEN: &str = "a.read-only";
-
-/// An outside client approved for read-only access.
-struct ReadOnly;
-
-impl kiln_mcp::ClientAuthenticator for ReadOnly {
-    fn authenticate(
-        &self,
-        token: &str,
-        _headers: &axum::http::HeaderMap,
-    ) -> Option<kiln_mcp::CallerContext> {
-        let mut caller = Outsider.authenticate(OUTSIDE_TOKEN, _headers)?;
-        (token == READ_ONLY_TOKEN).then(|| {
-            caller.client = Some(kiln_mcp::ClientCaller {
-                session_id: "session-read-only".into(),
-                label: "Reader".into(),
-                access: kiln_protocol::peer::McpClientAccess::ReadOnly,
-                linked: false,
-                link_expires_at: None,
-                sender_thread: None,
-            });
-            caller
-        })
-    }
-}
 
 async fn invalid_params(h: &Harness, arguments: Value) -> String {
     let token = h.token();
@@ -41,11 +16,6 @@ async fn invalid_params(h: &Harness, arguments: Value) -> String {
     let body = h.call(&token, &session, TOOL, arguments).await;
     assert_eq!(body["error"]["code"], -32602, "{body}");
     body["error"]["message"].as_str().unwrap().to_owned()
-}
-
-fn failure(body: &Value) -> Value {
-    assert_eq!(body["result"]["isError"], true, "{body}");
-    serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
 #[tokio::test]

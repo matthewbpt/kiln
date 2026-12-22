@@ -3,9 +3,9 @@
 
 use kiln_protocol::ids::{CommandId, RunId};
 use kiln_protocol::orchestration::{
-    Actor, CreationSource, DeliveryIntent, DispatchMode, EventBody, InputIntent, MessageDispatch,
-    ProviderThread, ProviderTurnStatus, Run, RunStatus, SettledOverride, ThreadChange,
-    ThreadProjection,
+    Actor, ConversationMessage, CreationSource, DeliveryIntent, DispatchMode, EventBody,
+    InputIntent, MessageDispatch, ProviderThread, ProviderTurnStatus, Run, RunStatus,
+    SettledOverride, ThreadChange, ThreadProjection,
 };
 
 use crate::build::{
@@ -15,8 +15,8 @@ use crate::build::{
 use crate::ctx::{Ctx, Meta, minus_millis};
 use crate::effect::{Effect, TitleKind};
 use crate::query::{
-    blocking_run, is_native_maintenance, is_slash_command, next_run_ordinal,
-    next_turn_item_ordinal, running_turn, status_name, stop_reached,
+    SteerTarget, blocking_run, is_native_maintenance, is_slash_command, next_run_ordinal,
+    next_turn_item_ordinal, running_turn, steer_target, stop_reached,
 };
 use crate::{Caps, Rejection};
 
@@ -694,82 +694,55 @@ fn ensure_root_scope(ctx: &mut Ctx, run: &Run, meta: &Meta) {
     ctx.emit(meta.clone(), EventBody::CheckpointScopeCreated(scope));
 }
 
-/// Injects the message into the running provider turn (`dispatchSteerIntoRun`).
+/// A `message.dispatch` that steers: the message is new.
 fn steer(ctx: &mut Ctx, message: &MessageDispatch, target_id: &RunId) -> Result<(), Rejection> {
-    let projection = &ctx.projection;
-    let target = projection
-        .runs
-        .iter()
-        .find(|run| &run.id == target_id)
-        .cloned()
-        .ok_or_else(|| Rejection::RunNotFound(target_id.clone()))?;
-    if target.status != RunStatus::Running {
-        return Err(Rejection::CannotSteer {
-            run: target.id.clone(),
-            status: status_name(target.status),
-        });
-    }
-    if stop_reached(projection, &target) {
-        return Err(Rejection::Invalid(format!(
-            "Target run {} is stopping and cannot be steered.",
-            target.id
-        )));
-    }
+    let target = steer_target(&ctx.projection, target_id)?;
+    let chat = new_message(&ctx.projection, &target.run, message, false, ctx.now);
+    let effect_key = format!(
+        "effect:{}:provider-turn.steer:{}",
+        message.command_id, message.message_id
+    );
+    steer_into_run(ctx, target, chat, InputIntent::Steer, effect_key)
+}
+
+/// Injects `message` into the target's running provider turn (`dispatchSteerIntoRun`).
+pub(super) fn steer_into_run(
+    ctx: &mut Ctx,
+    target: SteerTarget,
+    mut message: ConversationMessage,
+    intent: InputIntent,
+    effect_key: String,
+) -> Result<(), Rejection> {
     if !ctx.caps.turns.supports_active_steering {
         return Err(Rejection::Unsupported(format!(
             "steering for provider {}",
             ctx.caps.driver
         )));
     }
-    let provider_thread = target
-        .provider_thread_id
-        .as_ref()
-        .and_then(|id| projection.provider_threads.iter().find(|pt| &pt.id == id))
-        .cloned();
-    let session_id = provider_thread
-        .as_ref()
-        .and_then(|pt| pt.provider_session_id.clone())
-        .ok_or_else(|| {
-            Rejection::Invalid(format!(
-                "Provider thread {} has no active provider session for steering.",
-                target
-                    .provider_thread_id
-                    .as_ref()
-                    .map_or("", |id| id.as_str())
-            ))
-        })?;
-    let turn = running_turn(projection, &target).cloned().ok_or_else(|| {
-        Rejection::Invalid(format!(
-            "No running provider turn found for active run {}.",
-            target.id
-        ))
-    })?;
-
     let now = ctx.now;
-    let meta = Meta::run(&target);
-    let chat = new_message(projection, &target, message, false, now);
-    let ordinal = next_turn_item_ordinal(projection, &target);
+    let run = target.run;
+    message.run_id = Some(run.id.clone());
+    message.node_id = run.root_node_id.clone();
+    let meta = Meta::run(&run);
+    let ordinal = next_turn_item_ordinal(&ctx.projection, &run);
     let item = user_turn_item(
-        &chat,
-        &projection.subagents,
-        &target,
-        target.provider_thread_id.clone(),
-        InputIntent::Steer,
+        &message,
+        &ctx.projection.subagents,
+        &run,
+        run.provider_thread_id.clone(),
+        intent,
         ordinal,
         now,
     );
-    let message_id = message.message_id.clone();
-    ctx.emit(meta.clone(), EventBody::MessageUpdated(Box::new(chat)));
+    let message_id = message.id.clone();
+    ctx.emit(meta.clone(), EventBody::MessageUpdated(Box::new(message)));
     ctx.emit(meta, EventBody::TurnItemUpdated(item));
     ctx.enqueue(
-        format!(
-            "effect:{}:provider-turn.steer:{message_id}",
-            message.command_id
-        ),
+        effect_key,
         Effect::ProviderTurnSteer {
-            provider_session_id: session_id,
-            provider_thread_id: provider_thread.expect("checked above").id,
-            provider_turn_id: turn.id,
+            provider_session_id: target.provider_session_id,
+            provider_thread_id: target.provider_thread_id,
+            provider_turn_id: target.provider_turn_id,
             message_id,
             model_selection: None,
         },

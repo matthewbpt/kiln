@@ -603,6 +603,17 @@ impl T3Api for FakeT3Api {
         })
     }
 
+    async fn queue(&self, caller: &CallerContext, input: QueueInput) -> ToolResult {
+        self.record("t3_queue", caller, &input, None)?;
+        Ok(match input.action {
+            QueueAction::List => json!({"items": [], "nextCursor": null}),
+            QueueAction::Read => {
+                json!({"queuedRunId": input.queued_run_id, "text": "", "truncated": false})
+            }
+            _ => json!({"sequence": 1}),
+        })
+    }
+
     async fn thread_update(&self, caller: &CallerContext, input: ThreadUpdateInput) -> ToolResult {
         self.record("t3_thread_update", caller, &input, None)?;
         let id = self.target_thread(caller, input.thread_id.as_ref())?;

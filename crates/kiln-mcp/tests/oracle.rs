@@ -409,6 +409,13 @@ async fn malformed_thread_tool_calls_are_refused_like_the_real_server() {
             json!({"action": "respond", "answers": "x"}),
         ),
         ("t3_pending_request", json!({"action": "list", "extra": 1})),
+        ("t3_queue", json!({"action": "bogus"})),
+        ("t3_queue", json!({"action": "list", "extra": 1})),
+        ("t3_queue", json!({"action": "list", "cursor": -1})),
+        ("t3_queue", json!({"action": "list", "limit": 0})),
+        ("t3_queue", json!({"action": "list", "limit": 1.5})),
+        ("t3_queue", json!({"action": "edit", "text": 5})),
+        ("t3_queue", json!({"action": "reorder", "beforeRunId": 5})),
         ("t3_thread_update", json!({"action": "rename"})),
         (
             "t3_thread_update",

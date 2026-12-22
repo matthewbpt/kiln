@@ -3776,6 +3776,62 @@
   }
  },
  {
+  "name": "t3_queue",
+  "description": "Manage a thread's queued messages. Omit `threadId` for this thread. list: send order, paged by `cursor` and `limit`. read: up to 16,000 chars of one. edit: replace its `text`; attachments stay. cancel. reorder: before `beforeRunId`, or to the end with null. promote_to_steer: send it now as steering to active `targetRunId`. Writes fail once the run is no longer queued.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "list",
+      "read",
+      "edit",
+      "cancel",
+      "reorder",
+      "promote_to_steer"
+     ]
+    },
+    "environmentId": {
+     "type": "string"
+    },
+    "threadId": {
+     "type": "string"
+    },
+    "queuedRunId": {
+     "type": "string"
+    },
+    "text": {
+     "type": "string",
+     "maxLength": 100000
+    },
+    "beforeRunId": {
+     "type": "string"
+    },
+    "targetRunId": {
+     "type": "string"
+    },
+    "cursor": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1
+    }
+   },
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true
+  }
+ },
+ {
   "name": "t3_thread_launch",
   "description": "Create a top-level thread in its workspace before starting. Task in `message`. Omit `projectId`, model and modes to inherit yours (outside a thread, pass `projectId` or `scratch`); modes cannot exceed yours. On error or lost reply, reuse `clientRequestId`. Follow it with `t3_thread_read` or `t3_thread_wait`. Mention it with its `link`.",
   "inputSchema": {

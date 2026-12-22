@@ -12,8 +12,9 @@ use crate::build::user_turn_item;
 use crate::ctx::{Ctx, Meta};
 use crate::effect::Effect;
 use crate::query::{
-    blocking_run, next_queued_run, next_run_ordinal, next_turn_item_ordinal,
-    queued_in_delivery_order,
+    PromoteRoute, blocking_run, is_automatic_completion, is_automatic_delivery, next_queued_run,
+    next_run_ordinal, next_turn_item_ordinal, promote_route, queued_in_delivery_order,
+    queued_instance, run_message,
 };
 
 /// Starts the head of the queue if the thread is free. Called whenever something that could
@@ -35,24 +36,6 @@ pub(crate) fn start_next_queued(ctx: &mut Ctx) {
         return;
     }
     start_queued_run(ctx, run);
-}
-
-/// The provider instance a queued run starts on (`queuedRunModelSelection`): the thread's pick
-/// for a message that named no model, else its own.
-fn queued_instance(
-    projection: &ThreadProjection,
-    run: &Run,
-) -> kiln_protocol::ids::ProviderInstanceId {
-    let follows_thread = projection
-        .messages
-        .iter()
-        .find(|message| message.id == run.user_message_id)
-        .is_some_and(|message| message.follows_thread_selection == Some(true));
-    if follows_thread {
-        projection.thread.model_selection.instance_id.clone()
-    } else {
-        run.model_selection.instance_id.clone()
-    }
 }
 
 /// `queue.resume` and `queued-run.start` while the provider is limited: the user continues the
@@ -349,6 +332,11 @@ pub(super) fn edit(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
         )));
     }
     let run = queued_run(ctx, run_id)?;
+    if run_message(&ctx.projection, &run).is_some_and(is_automatic_delivery) {
+        return Err(Rejection::Invalid(
+            "Automatic completion deliveries cannot be edited.".into(),
+        ));
+    }
     if model_selection
         .as_ref()
         .is_some_and(|selection| selection.instance_id != run.provider_instance_id)
@@ -382,4 +370,116 @@ pub(super) fn edit(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
         ctx.emit(meta, EventBody::RunUpdated(Box::new(edited)));
     }
     Ok(())
+}
+
+/// Gives `run` the queue position, if that is a change.
+fn move_to(ctx: &mut Ctx, mut run: Run, position: u64) {
+    if run.queue_position != Some(Some(position)) {
+        run.queue_position = Some(Some(position));
+        ctx.update_run(run);
+    }
+}
+
+/// `queued-run.reorder`: move a queued message ahead of `before`, or to the end. Automatic
+/// completions keep the front positions.
+pub(super) fn reorder(
+    ctx: &mut Ctx,
+    run_id: &RunId,
+    before: Option<&RunId>,
+) -> Result<(), Rejection> {
+    let projection = &ctx.projection;
+    let queued = queued_in_delivery_order(projection);
+    let moving = *queued
+        .iter()
+        .find(|run| &run.id == run_id)
+        .ok_or_else(|| Rejection::RunNotQueued(run_id.clone()))?;
+    if run_message(projection, moving).is_some_and(is_automatic_delivery) {
+        return Err(Rejection::Invalid(
+            "Automatic completion deliveries cannot be reordered.".into(),
+        ));
+    }
+    let (mut order, mut rest): (Vec<&Run>, Vec<&Run>) = queued
+        .iter()
+        .copied()
+        .partition(|run| is_automatic_completion(projection, run));
+    if before.is_some_and(|before| order.iter().any(|run| &run.id == before)) {
+        return Err(Rejection::Invalid(
+            "Queued messages cannot be reordered ahead of automatic completion delivery.".into(),
+        ));
+    }
+    rest.retain(|run| &run.id != run_id);
+    let index = match before {
+        None => rest.len(),
+        Some(before) => rest
+            .iter()
+            .position(|run| &run.id == before)
+            .ok_or_else(|| Rejection::Invalid(format!("Queue target {before} is not queued.")))?,
+    };
+    rest.insert(index, moving);
+    order.append(&mut rest);
+    let order: Vec<Run> = order.into_iter().cloned().collect();
+    for (run, position) in order.into_iter().zip(1..) {
+        move_to(ctx, run, position);
+    }
+    Ok(())
+}
+
+/// Puts `run_id` first among the messages; automatic completions keep their positions.
+fn move_first(ctx: &mut Ctx, run_id: &RunId) -> Result<(), Rejection> {
+    let others: Vec<Run> = queued_in_delivery_order(&ctx.projection)
+        .into_iter()
+        .filter(|run| &run.id != run_id && !is_automatic_completion(&ctx.projection, run))
+        .cloned()
+        .collect();
+    let mut first = queued_run(ctx, run_id)?;
+    first.queue_position = Some(Some(1));
+    ctx.update_run(first);
+    for (run, position) in others.into_iter().zip(2..) {
+        move_to(ctx, run, position);
+    }
+    Ok(())
+}
+
+/// `queued-message.promote-to-steer`: the waiting message joins the running turn. One that
+/// cannot be steered (a command, or any message during a compaction) moves to the front.
+pub(super) fn promote_to_steer(
+    ctx: &mut Ctx,
+    queued_run_id: &RunId,
+    target_run_id: &RunId,
+) -> Result<(), Rejection> {
+    let target = match promote_route(&ctx.projection, queued_run_id, target_run_id)? {
+        PromoteRoute::MoveFirst { interrupt } => {
+            // The moves come first: a target the provider never saw ends at once, and that
+            // starts the head of the queue.
+            move_first(ctx, queued_run_id)?;
+            if let Some(run_id) = interrupt {
+                // A refused interrupt keeps the move. It refuses before emitting anything.
+                let _ = super::run::interrupt(
+                    ctx,
+                    &run_id,
+                    Some("Skipped compaction to send a queued message"),
+                    false,
+                );
+            }
+            return Ok(());
+        }
+        PromoteRoute::Steer(target) => *target,
+    };
+    let queued = queued_run(ctx, queued_run_id)?;
+    let mut message = run_message(&ctx.projection, &queued)
+        .cloned()
+        .expect("checked by promote_route");
+    cancel_queued_run(ctx, queued);
+    message.follows_thread_selection = None;
+    message.created_at = ctx.now;
+    message.updated_at = ctx.now;
+    let command_id = ctx.command_id().expect("a command").clone();
+    let effect_key = format!("effect:{command_id}:provider-turn.steer:{}", message.id);
+    super::message::steer_into_run(
+        ctx,
+        target,
+        message,
+        InputIntent::PromotedQueuedToSteer,
+        effect_key,
+    )
 }
