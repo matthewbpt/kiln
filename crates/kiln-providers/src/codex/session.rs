@@ -57,6 +57,7 @@ enum Command {
     Interrupt(String, oneshot::Sender<Result<()>>),
     Respond(RuntimeRequestResponse, oneshot::Sender<Result<()>>),
     ApplyPolicy(RuntimePolicy, oneshot::Sender<Result<()>>),
+    ApplyModel(ModelSelection, oneshot::Sender<Result<()>>),
 }
 
 impl CodexSession {
@@ -162,6 +163,11 @@ impl ProviderSession for CodexSession {
 
     async fn apply_runtime_policy(&self, policy: RuntimePolicy) -> Result<()> {
         self.call(|tx| Command::ApplyPolicy(policy, tx)).await
+    }
+
+    async fn apply_model_selection(&self, selection: ModelSelection) -> Result<()> {
+        // `turn/start` names the model and its options each time.
+        self.call(|tx| Command::ApplyModel(selection, tx)).await
     }
 
     async fn mcp_sign_in_start(&self, server: &str) -> Result<Option<String>> {
@@ -429,6 +435,10 @@ impl Actor {
             }
             Command::Respond(response, reply) => {
                 let _ = reply.send(self.respond(response).await);
+            }
+            Command::ApplyModel(selection, reply) => {
+                self.model_selection = selection;
+                let _ = reply.send(Ok(()));
             }
             Command::ApplyPolicy(policy, reply) => {
                 self.runtime_policy = policy;

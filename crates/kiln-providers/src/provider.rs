@@ -121,6 +121,13 @@ pub trait ProviderSession: Send + Sync {
             operation: "await_background_tasks",
         })
     }
+    /// Uses this selection from the next turn on. `Unsupported`: the caller reopens the session.
+    async fn apply_model_selection(&self, _selection: ModelSelection) -> Result<()> {
+        Err(ProviderError::Unsupported {
+            driver: "unknown",
+            operation: "apply_model_selection",
+        })
+    }
     /// Asks the provider to stop the running turn; the turn ends with a `turn.terminal`.
     async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<()>;
     /// Answers a pending approval or question.

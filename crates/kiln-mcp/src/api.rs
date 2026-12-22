@@ -268,6 +268,16 @@ pub trait T3Api: Send + Sync + 'static {
         Err(unsupported("Answering pending requests"))
     }
 
+    /// `t3_thread_configure` after access and argument checks. `{threadId, modelSelection,
+    /// runtimeMode, interactionMode}` for a read, `{sequence}` for a set.
+    async fn thread_configure(
+        &self,
+        _caller: &CallerContext,
+        _input: ThreadConfigureInput,
+    ) -> ToolResult {
+        Err(unsupported("Configuring threads"))
+    }
+
     /// Renames a thread or regenerates its title.
     async fn thread_update(
         &self,

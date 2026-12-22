@@ -56,6 +56,10 @@ struct State {
     auth: Option<serde_json::Value>,
     /// Background tasks the sessions say are running (`await_background_tasks`).
     background: Vec<String>,
+    /// Selections open sessions were told to use, with how many turns had started by then.
+    applied: Vec<(usize, kiln_providers::models::ModelSelection)>,
+    /// Open sessions cannot change their selection.
+    fixed_selection: bool,
 }
 
 #[derive(Default)]
@@ -116,6 +120,15 @@ impl FakeProvider {
     pub fn set_background(&self, task_ids: &[&str]) {
         self.inner.state.lock().unwrap().background =
             task_ids.iter().map(|id| (*id).to_owned()).collect();
+    }
+
+    /// Sessions refuse `apply_model_selection` from now on.
+    pub fn fix_selection(&self) {
+        self.inner.state.lock().unwrap().fixed_selection = true;
+    }
+
+    pub fn applied(&self) -> Vec<(usize, kiln_providers::models::ModelSelection)> {
+        self.inner.state.lock().unwrap().applied.clone()
     }
 
     /// The allowance probes will find from now on.
@@ -420,6 +433,21 @@ impl ProviderSession for FakeSession {
             }
         });
         *self.running.lock().unwrap() = Some(task.abort_handle());
+        Ok(())
+    }
+    async fn apply_model_selection(
+        &self,
+        selection: kiln_providers::models::ModelSelection,
+    ) -> Result<()> {
+        let mut state = self.provider.inner.state.lock().unwrap();
+        if state.fixed_selection {
+            return Err(ProviderError::Unsupported {
+                driver: driver_kind::CLAUDE_AGENT,
+                operation: "apply_model_selection",
+            });
+        }
+        let turns = state.turns.len();
+        state.applied.push((turns, selection));
         Ok(())
     }
     async fn steer_turn(&self, input: SteerInput) -> Result<()> {
