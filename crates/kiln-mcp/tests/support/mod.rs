@@ -188,3 +188,35 @@ impl kiln_mcp::ClientAuthenticator for Outsider {
         })
     }
 }
+
+pub const READ_ONLY_TOKEN: &str = "a.read-only";
+
+/// An outside client approved for read-only access.
+pub struct ReadOnly;
+
+impl kiln_mcp::ClientAuthenticator for ReadOnly {
+    fn authenticate(
+        &self,
+        token: &str,
+        _headers: &axum::http::HeaderMap,
+    ) -> Option<kiln_mcp::CallerContext> {
+        let mut caller = Outsider.authenticate(OUTSIDE_TOKEN, _headers)?;
+        (token == READ_ONLY_TOKEN).then(|| {
+            caller.client = Some(kiln_mcp::ClientCaller {
+                session_id: "session-read-only".into(),
+                label: "Reader".into(),
+                access: kiln_protocol::peer::McpClientAccess::ReadOnly,
+                linked: false,
+                link_expires_at: None,
+                sender_thread: None,
+            });
+            caller
+        })
+    }
+}
+
+/// The declared failure of a `tools/call` reply.
+pub fn failure(body: &Value) -> Value {
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}

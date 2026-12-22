@@ -3,7 +3,7 @@
 
 use kiln_mcp::input::PendingRequestInput;
 use kiln_mcp::{CallerContext, McpFailure, Modes, ToolResult, assert_turn_within_limits};
-use kiln_protocol::ids::RuntimeRequestId;
+use kiln_protocol::ids::{RunId, RuntimeRequestId, ThreadId};
 use kiln_protocol::orchestration::{
     Command, InteractionMode, ResponseCapability, RuntimeMode, RuntimeRequest, RuntimeRequestKind,
     RuntimeRequestStatus, ThreadProjection, TurnItemBody,
@@ -28,12 +28,7 @@ impl OrchestratorApi {
             PendingRequestInput::Respond { thread_id, .. } => (thread_id, true),
         };
         let thread_id = target_thread(caller, thread_id.as_ref())?;
-        let projection = self
-            .orchestrator
-            .projection(&thread_id)
-            .await
-            .map_err(|_| McpFailure::orchestration_error(UNAVAILABLE))?
-            .filter(|p| p.thread.deleted_at.is_none());
+        let projection = self.live_projection(&thread_id).await?;
         let own = caller.thread.as_ref().map(|t| &t.thread_id) == Some(&thread_id);
         if responds
             && !own
@@ -65,18 +60,25 @@ impl OrchestratorApi {
 
     async fn respond(
         &self,
-        thread_id: kiln_protocol::ids::ThreadId,
+        thread_id: ThreadId,
         request_id: RuntimeRequestId,
         answers: Map<String, Value>,
     ) -> ToolResult {
-        let command: Command = serde_json::from_value(json!({
+        self.dispatch_for_sequence(json!({
             "type": "runtime-request.respond",
-            "commandId": format!("mcp:{}", uuid::Uuid::new_v4()),
             "threadId": thread_id,
             "requestId": request_id,
             "answers": answers,
         }))
-        .map_err(|_| McpFailure::orchestration_error(UNAVAILABLE))?;
+        .await
+    }
+
+    /// Dispatches `command` under a fresh id and replies `{sequence}`. A refusal carries the
+    /// domain's text (`dispatchFailure`), except for malformed answers.
+    pub(crate) async fn dispatch_for_sequence(&self, mut command: Value) -> ToolResult {
+        command["commandId"] = json!(format!("mcp:{}", uuid::Uuid::new_v4()));
+        let command: Command = serde_json::from_value(command)
+            .map_err(|_| McpFailure::orchestration_error(UNAVAILABLE))?;
         match self.orchestrator.dispatch(command).await {
             Ok(done) => Ok(json!({"sequence": done.sequence})),
             // Invalid answers get the generic text, not the rejection's.
@@ -87,6 +89,19 @@ impl OrchestratorApi {
             }
             Err(error) => Err(dispatch_failure(error)),
         }
+    }
+
+    /// The thread's projection, `None` for a missing or deleted thread.
+    pub(crate) async fn live_projection(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Option<ThreadProjection>, McpFailure> {
+        Ok(self
+            .orchestrator
+            .projection(thread_id)
+            .await
+            .map_err(|_| McpFailure::orchestration_error(UNAVAILABLE))?
+            .filter(|p| p.thread.deleted_at.is_none()))
     }
 }
 
@@ -153,7 +168,7 @@ fn read_question(
     Ok((request.clone(), questions))
 }
 
-/// The modes of the turn a live request waits in: its run's active attempt, else unrestricted.
+/// The modes of the turn a live request waits in.
 fn turn_modes(projection: &ThreadProjection, request: &RuntimeRequest) -> Option<Modes> {
     if !matches!(request.response_capability, ResponseCapability::Live { .. }) {
         return None;
@@ -162,13 +177,18 @@ fn turn_modes(projection: &ThreadProjection, request: &RuntimeRequest) -> Option
         .nodes
         .iter()
         .find(|node| node.id == request.node_id)
-        .and_then(|node| node.run_id.as_ref())
-        .and_then(|id| projection.runs.iter().find(|run| &run.id == id));
-    let started = run
+        .and_then(|node| node.run_id.as_ref());
+    Some(started_modes(projection, run))
+}
+
+/// The modes a run's turn started with (its active attempt), else unrestricted.
+pub(crate) fn started_modes(projection: &ThreadProjection, run_id: Option<&RunId>) -> Modes {
+    let started = run_id
+        .and_then(|id| projection.runs.iter().find(|run| &run.id == id))
         .and_then(|run| run.active_attempt_id.as_ref())
         .and_then(|id| projection.attempts.iter().find(|a| &a.id == id))
         .and_then(|attempt| attempt.started_modes.as_ref());
-    Some(started.map_or(
+    started.map_or(
         Modes {
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
@@ -177,5 +197,5 @@ fn turn_modes(projection: &ThreadProjection, request: &RuntimeRequest) -> Option
             runtime_mode: modes.runtime_mode,
             interaction_mode: modes.interaction_mode,
         },
-    ))
+    )
 }

@@ -5,10 +5,12 @@
 use std::time::Duration;
 
 use crate::caller::Modes;
+use crate::error::McpFailure;
 use kiln_protocol::ids::{NodeId, ProjectId, RunId, RuntimeRequestId, ThreadId};
 use kiln_protocol::orchestration::{
     CompletionWake, InteractionMode, LinkedThread, ModelSelection, RuntimeMode, WorkspaceStrategy,
 };
+use kiln_protocol::serde_util::double_option;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -444,6 +446,85 @@ pub enum PendingRequestInput {
         request_id: RuntimeRequestId,
         answers: serde_json::Map<String, Value>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueAction {
+    List,
+    Read,
+    Edit,
+    Cancel,
+    Reorder,
+    PromoteToSteer,
+}
+
+impl QueueAction {
+    pub fn writes(self) -> bool {
+        !matches!(self, Self::List | Self::Read)
+    }
+}
+
+/// `t3_queue` as sent; the tool layer turns it into [`QueueInput`].
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueWire {
+    pub action: QueueAction,
+    pub thread_id: Option<ThreadId>,
+    pub queued_run_id: Option<RunId>,
+    pub text: Option<String>,
+    #[serde(default, with = "double_option")]
+    pub before_run_id: Option<Option<RunId>>,
+    pub target_run_id: Option<RunId>,
+    pub cursor: Option<u64>,
+    pub limit: Option<u64>,
+}
+
+/// `t3_queue` once its write fields are checked. A write has the fields its action needs;
+/// `read`'s `queued_run_id` is checked after the thread is found.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueInput {
+    pub action: QueueAction,
+    /// `None` is the calling thread.
+    pub thread_id: Option<ThreadId>,
+    pub queued_run_id: Option<RunId>,
+    pub text: Option<String>,
+    /// `Some(None)` is the end of the queue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_run_id: Option<Option<RunId>>,
+    pub target_run_id: Option<RunId>,
+    pub cursor: u64,
+    /// From 1 to 100.
+    pub limit: u64,
+}
+
+impl TryFrom<QueueWire> for QueueInput {
+    type Error = McpFailure;
+
+    fn try_from(wire: QueueWire) -> Result<Self, McpFailure> {
+        let needs = match wire.action {
+            QueueAction::List | QueueAction::Read => None,
+            _ if wire.queued_run_id.is_none() => Some("queuedRunId"),
+            QueueAction::Edit => wire.text.is_none().then_some("text"),
+            QueueAction::Cancel => None,
+            QueueAction::Reorder => wire.before_run_id.is_none().then_some("beforeRunId"),
+            QueueAction::PromoteToSteer => wire.target_run_id.is_none().then_some("targetRunId"),
+        };
+        if let Some(name) = needs {
+            return Err(McpFailure::needs(name));
+        }
+        Ok(Self {
+            action: wire.action,
+            thread_id: wire.thread_id,
+            queued_run_id: wire.queued_run_id,
+            text: wire.text,
+            before_run_id: wire.before_run_id,
+            target_run_id: wire.target_run_id,
+            cursor: wire.cursor.unwrap_or(0),
+            limit: wire.limit.unwrap_or(20).min(100),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

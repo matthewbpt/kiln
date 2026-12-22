@@ -1429,6 +1429,10 @@ impl T3Api for OrchestratorApi {
         self.thread_organize_impl(caller, input).await
     }
 
+    async fn queue(&self, caller: &CallerContext, input: QueueInput) -> ToolResult {
+        self.queue_impl(caller, input).await
+    }
+
     async fn pending_request(
         &self,
         caller: &CallerContext,

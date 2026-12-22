@@ -574,7 +574,7 @@ it.
 | Tool | Access | Notes |
 | ---- | ------ | ----- |
 | `t3_thread_organize` | `writesThreads` | `{ environmentId?, threadId?, action: pin|unpin|snooze|unsnooze|settle|unsettle|archive|unarchive|mark_unread, snoozedUntil? }` → `DispatchCommandResult \| {settlesWhenTurnEnds:true}` (`tools.ts:34-60`) |
-| `t3_queue` | `either` | Queued messages: list, read (`reads`); edit, cancel, reorder, promote_to_steer (`writesThreads`). `beforeRunId: null` means "to the end", though the schema advertises a plain string. |
+| `t3_queue` | `either` | Queued messages: list, read (`reads`); edit, cancel, reorder, promote_to_steer (`writesThreads`). `beforeRunId: null` means "to the end"; T3 0.1.14 advertises it as a plain string (as we do), 0.1.15 as nullable. |
 | `t3_pending_request` | `either` | Pending user questions: list, read, respond. Cannot approve permission requests. |
 | `t3_thread_configure` | `either` | `{ environmentId?, threadId?, modelSelection? }`. Without `modelSelection`: `{threadId, modelSelection, runtimeMode, interactionMode}`. With it: sets provider, model and options (`{sequence}`); another instance dispatches `provider.switch`. |
 | `t3_thread_transfer` | `either` | fork, merge_back, status (context transfer): `status` is `reads`, `fork` and `merge_back` are `writesThreads` over `[threadId, targetThreadId]` (`handlers.ts:165-216`). Specs: #47, #48. |

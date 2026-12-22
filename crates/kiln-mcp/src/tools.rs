@@ -7,6 +7,7 @@
 use std::sync::OnceLock;
 
 use jsonschema::Validator;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
@@ -35,6 +36,7 @@ enum ToolId {
     ThreadUpdate,
     ThreadOrganize,
     PendingRequest,
+    Queue,
     WorktreeHandoff,
     ThreadList,
     ThreadRead,
@@ -216,6 +218,14 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
     (
         "t3_pending_request",
         ToolId::PendingRequest,
+        Access::Reads,
+        Visibility::Everyone,
+        Some(Capability::Orchestration),
+    ),
+    // Likewise: every action but `list` and `read` writes.
+    (
+        "t3_queue",
+        ToolId::Queue,
         Access::Reads,
         Visibility::Everyone,
         Some(Capability::Orchestration),
@@ -512,8 +522,8 @@ impl Tool {
     }
 
     /// The access this call needs. Most tools have one level; `t3_pending_request` reads except
-    /// when it responds, and `t3_thread_configure` except when it sets a model
-    /// (`McpToolAccess.either`).
+    /// when it responds, `t3_thread_configure` except when it sets a model, and `t3_queue`
+    /// except for `list` and `read` (`McpToolAccess.either`).
     fn access_for(&self, arguments: &Map<String, Value>) -> Access {
         if self.needs_live_write(arguments) {
             Access::WritesThreads
@@ -529,7 +539,20 @@ impl Tool {
                 arguments.get("action").and_then(Value::as_str) == Some("respond")
             }
             ToolId::ThreadConfigure => arguments.contains_key("modelSelection"),
+            ToolId::Queue => arguments
+                .get("action")
+                .and_then(|action| QueueAction::deserialize(action).ok())
+                .is_none_or(QueueAction::writes),
             _ => false,
+        }
+    }
+
+    /// Arguments where `null` is a value. Listing any makes `null` mean "absent" for the tool's
+    /// other optional arguments, as T3 decodes them.
+    fn nullable_arguments(&self) -> &'static [&'static str] {
+        match self.id {
+            ToolId::Queue => &["beforeRunId"],
+            _ => &[],
         }
     }
 
@@ -600,6 +623,10 @@ impl Tool {
                 self.accepted_arguments.join(", ")
             )));
         }
+        let nullable = self.nullable_arguments();
+        if !nullable.is_empty() {
+            arguments.retain(|name, value| !value.is_null() || nullable.contains(&name.as_str()));
+        }
         let writes_project = self.writes_project();
         let schema = &self.definition["inputSchema"];
         let arguments_value = if writes_project {
@@ -608,9 +635,14 @@ impl Tool {
         } else if self.id == ToolId::ThreadConfigure {
             crate::configure_args::validation_input(&mut arguments).map_err(invalid)?
         } else {
-            Value::Object(arguments.clone())
+            // The advertised schema does not say which arguments take `null`.
+            let mut checked = arguments.clone();
+            checked.retain(|name, value| !(value.is_null() && nullable.contains(&name.as_str())));
+            Value::Object(checked)
         };
-        if let Some(reason) = schema_errors::describe(&self.validator, schema, &arguments_value) {
+        if let Some(reason) =
+            schema_errors::describe(&self.validator, schema, &arguments_value, nullable)
+        {
             return Err(invalid(reason));
         }
         if writes_project {
@@ -889,30 +921,39 @@ impl Tool {
                 }
                 api.thread_organize(caller, input).await
             }
+            ToolId::Queue => {
+                let wire: QueueWire = parse(arguments)?;
+                match QueueInput::try_from(wire) {
+                    Ok(input) => api.queue(caller, input).await,
+                    Err(failure) => Err(failure),
+                }
+            }
             ToolId::PendingRequest => {
                 let wire: PendingRequestWire = parse(arguments)?;
-                fn required<T>(value: Option<T>, name: &str) -> Result<T, McpFailure> {
-                    value.ok_or_else(|| {
-                        McpFailure::invalid_request(format!("This action needs `{name}`."))
-                    })
-                }
                 let input = match wire.action {
                     PendingRequestAction::List => PendingRequestInput::List {
                         thread_id: wire.thread_id,
                     },
                     PendingRequestAction::Read => PendingRequestInput::Read {
                         thread_id: wire.thread_id,
-                        request_id: match required(wire.request_id, "requestId") {
+                        request_id: match wire
+                            .request_id
+                            .ok_or_else(|| McpFailure::needs("requestId"))
+                        {
                             Ok(id) => id,
                             Err(failure) => return Ok(Err(failure)),
                         },
                     },
                     PendingRequestAction::Respond => {
-                        let request_id = match required(wire.request_id, "requestId") {
+                        let request_id = match wire
+                            .request_id
+                            .ok_or_else(|| McpFailure::needs("requestId"))
+                        {
                             Ok(id) => id,
                             Err(failure) => return Ok(Err(failure)),
                         };
-                        let answers = match required(wire.answers, "answers") {
+                        let answers = match wire.answers.ok_or_else(|| McpFailure::needs("answers"))
+                        {
                             Ok(answers) => answers,
                             Err(failure) => return Ok(Err(failure)),
                         };
@@ -1070,8 +1111,8 @@ pub fn tool_result(result: ToolResult) -> Value {
     }
 }
 
-/// What the writing side of an `either` tool checks before its handler: the access level, then that the
-/// calling thread still owns a live run.
+/// What the writing side of an `either` tool checks before its handler: the access level, then
+/// that the calling thread still owns a live run.
 async fn check_live_write(
     api: &dyn T3Api,
     caller: &CallerContext,
@@ -1119,6 +1160,7 @@ mod tests {
                 "t3_thread_configure",
                 "t3_thread_organize",
                 "t3_pending_request",
+                "t3_queue",
                 "t3_thread_launch",
                 "t3_project_list",
                 "t3_project_read",

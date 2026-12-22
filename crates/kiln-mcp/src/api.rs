@@ -268,6 +268,12 @@ pub trait T3Api: Send + Sync + 'static {
         Err(unsupported("Answering pending requests"))
     }
 
+    /// `t3_queue` after access and write-field checks. Returns `{items, nextCursor}`, one
+    /// entry or `{sequence}`.
+    async fn queue(&self, _caller: &CallerContext, _input: QueueInput) -> ToolResult {
+        Err(unsupported("Managing queued messages"))
+    }
+
     /// `t3_thread_configure` after access and argument checks. `{threadId, modelSelection,
     /// runtimeMode, interactionMode}` for a read, `{sequence}` for a set.
     async fn thread_configure(

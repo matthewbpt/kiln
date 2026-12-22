@@ -68,7 +68,7 @@ async fn the_mcp_router_serves_beside_the_built_in_routes() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 48);
+    assert_eq!(names.len(), 49);
     for project_tool in [
         "t3_project_create",
         "t3_project_clone",

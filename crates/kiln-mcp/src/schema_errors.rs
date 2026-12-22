@@ -6,10 +6,16 @@ use jsonschema::{ValidationError, Validator};
 use serde_json::Value;
 
 /// All violations of `arguments`, one per entry, or `None` when they are valid.
-pub(crate) fn describe(validator: &Validator, schema: &Value, arguments: &Value) -> Option<String> {
+/// `nullable` names the top-level arguments where `null` is a value, which upstream words twice.
+pub(crate) fn describe(
+    validator: &Validator,
+    schema: &Value,
+    arguments: &Value,
+    nullable: &[&str],
+) -> Option<String> {
     let mut described: Vec<(usize, String)> = validator
         .iter_errors(arguments)
-        .map(|error| one(schema, &error))
+        .map(|error| one(schema, &error, nullable))
         .collect();
     // Violations come in the order the schema declares its properties.
     described.sort_by_key(|(position, _)| *position);
@@ -22,7 +28,7 @@ pub(crate) fn describe(validator: &Validator, schema: &Value, arguments: &Value)
     })
 }
 
-fn one(schema: &Value, error: &ValidationError<'_>) -> (usize, String) {
+fn one(schema: &Value, error: &ValidationError<'_>, nullable: &[&str]) -> (usize, String) {
     let mut path: Vec<String> = error
         .instance_path()
         .to_string()
@@ -60,6 +66,14 @@ fn one(schema: &Value, error: &ValidationError<'_>) -> (usize, String) {
                 node["minimum"], node["maximum"]
             )
         }
+        ValidationErrorKind::Minimum { limit } if node.is_some_and(|n| n["maximum"].is_null()) => {
+            format!("Expected a value greater than or equal to {limit}")
+        }
+        ValidationErrorKind::Type { .. }
+            if node.is_some_and(|n| n["type"] == "integer") && error.instance().is_number() =>
+        {
+            "Expected an integer".to_owned()
+        }
         ValidationErrorKind::Type { .. } => {
             let expected = match node.and_then(|node| node["type"].as_str()) {
                 Some("integer") => "number",
@@ -67,7 +81,9 @@ fn one(schema: &Value, error: &ValidationError<'_>) -> (usize, String) {
                 None => "value",
             };
             // Optional fields also accept an explicit `null`.
-            if is_optional(schema, &path) {
+            if path.len() == 1 && nullable.contains(&path[0].as_str()) {
+                format!("Expected {expected} | null | null")
+            } else if is_optional(schema, &path) {
                 format!("Expected {expected} | null")
             } else {
                 format!("Expected {expected}")
