@@ -3,6 +3,7 @@ name = "kiln-search"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Thread search: query folding, message grading, snippets, highlights, ranking. Pure."
 
 [dependencies]
 serde.workspace = true

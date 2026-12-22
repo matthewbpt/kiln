@@ -1,5 +1,5 @@
-//! Where a session's folder belongs here (spec: IMP2 (see `docs/DONE.md`),
-//! "Projects" and "Never listed").
+//! Where a session's folder belongs here (IMP2; see
+//! `docs/reference/import.md`, "CLI sessions").
 //!
 //! In order: the deepest existing project that contains the folder; else the main checkout of the
 //! git repository it is in; else the folder itself. A linked worktree maps by its main checkout

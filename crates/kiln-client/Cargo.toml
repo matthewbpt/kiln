@@ -3,6 +3,7 @@ name = "kiln-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Connection runtime and UI-agnostic client state; talks to any T3 server."
 
 [dependencies]
 kiln-protocol = { path = "../kiln-protocol" }

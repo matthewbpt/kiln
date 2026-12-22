@@ -269,7 +269,7 @@ visited), and ending subagents when the interrupt request itself fails.
   (since 2026-10-02): `system/task_started` creates a hidden, read-only child thread with no runs
   that mirrors the subagent's prompt, tool calls and replies, and the card opens it (corrected
   2026-12-20; earlier versions of this note said otherwise; `exposesSubagentThreadIds: false` is read
-  by nothing). Kiln's server does not do this yet: SUB1, see `docs/DONE.md`.
+  by nothing). Kiln's server does the same (SUB1, above).
 - A subagent row with neither (from older servers or other providers) is not clickable in T3: its
   transcript card shows title, status, elapsed and a detail line, and a hover card shows model,
   status, elapsed, workspace and `subagentDetailPreview` (280 characters of the progress while

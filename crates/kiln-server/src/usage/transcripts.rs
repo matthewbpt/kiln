@@ -177,7 +177,9 @@ fn claude(text: &str, file: &str) -> Transcript {
     let mut transcript = Transcript::default();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
-            transcript.malformed += u64::from(!being_written(text, line));
+            transcript.malformed = transcript
+                .malformed
+                .saturating_add(u64::from(!being_written(text, line)));
             continue;
         };
         let message = &entry["message"];
@@ -225,7 +227,9 @@ fn codex(text: &str, mut session: String) -> Transcript {
     let mut named = false;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
-            transcript.malformed += u64::from(!being_written(text, line));
+            transcript.malformed = transcript
+                .malformed
+                .saturating_add(u64::from(!being_written(text, line)));
             continue;
         };
         let payload = &entry["payload"];
@@ -257,7 +261,7 @@ fn codex(text: &str, mut session: String) -> Transcript {
                         model.clone()
                     },
                     totals: UsageTokenTotals {
-                        uncached_input_tokens: input.saturating_sub(cached + written),
+                        uncached_input_tokens: input.saturating_sub(cached.saturating_add(written)),
                         cached_input_tokens: cached,
                         cache_creation_tokens: written,
                         output_tokens: count(&last["output_tokens"]),

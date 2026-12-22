@@ -1,5 +1,5 @@
-//! The Claude Code and Codex CLI sessions on this computer as an import source (IMP2, spec:
-//! IMP2 (see `docs/DONE.md`)).
+//! The Claude Code and Codex CLI sessions on this computer as an import source (IMP2; see
+//! `docs/reference/import.md`, "CLI sessions").
 //!
 //! The environment this reads from is the app's own server, which scans the config folders
 //! (`import.scanSessions`) and turns a session into a thread (`import.readSession`). A session

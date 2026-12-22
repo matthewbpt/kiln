@@ -3,6 +3,7 @@ name = "kiln-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "SQLite persistence: events, projections, receipts, outbox."
 
 [dependencies]
 kiln-protocol = { path = "../kiln-protocol" }

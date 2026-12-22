@@ -232,7 +232,9 @@ fn concrete(model: &str) -> bool {
 
 fn request(bytes: &[u8]) -> Option<Request> {
     let data = Fields::parse(bytes, &[1, 2, 3, 4, 5, 7, 9, 10, 11, 12])?;
-    let output = data.number(3).max(data.number(9) + data.number(10));
+    let output = data
+        .number(3)
+        .max(data.number(9).saturating_add(data.number(10)));
     let mut keys = Vec::new();
     for field in [11, 12, 7] {
         let id = data.text(field)?;
@@ -321,7 +323,7 @@ fn rows(
         ) {
             entries.push((index, entry));
         } else {
-            *malformed += 1;
+            *malformed = (*malformed).saturating_add(1);
         }
     }
     Some(entries)
@@ -376,7 +378,7 @@ pub(super) fn read(path: &Path) -> Option<Transcript> {
             {
                 fallback = fields.timestamp().or(fallback);
             } else {
-                transcript.malformed += 1;
+                transcript.malformed = transcript.malformed.saturating_add(1);
             }
         }
     }

@@ -140,7 +140,7 @@ fn model_rate(entry: &Map<String, Value>) -> Option<ModelRate> {
         .map(|k| {
             let suffix = format!("_above_{k}k_tokens");
             let rate = token_rates(entry, &suffix, Some(&base)).unwrap_or(base);
-            (k * 1000, rate)
+            (k.saturating_mul(1000), rate)
         })
         .collect();
     Some(ModelRate { base, tiers })
@@ -251,9 +251,10 @@ impl RateTable {
         cache_write_1h: u64,
     ) -> Option<(UsageCategoryCost, f64)> {
         let rate = self.lookup(model)?;
-        let prompt = totals.uncached_input_tokens
-            + totals.cached_input_tokens
-            + totals.cache_creation_tokens;
+        let prompt = totals
+            .uncached_input_tokens
+            .saturating_add(totals.cached_input_tokens)
+            .saturating_add(totals.cache_creation_tokens);
         let at = rate
             .tiers
             .iter()
@@ -263,7 +264,7 @@ impl RateTable {
         let cost = UsageCategoryCost {
             input: totals.uncached_input_tokens as f64 * at.input,
             cache_read: totals.cached_input_tokens as f64 * at.cache_read,
-            cache_write: (totals.cache_creation_tokens - hour) as f64 * at.cache_write
+            cache_write: totals.cache_creation_tokens.saturating_sub(hour) as f64 * at.cache_write
                 + hour as f64 * at.cache_write_1h,
             output: totals.output_tokens as f64 * at.output,
         };
@@ -309,7 +310,7 @@ impl PriceBook {
         self.load(&mut state).await;
         let now = Utc::now().timestamp_millis();
         let max_age = if force { REFRESH_FLOOR_MS } else { LIFETIME_MS };
-        let recent = |at: Option<i64>, age: i64| at.is_some_and(|at| now - at < age);
+        let recent = |at: Option<i64>, age: i64| at.is_some_and(|at| now.saturating_sub(at) < age);
         if !recent(state.fetched_at_ms, max_age) && !recent(state.failed_at_ms, REFRESH_FLOOR_MS) {
             let fetched = self.source.fetch().await;
             let parsed = fetched.map(|d| (RateTable::parse(&d), d));
