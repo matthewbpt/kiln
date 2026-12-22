@@ -57,6 +57,7 @@ pub fn environment(
         connection: connection(state),
         scratch_root: None,
         pull_request_watch: false,
+        telegram: false,
     }
 }
 

@@ -1691,6 +1691,7 @@ fn environment(id: &str, kind: kiln_app::model::EnvironmentKind) -> kiln_app::mo
         connection: kiln_app::model::ConnectionState::Connected,
         scratch_root: None,
         pull_request_watch: false,
+        telegram: false,
     }
 }
 
@@ -8363,6 +8364,7 @@ mod usage_page {
                 connection,
                 scratch_root: None,
                 pull_request_watch: false,
+                telegram: false,
             })
         };
         page.push(cx, devbox(ConnectionState::Connecting));

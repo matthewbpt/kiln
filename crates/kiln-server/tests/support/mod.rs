@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub mod fake_provider;
+pub mod fake_telegram;
 pub mod import;
 pub mod mcp;
 pub mod oracle;
@@ -36,6 +37,7 @@ pub fn options(home: &std::path::Path) -> ServerOptions {
     let mut options = ServerOptions::new(home.to_path_buf());
     options.host = "127.0.0.1".into();
     options.port = 0;
+    options.telegram_api_base = "http://127.0.0.1:0".into();
     options.heartbeat_interval = Duration::from_millis(300);
     options.providers = kiln_server::providers::ProviderSetup::Explicit(Vec::new());
     // Never the real `gh`: tests do not touch the network. A silent fake knows no pull requests.

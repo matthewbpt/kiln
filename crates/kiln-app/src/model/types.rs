@@ -84,6 +84,8 @@ pub struct Environment {
     /// It wakes agents from pull request watches (`threadPullRequestWatch` in its descriptor),
     /// so its threads offer Watch for changes / Stop watching.
     pub pull_request_watch: bool,
+    /// Whether this server offers Kiln’s Telegram configuration RPCs.
+    pub telegram: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -19,3 +19,5 @@ pub mod terminal;
 pub mod thread_link;
 pub mod time;
 pub mod usage;
+
+pub mod telegram;

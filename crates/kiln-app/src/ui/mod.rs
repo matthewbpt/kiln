@@ -43,6 +43,7 @@ mod right_panel;
 mod scheduled_tasks;
 mod secret_card;
 mod settings;
+mod settings_telegram;
 mod settings_providers;
 mod sidebar;
 mod tasks_panel;
@@ -256,6 +257,7 @@ pub struct Workspace {
     usage_filter: Option<usage_page::UsageFilter>,
     /// The Scheduled tasks page, when open.
     scheduled: Option<scheduled_tasks::ScheduledUi>,
+    telegram: Option<settings_telegram::TelegramUi>,
     settings_rename: Option<settings::RenameState>,
     /// Settings → Providers' selection and editor inputs, once shown.
     providers_ui: Option<settings_providers::ProvidersUi>,
@@ -486,6 +488,7 @@ impl Workspace {
             usage: Default::default(),
             usage_filter: None,
             scheduled: None,
+            telegram: None,
             settings_rename: None,
             providers_ui: None,
             settings_link: None,

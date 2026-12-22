@@ -212,6 +212,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.settings_nav.select(section);
+        self.telegram = None;
         self.settings_rename = None;
         self.settings_focus.focus(window, cx);
         self.usage_shown(cx);
@@ -221,6 +222,12 @@ impl Workspace {
     fn settings_nav_key(&mut self, key: NavKey, _: &mut Window, cx: &mut Context<Self>) {
         let before = self.settings_nav.selected();
         self.settings_nav.key(key);
+        if self.settings_nav.selected() == SettingsSection::Telegram && !self.has_telegram() {
+            self.settings_nav.key(key);
+        }
+        if self.settings_nav.selected() != before {
+            self.telegram = None;
+        }
         self.settings_rename = None;
         if self.settings_nav.selected() != before {
             self.usage_shown(cx);
@@ -300,6 +307,7 @@ impl Workspace {
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
+        self.telegram = None;
         self.settings_rename = None;
         self.settings_link_notice = None;
         // A pairing link is a credential: it does not linger behind a closed card.
@@ -407,7 +415,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = *cx.tokens();
-        let selected = self.settings_nav.selected();
+        let show_telegram = self.has_telegram();
+        let mut selected = self.settings_nav.selected();
+        if selected == SettingsSection::Telegram && !show_telegram {
+            selected = SettingsSection::General;
+        }
         let content = match selected {
             SettingsSection::General => self.settings_general(cx),
             SettingsSection::Appearance => self.settings_appearance(cx),
@@ -419,6 +431,7 @@ impl Workspace {
             SettingsSection::ScheduledTasks => self.render_scheduled_section(cx).into_any_element(),
             SettingsSection::Environments => self.settings_environments(cx),
             SettingsSection::Access => self.settings_access(window, cx),
+            SettingsSection::Telegram => self.settings_telegram(window, cx),
             SettingsSection::Workspaces => self.settings_workspaces(cx),
             SettingsSection::Labs => self.settings_labs(cx),
             SettingsSection::Archive => self.render_archived_threads(cx).into_any_element(),
@@ -457,6 +470,9 @@ impl Workspace {
                 );
             }
             for &section in group.sections {
+                if section == SettingsSection::Telegram && !show_telegram {
+                    continue;
+                }
                 let active = section == selected;
                 items = items.child(
                     div()
@@ -1253,6 +1269,7 @@ fn section_icon(section: SettingsSection) -> Glyph {
         SettingsSection::ScheduledTasks => Glyph::CalendarClock,
         SettingsSection::Environments => Glyph::Server,
         SettingsSection::Access => Glyph::ShieldCheck,
+        SettingsSection::Telegram => Glyph::MessageSquareText,
         SettingsSection::Workspaces => Glyph::Folder,
         SettingsSection::Labs => Glyph::FlaskConical,
         SettingsSection::Archive => Glyph::Archive,

@@ -263,11 +263,11 @@ fn secret_name(instance_id: &str, variable: &str) -> String {
     )
 }
 
-fn secret_path(secrets: &Path, name: &str) -> PathBuf {
+pub(crate) fn secret_path(secrets: &Path, name: &str) -> PathBuf {
     secrets.join(format!("{name}.bin"))
 }
 
-fn write_secret(secrets: &Path, name: &str, value: &str) -> std::io::Result<()> {
+pub(crate) fn write_secret(secrets: &Path, name: &str, value: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(secrets)?;
     #[cfg(unix)]
     {
@@ -290,7 +290,7 @@ fn write_secret(secrets: &Path, name: &str, value: &str) -> std::io::Result<()> 
     std::fs::rename(temp, path)
 }
 
-fn read_secret(secrets: &Path, name: &str) -> Option<String> {
+pub(crate) fn read_secret(secrets: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(secret_path(secrets, name)).ok()
 }
 

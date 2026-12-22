@@ -639,6 +639,10 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
                 let root = c.other.get("scratchWorkspaceRoot")?.as_str()?;
                 Some(root.to_owned())
             }),
+            telegram: client.config().read().as_ref().is_some_and(|c| {
+                c.environment.capabilities.other.get(kiln_protocol::telegram::CAPABILITY)
+                    .and_then(serde_json::Value::as_bool) == Some(true)
+            }),
             pull_request_watch: client.config().read().as_ref().is_some_and(|c| {
                 c.environment
                     .capabilities
@@ -2738,6 +2742,10 @@ async fn watch_title_outcome(
 }
 
 impl Backend for ClientBackend {
+    fn telegram_session(&self, environment: &EnvironmentId) -> Option<kiln_client::session::RpcSession> {
+        self.shared.registry.get(environment.as_str())?.session()
+    }
+
     fn subscribe(&self) -> async_channel::Receiver<Update> {
         let (tx, rx) = async_channel::unbounded();
         let mut hub = self.shared.hub.lock().unwrap();

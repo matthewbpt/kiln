@@ -2541,6 +2541,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 connection: ConnectionState::Connected,
                 scratch_root: None,
                 pull_request_watch: true,
+                telegram: false,
             },
             Environment {
                 id: EnvironmentId::new("env-devbox"),
@@ -2549,6 +2550,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 connection: ConnectionState::Connected,
                 scratch_root: None,
                 pull_request_watch: false,
+                telegram: false,
             },
         ],
         projects: vec![

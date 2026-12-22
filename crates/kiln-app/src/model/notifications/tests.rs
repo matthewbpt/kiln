@@ -511,6 +511,7 @@ fn world(threads: Vec<ThreadShell>) -> AppState {
             connection: crate::model::ConnectionState::Connected,
             scratch_root: None,
             pull_request_watch: false,
+            telegram: false,
         }],
         projects: vec![Project {
             id: ProjectId::new("p"),

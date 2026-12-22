@@ -50,6 +50,7 @@ pub mod rpc;
 pub mod runtime_state;
 pub mod scheduled_tasks;
 mod secrets;
+mod telegram;
 pub mod server_settings;
 mod session;
 mod sessions;
@@ -132,6 +133,10 @@ pub struct ServerOptions {
     pub branch_name_timeout: std::time::Duration,
     /// What scheduled tasks read time and their zone from. `None`: the system's.
     pub scheduler: Option<scheduled_tasks::SchedulerOptions>,
+    /// Telegram Bot API origin. Tests point this at an isolated fake.
+    pub telegram_api_base: String,
+    /// Time source for Telegram pairing and update checkpoints.
+    pub telegram_clock: Option<Arc<kiln_store::ManualClock>>,
     /// How long one settle script holds the server-wide settle slot before the next may start.
     pub settle_script_slot_timeout: Duration,
     /// The environment terminal shells start from. `None`: the server's own.
@@ -172,6 +177,9 @@ impl ServerOptions {
             text_generation: None,
             branch_name_timeout: branch_names::TIMEOUT,
             scheduler: None,
+            telegram_api_base: std::env::var("KILN_TELEGRAM_API_BASE")
+                .unwrap_or_else(|_| "https://api.telegram.org".into()),
+            telegram_clock: None,
             settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
             terminal_env: None,
             usage_roots: None,
@@ -251,6 +259,7 @@ pub struct App {
     pull_request_watcher: pull_requests::PullRequestWatcher,
     issues: issues::IssueService,
     scheduled_tasks: scheduled_tasks::ScheduledTaskService,
+    telegram: telegram::Service,
 }
 
 impl App {
@@ -373,6 +382,7 @@ impl App {
             state.orchestrator.clone(),
             options.scheduler.clone().unwrap_or_default(),
         );
+        let telegram = telegram::Service::new(state.orchestrator.store().clone(), &options);
         Ok(App {
             state,
             options,
@@ -383,6 +393,7 @@ impl App {
             pull_request_watcher,
             issues,
             scheduled_tasks,
+            telegram,
         })
     }
 
@@ -400,6 +411,7 @@ impl App {
     pub fn default_registry(&self) -> Registry {
         let mut registry = Registry::default();
         methods::register(&mut registry, self.state.clone());
+        self.telegram.register(&mut registry);
         mcp_sign_in::register(&mut registry, self.state.clone());
         editor::register(&mut registry, self.state.editor.clone());
         access::register(&mut registry, self.state.clone());
@@ -616,6 +628,7 @@ impl App {
                 .spawn(self.state.shutdown.clone()),
         );
         workers.extend(self.scheduled_tasks.spawn(self.state.shutdown.clone()));
+        workers.push(self.telegram.spawn(self.state.shutdown.clone()));
         orchestrator.wake_effects();
         // Tasks that were waiting on another environment when the last run stopped.
         self.peer.remote_delegation().resume().await;

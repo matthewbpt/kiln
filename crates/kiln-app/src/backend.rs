@@ -16,6 +16,10 @@ pub trait Backend: 'static {
     /// The thread the UI is showing (or none). A backend that streams thread detail
     /// subscribes to exactly this one and drops the previous subscription.
     fn select_thread(&self, _thread: Option<ThreadId>) {}
+    /// Opens Telegram configuration against a server that advertises it.
+    fn telegram_session(&self, _environment: &EnvironmentId) -> Option<kiln_client::session::RpcSession> {
+        None
+    }
     /// Attaches to a terminal that runs on a server (starting it in `request.cwd` if needed).
     /// `None` when this backend has no servers to run one on.
     fn open_terminal(&self, _request: TerminalRequest) -> Option<RemoteLink> {
