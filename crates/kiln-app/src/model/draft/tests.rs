@@ -84,7 +84,7 @@ fn world() -> AppState {
         environments: vec![
             env(
                 "yoga",
-                "matthew-yoga",
+                "office-yoga",
                 EnvironmentKind::Remote,
                 Some("/home/m/scratch"),
             ),
@@ -187,7 +187,7 @@ fn the_chooser_lists_projects_one_row_per_repository_with_machine_and_path_and_n
             ("notes", "Local · /Users/m/notes", Some(1)),
             (
                 "kiln",
-                "Local · /Users/m/kiln · also on matthew-yoga",
+                "Local · /Users/m/kiln · also on office-yoga",
                 Some(2)
             ),
         ],
@@ -213,7 +213,7 @@ fn projects_are_one_entry_by_repository_even_with_different_names_and_folders() 
     assert!(
         rows.contains(&(
             "kiln".to_owned(),
-            "Local · /Users/m/kiln · also on matthew-yoga".to_owned()
+            "Local · /Users/m/kiln · also on office-yoga".to_owned()
         )),
         "{rows:?}"
     );
@@ -242,7 +242,7 @@ fn a_project_with_an_identity_is_not_merged_with_a_checkout_that_only_shares_its
         .collect();
     assert_eq!(
         rows,
-        ["Local · /Users/m/kiln", "matthew-yoga · /home/m/kiln"],
+        ["Local · /Users/m/kiln", "office-yoga · /home/m/kiln"],
         "the identified repository and the unidentified same-named folder stay apart"
     );
 }
@@ -261,7 +261,7 @@ fn the_repository_row_opens_on_the_open_project_when_it_is_in_the_group() {
     );
     assert_eq!(
         choices[0].subtitle,
-        "Current · matthew-yoga · /home/m/kiln · also on Local"
+        "Current · office-yoga · /home/m/kiln · also on Local"
     );
     // With nothing open, this computer's checkout is the row's target.
     let mut s = world();
@@ -283,7 +283,7 @@ fn the_current_project_leads_the_chooser_and_no_project_follows_it() {
     assert!(choices[0].current);
     assert_eq!(
         choices[0].subtitle,
-        "Current · Local · /Users/m/kiln · also on matthew-yoga"
+        "Current · Local · /Users/m/kiln · also on office-yoga"
     );
     assert_eq!(choices[1].title, "No project");
     assert_eq!(
@@ -345,7 +345,7 @@ fn only_connected_machines_projects_are_offered() {
         connection: ConnectionState::Backoff,
         ..env(
             "yoga",
-            "matthew-yoga",
+            "office-yoga",
             EnvironmentKind::Remote,
             Some("/home/m/scratch"),
         )
@@ -353,7 +353,7 @@ fn only_connected_machines_projects_are_offered() {
     assert!(
         s.new_thread_choices()
             .iter()
-            .all(|c| !c.subtitle.starts_with("matthew-yoga"))
+            .all(|c| !c.subtitle.starts_with("office-yoga"))
     );
 }
 
@@ -717,7 +717,7 @@ fn the_machine_picker_lists_machines_with_the_same_project_and_switching_keeps_t
         [
             ("Local".to_owned(), Some("/Users/m/kiln".to_owned()), true),
             (
-                "matthew-yoga".to_owned(),
+                "office-yoga".to_owned(),
                 Some("/home/m/kiln".to_owned()),
                 false
             )
@@ -766,7 +766,7 @@ fn a_no_project_draft_can_move_to_any_machine_that_keeps_no_project_threads() {
     let mut s = world();
     s.start_draft(DraftTarget::NoProject(EnvironmentId::new("local")));
     let machines: Vec<_> = s.draft_machines().into_iter().map(|m| m.label).collect();
-    assert_eq!(machines, ["Local", "matthew-yoga"]);
+    assert_eq!(machines, ["Local", "office-yoga"]);
     s.set_draft_machine(&EnvironmentId::new("yoga"));
     let draft = s.new_thread_draft().unwrap();
     assert_eq!(

@@ -2,7 +2,7 @@
 
 How T3 Code links issues to threads, reads them, and shows them, and what this build does of it.
 The issue counterpart of [`pull-requests.md`](pull-requests.md); sources are under
-`/Users/matthew/Projects/reference/t3code`, paths below are relative to it. This is the spec for
+`~/projects/reference/t3code`, paths below are relative to it. This is the spec for
 ticket F6. Fixtures were captured from `t3 serve` 0.1.13 by
 `crates/kiln-client/tests/real_t3_issues.rs` (ignored; needs `~/.t3/bin/t3`, `git` and a signed-in
 `gh`; reads one public issue, writes nothing).

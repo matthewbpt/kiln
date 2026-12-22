@@ -3,7 +3,7 @@
   "open": {
     "threadId": "t-1",
     "terminalId": "term-1",
-    "cwd": "/private/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpwhn8jr",
+    "cwd": "/private/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpwhn8jr",
     "worktreePath": null,
     "status": "running",
     "pid": 21866,
@@ -22,7 +22,7 @@
     "snapshot": {
       "threadId": "t-1",
       "terminalId": "term-1",
-      "cwd": "/private/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpwhn8jr",
+      "cwd": "/private/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpwhn8jr",
       "worktreePath": null,
       "status": "running",
       "pid": 21866,
@@ -42,7 +42,7 @@
     "terminalId": "term-1",
     "sequence": 3,
     "type": "output",
-    "data": "\u001b]2;matthew@matthew-macbook:/private/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpwhn8jr\u0007"
+    "data": "\u001b]2;dev@workstation:/private/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpwhn8jr\u0007"
   },
   "activity": {
     "threadId": "t-1",
@@ -79,7 +79,7 @@
     "snapshot": {
       "threadId": "t-1",
       "terminalId": "term-1",
-      "cwd": "/private/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpwhn8jr",
+      "cwd": "/private/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpwhn8jr",
       "worktreePath": null,
       "status": "running",
       "pid": 21866,
@@ -100,7 +100,7 @@
       {
         "threadId": "t-1",
         "terminalId": "term-1",
-        "cwd": "/private/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpwhn8jr",
+        "cwd": "/private/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpwhn8jr",
         "worktreePath": null,
         "status": "running",
         "pid": 21866,
@@ -118,7 +118,7 @@
     "terminal": {
       "threadId": "t-1",
       "terminalId": "term-1",
-      "cwd": "/private/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpwhn8jr",
+      "cwd": "/private/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpwhn8jr",
       "worktreePath": null,
       "status": "exited",
       "pid": null,

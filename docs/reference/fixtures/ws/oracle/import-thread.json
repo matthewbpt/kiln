@@ -3,7 +3,7 @@
   "project": {
     "id": "project-1",
     "title": "Real",
-    "workspaceRoot": "/private/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpy77lt9"
+    "workspaceRoot": "/private/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpy77lt9"
   },
   "fromFiles": {
     "thread": {
@@ -132,7 +132,7 @@
         "driver": "claudeAgent",
         "providerInstanceId": "claudeAgent",
         "status": "ready",
-        "cwd": "/private/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpy77lt9",
+        "cwd": "/private/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpy77lt9",
         "model": "haiku",
         "capabilities": {
           "sessions": {
@@ -448,7 +448,7 @@
         "kind": "root_run",
         "ordinalWithinParent": 0,
         "advancesAppRunCount": true,
-        "cwd": "/private/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpy77lt9",
+        "cwd": "/private/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpy77lt9",
         "createdAt": "2026-12-02T15:22:57.218Z"
       }
     ],
@@ -614,7 +614,7 @@
         "driver": "claudeAgent",
         "providerInstanceId": "claudeAgent",
         "status": "ready",
-        "cwd": "/private/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpy77lt9",
+        "cwd": "/private/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpy77lt9",
         "model": "haiku",
         "capabilities": {
           "sessions": {
@@ -930,7 +930,7 @@
         "kind": "root_run",
         "ordinalWithinParent": 0,
         "advancesAppRunCount": true,
-        "cwd": "/private/var/folders/h2/q1dpy9c12clbxwlqw562j7b80000gn/T/.tmpy77lt9",
+        "cwd": "/private/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T/.tmpy77lt9",
         "createdAt": "2026-12-02T15:22:57.218Z"
       }
     ],

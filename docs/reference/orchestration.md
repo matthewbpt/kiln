@@ -4,7 +4,7 @@ This is what Kiln has to reproduce to be wire-compatible with the T3 mobile app 
 or replace T3 Code's state: the orchestration domain model, its commands and events, the SQLite
 event log and projections, the shell and thread streams, worktrees and checkpoints.
 
-**Source.** Read-only clone at `/Users/matthew/Projects/reference/t3code`, commit
+**Source.** Read-only clone at `~/projects/reference/t3code`, commit
 `1068d8a6c6902353630c825fb45878b9c0ac43f1` (2026-11-28). Every `path:line` below is relative to
 that clone. The live SQLite schema was checked against a scratch copy of
 `~/.t3/userdata/statev2.sqlite` (migration head 119, `WorkflowRunSubject`).

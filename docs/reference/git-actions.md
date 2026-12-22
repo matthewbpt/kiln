@@ -1,7 +1,7 @@
 # Git actions: commit, push, pull request
 
 How T3 Code commits, pushes and opens a pull request (PR) from a thread, what its server answers
-on the wire, and what this build does. Sources are under `/Users/matthew/Projects/reference/t3code`;
+on the wire, and what this build does. Sources are under `~/projects/reference/t3code`;
 paths below are relative to it. This is the spec for ticket F3. Wire shapes were captured from a
 real T3 server (`~/.t3/bin/t3 serve`, isolated base dir) against a temp repository with a local
 bare `origin`: `docs/reference/fixtures/ws/oracle/git-actions.json`. Re-capture with

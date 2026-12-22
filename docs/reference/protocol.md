@@ -7,7 +7,7 @@ This spec lets Kiln talk to T3 Code peers over the wire without reading the Type
 - the Rust client must connect to real T3 Code servers.
 
 **Source pin.** T3 Code `1068d8a6c6902353630c825fb45878b9c0ac43f1` (2026-11-28), read-only clone at
-`/Users/matthew/Projects/reference/t3code`. Effect `4.1.6` (`pnpm-workspace.yaml:72`), whose RPC
+`~/projects/reference/t3code`. Effect `4.1.6` (`pnpm-workspace.yaml:72`), whose RPC
 layer is `effect/rpc`. References to T3 Code source are `path:line` from the repo root. References to
 Effect are `effect@4.1.6 src/<path>:line`, from the npm tarball's `src/`. Anything marked
 **UNVERIFIED** was inferred rather than read in the source, or not exercised.

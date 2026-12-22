@@ -5,8 +5,7 @@ client, libghostty terminals; macOS and Linux. `cargo metadata` lists what each 
 
 - **Wire compatibility is the hard requirement.** The T3 mobile app and real T3 servers must work
   with our server, and our client with theirs; when unsure, match the TypeScript exactly. Read-only
-  T3 clone: `/Users/matthew/Projects/reference/t3code` (Linux: `~/Projects/reference/t3code`; clone
-  it there if missing). Never modify it.
+  T3 clone: `~/projects/reference/t3code` (clone it there if missing). Never modify it.
 - `docs/reference/*.md` distils T3's behaviour (protocol, orchestration, providers, MCP and peer
   links, GPUI/libghostty). Read only what your task touches; T3's source wins, so fix a doc that is
   wrong.

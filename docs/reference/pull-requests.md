@@ -1,7 +1,7 @@
 # Pull request tracking
 
 How T3 Code links pull requests (PRs) to threads, keeps their state fresh, settles threads on
-merge or close, and shows them. Sources are under `/Users/matthew/Projects/reference/t3code`;
+merge or close, and shows them. Sources are under `~/projects/reference/t3code`;
 paths below are relative to it. This is the spec for ticket GH1; the last section lists what this
 build does and does not cover.
 

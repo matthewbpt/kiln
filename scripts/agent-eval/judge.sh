@@ -8,7 +8,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="${EVAL_ROOT:-/tmp/kiln-eval}"
-t3="${T3_REF:-$HOME/Projects/reference/t3code}"
+t3="${T3_REF:-$HOME/projects/reference/t3code}"
 blind="$root/blind"
 rm -rf "$blind"; mkdir -p "$blind"
 : > "$root/key.tsv"
