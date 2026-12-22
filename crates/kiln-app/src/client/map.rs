@@ -2294,6 +2294,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::SetTextGenerationModel { .. }
         | Command::MutateProviderInstance { .. }
         | Command::UpdateProvider(_)
+        | Command::UpdateAllProviders(_)
         | Command::RefreshProviders
         | Command::RefreshUsageLimits { .. }
         | Command::ReadUsage { .. }

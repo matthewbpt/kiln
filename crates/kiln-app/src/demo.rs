@@ -587,6 +587,7 @@ impl Backend for DemoBackend {
             Command::SetTextGenerationModel { .. }
             | Command::MutateProviderInstance { .. }
             | Command::UpdateProvider(_)
+            | Command::UpdateAllProviders(_)
             | Command::RefreshProviders
             | Command::RefreshUsageLimits { .. }
             | Command::UpdateModelFavorites { .. } => {}

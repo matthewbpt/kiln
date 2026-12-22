@@ -439,7 +439,14 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_4()
-            .child(section_title("Providers"));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section_title("Providers"))
+                    .child(self.update_all_button(&tokens, cx)),
+            );
         for environment in environments
             .iter()
             .filter(|e| e.kind == EnvironmentKind::Local)
@@ -456,6 +463,70 @@ impl Workspace {
             page = page.child("No connected or saved environments.");
         }
         page.into_any_element()
+    }
+
+    fn update_all_button(
+        &self,
+        tokens: &theme::Tokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let eligible = !self.eligible_provider_updates().is_empty();
+        gpui_kit::base::Button::new("providers-update-all")
+            .accessibility_label("Update all")
+            .disabled(!eligible)
+            .rounded_md()
+            .border_1()
+            .border_color(tokens.border)
+            .px_3()
+            .py_1()
+            .text_sm()
+            .hover(|style| style.bg(tokens.accent))
+            .styles(|styles| styles.disabled(|style| style.text_color(tokens.muted_foreground)))
+            .on_click(cx.listener(|this, _, _, cx| this.request_all_provider_updates(cx)))
+            .child("Update all")
+    }
+
+    fn eligible_provider_updates(&self) -> Vec<ProviderUpdateTarget> {
+        let mut targets = Vec::new();
+        for environment in self.state.environments() {
+            if self.providers_ui.as_ref().is_some_and(|ui| {
+                ui.updates.iter().any(|(target, error)| {
+                    target.environment_id == environment.id && error.is_none()
+                })
+            }) {
+                continue;
+            }
+            let Some(settings) = self.state.provider_settings_for(&environment.id) else {
+                continue;
+            };
+            let access = self.provider_update_access(environment);
+            targets.extend(settings.providers.iter().filter_map(|provider| {
+                let driver = provider["driver"].as_str()?;
+                let instance_id = provider["instanceId"].as_str()?;
+                ProviderMaintenance::new(provider)
+                    .update_blocker(environment.connection, access)
+                    .is_none()
+                    .then(|| ProviderUpdateTarget {
+                        environment_id: environment.id.clone(),
+                        driver: driver.into(),
+                        instance_id: instance_id.into(),
+                    })
+            }));
+        }
+        targets
+    }
+
+    fn request_all_provider_updates(&mut self, cx: &mut Context<Self>) {
+        let targets = self.eligible_provider_updates();
+        if targets.is_empty() {
+            return;
+        }
+        let updates = &mut self.providers_ui().updates;
+        for target in &targets {
+            updates.insert(target.clone(), None);
+        }
+        self.backend.execute(Command::UpdateAllProviders(targets));
+        cx.notify();
     }
 
     fn render_local_providers(
@@ -526,13 +597,24 @@ impl Workspace {
             .border_r_1()
             .border_color(tokens.border);
         for row in &rows {
-            let latest = settings
+            let maintenance = settings
                 .provider(&row.instance_id)
-                .and_then(|provider| ProviderMaintenance::new(provider).latest());
+                .map(ProviderMaintenance::new);
+            let selected = !adding && selected.as_deref() == Some(&row.instance_id);
+            let progress = (!selected)
+                .then(|| match self.provider_update_request(environment, row) {
+                    Some(Some(error)) => Some(format!("Update request failed · {error}")),
+                    request => maintenance
+                        .as_ref()
+                        .and_then(ProviderMaintenance::update_status)
+                        .or_else(|| request.map(|_| "Requesting update".to_owned())),
+                })
+                .flatten();
             list = list.child(self.render_provider_row(
                 row,
-                latest,
-                !adding && selected.as_deref() == Some(&row.instance_id),
+                maintenance.as_ref().and_then(ProviderMaintenance::latest),
+                progress,
+                selected,
                 &tokens,
                 cx,
             ));
@@ -690,10 +772,7 @@ impl Workspace {
             driver: row.driver.clone(),
             instance_id: row.instance_id.clone(),
         };
-        let request = self
-            .providers_ui
-            .as_ref()
-            .and_then(|ui| ui.updates.get(&target));
+        let request = self.provider_update_request(environment, row);
         let pending = request.is_some_and(Option::is_none);
         let maintenance = ProviderMaintenance::new(provider);
         let blocker = maintenance.update_blocker(
@@ -773,6 +852,21 @@ impl Workspace {
         controls
     }
 
+    fn provider_update_request(
+        &self,
+        environment: &Environment,
+        row: &ProviderRow,
+    ) -> Option<&Option<String>> {
+        self.providers_ui
+            .as_ref()?
+            .updates
+            .get(&ProviderUpdateTarget {
+                environment_id: environment.id.clone(),
+                driver: row.driver.clone(),
+                instance_id: row.instance_id.clone(),
+            })
+    }
+
     fn provider_update_access(&self, environment: &Environment) -> Option<bool> {
         self.state
             .environment_access(environment.id.as_str())?
@@ -832,6 +926,7 @@ impl Workspace {
         &self,
         row: &ProviderRow,
         latest: Option<String>,
+        progress: Option<String>,
         selected: bool,
         tokens: &theme::Tokens,
         cx: &mut Context<Self>,
@@ -909,7 +1004,13 @@ impl Workspace {
                                     .bg(dot_color(row.status, tokens)),
                             )
                             .child(div().line_clamp(2).child(status_line)),
-                    ),
+                    )
+                    .children(progress.map(|progress| {
+                        div()
+                            .text_xs()
+                            .text_color(tokens.muted_foreground)
+                            .child(maintenance_text("list-outcome", &row.instance_id, progress))
+                    })),
             )
             .when(row.supported, |d| {
                 d.child(

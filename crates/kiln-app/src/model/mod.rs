@@ -951,6 +951,7 @@ pub enum Command {
     /// Settings → Providers' refresh (`server.refreshProviders` on this computer's server).
     RefreshProviders,
     UpdateProvider(providers::ProviderUpdateTarget),
+    UpdateAllProviders(Vec<providers::ProviderUpdateTarget>),
     /// Re-read the allowance of the provider instance a thread runs on (`server.refreshProviders`
     /// with `limitsOnly` on the thread's environment). The answer arrives as `providerStatuses`.
     RefreshUsageLimits {

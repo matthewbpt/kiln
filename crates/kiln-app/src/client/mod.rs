@@ -11,6 +11,7 @@ mod git_actions;
 mod import;
 pub mod map;
 pub mod network;
+mod provider_updates;
 mod usage;
 
 use std::collections::HashMap;
@@ -1329,43 +1330,6 @@ impl ClientBackend {
         });
     }
 
-    fn update_provider(&self, target: crate::model::providers::ProviderUpdateTarget) {
-        let client = self.shared.registry.get(target.environment_id.as_str());
-        let shared = self.shared.clone();
-        shared.handle.clone().spawn(async move {
-            let result = async {
-                let client = client.ok_or_else(|| "Environment is offline".to_owned())?;
-                let session = client
-                    .session()
-                    .ok_or_else(|| "Environment is offline".to_owned())?;
-                let scopes = kiln_client::peer_links::session_scopes(&client)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if !scopes.contains(&kiln_protocol::auth::AuthScope::ProvidersManage) {
-                    return Err("Requires providers:manage".into());
-                }
-                // Provider snapshots arrive on the live config stream, including the final result.
-                // Keep that stream authoritative so a late reply cannot replace a newer snapshot.
-                session
-                    .call(
-                        "server.updateProvider",
-                        serde_json::json!({
-                            "provider": target.driver,
-                            "instanceId": target.instance_id,
-                        }),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                Ok(())
-            }
-            .await;
-            shared.broadcast(Update::ProviderUpdateFinished {
-                target,
-                error: result.err(),
-            });
-        });
-    }
-
     /// The limits strip opened on a stale reading: the thread's environment re-reads the
     /// provider's allowance. Fresh windows come back on its config stream (`providerStatuses`);
     /// T3 answers a `limitsOnly` refresh with no providers. A failure keeps the old reading.
@@ -2558,6 +2522,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::UpdateModelFavorites { .. }
         | Command::RefreshProviders
         | Command::UpdateProvider(_)
+        | Command::UpdateAllProviders(_)
         | Command::RefreshUsageLimits { .. }
         | Command::ReadUsage { .. }
         | Command::RefreshLimits { .. }
@@ -2894,6 +2859,7 @@ impl Backend for ClientBackend {
             }
             Command::RefreshProviders => self.refresh_providers(),
             Command::UpdateProvider(target) => self.update_provider(target),
+            Command::UpdateAllProviders(targets) => self.update_all_providers(targets),
             Command::RefreshUsageLimits {
                 thread_id,
                 instance_id,
