@@ -62,6 +62,9 @@ Then launch Kiln from the Dock, Spotlight or Finder. To update, quit Kiln, pull,
 `--install-dir DIR` installs somewhere else; `--skip-build` reuses `target/release/kiln`. The bundle
 is signed ad hoc, not notarised, so it is meant for the Mac it was built on.
 
+For a disk image other Macs will open (Developer ID signed and notarised), use
+`scripts/release-macos.sh`: see [`docs/releasing-macos.md`](docs/releasing-macos.md).
+
 An app started from Finder, the Dock or a Linux launcher gets a minimal `PATH`. Like T3 Code, Kiln
 (and `kiln-server`) asks your login shell at startup (`$SHELL -ilc`, 5 s, one 20 s retry, then
 `launchctl getenv PATH` on macOS) and puts its `PATH` first, plus a few variables such as
