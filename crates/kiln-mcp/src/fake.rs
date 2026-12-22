@@ -588,6 +588,22 @@ impl T3Api for FakeT3Api {
         Ok(json!({"commandId": "cmd-organize", "sequence": 1}))
     }
 
+    async fn thread_configure(
+        &self,
+        caller: &CallerContext,
+        input: ThreadConfigureInput,
+    ) -> ToolResult {
+        self.record("t3_thread_configure", caller, &input, None)?;
+        Ok(match input.model_selection {
+            Some(_) => json!({"sequence": 1}),
+            None => json!({
+                "threadId": input.thread_id,
+                "modelSelection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"},
+                "runtimeMode": "full-access", "interactionMode": "default",
+            }),
+        })
+    }
+
     async fn pending_request(
         &self,
         caller: &CallerContext,

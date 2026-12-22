@@ -225,3 +225,49 @@ async fn titled_multi_select_answers_drop_unknown_options() {
     assert_eq!(question.options[0].value.as_deref(), Some("schemas"));
     session.close().await;
 }
+
+/// The `malformed_session_update` recording as an agent that also advertises its own mode option,
+/// with the write that switches its model before the prompt.
+#[tokio::test]
+async fn a_new_model_is_written_before_the_next_prompt_and_a_mode_option_never_is() {
+    use kiln_providers::models::{ModelSelection, OptionValue};
+    let path = format!(
+        "{}/tests/fixtures/acp/malformed_session_update.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let set_model = r#"{"type":"expect_outbound","frame":{"kind":"request","method":"session/set_model","params":{"sessionId":"grok-replay-session-1","modelId":"grok-composer-2.5-fast"}}}
+{"type":"emit_inbound","frame":{"kind":"response","method":"session/set_model","result":{}}}"#;
+    let lines: Vec<String> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            if line.contains(r#""label":"session.prompt""#) {
+                return format!("{set_model}\n{line}");
+            }
+            line.replace(
+                r#""sessionId":"grok-replay-session-1","models""#,
+                r#""sessionId":"grok-replay-session-1","configOptions":[{"id":"approval","category":"mode","type":"select","currentValue":"ask","options":[{"value":"ask"},{"value":"yolo"}]}],"models""#,
+            )
+        })
+        .collect();
+    let replay = AcpReplay::parse(&lines.join("\n"), WORKSPACE).expect("transcript parses");
+    let (session, mut events) = open_session(&replay, RuntimeMode::FullAccess).await;
+    session
+        .apply_model_selection(
+            ModelSelection::new("grok-composer-2.5-fast")
+                .with_option("approval", OptionValue::Text("yolo".into())),
+        )
+        .await
+        .unwrap();
+    session
+        .start_turn(turn(
+            "turn-1",
+            "msg-1",
+            "Respond with the following text: malformed update fixture ok",
+        ))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}

@@ -1,5 +1,6 @@
 //! Live provider sessions: one per thread, opened by the first turn and reused until the thread's
-//! workspace or provider changes, the session ends, or the server stops.
+//! workspace or provider changes, a model change it cannot take, the session ends, or the server
+//! stops.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -7,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use kiln_protocol::ids::ProviderSessionId;
 use kiln_providers::error::{ProviderError, Result};
+use kiln_providers::models::ModelSelection;
 use kiln_providers::provider::{ProviderSession, RuntimeRequestResponse, SteerInput, TurnInput};
 use tokio::sync::RwLock;
 
@@ -18,6 +20,8 @@ pub(crate) struct LiveSession {
     pub cwd: PathBuf,
     pub native_thread_id: String,
     pub mapper: Mutex<EventMapper>,
+    /// The model and options the session runs with.
+    selection: Mutex<ModelSelection>,
     session: RwLock<Option<Box<dyn ProviderSession>>>,
     pump: Mutex<Option<tokio::task::AbortHandle>>,
 }
@@ -27,6 +31,7 @@ impl LiveSession {
         instance_id: String,
         provider_session_id: ProviderSessionId,
         cwd: PathBuf,
+        selection: ModelSelection,
         session: Box<dyn ProviderSession>,
         mapper: EventMapper,
     ) -> Self {
@@ -36,6 +41,7 @@ impl LiveSession {
             cwd,
             native_thread_id: session.native_thread_id().to_owned(),
             mapper: Mutex::new(mapper),
+            selection: Mutex::new(selection),
             session: RwLock::new(Some(session)),
             pump: Mutex::new(None),
         }
@@ -66,6 +72,22 @@ impl LiveSession {
             Some(session) => f(session).await,
             None => Err(ProviderError::SessionClosed),
         }
+    }
+
+    pub fn selection(&self) -> ModelSelection {
+        self.selection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Changes what the open session runs with, from its next turn on.
+    pub async fn apply_model_selection(&self, selection: ModelSelection) -> Result<()> {
+        let wanted = selection.clone();
+        self.with(|s| Box::pin(s.apply_model_selection(wanted)))
+            .await?;
+        *self.selection.lock().unwrap_or_else(|e| e.into_inner()) = selection;
+        Ok(())
     }
 
     pub async fn start_turn(&self, input: TurnInput) -> Result<()> {

@@ -28,6 +28,7 @@ pub mod limit_recovery;
 mod listener;
 pub mod login_shell;
 mod mcp_api;
+mod mcp_configure;
 mod mcp_issues;
 mod mcp_manage;
 mod mcp_projects;

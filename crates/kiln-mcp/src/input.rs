@@ -396,6 +396,15 @@ pub struct ThreadOrganizeInput {
     pub snoozed_until: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadConfigureInput {
+    /// `None`: the calling thread.
+    pub thread_id: Option<ThreadId>,
+    /// `None`: read the thread's configuration.
+    pub model_selection: Option<ModelSelection>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PendingRequestAction {

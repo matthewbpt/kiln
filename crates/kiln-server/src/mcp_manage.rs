@@ -13,7 +13,20 @@ use kiln_protocol::orchestration::{
 use serde_json::{Value, json};
 
 use crate::mcp_api::{OrchestratorApi, failure, run_status_name};
-use crate::orchestrator::{InitialMessage, LaunchInput};
+use crate::orchestrator::{DispatchError, InitialMessage, LaunchInput};
+
+pub(crate) const UNAVAILABLE: &str = "The operation could not be completed.";
+
+/// A command the thread tools could not dispatch: the rejection's own text (cut off at 1000
+/// characters), else the generic one (`threadAccess.ts`).
+pub(crate) fn dispatch_failure(error: DispatchError) -> McpFailure {
+    match error {
+        DispatchError::Rejected(text) => {
+            McpFailure::orchestration_error(text.chars().take(1000).collect::<String>())
+        }
+        _ => McpFailure::orchestration_error(UNAVAILABLE),
+    }
+}
 
 /// The first line of a title, as upstream stores it.
 fn first_line(title: &str) -> String {

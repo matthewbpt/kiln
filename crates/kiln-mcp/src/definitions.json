@@ -3695,6 +3695,41 @@
   }
  },
  {
+  "name": "t3_thread_configure",
+  "description": "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "environmentId": {
+     "type": "string"
+    },
+    "threadId": {
+     "type": "string"
+    },
+    "modelSelection": {
+     "type": "object",
+     "properties": {
+      "provider": {},
+      "instanceId": {},
+      "model": {},
+      "options": {
+       "type": "object"
+      }
+     },
+     "required": [
+      "model"
+     ]
+    }
+   }
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true
+  }
+ },
+ {
   "name": "t3_thread_organize",
   "title": "Organize a thread",
   "description": "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active.",

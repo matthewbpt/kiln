@@ -98,9 +98,9 @@ pub struct ProviderRef {
 
 /// The model a thread or run uses on a provider instance.
 ///
-/// Decoding accepts the legacy `provider` key in place of `instanceId` and drops a `null`
-/// `options`, as `ModelSelection` in `modelSelection.ts` does. `options` is either the array of
-/// option selections or the legacy object map; it is kept as sent.
+/// Decoding accepts the legacy `provider` key in place of `instanceId`, trims the text, drops a
+/// `null` `options` and turns the legacy object map of options into the array of option
+/// selections, as `ModelSelection` in `modelSelection.ts` and `model.ts` do.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelSelection {
@@ -129,10 +129,45 @@ impl<'de> Deserialize<'de> for ModelSelection {
             })
             .ok_or_else(|| serde::de::Error::missing_field("instanceId"))?;
         Ok(Self {
-            instance_id,
-            model: source.model,
-            options: source.options.filter(|options| !options.is_null()),
+            instance_id: instance_id.as_str().trim().into(),
+            model: source.model.trim().to_owned(),
+            options: source
+                .options
+                .filter(|options| !options.is_null())
+                .map(canonical_options),
         })
+    }
+}
+
+/// The array form of model options with its text trimmed. An object map keeps only its strings
+/// and booleans (`coerceLegacyOptionsObjectToArray`).
+fn canonical_options(options: Value) -> Value {
+    let trim = |value: &mut Value| {
+        if let Value::String(text) = value {
+            *text = text.trim().to_owned();
+        }
+    };
+    match options {
+        Value::Object(map) => map
+            .into_iter()
+            .filter_map(|(id, mut value)| {
+                trim(&mut value);
+                let kept = value.is_boolean() || value.as_str().is_some_and(|v| !v.is_empty());
+                let id = id.trim();
+                (kept && !id.is_empty()).then(|| serde_json::json!({"id": id, "value": value}))
+            })
+            .collect(),
+        Value::Array(mut selections) => {
+            for selection in selections.iter_mut().filter_map(Value::as_object_mut) {
+                for key in ["id", "value"] {
+                    if let Some(value) = selection.get_mut(key) {
+                        trim(value);
+                    }
+                }
+            }
+            Value::Array(selections)
+        }
+        other => other,
     }
 }
 
@@ -280,4 +315,58 @@ pub enum IdleCompaction {
 pub enum CompletionWake {
     Always,
     SettledOnly,
+}
+
+#[cfg(test)]
+mod model_selection_tests {
+    use super::ModelSelection;
+    use serde_json::{Value, json};
+
+    fn decoded(selection: Value) -> Value {
+        serde_json::to_value(serde_json::from_value::<ModelSelection>(selection).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_legacy_options_object_becomes_the_array_form() {
+        assert_eq!(
+            decoded(json!({"instanceId": "codex", "model": "m",
+                           "options": {"reasoningEffort": "high"}}))["options"],
+            json!([{"id": "reasoningEffort", "value": "high"}])
+        );
+        assert_eq!(
+            decoded(json!({"instanceId": "codex", "model": "m",
+                           "options": {"a": "  x ", "b": true, "c": 3, "d": "  ", " ": "y"}}))["options"],
+            json!([{"id": "a", "value": "x"}, {"id": "b", "value": true}])
+        );
+    }
+
+    #[test]
+    fn an_options_array_is_kept_and_a_null_is_absent() {
+        let options = json!([{"id": "effort", "value": "high"}, {"id": "fast", "value": false}]);
+        assert_eq!(
+            decoded(json!({"instanceId": "codex", "model": "m", "options": options}))["options"],
+            options
+        );
+        assert_eq!(
+            decoded(json!({"instanceId": "codex", "model": "m",
+                           "options": [{"id": " effort ", "value": " high "}]}))["options"],
+            json!([{"id": "effort", "value": "high"}])
+        );
+        assert_eq!(
+            decoded(json!({"instanceId": "codex", "model": "m", "options": null})),
+            json!({"instanceId": "codex", "model": "m"})
+        );
+    }
+
+    #[test]
+    fn provider_names_the_instance_and_text_is_trimmed() {
+        assert_eq!(
+            decoded(json!({"provider": "codex", "model": "  gpt-6.2-sol ", "extra": 1})),
+            json!({"instanceId": "codex", "model": "gpt-6.2-sol"})
+        );
+        assert_eq!(
+            decoded(json!({"instanceId": " codex ", "model": "m"}))["instanceId"],
+            "codex"
+        );
+    }
 }

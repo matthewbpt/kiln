@@ -1735,3 +1735,51 @@ async fn a_codex_childs_settings_can_clear_its_effort_and_replace_its_model() {
     replay.script.finished().await.unwrap();
     session.close().await;
 }
+
+#[tokio::test]
+async fn a_new_model_and_effort_ride_the_next_turn_start() {
+    use kiln_providers::models::{ModelSelection, OptionValue};
+    let path = format!(
+        "{}/tests/fixtures/codex/multi_turn.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let lines: Vec<String> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut entry: Value = serde_json::from_str(line).unwrap();
+            if entry["type"] == "expect_outbound" && entry["frame"]["id"] == 8 {
+                let params = &mut entry["frame"]["params"];
+                params["model"] = json!("gpt-6.2-sol");
+                params["effort"] = json!("high");
+                params["collaborationMode"]["settings"] =
+                    json!({"model": "gpt-6.2-sol", "reasoning_effort": "high"});
+            }
+            entry.to_string()
+        })
+        .collect();
+    let replay =
+        kiln_providers::codex::replay::CodexReplay::parse(&lines.join("\n"), WORKSPACE).unwrap();
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    let prompts = replay.prompts();
+
+    session
+        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    session
+        .apply_model_selection(
+            ModelSelection::new("gpt-6.2-sol")
+                .with_option("reasoningEffort", OptionValue::Text("high".into())),
+        )
+        .await
+        .unwrap();
+    session
+        .start_turn(turn("turn-2", "msg-2", &prompts[1]))
+        .await
+        .unwrap();
+    collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}
