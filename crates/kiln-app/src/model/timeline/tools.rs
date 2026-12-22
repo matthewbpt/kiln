@@ -1937,6 +1937,9 @@ pub fn entry_label(
                 }
                 _ => {}
             }
+            if let Some(skill) = skill_name(tool_name, input) {
+                return format!("Skill {skill}");
+            }
             if let Some(path) = files(entry.call).first() {
                 return format!("{tool_name} {}", workspace_relative(path, root));
             }
@@ -1944,6 +1947,24 @@ pub fn entry_label(
         }
         _ => "Tool".to_owned(),
     }
+}
+
+/// Whether a call loads a skill, through the provider's own skill tool.
+pub fn is_skill(call: &ToolCallKind) -> bool {
+    matches!(call, ToolCallKind::Dynamic { tool_name, .. } if is_skill_tool(tool_name))
+}
+
+fn is_skill_tool(tool_name: &str) -> bool {
+    tool_name_token(tool_name).as_deref() == Some("skill")
+}
+
+/// The skill a call to a provider's own skill tool loads: Claude names it `skill`, others `name`.
+/// T3 shows only the tool's name here.
+fn skill_name(tool_name: &str, input: &Value) -> Option<String> {
+    if !is_skill_tool(tool_name) {
+        return None;
+    }
+    text_field(input, "skill").or_else(|| text_field(input, "name"))
 }
 
 /// "Searched foo in src" (`formatSearchToolLabel`).
