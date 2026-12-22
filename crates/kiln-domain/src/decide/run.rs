@@ -229,6 +229,33 @@ pub(super) fn interrupt_active_turns(ctx: &mut Ctx) {
     }
 }
 
+/// T3 decodes each answer as `string | string[] | {answers: string[]}` and stores the last as the
+/// bare array (`Orchestrator.ts:733-742`); anything else fails the command.
+fn normalise_answers(
+    answers: &serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Map<String, serde_json::Value>, Rejection> {
+    use serde_json::Value;
+    fn strings(value: &Value) -> bool {
+        value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string))
+    }
+    answers
+        .iter()
+        .map(|(id, value)| {
+            let value = match value {
+                Value::String(_) => value.clone(),
+                Value::Array(_) if strings(value) => value.clone(),
+                Value::Object(wrapped) if wrapped.get("answers").is_some_and(strings) => {
+                    wrapped["answers"].clone()
+                }
+                _ => return Err(Rejection::InvalidAnswers),
+            };
+            Ok((id.clone(), value))
+        })
+        .collect()
+}
+
 /// `runtime-request.respond`: resolve a pending approval or question and tell the provider.
 pub(super) fn respond(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
     let Command::RuntimeRequestRespond {
@@ -256,6 +283,13 @@ pub(super) fn respond(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection>
             status: request_status_name(request.status),
         });
     }
+    let answers = match answers {
+        Some(answers) if request.kind == RuntimeRequestKind::UserInput => {
+            Some(normalise_answers(answers)?)
+        }
+        other => other.clone(),
+    };
+    let answers = &answers;
     let session_id = match &request.response_capability {
         ResponseCapability::NotResumable { reason } => {
             return Err(Rejection::RequestNotResumable(reason.clone()));

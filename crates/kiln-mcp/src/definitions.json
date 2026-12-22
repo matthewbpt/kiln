@@ -3738,6 +3738,44 @@
   }
  },
  {
+  "name": "t3_pending_request",
+  "description": "Pending user questions in a thread. Omit `threadId` for this thread. list: their ids; approvals are not listed. read: one by `requestId`. respond: answer one with `answers`; this cannot approve a permission request.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "list",
+      "read",
+      "respond"
+     ]
+    },
+    "environmentId": {
+     "type": "string"
+    },
+    "threadId": {
+     "type": "string"
+    },
+    "requestId": {
+     "type": "string"
+    },
+    "answers": {
+     "type": "object"
+    }
+   },
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true
+  }
+ },
+ {
   "name": "t3_thread_launch",
   "description": "Create a top-level thread in its workspace before starting. Task in `message`. Omit `projectId`, model and modes to inherit yours (outside a thread, pass `projectId` or `scratch`); modes cannot exceed yours. On error or lost reply, reuse `clientRequestId`. Follow it with `t3_thread_read` or `t3_thread_wait`. Mention it with its `link`.",
   "inputSchema": {

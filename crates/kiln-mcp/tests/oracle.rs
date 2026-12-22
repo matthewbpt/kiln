@@ -403,6 +403,12 @@ async fn malformed_thread_tool_calls_are_refused_like_the_real_server() {
         ("create_threads", json!({"threads": []})),
         ("t3_worktree_handoff", json!({})),
         ("t3_thread_organize", json!({"action": "explode"})),
+        ("t3_pending_request", json!({"action": "bogus"})),
+        (
+            "t3_pending_request",
+            json!({"action": "respond", "answers": "x"}),
+        ),
+        ("t3_pending_request", json!({"action": "list", "extra": 1})),
         ("t3_thread_update", json!({"action": "rename"})),
         (
             "t3_thread_update",

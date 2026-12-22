@@ -50,6 +50,9 @@ pub enum Rejection {
     RequestNotResumable(String),
     #[error("Feedback requires a live approval that supports it and a decline decision.")]
     InvalidFeedback,
+    /// A `user_input` answer is a string, a list of strings, or `{answers: [strings]}`.
+    #[error("Answers must be strings, lists of strings or {{answers: [strings]}}.")]
+    InvalidAnswers,
     #[error("{0}")]
     Invalid(String),
     /// A provider-native subagent thread takes no messages (`OrchestratorSubagentThreadReadOnlyError`).

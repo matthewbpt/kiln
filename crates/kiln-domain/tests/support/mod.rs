@@ -368,6 +368,37 @@ pub fn approval_opened(
     }
 }
 
+/// Opens a pending `user_input` request with one question, `q`.
+pub fn question_opened(
+    ordinal: u64,
+    request: &str,
+    capability: serde_json::Value,
+) -> ProviderInput {
+    let ProviderInput::RuntimeRequestOpened {
+        parent_node_id,
+        run_id,
+        mut request,
+        ..
+    } = approval_opened(ordinal, request, capability)
+    else {
+        unreachable!()
+    };
+    request.kind = kiln_protocol::orchestration::RuntimeRequestKind::UserInput;
+    let body = serde_json::from_value(json!({
+        "type": "user_input_request",
+        "requestId": request.id,
+        "questions": [{"id": "q", "header": "Pick", "question": "Which?",
+            "options": [{"label": "A", "description": "first"}]}],
+    }))
+    .unwrap();
+    ProviderInput::RuntimeRequestOpened {
+        parent_node_id,
+        run_id,
+        request,
+        body,
+    }
+}
+
 pub fn live_capability() -> serde_json::Value {
     json!({"type": "live", "providerSessionId": "provider-session:codex:thread-1", "supportsFeedback": true})
 }

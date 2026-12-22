@@ -636,6 +636,67 @@ pub fn approval_then_reply(ctx: &TurnCtx, request_id: &str, text: &str) -> Vec<S
     ]
 }
 
+/// The steps that open a pending user question (the `core.test.ts` fixture) and wait for its
+/// answer.
+pub fn ask_question(ctx: &TurnCtx, request_id: &str) -> Vec<Step> {
+    let questions = vec![UserInputQuestion {
+        id: "post".into(),
+        header: "Review".into(),
+        question: "Post it?".into(),
+        options: vec![UserInputOption {
+            label: "Post".into(),
+            description: "Publish the draft".into(),
+            value: None,
+            preview: Some("Full proposed text".into()),
+        }],
+        multi_select: false,
+        allow_custom_answer: None,
+        required: None,
+    }];
+    vec![
+        Step::Emit(ProviderEvent::RuntimeRequestUpdated {
+            runtime_request: RuntimeRequest {
+                id: request_id.to_owned(),
+                provider_turn_id: ctx.provider_turn_id.clone(),
+                native_request_ref: Some(format!("native-{request_id}")),
+                kind: RequestKind::UserInput,
+                status: RuntimeRequestStatus::Pending,
+                decision: None,
+                answers: None,
+            },
+        }),
+        Step::Emit(ProviderEvent::TurnItemUpdated {
+            turn_item: TurnItem {
+                id: format!("question:{request_id}"),
+                provider_turn_id: ctx.provider_turn_id.clone(),
+                native_item_ref: None,
+                parent_item_id: None,
+                status: ItemStatus::Waiting,
+                title: None,
+                kind: TurnItemKind::UserInputRequest {
+                    request_id: request_id.to_owned(),
+                    questions,
+                },
+            },
+        }),
+        Step::AwaitResponse(request_id.to_owned()),
+    ]
+}
+
+/// A turn that asks one question and, once answered, replies.
+pub fn question_then_reply(ctx: &TurnCtx, request_id: &str, text: &str) -> Vec<Step> {
+    let mut steps = vec![turn_running(ctx)];
+    steps.extend(ask_question(ctx, request_id));
+    steps.push(assistant(
+        ctx,
+        &format!("{}:a1", ctx.provider_turn_id),
+        text,
+        false,
+    ));
+    steps.push(terminal(ctx, TurnStatus::Completed));
+    steps
+}
+
 /// A turn that starts, then waits at `gate` (so tests can act while it runs).
 pub fn hold_at(ctx: &TurnCtx, gate: &str, text: &str) -> Vec<Step> {
     vec![
