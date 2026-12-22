@@ -15,8 +15,9 @@ use gpui_kit::*;
 
 use super::workspaces::SwitchWorkspace;
 use super::{
-    CiteSelectionFocus, CloseFileTab, CloseOverlay, ComposerMenuAccept, ComposerMenuDismiss,
-    ComposerMenuNext, ComposerMenuPrevious, EditCitationComment, FindInFile, NewTerminal,
+    CiteSelectionFocus, CloseFileTab, CloseOverlay, CommentOnDiffLines, ComposerMenuAccept,
+    ComposerMenuDismiss, ComposerMenuNext, ComposerMenuPrevious, DiffLineNext, DiffLinePrevious,
+    DiffLinesExtendDown, DiffLinesExtendUp, EditCitationComment, FindInFile, NewTerminal,
     NewThread, NewThreadInCurrentProject, NewThreadWithoutProject, NextFileTab, NextImage,
     OpenEditor, OpenFilePalette, OpenSettings, PaletteNext, PalettePrevious, PreviousFileTab,
     PreviousImage, Quit, SelectNextThread, SelectPreviousThread, SettingsSectionFirst,
@@ -155,13 +156,20 @@ fn table() -> Vec<Spec> {
             .named("Accept Composer Suggestion"),
         spec("escape", ComposerMenuDismiss, Some("ComposerMenu > Input"))
             .named("Dismiss Composer Suggestions"),
-        // Beside a cited response's chip in the message.
+        // The changes view's lines: choose some with the arrows and Shift, comment with Enter.
+        spec("down", DiffLineNext, Some("DiffLines")).named("Next Diff Line"),
+        spec("up", DiffLinePrevious, Some("DiffLines")).named("Previous Diff Line"),
+        spec("shift-down", DiffLinesExtendDown, Some("DiffLines"))
+            .named("Extend Diff Selection Down"),
+        spec("shift-up", DiffLinesExtendUp, Some("DiffLines")).named("Extend Diff Selection Up"),
+        spec("enter", CommentOnDiffLines, Some("DiffLines")).named("Comment on Diff Lines"),
+        // Beside the chip of a cited response, or of an excerpt, in the message.
         spec(
             "alt-enter",
             EditCitationComment,
             Some("ComposerCitation > Input"),
         )
-        .named("Edit Citation Comment"),
+        .named("Open Quote or Excerpt"),
         // Words selected in a response: Tab reaches the Cite button (Escape is Close Overlay).
         spec("tab", CiteSelectionFocus, Some("CiteSelection")).named("Focus Cite Selection"),
         // The image viewer's keys win over the workspace's thread navigation and the composer.

@@ -68,11 +68,7 @@ impl AppState {
     /// Whether responses of the open thread can be cited: there is a composer to put the quote
     /// in, and no question is waiting (its answer is plain text).
     pub fn can_cite(&self) -> bool {
-        self.can_add_to_message()
-            && self
-                .selected
-                .as_ref()
-                .is_some_and(|id| !self.is_linked(id) && self.subagent_bar(id).is_none())
+        self.has_message_field() && self.can_add_to_message()
     }
 
     /// The quote of the bytes `range` of the `rendered` text of the open thread's response `item`.

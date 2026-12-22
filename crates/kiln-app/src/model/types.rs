@@ -3,7 +3,9 @@
 //! what the desktop UI renders.
 
 use chrono::{DateTime, Utc};
-pub use kiln_protocol::composer_context::TerminalExcerpt;
+pub use kiln_protocol::composer_context::{
+    Excerpt, TerminalExcerpt, review_comment::ReviewComment,
+};
 
 pub use super::attachments::{AttachmentKind, MessageAttachment};
 pub use super::pull_requests::ThreadPullRequests;
@@ -562,9 +564,9 @@ pub enum ItemKind {
         text: String,
         /// Images and files sent with it.
         attachments: Vec<MessageAttachment>,
-        /// The terminal output quoted in it: the records its `[label](t3-context://…)` links
+        /// The terminal output and diff comments in it: the records its `[label](t3-context://…)` links
         /// name, kept with the text so the excerpt shows however the terminal has changed.
-        context: Vec<TerminalExcerpt>,
+        context: Vec<Excerpt>,
     },
     AssistantMessage {
         markdown: String,

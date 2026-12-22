@@ -1,4 +1,5 @@
-//! Messages that carry composer context (`[label](t3-context://…)` plus `context.records`) and
+//! Messages that carry composer context (`[label](t3-context://…)` plus `context.records`: terminal
+//! output, and a comment on lines of a diff) and
 //! quotes of assistant responses (`[Assistant quote](t3-citation://…)`): the provider is shown
 //! the projection on start, queued start and steer, while the stored message keeps the text and
 //! context as the client sent them.
@@ -13,6 +14,8 @@ use support::rpc::Rpc;
 use support::{Harness, init_repo};
 
 const LINK: &str = "[Build lines 12-14](t3-context://v1/terminal/terminal_abc)";
+
+const REVIEW_LINK: &str = "[app.ts L2 (before)](t3-context://v1/review-comment/review-comment_abc)";
 
 const CITATION: &str = "[Assistant quote](t3-citation://v1/env/t-1/m-a?text=Use+a+%3Cmutex%3E&start=0&end=11&prefix=&suffix=&comment=why%3F)";
 
@@ -45,6 +48,11 @@ fn context() -> Value {
         "version": 1, "kind": "terminal", "contextId": "terminal_abc",
         "label": "Build lines 12-14", "terminalId": "default", "terminalLabel": "Build",
         "lineStart": 12, "lineEnd": 14, "text": "error: one\nerror: two\nerror: three",
+    }, {
+        "version": 1, "kind": "review-comment", "contextId": "review-comment_abc",
+        "label": "app.ts L2 (before)", "sectionId": "turn:2", "sectionTitle": "Turn 2",
+        "filePath": "src/app.ts", "startIndex": 1, "endIndex": 1, "rangeLabel": "-2",
+        "text": "Keep this.\nPlease", "diff": "@@ -2,1 +1,0 @@\n-two", "fenceLanguage": "diff",
     }]})
 }
 
@@ -54,9 +62,25 @@ fn projected(text: &str) -> String {
     } else {
         ""
     };
+    // Entries follow the order the text first names them in.
+    let mut entries = [
+        (LINK, "<context kind=\"terminal\" id=\"terminal_abc\">\nterminal: Build\n12 | error: one\n13 | error: two\n14 | error: three\n</context>\n"),
+        (REVIEW_LINK, "<context kind=\"review-comment\" id=\"review-comment_abc\">\nfile: src/app.ts\nrange: -2 (1-1)\nsection: Turn 2\ncomment:\n  Keep this.\n  Please\ndiff:\n  @@ -2,1 +1,0 @@\n  -two\n</context>\n"),
+    ]
+    .map(|(link, entry)| (text.find(link), entry));
+    entries.sort();
+    let entries: String = entries
+        .iter()
+        .filter(|(at, _)| at.is_some())
+        .map(|(_, entry)| *entry)
+        .collect();
     format!(
-        "{}{quotes}\n\n<t3_context version=\"1\">\n<context kind=\"terminal\" id=\"terminal_abc\">\nterminal: Build\n12 | error: one\n13 | error: two\n14 | error: three\n</context>\n</t3_context>",
+        "{}{quotes}\n\n<t3_context version=\"1\">\n{entries}</t3_context>",
         text.replace(LINK, "[Terminal: Build lines 12-14; ref=terminal_abc]")
+            .replace(
+                REVIEW_LINK,
+                "[Review comment: app.ts L2 (before); ref=review-comment_abc]"
+            )
             .replace(CITATION, "[assistant-quote-1]")
     )
 }
@@ -110,7 +134,8 @@ async fn the_provider_reads_the_projection_on_start_queue_and_steer_while_client
     )
     .await;
     fake.script(|ctx| hold_at(ctx, "go", "done"));
-    let start_text = format!("why did {LINK} fail? See {CITATION} and {CITATION}");
+    let start_text =
+        format!("why did {LINK} fail after {REVIEW_LINK}? See {CITATION} and {CITATION}");
     rpc.ok(
         "orchestration.dispatchCommand",
         send(
@@ -125,7 +150,7 @@ async fn the_provider_reads_the_projection_on_start_queue_and_steer_while_client
     let run = running["runs"][0]["id"].clone();
     assert_eq!(fake.turns()[0].text, projected(&start_text));
 
-    let steer_text = format!("and {LINK} again, as {CITATION} says");
+    let steer_text = format!("and {REVIEW_LINK} then {LINK} again, as {CITATION} says");
     rpc.ok(
         "orchestration.dispatchCommand",
         send(
@@ -144,7 +169,7 @@ async fn the_provider_reads_the_projection_on_start_queue_and_steer_while_client
     }
     assert_eq!(fake.steers()[0].1, projected(&steer_text));
 
-    let queued_text = format!("then {LINK}");
+    let queued_text = format!("then {REVIEW_LINK}");
     rpc.ok(
         "orchestration.dispatchCommand",
         send(

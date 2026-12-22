@@ -727,14 +727,14 @@ async fn thread_search_answers_as_a_real_t3_server_does() {
     }
 }
 
-/// A quote of a response, alone and beside terminal output: a real server keeps the message as
-/// sent, and what its provider reads is what [`project_for_provider`] makes of it.
+/// A quote of a response, alone and beside terminal output, and a comment on a diff: a real server
+/// keeps the message as sent, and what its provider reads is what [`project_for_provider`] makes of it.
 ///
 /// [`project_for_provider`]: kiln_protocol::composer_context::project_for_provider
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "needs the local t3 install (~/.t3/bin/t3)"]
-async fn citations_round_trip_and_expand_as_a_real_t3_server_does() {
+async fn quotes_and_excerpts_round_trip_and_expand_as_a_real_t3_server_does() {
     use kiln_protocol::assistant_citation::{AssistantCitation, collect};
     use kiln_protocol::composer_context::project_for_provider;
 
@@ -779,7 +779,30 @@ async fn citations_round_trip_and_expand_as_a_real_t3_server_does() {
         "label": "Build lines 12-13", "terminalId": "term-1", "terminalLabel": "Build",
         "lineStart": 12, "lineEnd": 13, "text": "error: one\nerror: <two>",
     }]});
+    use kiln_protocol::composer_context::review_comment::{ExcerptLine, LineChange, ReviewComment};
+    let line = |change, old, new, content: &str| ExcerptLine {
+        change,
+        old,
+        new,
+        content: content.to_owned(),
+    };
+    let review = ReviewComment::on_lines(
+        "4f2a",
+        ("turn:2", "Turn 2"),
+        "src/a \"b\" & <c>.ts",
+        &[
+            line(LineChange::Removed, 2, 2, "two </context>"),
+            line(LineChange::Added, 3, 2, "\tTWO  "),
+            line(LineChange::Context, 30, 30, ""),
+        ],
+        0..=2,
+        "\n Keep </t3_context>\n\n  this. \n",
+    )
+    .unwrap();
+    let review_text = format!("About {}: do {}", review.reference(), review.reference());
+    let review_context = json!({"version": 1, "records": [review.record()]});
     let messages = [
+        ("review", review_text, Some(review_context)),
         ("alone", format!("{marker} and again {marker}."), None),
         (
             "both",
@@ -827,6 +850,7 @@ async fn citations_round_trip_and_expand_as_a_real_t3_server_does() {
         let projection = subscription.state().get().projection.unwrap();
         let stored = &projection.messages[0];
         assert_eq!(&stored.text, text);
+        assert_eq!(&stored.context, context);
         assert!(collect(&stored.text).iter().all(|c| c.citation == quote));
 
         let expected = project_for_provider(text, context.as_ref());

@@ -1,31 +1,34 @@
-//! Terminal output quoted in a message being written (spec: `docs/reference/selection-quotes.md`).
+//! What a message being written quotes: terminal output, and lines of a diff with a comment (spec:
+//! `docs/reference/selection-quotes.md`).
 //!
-//! "Add to chat" in a terminal stores an immutable excerpt in the thread's draft and puts a link
-//! to it in the text, `[Build lines 12-14](t3-context://v1/terminal/terminal_<id>)`, which the
-//! composer draws as a chip. The text and the excerpts stay together: removing the chip drops its
+//! "Add to chat" stores an immutable excerpt in the thread's draft and puts a link to it in the
+//! text, `[Build lines 12-14](t3-context://v1/terminal/terminal_<id>)`, which the composer draws
+//! as a chip. The text and the excerpts stay together: removing the chip drops its
 //! excerpt, and sending carries the excerpts the text still names as the message's `context`.
 
-use kiln_protocol::composer_context::{self as wire, TerminalExcerpt};
+use kiln_protocol::composer_context::{self as wire, Excerpt, TerminalExcerpt};
 use serde_json::Value;
 
 use super::{AppState, ThreadId};
 
-/// A link to quoted terminal output in a message's text.
+/// A link to an excerpt in a message's text.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TerminalLink {
+pub struct ExcerptLink {
     /// The whole link, as it sits in the text.
     pub range: std::ops::Range<usize>,
+    pub kind: String,
     pub context_id: String,
     pub label: String,
 }
 
-/// The links to terminal output in `text`, in order.
-pub fn terminal_links(text: &str) -> Vec<TerminalLink> {
+/// The links to excerpts in `text`, in order.
+pub fn excerpt_links(text: &str) -> Vec<ExcerptLink> {
     wire::collect_references(text)
         .into_iter()
-        .filter(|o| o.kind == "terminal")
-        .map(|o| TerminalLink {
+        .filter(|o| Excerpt::is_kind(&o.kind))
+        .map(|o| ExcerptLink {
             range: o.start..o.end,
+            kind: o.kind,
             context_id: o.context_id,
             label: o.label,
         })
@@ -47,38 +50,47 @@ pub fn numbered_lines(excerpt: &TerminalExcerpt) -> String {
         .join("\n")
 }
 
-/// The records of `context` that are not terminal excerpts.
+/// The records of `context` that are not excerpts.
 fn other_records(context: Option<&Value>) -> Vec<Value> {
     context
         .filter(|c| c.get("version") == Some(&serde_json::json!(1)))
         .and_then(|c| c.get("records")?.as_array())
         .into_iter()
         .flatten()
-        .filter(|record| record["kind"] != "terminal")
+        .filter(|record| !record["kind"].as_str().is_some_and(Excerpt::is_kind))
         .cloned()
         .collect()
 }
 
-/// The ids of the terminal excerpts `text` links to.
+/// The ids of the excerpts `text` links to.
 fn referenced(text: &str) -> Vec<String> {
-    wire::collect_references(text)
+    excerpt_links(text)
         .into_iter()
-        .filter(|o| o.kind == "terminal")
-        .map(|o| o.context_id)
+        .map(|link| link.context_id)
         .collect()
 }
 
 impl AppState {
-    /// The terminal output the selected thread's draft quotes.
-    pub fn composer_excerpts(&self) -> &[TerminalExcerpt] {
+    /// What the selected thread's draft quotes.
+    pub fn composer_excerpts(&self) -> &[Excerpt] {
         self.selected
             .as_ref()
             .and_then(|id| self.composer_excerpts.get(id))
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Whether the open thread has a field to write a message in: not one read from another
+    /// machine, nor a subagent its provider runs.
+    pub fn has_message_field(&self) -> bool {
+        self.new_draft.is_none()
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|id| !self.is_linked(id) && self.subagent_bar(id).is_none())
+    }
+
     /// Whether "Add to chat" is possible in the selected thread: it has a composer to write in
-    /// (the new-thread page has no terminal), and no question is waiting. A question's answer
+    /// (the new-thread page has no terminal or diff), and no question is waiting. A question's answer
     /// is plain text, so an excerpt could not ride along with it.
     pub fn can_add_to_message(&self) -> bool {
         self.new_draft.is_none() && self.selected.is_some() && self.pending_question().is_none()
@@ -86,17 +98,13 @@ impl AppState {
 
     /// Stores `excerpt` in the selected thread's draft and returns the link to put in its text.
     /// `None` when [`Self::can_add_to_message`] says no.
-    pub fn add_terminal_excerpt(
-        &mut self,
-        thread: &ThreadId,
-        excerpt: TerminalExcerpt,
-    ) -> Option<String> {
+    pub fn add_excerpt(&mut self, thread: &ThreadId, excerpt: Excerpt) -> Option<String> {
         if self.selected.as_ref() != Some(thread) || !self.can_add_to_message() {
             return None;
         }
         let reference = excerpt.reference();
         let pool = self.composer_excerpts.entry(thread.clone()).or_default();
-        pool.retain(|e| e.context_id != excerpt.context_id);
+        pool.retain(|e| e.context_id() != excerpt.context_id());
         pool.push(excerpt);
         Some(reference)
     }
@@ -111,7 +119,7 @@ impl AppState {
         if let Some(editing) = self.editing_queued.get(thread) {
             keep.extend(referenced(&editing.stashed));
         }
-        pool.retain(|e| keep.contains(&e.context_id));
+        pool.retain(|e| keep.iter().any(|id| id == e.context_id()));
         if pool.is_empty() {
             self.composer_excerpts.remove(thread);
         }
@@ -137,16 +145,16 @@ impl AppState {
         for o in wire::collect_references(text) {
             sent.push_str(&text[cursor..o.start]);
             cursor = o.end;
-            let backed = o.kind != "terminal" || pool.iter().any(|e| e.context_id == o.context_id);
-            if !backed {
+            if !Excerpt::is_kind(&o.kind) {
+                sent.push_str(&o.source);
                 continue;
             }
+            let Some(excerpt) = pool.iter().find(|e| e.context_id() == o.context_id) else {
+                continue;
+            };
             sent.push_str(&o.source);
-            if o.kind == "terminal"
-                && !seen.contains(&o.context_id.as_str())
-                && let Some(excerpt) = pool.iter().find(|e| e.context_id == o.context_id)
-            {
-                seen.push(&excerpt.context_id);
+            if !seen.contains(&excerpt.context_id()) {
+                seen.push(excerpt.context_id());
                 records.push(excerpt.record());
             }
         }
@@ -159,8 +167,8 @@ impl AppState {
     /// The excerpts a message being edited quoted, back in the draft's pool.
     pub(super) fn restore_excerpts(&mut self, thread: &ThreadId, context: Option<&Value>) {
         let pool = self.composer_excerpts.entry(thread.clone()).or_default();
-        for excerpt in TerminalExcerpt::in_context(context) {
-            if !pool.iter().any(|e| e.context_id == excerpt.context_id) {
+        for excerpt in Excerpt::in_context(context) {
+            if !pool.iter().any(|e| e.context_id() == excerpt.context_id()) {
                 pool.push(excerpt);
             }
         }

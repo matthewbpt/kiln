@@ -1,21 +1,136 @@
-//! Quoted terminal output in the UI: "Add to chat" from a terminal, the chip it leaves in the
-//! composer (click it to read the excerpt), and the chips a sent message shows. The rules are
+//! Excerpts in the UI, of terminal output and of diffs with a comment: "Add to chat" from a
+//! terminal (a diff's is in `diff_comment`), the chip an excerpt leaves in the composer (click it
+//! to read the excerpt), and the chips a sent message shows. The rules are
 //! `model::composer_context`'s.
 
+use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::input::InlineToken;
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use kiln_protocol::composer_context::{self as wire, TerminalExcerpt};
+use kiln_protocol::composer_context::{self as wire, Excerpt, TerminalExcerpt};
 
 use super::Workspace;
 use super::terminal_pane::TerminalPane;
-use super::thread_view::code_block;
-use crate::model::composer_context::{numbered_lines, terminal_links};
-use crate::model::{ItemId, ThreadId};
+use super::thread_view::{code_block, mono_font};
+use crate::model::composer_context::{excerpt_links, numbered_lines};
+use crate::model::{ItemId, ReviewComment, ThreadId};
 use crate::theme::Tokens;
 
-const QUESTION_PENDING: &str = "Terminal output can't be added to a question answer. Answer or dismiss the question first, then add it to chat.";
+pub(super) const QUESTION_PENDING: &str = "This can't be added to a question answer. Answer or dismiss the question first, then add it to chat.";
+
+/// The icon of an excerpt's chip, by its link's kind.
+pub(super) fn excerpt_icon(kind: &str) -> Icon {
+    if kind == "terminal" {
+        Icon::new(IconName::SquareTerminal)
+    } else {
+        Icon::new(AssetIcon::MessageSquareText)
+    }
+}
+
+fn icon_of(excerpt: &Excerpt) -> Icon {
+    excerpt_icon(match excerpt {
+        Excerpt::Terminal(_) => "terminal",
+        Excerpt::Review(_) => "review-comment",
+    })
+}
+
+/// A line of a file as the changes view draws it: tabs as spaces, no carriage return.
+pub(super) fn shown_line(text: &str) -> String {
+    text.trim_end_matches('\r').replace('\t', "    ")
+}
+
+/// The lines a comment is about, colored as in the changes view. Long ones scroll.
+pub(super) fn diff_block(
+    id: impl Into<ElementId>,
+    comment: &ReviewComment,
+    tokens: &Tokens,
+) -> Stateful<Div> {
+    // T3 also quotes files, whose lines can start with these signs for other reasons.
+    let is_diff = comment.fence_language.as_deref().unwrap_or("diff") == "diff";
+    let line = |text: &str| {
+        let color = match text.as_bytes().first() {
+            Some(b'+') if is_diff => Some((tokens.success, tokens.success_foreground)),
+            Some(b'-') if is_diff => Some((tokens.error, tokens.error_foreground)),
+            _ => None,
+        };
+        let muted = is_diff && text.starts_with("@@");
+        div()
+            .px_3()
+            .when(muted, |d| d.text_color(tokens.muted_foreground))
+            .when_some(color, |d, (bg, fg)| d.bg(bg.opacity(0.13)).text_color(fg))
+            // An empty line keeps its height.
+            .child(if text.is_empty() {
+                " ".to_owned()
+            } else {
+                shown_line(text)
+            })
+    };
+    div()
+        .id(id)
+        .role(Role::Group)
+        // Plain text is not in the accessibility tree by itself.
+        .aria_label(format!("Lines: {}", comment.diff))
+        .max_h(px(180.))
+        .w_full()
+        .overflow_y_scroll()
+        .py_2()
+        .rounded_md()
+        .border_1()
+        .border_color(tokens.border)
+        .bg(tokens.code_background)
+        .font_family(mono_font())
+        .text_xs()
+        .children(comment.diff.trim_end_matches('\n').split('\n').map(line))
+}
+
+/// What an excerpt captured: the output, or the file, the comment and the lines it is about.
+fn excerpt_body(id: String, excerpt: &Excerpt, tokens: &Tokens) -> AnyElement {
+    let comment = match excerpt {
+        Excerpt::Terminal(excerpt) => {
+            return code_block(&numbered_lines(excerpt), tokens)
+                .id(SharedString::from(id))
+                .max_w_full()
+                .max_h(px(180.))
+                .overflow_y_scroll()
+                .into_any_element();
+        }
+        Excerpt::Review(comment) => comment,
+    };
+    let place = format!(
+        "{} · {} · {}",
+        comment.file_path, comment.section_title, comment.range_label
+    );
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap_2()
+        .child(
+            div()
+                .truncate()
+                .text_xs()
+                .text_color(tokens.muted_foreground)
+                .child(place),
+        )
+        .when(!comment.text.trim().is_empty(), |d| {
+            d.child(
+                div()
+                    .id(SharedString::from(format!("{id}-comment")))
+                    .test_support()
+                    .role(Role::Paragraph)
+                    .aria_label(format!("Comment: {}", comment.text))
+                    .max_h(px(160.))
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .child(comment.text.clone()),
+            )
+        })
+        .when(!comment.diff.trim().is_empty(), |d| {
+            d.child(diff_block(SharedString::from(id), comment, tokens).test_support())
+        })
+        .into_any_element()
+}
 
 /// The spaces that were put around a chip because the text around it had none.
 #[derive(Clone, Copy)]
@@ -112,12 +227,30 @@ impl Workspace {
             (snapshot.line_start, snapshot.line_end),
             &snapshot.text,
         );
-        let Some(reference) = self.state.add_terminal_excerpt(thread, excerpt) else {
-            return;
+        self.add_excerpt_to_chat(thread, Excerpt::Terminal(excerpt), window, cx);
+    }
+
+    /// Puts `excerpt` in the thread's draft, as a chip at the message's caret, and goes there.
+    /// Whether it did.
+    pub(super) fn add_excerpt_to_chat(
+        &mut self,
+        thread: &ThreadId,
+        excerpt: Excerpt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(reference) = self.state.add_excerpt(thread, excerpt) else {
+            return false;
         };
-        self.insert_composer_reference(&reference, window, cx);
+        if self
+            .insert_composer_reference(&reference, window, cx)
+            .is_none()
+        {
+            return false;
+        }
         self.composer.focus_handle(cx).focus(window, cx);
         cx.notify();
+        true
     }
 
     /// Puts a link at the composer's remembered caret as a chip.
@@ -126,16 +259,14 @@ impl Workspace {
         reference: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(link) = terminal_links(reference).into_iter().next() else {
-            return;
-        };
+    ) -> Option<AddedSpaces> {
+        let link = excerpt_links(reference).into_iter().next()?;
         let token = InlineToken::new(
-            wire::href("terminal", &link.context_id),
+            wire::href(&link.kind, &link.context_id),
             reference.to_owned(),
         )
         .with_label(link.label);
-        self.insert_composer_token(token, window, cx);
+        self.insert_composer_token(token, window, cx)
     }
 
     /// Puts a chip at the composer's remembered caret, with a space on each side if the text
@@ -196,7 +327,7 @@ impl Workspace {
             .state
             .composer_excerpts()
             .iter()
-            .find(|e| e.context_id == id)
+            .find(|e| e.context_id() == id)
             .cloned()
         else {
             self.inspected_context = None;
@@ -219,7 +350,7 @@ impl Workspace {
                         .gap_1()
                         .text_xs()
                         .text_color(tokens.muted_foreground)
-                        .child(Icon::new(IconName::SquareTerminal).xsmall())
+                        .child(icon_of(&excerpt).xsmall())
                         .child(div().flex_1().truncate().child(label.clone()))
                         .child(
                             div()
@@ -236,29 +367,28 @@ impl Workspace {
                                 .child(Icon::new(IconName::Close).xsmall()),
                         ),
                 )
-                .child(
-                    code_block(&numbered_lines(&excerpt), tokens)
-                        .id("composer-excerpt-text")
-                        .max_h(px(180.))
-                        .overflow_y_scroll(),
-                )
+                .child(excerpt_body(
+                    "composer-excerpt-text".to_owned(),
+                    &excerpt,
+                    tokens,
+                ))
                 .into_any_element(),
         )
     }
 
-    /// The chips of the output a sent message quotes; each opens the excerpt it captured.
+    /// The chips of the excerpts a sent message holds; each opens the excerpt it captured.
     pub(super) fn render_message_excerpts(
         &mut self,
         message: &ItemId,
         text: &str,
-        excerpts: &[TerminalExcerpt],
+        excerpts: &[Excerpt],
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let mut shown: Vec<&TerminalExcerpt> = Vec::new();
-        for link in terminal_links(text) {
-            if let Some(e) = excerpts.iter().find(|e| e.context_id == link.context_id)
-                && !shown.iter().any(|s| s.context_id == e.context_id)
+        let mut shown: Vec<&Excerpt> = Vec::new();
+        for link in excerpt_links(text) {
+            if let Some(e) = excerpts.iter().find(|e| e.context_id() == link.context_id)
+                && !shown.iter().any(|s| s.context_id() == e.context_id())
             {
                 shown.push(e);
             }
@@ -267,23 +397,25 @@ impl Workspace {
             return None;
         }
         let rows = shown.into_iter().map(|excerpt| {
-            let key = ItemId::new(format!("{}#{}", message.as_str(), excerpt.context_id));
+            let key = ItemId::new(format!("{}#{}", message.as_str(), excerpt.context_id()));
             let open = self.state.is_expanded(&key);
             let label = excerpt.label();
             let toggle = key.clone();
+            let what = match excerpt {
+                Excerpt::Terminal(_) => "captured output",
+                Excerpt::Review(_) => "comment and captured lines",
+            };
             div()
                 .flex()
                 .flex_col()
                 .items_end()
+                .max_w_full()
                 .gap_1()
                 .child(message_chip(
                     format!("context-chip-{}", key.as_str()),
-                    Icon::new(IconName::SquareTerminal),
+                    icon_of(excerpt),
                     &label,
-                    format!(
-                        "{label}, {} captured output",
-                        if open { "hide" } else { "show" }
-                    ),
+                    format!("{label}, {} {what}", if open { "hide" } else { "show" }),
                     open,
                     tokens,
                     cx.listener(move |this, _, _, cx| {
@@ -292,9 +424,21 @@ impl Workspace {
                     }),
                 ))
                 .when(open, |d| {
-                    d.child(code_block(&numbered_lines(excerpt), tokens).max_w_full())
+                    d.child(excerpt_body(
+                        format!("context-text-{}", key.as_str()),
+                        excerpt,
+                        tokens,
+                    ))
                 })
         });
-        Some(div().flex().flex_col().items_end().gap_1().children(rows))
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .max_w_full()
+                .gap_1()
+                .children(rows),
+        )
     }
 }
