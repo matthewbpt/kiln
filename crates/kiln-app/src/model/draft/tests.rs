@@ -749,6 +749,27 @@ fn the_machine_picker_lists_machines_with_the_same_project_and_switching_keeps_t
 }
 
 #[test]
+fn switching_machine_takes_the_attachments_along() {
+    let mut s = drafting();
+    s.add_composer_attachment("n.txt", "text/plain", std::sync::Arc::from(&b"hi"[..]))
+        .unwrap();
+    s.set_draft_machine(&EnvironmentId::new("yoga"));
+    let names: Vec<_> = s.composer_attachments().iter().map(|a| &a.name).collect();
+    assert_eq!(names, ["n.txt"]);
+}
+
+#[test]
+fn moving_a_draft_without_attachments_keeps_those_waiting_on_the_other_machine() {
+    let mut s = world();
+    s.start_draft(DraftTarget::NoProject(EnvironmentId::new("yoga")));
+    s.add_composer_attachment("n.txt", "text/plain", std::sync::Arc::from(&b"hi"[..]))
+        .unwrap();
+    s.start_draft(DraftTarget::NoProject(EnvironmentId::new("local")));
+    s.set_draft_machine(&EnvironmentId::new("yoga"));
+    assert_eq!(s.composer_attachments().len(), 1);
+}
+
+#[test]
 fn a_machine_without_the_project_is_not_offered() {
     let mut s = world();
     s.start_draft(DraftTarget::Project(ProjectId::new("notes")));
@@ -1538,6 +1559,56 @@ fn existing_worktree_launch_preserves_the_new_branch_name_and_rechecks_restored_
         s.draft_effective_branch_name().as_deref(),
         Some("typed/name")
     );
+}
+
+#[test]
+fn a_failed_recheck_of_a_restored_worktree_says_how_to_retry() {
+    let mut s = drafting();
+    s.set_draft("go");
+    let pick = WorktreeSelection {
+        branch: "manual".into(),
+        path: "/Users/m/manual".into(),
+    };
+    let mut listed = main_and_feature();
+    listed.refs[1].name = pick.branch.clone();
+    listed.refs[1].worktree_path = Some(pick.path.clone());
+    let request = |command| match command {
+        Some(Command::ReadDraftWorktrees { request_id, .. }) => request_id,
+        other => panic!("expected a worktree read, got {other:?}"),
+    };
+    let answer = |s: &mut AppState, request_id, result| {
+        s.apply(Update::DraftWorktreesRead { request_id, result })
+    };
+    let request_id = request(s.open_draft_worktrees());
+    answer(&mut s, request_id, Ok(listed.clone()));
+    let request_id = request(s.pick_draft_worktree(&pick));
+    let mut confirmed = main_and_feature();
+    confirmed.refs[0].name = pick.branch.clone();
+    answer(&mut s, request_id, Ok(confirmed));
+
+    s.select(&ThreadId::new("n1"));
+    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    let outcome = s.apply(Update::RefsLoaded {
+        environment_id: EnvironmentId::new("local"),
+        cwd: "/Users/m/kiln".into(),
+        query: String::new(),
+        cursor: 0,
+        result: Ok(listed.clone()),
+    });
+    let request_id = request(outcome.follow_ups.into_iter().next());
+    answer(&mut s, request_id, Err("offline".into()));
+
+    assert_eq!(s.composer_action(), ComposerAction::Send { enabled: false });
+    assert_eq!(
+        s.draft_worktree_validation_error(),
+        Some("Could not list worktrees. Choose “Existing worktree…” again to retry. offline")
+    );
+
+    let request_id = request(s.open_draft_worktrees());
+    answer(&mut s, request_id, Ok(listed));
+    assert_eq!(s.draft_worktree_validation_error(), None);
+    s.close_draft_worktrees();
+    assert_eq!(s.composer_action(), ComposerAction::Send { enabled: true });
 }
 
 #[test]
