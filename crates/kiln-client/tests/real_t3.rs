@@ -53,6 +53,44 @@ impl ReferenceServer {
         Self::start_in(cli, base_dir).await
     }
 
+    /// With a Claude binary that answers the SDK's control requests and writes down everything
+    /// it is sent: what a provider reads, without a provider. The path is the record.
+    #[cfg(unix)]
+    async fn start_with_recording_claude(cli: PathBuf) -> (Self, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base_dir = tempfile::tempdir().unwrap();
+        let record = base_dir.path().join("claude-stdin.jsonl");
+        let binary = base_dir.path().join("claude");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+if "--version" in sys.argv:
+    print("2.1.300 (Claude Code)")
+    sys.exit(0)
+for line in sys.stdin:
+    with open({record:?}, "a") as record:
+        record.write(line)
+    message = json.loads(line)
+    if message.get("type") == "control_request":
+        print(json.dumps({{"type": "control_response", "response": {{
+            "subtype": "success", "request_id": message["request_id"],
+            "response": {{"commands": [], "agents": [], "models": [], "account": {{}},
+                         "output_style": "default", "available_output_styles": [],
+                         "added": [], "removed": [], "errors": {{}}}}}}}}), flush=True)
+"#
+        );
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let userdata = base_dir.path().join("userdata");
+        std::fs::create_dir_all(&userdata).unwrap();
+        let settings = json!({"providerInstances": {
+            "claudeAgent": {"driver": "claudeAgent", "config": {"binaryPath": binary}},
+            "codex": {"driver": "codex", "config": {"binaryPath": "/usr/bin/false"}},
+        }});
+        std::fs::write(userdata.join("settings.json"), settings.to_string()).unwrap();
+        (Self::start_in(cli, base_dir).await, record)
+    }
+
     async fn start_in(cli: PathBuf, base_dir: tempfile::TempDir) -> Self {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -686,5 +724,132 @@ async fn thread_search_answers_as_a_real_t3_server_does() {
     );
     if let Ok(path) = std::env::var("T3_CAPTURE_SEARCH") {
         std::fs::write(path, serde_json::to_string_pretty(&answers).unwrap()).unwrap();
+    }
+}
+
+/// A quote of a response, alone and beside terminal output: a real server keeps the message as
+/// sent, and what its provider reads is what [`project_for_provider`] makes of it.
+///
+/// [`project_for_provider`]: kiln_protocol::composer_context::project_for_provider
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs the local t3 install (~/.t3/bin/t3)"]
+async fn citations_round_trip_and_expand_as_a_real_t3_server_does() {
+    use kiln_protocol::assistant_citation::{AssistantCitation, collect};
+    use kiln_protocol::composer_context::project_for_provider;
+
+    let Some(cli) = t3_cli() else {
+        eprintln!("skipping: no t3 CLI at ~/.t3/bin/t3 (set T3_CLI)");
+        return;
+    };
+    let (server, record) = ReferenceServer::start_with_recording_claude(cli).await;
+    let registry = registry();
+    let target = PairingTarget::from_host_and_code(
+        &format!("127.0.0.1:{}", server.port),
+        &server.pairing_code(),
+    )
+    .unwrap();
+    let client = registry
+        .pair(&target, &ClientIdentity::default())
+        .await
+        .expect("pairing with the real server");
+    wait_for(client.connection_state(), |s| *s == ConnectionState::Ready).await;
+    let created = client
+        .call("projects.createNew", json!({"name": "citation compat"}))
+        .await
+        .expect("projects.createNew");
+    let project_id = created["projectId"].as_str().expect("projectId").to_owned();
+
+    let rendered = "Café 🦀: use (a) <mutex> & \"lock\" it [now]!\nThen go.";
+    let start = rendered.find("🦀").unwrap();
+    let end = rendered.find("\nThen").unwrap();
+    let quote = AssistantCitation::from_selection(
+        client.environment_id().as_str(),
+        "cited-thread",
+        "cited message/1",
+        rendered,
+        start..end,
+    )
+    .unwrap()
+    .with_comment("Why <this>?\n\"Really\" & how");
+    let marker = quote.marker();
+    let link = "[Build lines 12-13](t3-context://v1/terminal/terminal_abc)";
+    let context = json!({"version": 1, "records": [{
+        "version": 1, "kind": "terminal", "contextId": "terminal_abc",
+        "label": "Build lines 12-13", "terminalId": "term-1", "terminalLabel": "Build",
+        "lineStart": 12, "lineEnd": 13, "text": "error: one\nerror: <two>",
+    }]});
+    let messages = [
+        ("alone", format!("{marker} and again {marker}."), None),
+        (
+            "both",
+            format!("Does {link} follow from {marker}?"),
+            Some(context),
+        ),
+    ];
+    for (name, text, context) in &messages {
+        let thread = format!("citation-{name}");
+        client
+            .call(
+                "orchestration.dispatchCommand",
+                json!({
+                    "type": "thread.create", "commandId": format!("c-{name}"),
+                    "threadId": thread, "projectId": project_id, "title": "Citations",
+                    "createdBy": "user", "creationSource": "web",
+                    "modelSelection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5"},
+                    "runtimeMode": "approval-required", "interactionMode": "default",
+                    "branch": null, "worktreePath": null,
+                }),
+            )
+            .await
+            .expect("thread.create");
+        let mut command = json!({
+            "type": "message.dispatch", "createdBy": "user", "creationSource": "web",
+            "commandId": format!("m-{name}"), "threadId": thread,
+            "messageId": format!("message-{name}"), "text": text, "attachments": [],
+            "dispatchMode": {"type": "start_immediately"},
+        });
+        if let Some(context) = context {
+            command["context"] = context.clone();
+        }
+        client
+            .call("orchestration.dispatchCommand", command)
+            .await
+            .expect("message.dispatch");
+
+        let subscription = client.subscribe_thread(&ThreadId::new(&*thread));
+        wait_for(subscription.state(), |s| {
+            s.projection
+                .as_ref()
+                .is_some_and(|p| !p.messages.is_empty())
+        })
+        .await;
+        let projection = subscription.state().get().projection.unwrap();
+        let stored = &projection.messages[0];
+        assert_eq!(&stored.text, text);
+        assert!(collect(&stored.text).iter().all(|c| c.citation == quote));
+
+        let expected = project_for_provider(text, context.as_ref());
+        let mut read = Vec::new();
+        for _ in 0..60 {
+            read = std::fs::read_to_string(&record)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|line| line["type"] == "user")
+                .map(|line| match &line["message"]["content"] {
+                    Value::String(text) => text.clone(),
+                    blocks => blocks[0]["text"].as_str().unwrap_or_default().to_owned(),
+                })
+                .collect();
+            if read.iter().any(|text| text.contains(&expected)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(
+            read.iter().any(|text| text.contains(&expected)),
+            "{name}: the provider read {read:#?}\nnot {expected:#?}"
+        );
     }
 }

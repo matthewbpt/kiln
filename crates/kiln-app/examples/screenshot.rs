@@ -10,7 +10,7 @@
 //!       [--git commit|confirm:ACTION|run:ACTION]...
 //!       [--attach] [--send-attached] [--view-image N] [--compose TEXT] [--send TEXT]... [--queue] [--usage strip]
 //!       [--settings-section usage --usage cost|tokens|limits|day|24h|model:NAME]
-//!       [--import PATH [--import-steps N]]
+//!       [--import PATH [--import-steps N]] [--cite offer|comment|sent] [--hold SECS]
 //! `--import PATH` opens the import wizard on a T3 data folder; `--import-steps N` presses
 //! Continue N times (2 s apart) before the capture.
 //! `--settle SECS` waits that long after opening the thread before the shot (default 3; an
@@ -19,6 +19,9 @@
 //! sends them (with `--demo`, so the transcript shows them as sent).
 //! `--view-image N` opens the Nth image (from 0) of the last message that has images, large.
 //! `--send TEXT` sends TEXT from the composer (repeat it for several messages; with `--demo`).
+//! `--hold SECS` keeps the window open that long after the shot, for `agent-desktop`.
+//! `--cite offer` selects words of the demo's first thread's response, so **Cite** shows;
+//! `comment` also cites them, `sent` sends the quote and opens its chip.
 //! `--compose TEXT` types TEXT in the composer (`@ma` and `/` open the suggestion popup); `--queue`
 //! shows the thread working with two messages queued behind it.
 //! `--diff` / `--files` / `--tasks` open the right panel on Changes / Files / Subagents;
@@ -124,6 +127,8 @@ fn main() {
     let mut view_image: Option<usize> = None;
     let (mut compose, mut queue) = (None::<String>, false);
     let mut sends: Vec<String> = Vec::new();
+    let mut cite = None::<String>;
+    let mut hold = 0u64;
     let mut usage: Vec<String> = Vec::new();
     let (mut open_links, mut expand_tools) = (Vec::<String>::new(), false);
     let mut scroll = None::<f32>;
@@ -170,6 +175,8 @@ fn main() {
             "--attach" => attach = true,
             "--view-image" => view_image = args.next().and_then(|s| s.parse().ok()),
             "--compose" => compose = args.next(),
+            "--cite" => cite = args.next(),
+            "--hold" => hold = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             "--send" => sends.extend(args.next()),
             "--queue" => queue = true,
             "--usage" => usage.extend(args.next()),
@@ -388,6 +395,35 @@ fn main() {
                 // Images decode off the main thread after the first draw that asks for them: draw
                 // once to start them, give them a moment, then draw the frame to save.
                 let _ = window.update(cx, |_, window, cx| window.draw(cx).clear(cx));
+                if let Some(until) = &cite {
+                    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+                    let step = |cx: &mut AsyncApp, act: &dyn Fn(&mut Window, &mut App)| {
+                        let _ = window.update(cx, |_, window, cx| {
+                            act(window, cx);
+                            window.render_frame(cx);
+                        });
+                    };
+                    step(cx, &|window, cx| {
+                        let row = window.find("message-s4").bounds();
+                        let from = row.origin + point(px(1.), px(11.));
+                        window.drag(from, from + point(px(420.), px(0.)), cx);
+                    });
+                    if until != "offer" {
+                        step(cx, &|window, cx| window.click("cite-selection", cx));
+                        step(cx, &|window, cx| window.input("Is this still true?", cx));
+                    }
+                    if until == "sent" {
+                        step(cx, &|window, cx| window.press("secondary-enter", cx));
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        step(cx, &|window, cx| {
+                            let chip = window
+                                .find_by_label("Cited response: Is this still true?, show quote")
+                                .bounds()
+                                .center();
+                            window.drag(chip, chip, cx);
+                        });
+                    }
+                }
                 if let Some(id) = &hover_thread {
                     // The row's bounds come from the frame just drawn (gpui-kit's test registry).
                     use gpui_kit::test::TestWindowExt as _;
@@ -431,6 +467,9 @@ fn main() {
                         }
                     }
                 }
+                cx.background_executor()
+                    .timer(Duration::from_secs(hold))
+                    .await;
                 cx.update(|cx| cx.quit());
             })
             .detach();

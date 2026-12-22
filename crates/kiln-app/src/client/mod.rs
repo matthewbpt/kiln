@@ -1008,20 +1008,25 @@ async fn mirror_linked(
     let mut prev: Option<Vec<Arc<TranscriptItem>>> = None;
     let mut told: Option<crate::model::LinkedRead> = None;
     loop {
-        let read = map::linked_read(&state.read());
+        // Of one moment, and the transcript told first: "no earlier turns left" must not be told
+        // before the last page is.
+        let (next, read) = {
+            let now = state.read();
+            let next = now.projection.as_ref().map(map::shared_transcript);
+            (next, map::linked_read(&now))
+        };
+        if let Some(mut next) = next {
+            for update in transcript_updates(&thread_id, prev.as_deref(), &mut next) {
+                shared.broadcast(update);
+            }
+            prev = Some(next);
+        }
         if told.as_ref() != Some(&read) {
             told = Some(read.clone());
             shared.broadcast(Update::LinkedRead {
                 thread_id: thread_id.clone(),
                 read,
             });
-        }
-        let next = state.read().projection.as_ref().map(map::shared_transcript);
-        if let Some(mut next) = next {
-            for update in transcript_updates(&thread_id, prev.as_deref(), &mut next) {
-                shared.broadcast(update);
-            }
-            prev = Some(next);
         }
         if !changes.changed().await {
             break;

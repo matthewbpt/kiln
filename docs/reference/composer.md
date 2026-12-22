@@ -86,6 +86,8 @@ automatic wake-ups (messages with `delegatedCompletion` / `notification`). Each 
 Steering is also refused by T3 once Stop was requested or while compacting (`threadCanSteer`); we only look at the provider's capabilities. T3's `restart` delivery is not offered. Send-now and steer are two buttons here, one "Send now" in T3. More than three rows fold behind *Show N more*. Deferred: reordering (`queued-run.reorder`), `queue.resume`, keyboard
 shortcuts for steer-next / edit-latest, editing a queued message's attachments.
 
+Quotes of terminal output and assistant responses are chips in the message too: [`selection-quotes.md`](selection-quotes.md).
+
 ## 6. Oracle notes
 
 Against `t3 serve` (isolated base dir): `projects.searchEntries` accepts an empty query and any `cwd`; every provider in

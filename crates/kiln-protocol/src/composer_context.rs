@@ -5,7 +5,8 @@
 //! A client writes `[Build lines 12-14](t3-context://v1/terminal/terminal_<id>)` into the text and
 //! a matching record into `context: {"version": 1, "records": [...]}`. Both stay as sent on the
 //! wire. [`project_for_provider`] is what the agent reads instead: each link becomes a readable
-//! marker and the records follow in a `<t3_context>` block.
+//! marker and the records follow in a `<t3_context>` block. Quotes of assistant responses in the
+//! text ([`crate::assistant_citation`]) are expanded on the way.
 //!
 //! Terminal excerpts are built here; other kinds a client sends are projected from their
 //! records too (a kind with no formatter of its own shows its record as JSON).
@@ -708,7 +709,7 @@ fn entry(kind: &str, context_id: &str, record: Option<&Map<String, Value>>) -> S
 pub fn project_for_provider(text: &str, context: Option<&Value>) -> String {
     let occurrences = collect_references(text);
     if occurrences.is_empty() {
-        return text.to_owned();
+        return crate::assistant_citation::expand_for_provider(text);
     }
     let records = context
         .filter(|c| c.get("version") == Some(&json!(1)))
@@ -748,6 +749,8 @@ pub fn project_for_provider(text: &str, context: Option<&Value>) -> String {
         cursor = o.end;
     }
     body.push_str(&text[cursor..]);
+    // Quotes in the text only: a captured record that holds such a link keeps it as captured.
+    let body = crate::assistant_citation::expand_for_provider(&body);
 
     let mut seen = std::collections::HashSet::new();
     let entries: Vec<String> = occurrences

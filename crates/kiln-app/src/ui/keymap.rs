@@ -15,13 +15,14 @@ use gpui_kit::*;
 
 use super::workspaces::SwitchWorkspace;
 use super::{
-    CloseFileTab, CloseOverlay, ComposerMenuAccept, ComposerMenuDismiss, ComposerMenuNext,
-    ComposerMenuPrevious, FindInFile, NewTerminal, NewThread, NewThreadInCurrentProject,
-    NewThreadWithoutProject, NextFileTab, NextImage, OpenEditor, OpenFilePalette, OpenSettings,
-    PaletteNext, PalettePrevious, PreviousFileTab, PreviousImage, Quit, SelectNextThread,
-    SelectPreviousThread, SettingsSectionFirst, SettingsSectionLast, SettingsSectionNext,
-    SettingsSectionPrevious, ToggleCommandPalette, ToggleDiff, ToggleFiles, ToggleSettled,
-    ToggleTerminal, ToggleUsage, UsagePeriod, ViewerFocusNext, ViewerFocusPrevious,
+    CiteSelectionFocus, CloseFileTab, CloseOverlay, ComposerMenuAccept, ComposerMenuDismiss,
+    ComposerMenuNext, ComposerMenuPrevious, EditCitationComment, FindInFile, NewTerminal,
+    NewThread, NewThreadInCurrentProject, NewThreadWithoutProject, NextFileTab, NextImage,
+    OpenEditor, OpenFilePalette, OpenSettings, PaletteNext, PalettePrevious, PreviousFileTab,
+    PreviousImage, Quit, SelectNextThread, SelectPreviousThread, SettingsSectionFirst,
+    SettingsSectionLast, SettingsSectionNext, SettingsSectionPrevious, ToggleCommandPalette,
+    ToggleDiff, ToggleFiles, ToggleSettled, ToggleTerminal, ToggleUsage, UsagePeriod,
+    ViewerFocusNext, ViewerFocusPrevious,
 };
 
 /// The key context of the terminal pane (see `terminal_pane.rs`).
@@ -154,6 +155,15 @@ fn table() -> Vec<Spec> {
             .named("Accept Composer Suggestion"),
         spec("escape", ComposerMenuDismiss, Some("ComposerMenu > Input"))
             .named("Dismiss Composer Suggestions"),
+        // Beside a cited response's chip in the message.
+        spec(
+            "alt-enter",
+            EditCitationComment,
+            Some("ComposerCitation > Input"),
+        )
+        .named("Edit Citation Comment"),
+        // Words selected in a response: Tab reaches the Cite button (Escape is Close Overlay).
+        spec("tab", CiteSelectionFocus, Some("CiteSelection")).named("Focus Cite Selection"),
         // The image viewer's keys win over the workspace's thread navigation and the composer.
         spec("left", PreviousImage, Some("ImageViewer")).named("Previous Image"),
         spec("right", NextImage, Some("ImageViewer")).named("Next Image"),

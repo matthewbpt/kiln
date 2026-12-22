@@ -287,3 +287,33 @@ fn long_excerpts_are_cut_with_a_marker_inside_the_limit() {
     assert!(text.encode_utf16().count() <= TERMINAL_TEXT_MAX_UTF16);
     assert!(valid_record(&record).is_some());
 }
+
+#[test]
+fn citations_expand_beside_context_references_but_not_inside_records() {
+    let citation = concat!(
+        "[Assistant quote](t3-citation://v1/env/thread/message?text=Use+a+mutex+here",
+        "&start=0&end=16&prefix=&suffix=&comment=Why+not+a+channel%3F)",
+    );
+    for text in [
+        format!("See {citation} ok"),
+        format!(
+            "See {citation} ok [Preview annotation: Checkout](t3-context://v1/preview-annotation/ctx_p)"
+        ),
+    ] {
+        let projected = project_for_provider(&text, None);
+        assert!(!projected.contains("t3-citation:"), "{projected}");
+        assert!(projected.contains("See [assistant-quote-1]"));
+        assert!(projected.contains("\"text\": \"Use a mutex here\""));
+        assert!(projected.contains("\"comment\": \"Why not a channel?\""));
+    }
+    let mut record = terminal_record();
+    record["lineStart"] = json!(1);
+    record["lineEnd"] = json!(1);
+    record["text"] = json!(citation);
+    let captured = project_for_provider(
+        "[Terminal 1 lines 3-4](t3-context://v1/terminal/ctx_t)",
+        Some(&context(vec![record])),
+    );
+    assert!(captured.contains(citation));
+    assert!(!captured.contains("assistant_citations"));
+}

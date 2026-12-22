@@ -13,6 +13,7 @@ pub mod attachments;
 pub mod background;
 pub mod catalog;
 pub mod checkpoints;
+pub mod citations;
 pub mod composer_context;
 pub mod composer_menu;
 mod composer_state;
@@ -1034,6 +1035,9 @@ pub struct AppState {
     thread_search: search::ThreadSearch,
     /// The message a search hit opened, until the user dismisses it.
     find_target: Option<search::FindTarget>,
+    /// The quoted response being opened (see `citations`), and why the last could not be shown.
+    citation_jump: Option<citations::CitationJump>,
+    citation_notice: Option<citations::CitationNotice>,
     /// The search a thread was just opened from: sent with its `thread.visit`.
     pending_pick: Option<(ThreadId, String)>,
     environments: Vec<Environment>,
@@ -1334,7 +1338,10 @@ impl AppState {
                 result,
             } => self.apply_thread_search(query, environment_id, result),
             Update::QueueLoaded { thread_id, queue } => self.set_queue(thread_id, queue),
-            Update::LinkedRead { thread_id, read } => self.set_linked_read(&thread_id, read),
+            Update::LinkedRead { thread_id, read } => {
+                self.set_linked_read(&thread_id, read);
+                self.citation_read_changed(&thread_id);
+            }
             Update::ActionFailed { message } => {
                 // A refused delete leaves its thread where it was.
                 self.deleting.clear();
@@ -1442,6 +1449,7 @@ impl AppState {
                 self.transcripts
                     .insert(thread_id.clone(), Transcript::new(items));
                 self.sync_pending_approval(&thread_id);
+                self.citation_transcript_read(&thread_id);
                 out.transcript_changes
                     .push((thread_id, TranscriptChange::Reset));
             }

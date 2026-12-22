@@ -2,6 +2,7 @@
 //! composer (click it to read the excerpt), and the chips a sent message shows. The rules are
 //! `model::composer_context`'s.
 
+use gpui_kit::component::input::InlineToken;
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -15,6 +16,48 @@ use crate::model::{ItemId, ThreadId};
 use crate::theme::Tokens;
 
 const QUESTION_PENDING: &str = "Terminal output can't be added to a question answer. Answer or dismiss the question first, then add it to chat.";
+
+/// The spaces that were put around a chip because the text around it had none.
+#[derive(Clone, Copy)]
+pub(super) struct AddedSpaces {
+    pub(super) before: bool,
+    pub(super) after: bool,
+}
+
+/// A chip of a sent message that opens what the message quotes (`on_click`). `name` is its
+/// accessible name.
+pub(super) fn message_chip(
+    id: String,
+    icon: Icon,
+    label: &str,
+    name: String,
+    open: bool,
+    tokens: &Tokens,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(name)
+        .on_click(on_click)
+        .aria_expanded(open)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .max_w_full()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(tokens.border)
+        .bg(tokens.muted)
+        .text_xs()
+        .cursor_pointer()
+        .child(icon.xsmall().flex_none())
+        .child(div().min_w_0().truncate().child(label.to_owned()))
+}
 
 impl Workspace {
     /// Adds the selected output of `pane` to the thread's draft. `expected` is what the
@@ -43,7 +86,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if !self.state.can_add_terminal_to_chat() {
+        if !self.state.can_add_to_message() {
             return;
         }
         let (title, snapshot) = {
@@ -77,8 +120,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Puts a link at the composer's remembered caret as a chip, with a space on each side if the
-    /// text around it has none.
+    /// Puts a link at the composer's remembered caret as a chip.
     fn insert_composer_reference(
         &mut self,
         reference: &str,
@@ -88,28 +130,46 @@ impl Workspace {
         let Some(link) = terminal_links(reference).into_iter().next() else {
             return;
         };
-        self.composer.update(cx, |composer, cx| {
+        let token = InlineToken::new(
+            wire::href("terminal", &link.context_id),
+            reference.to_owned(),
+        )
+        .with_label(link.label);
+        self.insert_composer_token(token, window, cx);
+    }
+
+    /// Puts a chip at the composer's remembered caret, with a space on each side if the text
+    /// around it has none. Returns which spaces it added, or `None` if the chip did not go in.
+    pub(super) fn insert_composer_token(
+        &mut self,
+        token: InlineToken,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AddedSpaces> {
+        let spaces = self.composer.update(cx, |composer, cx| {
             let text = composer.value().to_string();
             let at = composer.cursor().min(text.len());
-            let spaced_before = at == 0 || text[..at].ends_with(char::is_whitespace);
-            let spaced_after = text[at..].starts_with(char::is_whitespace);
-            if !spaced_before {
+            let before = at != 0 && !text[..at].ends_with(char::is_whitespace);
+            let after = !text[at..].starts_with(char::is_whitespace);
+            if before {
                 composer.insert(" ", window, cx);
             }
             let at = composer.cursor();
-            let token = gpui_kit::component::input::InlineToken::new(
-                wire::href("terminal", &link.context_id),
-                reference.to_owned(),
-            )
-            .with_label(link.label.clone());
-            if composer
+            composer
                 .replace_range_with_token(at..at, token, window, cx)
-                .is_ok()
-                && !spaced_after
-            {
+                .ok()?;
+            if after {
                 composer.insert(" ", window, cx);
             }
+            Some(AddedSpaces { before, after })
         });
+        self.composer_text_replaced(cx);
+        spaces
+    }
+
+    /// The composer's text was changed for the user: the draft follows, and the suggestion
+    /// popup looks again.
+    pub(super) fn composer_text_replaced(&mut self, cx: &App) {
         let value = self.composer.read(cx).value().to_string();
         self.state.set_draft(value);
         self.menu_synced = None;
@@ -216,34 +276,21 @@ impl Workspace {
                 .flex_col()
                 .items_end()
                 .gap_1()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("context-chip-{}", key.as_str())))
-                        .test_support()
-                        .role(Role::Button)
-                        .aria_label(format!(
-                            "{label}, {} captured output",
-                            if open { "hide" } else { "show" }
-                        ))
-                        .tab_index(0)
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(tokens.border)
-                        .bg(tokens.muted)
-                        .text_xs()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.toggle_item_expanded(&toggle);
-                            cx.notify();
-                        }))
-                        .child(Icon::new(IconName::SquareTerminal).xsmall())
-                        .child(label),
-                )
+                .child(message_chip(
+                    format!("context-chip-{}", key.as_str()),
+                    Icon::new(IconName::SquareTerminal),
+                    &label,
+                    format!(
+                        "{label}, {} captured output",
+                        if open { "hide" } else { "show" }
+                    ),
+                    open,
+                    tokens,
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.toggle_item_expanded(&toggle);
+                        cx.notify();
+                    }),
+                ))
                 .when(open, |d| {
                     d.child(code_block(&numbered_lines(excerpt), tokens).max_w_full())
                 })

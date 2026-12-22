@@ -279,15 +279,39 @@ impl AppState {
         let link = kiln_protocol::thread_link::parse_thread_link_href(href)?;
         let here = self.environment_of(from)?.id.clone();
         for (environment, thread) in link.candidates(here.as_str()) {
-            let id = ThreadId::new(thread);
-            if self
-                .environment_of(&id)
-                .is_some_and(|env| env.id.as_str() == environment)
-            {
+            if let Some(id) = self.own_thread(&environment, &thread) {
                 return Some(id);
             }
         }
-        let environment = link.environment_id.as_deref()?;
+        self.thread_over_link(from, link.environment_id.as_deref()?, &link.thread_id)
+    }
+
+    /// The thread `thread_id` of `environment`, opened as a link in `from` would open it: this
+    /// client's own, or a read of it over `from`'s environment's link.
+    pub(super) fn thread_in_environment(
+        &mut self,
+        from: &ThreadId,
+        environment: &str,
+        thread_id: &str,
+    ) -> Option<ThreadId> {
+        self.own_thread(environment, thread_id)
+            .or_else(|| self.thread_over_link(from, environment, thread_id))
+    }
+
+    fn own_thread(&self, environment: &str, thread_id: &str) -> Option<ThreadId> {
+        let id = ThreadId::new(thread_id);
+        self.environment_of(&id)
+            .is_some_and(|env| env.id.as_str() == environment)
+            .then_some(id)
+    }
+
+    fn thread_over_link(
+        &mut self,
+        from: &ThreadId,
+        environment: &str,
+        thread_id: &str,
+    ) -> Option<ThreadId> {
+        let here = self.environment_of(from)?.id.clone();
         let known = self
             .environments
             .iter()
@@ -297,7 +321,7 @@ impl AppState {
         }
         let remote = RemoteTask {
             environment_id: environment.to_owned(),
-            thread_id: link.thread_id.clone(),
+            thread_id: thread_id.to_owned(),
             label: None,
         };
         match self.open_remote_task(from, &remote, "Linked thread")? {

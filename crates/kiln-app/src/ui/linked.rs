@@ -134,6 +134,7 @@ impl Workspace {
             .bg(tokens.background)
             .child(header)
             .children(self.render_thread_find(&id, &tokens, cx))
+            .children(self.render_citation_notice(&tokens, cx))
             .child(body)
             .when(!unread, |d| {
                 d.children(failure.as_ref().map(|failure| {

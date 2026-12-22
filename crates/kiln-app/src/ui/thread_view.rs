@@ -233,6 +233,8 @@ impl Workspace {
             .children(git_strip)
             .children(tabs)
             .children(self.render_thread_find(&thread.id, &tokens, cx))
+            .children(self.render_citation_notice(&tokens, cx))
+            .children(self.render_cite_offer(&tokens, cx))
             .child(
                 div()
                     .id("transcript")
@@ -243,6 +245,7 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .child(list)
+                    .child(self.selection_pointer(cx))
                     .children(self.render_transcript_scrollbar(cx))
                     .children(self.state.find_target().map(|target| {
                         let query = target.query.clone();
@@ -969,7 +972,6 @@ impl Workspace {
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let element_id = SharedString::from(format!("item-{}", item.id.as_str()));
         // The words to light up when a search opened this message.
         let find: Option<String> = self
             .state
@@ -985,6 +987,7 @@ impl Workspace {
                 let attachments =
                     self.render_message_attachments(&item.id, attachments, tokens, cx);
                 let excerpts = self.render_message_excerpts(&item.id, text, context, tokens, cx);
+                let citations = self.render_message_citations(&item.id, text, tokens, cx);
                 // "Edit from here": back to before this message (T3's pencil on a user message).
                 let can_edit = self
                     .list_thread
@@ -1031,6 +1034,7 @@ impl Workspace {
                             .min_w_0()
                             .when_some(attachments, |d, a| d.child(a))
                             .when_some(excerpts, |d, e| d.child(e))
+                            .when_some(citations, |d, c| d.child(c))
                             .when(!text.is_empty(), |d| {
                                 d.child(
                                     // The copy button sits under the bubble's right edge.
@@ -1077,15 +1081,8 @@ impl Workspace {
                 markdown,
                 streaming,
             } => {
-                let root = self
-                    .list_thread
-                    .as_ref()
-                    .and_then(|t| self.state.file_root_of(t))
-                    .map(|r| r.cwd);
-                let source = match &root {
-                    Some(root) => self.linkified_markdown(item.id.as_str(), markdown, root),
-                    None => SharedString::from(markdown.clone()),
-                };
+                let source = self.response_source(&item.id, markdown);
+                let text = self.response_text(&item.id, &source, cx);
                 // Images the message names by path, as far as they are fetched.
                 let images: std::collections::HashMap<String, std::sync::Arc<Image>> =
                     match (self.list_thread.clone(), *streaming) {
@@ -1112,7 +1109,7 @@ impl Workspace {
                     .flex_col()
                     .gap_1()
                     .child(
-                        TextView::markdown(element_id, source)
+                        TextView::new(&text)
                             // Only with images of its own: the default also decodes `data:` URLs.
                             .when(!images.is_empty(), |view| {
                                 view.image_source(move |uri| match images.get(uri.as_ref()) {

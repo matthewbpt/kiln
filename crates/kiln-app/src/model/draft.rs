@@ -241,6 +241,8 @@ const TITLE_LENGTH: usize = 50;
 
 /// A thread's title as taken from its first message.
 pub fn title_from(text: &str) -> String {
+    // A quoted response reads as its words, not as its link.
+    let text = &kiln_protocol::assistant_citation::to_plain_text(text);
     let first_line = text.lines().map(str::trim).find(|l| !l.is_empty());
     let text = first_line.unwrap_or("New thread");
     let characters: Vec<char> = text.chars().collect();

@@ -8,6 +8,7 @@ mod available;
 mod backdrop;
 mod background;
 mod branch_picker;
+mod citations;
 mod composer;
 mod composer_menu;
 mod confirm_settings;
@@ -84,6 +85,8 @@ actions!(
         NewThreadInCurrentProject,
         NewThreadWithoutProject,
         ToggleCommandPalette,
+        CiteSelectionFocus,
+        EditCitationComment,
         OpenFilePalette,
         OpenSettings,
         PaletteNext,
@@ -237,6 +240,8 @@ pub struct Workspace {
     thumbnail_focus: HashMap<SharedString, FocusHandle>,
     /// The context id of the quoted output whose excerpt the composer shows.
     inspected_context: Option<String>,
+    /// Quotes of assistant responses: citing, their comments, and going to their source.
+    citations: citations::Citations,
     /// Settings → Usage: what it shows and what it has read.
     usage: crate::model::usage_page::UsagePage,
     usage_filter: Option<usage_page::UsageFilter>,
@@ -466,6 +471,7 @@ impl Workspace {
             viewer_return_focus: None,
             thumbnail_focus: HashMap::new(),
             inspected_context: None,
+            citations: citations::Citations::new(cx),
             usage: Default::default(),
             usage_filter: None,
             scheduled: None,
@@ -587,6 +593,7 @@ impl Workspace {
         self.apply_update_inner(update, cx);
         // A thread opened from a search lands on its message once the transcript has loaded.
         self.jump_to_find_target();
+        self.step_citation();
         self.refresh_thread_find(cx);
     }
 
@@ -826,6 +833,14 @@ impl Workspace {
     /// as [`ROW_HEIGHT_HINT`] tall until they are, so the scrollbar can reach every one.
     fn sync_transcript_list(&mut self) {
         self.list_thread = self.state.selected().cloned();
+        match &self.list_thread {
+            // A thread read again keeps the selection in the responses it still has.
+            Some(thread) => {
+                let transcript = self.state.transcript(thread);
+                self.citations.retain(|item| transcript.get(item).is_some());
+            }
+            None => self.citations.retain(|_| false),
+        }
         self.jumped_to = None;
         self.rows = self
             .list_thread
@@ -877,11 +892,13 @@ impl Workspace {
         }
         if self.state.selected() != self.list_thread.as_ref() {
             self.queue_expanded = false;
+            self.state.dismiss_citation_notice();
             self.sync_transcript_list();
             let draft = self.state.draft().to_string();
             self.set_composer_text(&draft, window, cx);
         }
         self.jump_to_find_target();
+        self.step_citation();
         if self.state.right_panel().shows_changes()
             && let Some(thread) = self.state.selected()
             && self.state.diffs().state(thread).is_none()
@@ -1079,7 +1096,7 @@ impl Workspace {
             self.close_branch_picker(window, cx);
         } else if self.palette.is_some() {
             self.close_palette(window, cx);
-        } else {
+        } else if !self.dismiss_cite(window, cx) && !self.escape_comment(window, cx) {
             cx.propagate();
         }
     }
@@ -1096,6 +1113,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A comment that is too long to send stays open, saying so.
+        if !self.finish_comment(cx) {
+            return;
+        }
         if self.state.take_usage_command() {
             self.refresh_opened_usage_strip();
             self.set_composer_text("", window, cx);
@@ -1163,6 +1184,7 @@ impl Render for Workspace {
             self.close_worktree_picker(window, cx);
         }
         self.sync_image_viewer(window, cx);
+        self.sync_citations(window, cx);
         let tokens = *cx.tokens();
         self.chrome = window_frame::Chrome::of(window, cx);
         let radii = gpui_kit::component::window_corner_radii(window, cx);
@@ -1187,8 +1209,13 @@ impl Render for Workspace {
 
         div()
             .id("workspace")
-            .key_context("Workspace")
+            .key_context(if self.citations.offers_cite() {
+                "Workspace CiteSelection"
+            } else {
+                "Workspace"
+            })
             .track_focus(&self.focus)
+            .on_action(cx.listener(Self::focus_cite))
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::new_thread_in_current_project))
             .on_action(cx.listener(Self::new_thread_without_project))

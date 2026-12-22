@@ -1293,6 +1293,12 @@ fn a_thread_title_comes_from_the_first_line_of_the_message() {
     assert_eq!(title_from("  fix the sidebar\nand more"), "fix the sidebar");
     assert_eq!(title_from("\n\n  hello  "), "hello");
     assert_eq!(title_from(""), "New thread");
+    assert_eq!(
+        title_from(
+            "[Assistant quote](t3-citation://v1/e/t/m?text=Use+a+mutex&start=0&end=11&prefix=&suffix=) why?"
+        ),
+        "Use a mutex why?"
+    );
     let long = "x".repeat(80);
     assert_eq!(title_from(&long), format!("{}...", "x".repeat(50)));
     assert_eq!(title_from(&"é".repeat(50)), "é".repeat(50));

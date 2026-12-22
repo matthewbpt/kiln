@@ -8781,3 +8781,468 @@ fn an_image_that_cannot_be_decoded_says_so_instead_of_showing_a_blank_screen(
     })
     .unwrap();
 }
+
+// ---- citing assistant responses ----
+
+use gpui_kit::test::TestQueryExt as _;
+
+fn chat_item(id: &str, kind: kiln_app::model::ItemKind) -> Arc<kiln_app::model::TranscriptItem> {
+    Arc::new(kiln_app::model::TranscriptItem {
+        turn: Default::default(),
+        id: kiln_app::model::ItemId::new(id),
+        created_at: Utc::now(),
+        kind,
+    })
+}
+
+fn response(id: &str, markdown: &str) -> Arc<kiln_app::model::TranscriptItem> {
+    chat_item(
+        id,
+        kiln_app::model::ItemKind::AssistantMessage {
+            markdown: markdown.into(),
+            streaming: false,
+        },
+    )
+}
+
+fn sent(id: &str, text: &str) -> Arc<kiln_app::model::TranscriptItem> {
+    chat_item(
+        id,
+        kiln_app::model::ItemKind::UserMessage {
+            text: text.into(),
+            attachments: vec![],
+            context: vec![],
+        },
+    )
+}
+
+/// Shows `items` as the conversation of the thread that is open at first.
+fn converse(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    pushed: &Pushed,
+    items: Vec<Arc<kiln_app::model::TranscriptItem>>,
+) {
+    push(
+        pushed,
+        Update::TranscriptLoaded {
+            thread_id: ThreadId::new("t-sidebar"),
+            items,
+        },
+    );
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+fn push(pushed: &Pushed, update: Update) {
+    pushed.borrow().as_ref().unwrap().try_send(update).unwrap();
+}
+
+fn frame(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    step_in(cx, window, &|window, cx| window.render_frame(cx));
+    step_in(cx, window, &|window, cx| window.render_frame(cx));
+}
+
+/// Drags over the first line of a response, from its left edge to `width` further on.
+fn select_in(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    message: &'static str,
+    width: f32,
+) {
+    step_in(cx, window, &move |window, cx| {
+        let row = window.find(message).bounds();
+        let from = gpui_kit::point(row.left() + px(1.), row.top() + px(11.));
+        window.drag(from, from + gpui_kit::point(px(width), px(0.)), cx);
+    });
+    frame(cx, window);
+}
+
+/// Clicks the element with this accessible name.
+fn click_label(window: &mut gpui_kit::Window, label: &str, cx: &mut gpui_kit::App) {
+    let at = window.find_by_label(label).bounds().center();
+    window.drag(at, at, cx);
+}
+
+fn quotes(
+    workspace: &Entity<Workspace>,
+    cx: &mut TestAppContext,
+) -> Vec<kiln_app::model::citations::AssistantCitation> {
+    let text = cx.update(|cx| workspace.read(cx).composer_value(cx));
+    kiln_protocol::assistant_citation::collect(&text)
+        .into_iter()
+        .map(|quote| quote.citation)
+        .collect()
+}
+
+const RESPONSE: &str = "Café 🦀 needs a **mutex** here.";
+
+#[gpui_kit::test]
+fn cite_puts_the_selected_words_at_the_caret_and_takes_a_comment(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    converse(cx, window, &pushed, vec![response("m-1", RESPONSE)]);
+    step_in(cx, window, &|window, cx| {
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.input("Whybother", cx);
+        for _ in 0.."bother".len() {
+            window.press("left", cx);
+        }
+        assert!(
+            window
+                .try_find_by_label("Cite selection in composer")
+                .is_none()
+        );
+    });
+    select_in(cx, window, "message-m-1", 500.);
+    step_in(cx, window, &|window, cx| {
+        assert!(window.try_find_by_label("Selection actions").is_some());
+        click_label(window, "Cite selection in composer", cx);
+    });
+    frame(cx, window);
+    let made = quotes(&workspace, cx).remove(0);
+    assert_eq!(made.text, "Café 🦀 needs a mutex here.");
+    // UTF-16: the crab is two units.
+    assert_eq!((made.start, made.end), (0, 27));
+    assert_eq!(made.message_id, "m-1");
+    let text = cx.update(|cx| workspace.read(cx).composer_value(cx));
+    assert!(
+        text.starts_with("Why [") && text.ends_with(") bother"),
+        "{text}"
+    );
+    // The comment field has the focus, and what is typed goes into the chip.
+    step_in(cx, window, &|window, cx| {
+        assert!(
+            window
+                .try_find_by_label("Comment on selected text")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find_by_label("Cite selection in composer")
+                .is_none()
+        );
+        window.input("is it?", cx);
+    });
+    frame(cx, window);
+    assert_eq!(quotes(&workspace, cx)[0].comment.as_deref(), Some("is it?"));
+    step_in(cx, window, &|window, cx| window.press("enter", cx));
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        assert!(window.try_find("citation-editor").is_none());
+        assert_eq!(
+            workspace.read(cx).composer_chips(cx),
+            ["Cited response: is it?"]
+        );
+        // Back in the message, where the chip was put.
+        window.input("so ", cx);
+    });
+    let text = cx.update(|cx| workspace.read(cx).composer_value(cx));
+    assert!(text.ends_with(") so bother"), "{text}");
+    assert!(commands.borrow().is_empty());
+}
+
+#[gpui_kit::test]
+fn cancelling_a_new_citation_leaves_the_message_as_it_was(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    converse(cx, window, &pushed, vec![response("m-1", RESPONSE)]);
+    step_in(cx, window, &|window, cx| {
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.input("Why", cx);
+    });
+    select_in(cx, window, "message-m-1", 500.);
+    // By keyboard: Tab reaches the button, Enter presses it, Escape cancels.
+    step_in(cx, window, &|window, cx| window.press("tab", cx));
+    step_in(cx, window, &|window, cx| window.press("enter", cx));
+    frame(cx, window);
+    assert_eq!(quotes(&workspace, cx).len(), 1);
+    step_in(cx, window, &|window, cx| {
+        window.input("never mind", cx);
+        window.press("escape", cx);
+    });
+    frame(cx, window);
+    let text = cx.update(|cx| workspace.read(cx).composer_value(cx));
+    assert_eq!(text, "Why");
+}
+
+#[gpui_kit::test]
+fn a_repeat_that_overlaps_itself_is_cited_where_it_was_selected(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    converse(cx, window, &pushed, vec![response("m-1", "ha ha ha")]);
+    // From past the end back to the second word.
+    step_in(cx, window, &|window, cx| {
+        let row = window.find("message-m-1").bounds();
+        let y = row.top() + px(11.);
+        let end = gpui_kit::point(row.left() + px(200.), y);
+        window.drag(end, gpui_kit::point(row.left() + px(20.), y), cx);
+        click_label(window, "Cite selection in composer", cx);
+    });
+    let made = quotes(&workspace, cx).remove(0);
+    assert_eq!((made.text.as_str(), made.start), ("ha ha", 3));
+    assert_eq!(made.prefix, "ha ");
+}
+
+#[gpui_kit::test]
+fn a_comment_that_is_too_long_is_kept_open_and_holds_back_sending(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    converse(cx, window, &pushed, vec![response("m-1", RESPONSE)]);
+    select_in(cx, window, "message-m-1", 500.);
+    let long = "x".repeat(8_001);
+    step_in(cx, window, &|window, cx| {
+        click_label(window, "Cite selection in composer", cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(long.clone()));
+        window.press("secondary-v", cx);
+    });
+    step_in(cx, window, &|window, cx| {
+        window.press("secondary-enter", cx);
+    });
+    // Neither sending nor citing something else throws it away.
+    select_in(cx, window, "message-m-1", 60.);
+    step_in(cx, window, &|window, cx| {
+        click_label(window, "Cite selection in composer", cx);
+        assert!(window.try_find("citation-comment-error").is_some());
+    });
+    assert!(commands.borrow().is_empty());
+    let made = quotes(&workspace, cx);
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].comment.as_ref().unwrap().len(), 8_000);
+}
+
+#[gpui_kit::test]
+fn escape_dismisses_the_offer_until_something_else_is_selected(cx: &mut TestAppContext) {
+    let (window, _, _, _, pushed) = open_with_hooks(cx);
+    converse(cx, window, &pushed, vec![response("m-1", RESPONSE)]);
+    select_in(cx, window, "message-m-1", 500.);
+    step_in(cx, window, &|window, cx| {
+        assert!(window.try_find("selection-actions").is_some());
+        window.press("escape", cx);
+        assert!(window.try_find("selection-actions").is_none());
+    });
+    select_in(cx, window, "message-m-1", 60.);
+    step_in(cx, window, &|window, _| {
+        assert!(window.try_find("selection-actions").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn only_a_selection_within_one_response_can_be_cited(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let long = "word ".repeat(1_700);
+    converse(
+        cx,
+        window,
+        &pushed,
+        vec![
+            response("m-1", RESPONSE),
+            sent("u-1", "And this?"),
+            response("m-2", "A channel."),
+        ],
+    );
+    step_in(cx, window, &|window, cx| {
+        let first = window.find("message-m-1").bounds();
+        let last = window.find("message-m-2").bounds();
+        window.drag(
+            gpui_kit::point(first.left() + px(1.), first.top() + px(11.)),
+            gpui_kit::point(last.left() + px(60.), last.top() + px(11.)),
+            cx,
+        );
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, _| {
+        assert!(window.try_find("selection-actions").is_none());
+    });
+    // Too long: the button says so and does nothing.
+    converse(cx, window, &pushed, vec![response("m-3", &long)]);
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| ws.scroll_transcript_to_fraction(0., cx));
+        window.render_frame(cx);
+        window.click_at("message-m-3", gpui_kit::point(px(20.), px(11.)), cx);
+        window.press("secondary-a", cx);
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        click_label(window, "Selection is too long to cite", cx);
+    });
+    assert!(quotes(&workspace, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_selection_outlives_the_response_growing_and_being_read_again(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    converse(cx, window, &pushed, vec![response("m-1", RESPONSE)]);
+    select_in(cx, window, "message-m-1", 500.);
+    push(
+        &pushed,
+        Update::ItemUpserted {
+            thread_id: ThreadId::new("t-sidebar"),
+            item: response("m-1", &format!("{RESPONSE}\n\nMore of it.")),
+        },
+    );
+    cx.run_until_parked();
+    frame(cx, window);
+    converse(
+        cx,
+        window,
+        &pushed,
+        vec![response("m-1", &format!("{RESPONSE}\n\nMore of it."))],
+    );
+    step_in(cx, window, &|window, cx| {
+        click_label(window, "Cite selection in composer", cx);
+    });
+    let made = quotes(&workspace, cx).remove(0);
+    assert_eq!(made.text, "Café 🦀 needs a mutex here.");
+    assert_eq!(made.suffix, " More of it.");
+}
+
+fn quote_of(message: &str, comment: Option<&str>) -> kiln_app::model::citations::AssistantCitation {
+    kiln_app::model::citations::AssistantCitation {
+        environment_id: "env-local".into(),
+        thread_id: "t-sidebar".into(),
+        message_id: message.into(),
+        text: "mutex".into(),
+        comment: comment.map(Into::into),
+        start: 0,
+        end: 5,
+        prefix: "".into(),
+        suffix: "".into(),
+    }
+}
+
+#[gpui_kit::test]
+fn a_chip_reopens_its_comment_and_is_removed_as_one_piece(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    converse(cx, window, &pushed, vec![response("m-1", "mutex")]);
+    select_in(cx, window, "message-m-1", 500.);
+    step_in(cx, window, &|window, cx| {
+        click_label(window, "Cite selection in composer", cx);
+        window.input("first", cx);
+        window.press("enter", cx);
+    });
+    frame(cx, window);
+    // The chip is a named button, and beside it ⌥↩ opens it too.
+    step_in(cx, window, &|window, cx| {
+        window.press("left", cx);
+        window.press("alt-enter", cx);
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        window.input(" second", cx);
+        window.press("escape", cx);
+    });
+    frame(cx, window);
+    assert_eq!(quotes(&workspace, cx)[0].comment.as_deref(), Some("first"));
+    step_in(cx, window, &|window, cx| {
+        window.click("composer-citation-chip", cx);
+    });
+    frame(cx, window);
+    // ⌘↩ in the comment saves it and sends the message.
+    step_in(cx, window, &|window, cx| {
+        window.input(" again", cx);
+        window.press("secondary-enter", cx);
+    });
+    let sent = commands
+        .borrow()
+        .iter()
+        .find_map(|command| match command {
+            Command::SendMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .expect("the message was sent");
+    let sent = kiln_protocol::assistant_citation::collect(&sent)
+        .remove(0)
+        .citation;
+    assert_eq!(sent.comment.as_deref(), Some("first again"));
+
+    step_in(cx, window, &|window, cx| {
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.render_frame(cx);
+    });
+    select_in(cx, window, "message-m-1", 500.);
+    step_in(cx, window, &|window, cx| {
+        click_label(window, "Cite selection in composer", cx);
+        window.press("enter", cx);
+    });
+    // The space put after it, then the whole chip.
+    step_in(cx, window, &|window, cx| {
+        window.press("backspace", cx);
+        window.press("backspace", cx);
+    });
+    let text = cx.update(|cx| workspace.read(cx).composer_value(cx));
+    assert_eq!(text, "");
+}
+
+#[gpui_kit::test]
+fn a_sent_quote_opens_and_leads_back_to_the_words_it_came_from(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    let quote = quote_of("m-1", Some("sure?")).marker();
+    let gone = quote_of("m-gone", None).marker();
+    let mut items = vec![response("m-1", "A mutex.")];
+    items.extend((0..40).map(|n| response(&format!("filler-{n}"), "Filler\n\nFiller\n\nFiller")));
+    items.push(sent("u-1", &format!("{quote} and {gone}")));
+    converse(cx, window, &pushed, items);
+    step_in(cx, window, &|window, cx| {
+        assert!(window.try_find("message-m-1").is_none(), "scrolled away");
+        window.click("citation-chip-u-1#quote-0", cx);
+        assert!(
+            window
+                .try_find_by_label("Cited response: sure?, hide quote")
+                .is_some()
+        );
+        // What it opened can be read, not only seen.
+        assert!(window.try_find_by_label("Quote: mutex").is_some());
+        window.click("citation-source-u-1#quote-0", cx);
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        assert!(window.try_find("message-m-1").is_some());
+        assert_eq!(workspace.read(cx).transcript_scroll_top().0, 0);
+        assert!(window.try_find("citation-notice").is_none());
+    });
+    // One whose response is gone says so and keeps the words.
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| ws.scroll_transcript_to_fraction(1., cx));
+        window.render_frame(cx);
+        window.click("citation-chip-u-1#quote-1", cx);
+        window.click("citation-source-u-1#quote-1", cx);
+        assert!(
+            window
+                .try_find_by_label("The cited response is unavailable. It may have been removed. The selected text is still saved in your citation.")
+                .is_some()
+        );
+        assert!(window.try_find("citation-notice-quote").is_some());
+        click_label(window, "Dismiss citation notice", cx);
+        assert!(window.try_find("citation-notice").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_quote_whose_words_changed_shows_the_response_and_the_saved_words(cx: &mut TestAppContext) {
+    let (window, _, _, _, pushed) = open_with_hooks(cx);
+    let quote = quote_of("m-1", None).marker();
+    converse(
+        cx,
+        window,
+        &pushed,
+        vec![response("m-1", "A channel."), sent("u-1", &quote)],
+    );
+    step_in(cx, window, &|window, cx| {
+        window.click("citation-chip-u-1#quote-0", cx);
+        window.click("citation-source-u-1#quote-0", cx);
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, _| {
+        assert!(
+            window
+                .try_find_by_label("The quoted text has changed. Showing the source response. The saved quote is unchanged.")
+                .is_some()
+        );
+    });
+}

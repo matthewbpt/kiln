@@ -3,6 +3,7 @@
 use std::{path::Path, time::Duration};
 
 use kiln_domain::TitleKind;
+use kiln_protocol::assistant_citation::to_plain_text;
 use kiln_protocol::orchestration::{
     ChatAttachment, Command, ConversationMessage, MessageRole, TitleRegenerationOutcome,
     TitleRegenerationStatus,
@@ -58,7 +59,7 @@ impl ThreadTitles {
                 .find(|message| message.id == message_id && !message.streaming)
                 .map(|message| {
                     (
-                        limit_message(title_message_text(&message.text), 8_000),
+                        limit_message(&to_plain_text(title_message_text(&message.text)), 8_000),
                         message.attachments.clone(),
                     )
                 }),
@@ -350,7 +351,9 @@ fn context(messages: &[ConversationMessage]) -> Option<(String, Vec<ChatAttachme
                 MessageRole::Assistant => "ASSISTANT:\n",
                 MessageRole::System => return None,
             };
-            let mut contents = title_message_text(&message.text).trim().to_owned();
+            let mut contents = to_plain_text(title_message_text(&message.text))
+                .trim()
+                .to_owned();
             if message.streaming || (contents.is_empty() && message.attachments.is_empty()) {
                 return None;
             }

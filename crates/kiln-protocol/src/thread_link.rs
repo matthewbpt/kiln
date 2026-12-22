@@ -172,7 +172,7 @@ fn percent_encode_component(id: &str) -> String {
 }
 
 /// `decodeURIComponent`, or `None` for a malformed escape or bytes that are not UTF-8.
-fn percent_decode(text: &str) -> Option<String> {
+pub(crate) fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

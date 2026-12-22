@@ -80,18 +80,18 @@ impl AppState {
     /// Whether "Add to chat" is possible in the selected thread: it has a composer to write in
     /// (the new-thread page has no terminal), and no question is waiting. A question's answer
     /// is plain text, so an excerpt could not ride along with it.
-    pub fn can_add_terminal_to_chat(&self) -> bool {
+    pub fn can_add_to_message(&self) -> bool {
         self.new_draft.is_none() && self.selected.is_some() && self.pending_question().is_none()
     }
 
     /// Stores `excerpt` in the selected thread's draft and returns the link to put in its text.
-    /// `None` when [`Self::can_add_terminal_to_chat`] says no.
+    /// `None` when [`Self::can_add_to_message`] says no.
     pub fn add_terminal_excerpt(
         &mut self,
         thread: &ThreadId,
         excerpt: TerminalExcerpt,
     ) -> Option<String> {
-        if self.selected.as_ref() != Some(thread) || !self.can_add_terminal_to_chat() {
+        if self.selected.as_ref() != Some(thread) || !self.can_add_to_message() {
             return None;
         }
         let reference = excerpt.reference();
