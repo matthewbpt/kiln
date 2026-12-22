@@ -9534,3 +9534,30 @@ fn a_comment_waits_while_the_agent_has_a_question(cx: &mut TestAppContext) {
         assert!(window.try_find_by_label(add).is_some());
     });
 }
+
+#[gpui_kit::test]
+fn choosing_other_lines_moves_the_comment_being_written(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    show_changes(cx, window, &pushed);
+    step_in(cx, window, &|window, cx| click_label(window, ADDED, cx));
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        window.input("why?", cx);
+        for _ in 0..400 {
+            if window.find("diff-lines").focused() == Some(true) {
+                break;
+            }
+            window.press("shift-tab", cx);
+            window.render_frame(cx);
+        }
+        window.press("down", cx);
+    });
+    frame(cx, window);
+    step_in(cx, window, &|window, cx| {
+        let lines = window.find("diff-lines");
+        assert_eq!(lines.label(), Some("Changed lines, sidebar.rs L5 selected"));
+        click_label(window, "Add the comment on sidebar.rs L5 to chat", cx);
+    });
+    let made = diff_comments(&workspace, cx);
+    assert_eq!((&*made[0].label, &*made[0].text), ("sidebar.rs L5", "why?"));
+}

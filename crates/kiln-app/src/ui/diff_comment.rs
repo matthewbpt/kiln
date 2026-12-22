@@ -120,7 +120,9 @@ impl Workspace {
         }
     }
 
-    fn diff_selection(&self, thread: &ThreadId) -> Option<LineSelection> {
+    /// The lines selected in the open thread's diff.
+    fn diff_selection(&self) -> Option<LineSelection> {
+        let thread = self.state.selected()?;
         let selected = self.diff_comments.threads.get(thread)?.selection.as_ref()?;
         Some(selected.lines)
     }
@@ -131,8 +133,19 @@ impl Workspace {
         };
         let scope = self.state.diffs().scope(&thread);
         let diff = self.diff_rows.diff.clone();
-        let commenting = self.diff_comments.threads.entry(thread).or_default();
+        let commenting = self
+            .diff_comments
+            .threads
+            .entry(thread.clone())
+            .or_default();
         commenting.selection = Some(Selected { scope, diff, lines });
+        // A comment being written is always about the lines shown as selected.
+        if let Some(captured) = self.captured_selection(&thread)
+            && let Some(commenting) = self.diff_comments.threads.get_mut(&thread)
+            && let Some(editor) = &mut commenting.editor
+        {
+            editor.captured = captured;
+        }
         cx.notify();
     }
 
@@ -148,9 +161,7 @@ impl Workspace {
         }
         let line = line_index(self.diff_rows.diff.files.get(file)?, hunk, line)?;
         let selected = self
-            .state
-            .selected()
-            .and_then(|thread| self.diff_selection(thread))
+            .diff_selection()
             .is_some_and(|lines| lines.contains(file, line));
         Some(CommentLine {
             file,
@@ -187,11 +198,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let from = this
-                        .state
-                        .selected()
-                        .and_then(|thread| this.diff_selection(thread))
-                        .filter(|_| event.modifiers.shift);
+                    let from = this.diff_selection().filter(|_| event.modifiers.shift);
                     let lines = from.map_or(LineSelection::at(at.file, at.line), |lines| {
                         lines.extended_to(at.file, at.line)
                     });
@@ -214,9 +221,7 @@ impl Workspace {
             return;
         }
         let Some(lines) = self
-            .state
-            .selected()
-            .and_then(|thread| self.diff_selection(thread))
+            .diff_selection()
             .filter(|lines| lines.file == at.file && lines.head != at.line)
         else {
             return;
@@ -294,10 +299,7 @@ impl Workspace {
     }
 
     fn step_diff(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
-        let from = self
-            .state
-            .selected()
-            .and_then(|thread| self.diff_selection(thread));
+        let from = self.diff_selection();
         let data = &self.diff_rows;
         let Some((lines, row)) = step(&data.rows, &data.diff, from, delta, extend) else {
             return;

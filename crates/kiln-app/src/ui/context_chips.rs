@@ -35,6 +35,11 @@ fn icon_of(excerpt: &Excerpt) -> Icon {
     })
 }
 
+/// A line of a file as the changes view draws it: tabs as spaces, no carriage return.
+pub(super) fn shown_line(text: &str) -> String {
+    text.trim_end_matches('\r').replace('\t', "    ")
+}
+
 /// The lines a comment is about, colored as in the changes view. Long ones scroll.
 pub(super) fn diff_block(
     id: impl Into<ElementId>,
@@ -58,7 +63,7 @@ pub(super) fn diff_block(
             .child(if text.is_empty() {
                 " ".to_owned()
             } else {
-                text.replace('\t', "    ")
+                shown_line(text)
             })
     };
     div()

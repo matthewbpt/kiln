@@ -159,8 +159,9 @@ fn table() -> Vec<Spec> {
         // The changes view's lines: choose some with the arrows and Shift, comment with Enter.
         spec("down", DiffLineNext, Some("DiffLines")).named("Next Diff Line"),
         spec("up", DiffLinePrevious, Some("DiffLines")).named("Previous Diff Line"),
-        spec("shift-down", DiffLinesExtendDown, Some("DiffLines")).named("Select More Diff Lines"),
-        spec("shift-up", DiffLinesExtendUp, Some("DiffLines")).named("Select Fewer Diff Lines"),
+        spec("shift-down", DiffLinesExtendDown, Some("DiffLines"))
+            .named("Extend Diff Selection Down"),
+        spec("shift-up", DiffLinesExtendUp, Some("DiffLines")).named("Extend Diff Selection Up"),
         spec("enter", CommentOnDiffLines, Some("DiffLines")).named("Comment on Diff Lines"),
         // Beside the chip of a cited response, or of an excerpt, in the message.
         spec(

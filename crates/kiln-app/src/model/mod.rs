@@ -1093,7 +1093,7 @@ pub struct AppState {
     drafts: HashMap<ThreadId, String>,
     /// The files waiting in each thread's composer.
     composer_attachments: HashMap<ThreadId, ComposerAttachments>,
-    /// The terminal output quoted in each thread's draft (see `composer_context`).
+    /// The terminal output and diff comments in each thread's draft (see `composer_context`).
     composer_excerpts: HashMap<ThreadId, Vec<Excerpt>>,
     /// What Enter does while the agent runs.
     follow_up: FollowUp,

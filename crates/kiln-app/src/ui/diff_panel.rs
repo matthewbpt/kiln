@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::Workspace;
+use super::context_chips::shown_line;
 use super::diff_comment::line_name;
 use super::right_panel::TOOLBAR_HEIGHT;
 use super::thread_view::mono_font;
@@ -453,7 +454,7 @@ impl Workspace {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .when(l.kind == LineKind::Marker, |d| d.italic())
-                            .child(l.text.replace('\t', "    ")),
+                            .child(shown_line(&l.text)),
                     )
                     .into_any_element()
             }

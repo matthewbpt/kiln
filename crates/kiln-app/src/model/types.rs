@@ -564,7 +564,7 @@ pub enum ItemKind {
         text: String,
         /// Images and files sent with it.
         attachments: Vec<MessageAttachment>,
-        /// The terminal output quoted in it: the records its `[label](t3-context://…)` links
+        /// The terminal output and diff comments in it: the records its `[label](t3-context://…)` links
         /// name, kept with the text so the excerpt shows however the terminal has changed.
         context: Vec<Excerpt>,
     },

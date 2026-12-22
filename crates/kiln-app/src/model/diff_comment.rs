@@ -251,4 +251,15 @@ deleted file mode 100644
         assert_eq!(go(Some(end), 1, false).0, LineSelection::at(2, 0));
         assert_eq!(go(Some(end), 1, true), (end, 8));
     }
+
+    #[test]
+    fn a_change_of_line_endings_can_be_told_from_the_excerpt() {
+        let diff = parse(
+            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@ top\r\n-foo\r\n+foo\n",
+        );
+        assert_eq!(diff.files[0].hunks[0].header, "@@ -1 +1 @@ top");
+        let lines = LineSelection::at(0, 0).extended_to(0, 1);
+        let made = lines.comment("id", DiffScope::FullThread, &diff).unwrap();
+        assert_eq!(made.diff, "@@ -1,1 +1,1 @@\n-foo\r\n+foo");
+    }
 }

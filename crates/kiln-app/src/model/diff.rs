@@ -141,7 +141,9 @@ pub fn parse(text: &str) -> ParsedDiff {
     let (mut old_no, mut new_no) = (0u32, 0u32);
     let mut in_hunk = false;
 
-    for line in text.lines() {
+    for raw in text.split_terminator('\n') {
+        // A carriage return is part of a file's line, and only that.
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
         if let Some(rest) = line.strip_prefix("diff --git ") {
             files.extend(current.take());
             let (old, new) = git_header_paths(rest);
@@ -162,10 +164,10 @@ pub fn parse(text: &str) -> ParsedDiff {
         if in_hunk && !line.starts_with("@@") && !line.starts_with("diff ") {
             let hunk = file.hunks.last_mut().expect("in a hunk");
             let (kind, text) = match line.as_bytes().first() {
-                Some(b'+') => (LineKind::Added, &line[1..]),
-                Some(b'-') => (LineKind::Removed, &line[1..]),
+                Some(b'+') => (LineKind::Added, &raw[1..]),
+                Some(b'-') => (LineKind::Removed, &raw[1..]),
                 Some(b'\\') => (LineKind::Marker, line),
-                _ => (LineKind::Context, line.get(1..).unwrap_or("")),
+                _ => (LineKind::Context, raw.get(1..).unwrap_or("")),
             };
             let (old, new) = match kind {
                 LineKind::Added => {
