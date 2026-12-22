@@ -11,7 +11,7 @@ use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::*;
 
 use super::Workspace;
-use crate::model::notifications::{Reason, Sound, Viewer, present};
+use crate::model::notifications::{Reason, Sound, Viewer, present, title};
 use crate::model::{NotificationMode, NotificationSettings, ThreadId};
 use crate::notify::{Delivery, Desktop};
 use crate::theme::ActiveTokens as _;
@@ -70,7 +70,7 @@ impl Workspace {
                 let thread = alert.thread.clone();
                 self.delivery.show(
                     Desktop {
-                        title: alert.reason.title().to_owned(),
+                        title: title(alert.reason).to_owned(),
                         body: alert.body.clone(),
                     },
                     Box::new(move || {
@@ -151,7 +151,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(toast.alert.reason.title()),
+                                    .child(title(toast.alert.reason)),
                             )
                             .child(
                                 div()

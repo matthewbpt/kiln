@@ -8,6 +8,7 @@
 //! - [`ingest`] turns a [`ProviderInput`] (what a provider adapter reports) into a [`Plan`].
 //! - [`thread_shell`] derives the sidebar row from a projection.
 
+pub mod alerts;
 mod build;
 mod caps;
 mod ctx;
@@ -49,7 +50,8 @@ pub use projection::{apply, empty_projection, refresh_visible_turn_items};
 pub use query::{promote_steers, queued_in_delivery_order, run_message};
 pub use rejection::Rejection;
 pub use settlement::{
-    AutoSettleRules, auto_settlement_at, is_auto_settlement_candidate, is_snoozed,
+    AutoSettleRules, auto_settlement_at, background_work_holds, is_auto_settlement_candidate,
+    is_snoozed,
 };
 pub use shell::{runless_shell_status, running_subagent_count, thread_shell};
 
