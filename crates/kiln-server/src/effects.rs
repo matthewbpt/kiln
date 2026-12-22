@@ -806,7 +806,11 @@ impl OrchestratorEffects {
         }
         Ok(TurnMessage {
             message_id: message.id.to_string(),
-            text: message.text.clone(),
+            // The agent reads composer context references as markers and records, not links.
+            text: kiln_protocol::composer_context::project_for_provider(
+                &message.text,
+                message.context.as_ref(),
+            ),
             attachments,
         })
     }

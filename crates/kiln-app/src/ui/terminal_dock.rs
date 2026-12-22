@@ -194,6 +194,11 @@ impl Workspace {
                     }
                 }
                 PaneEvent::Exited { success: false } => cx.notify(),
+                PaneEvent::AddToChat { text } => {
+                    if let Some(pane) = pane.upgrade() {
+                        this.add_terminal_to_chat(&thread, &pane, text, window, cx);
+                    }
+                }
             }
         });
         let entry = self.terminals.entry(thread.clone()).or_default();

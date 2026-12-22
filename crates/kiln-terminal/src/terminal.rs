@@ -5,8 +5,8 @@ use ghostty_vt::{
     key::{Encoder, OptionAsAlt},
     paste,
     screen::TrackedGridRef,
-    selection::{FormatOptions, Selection},
-    terminal::{Mode, Point as VtPoint, PointCoordinate, ScrollViewport},
+    selection::{FormatOptions, Order, Selection},
+    terminal::{Mode, Point as VtPoint, PointCoordinate, PointSpace, ScrollViewport},
 };
 
 use crate::{
@@ -278,6 +278,34 @@ impl Terminal {
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    /// The selection as T3's "Add to chat" captures it: the text, and the one-based buffer
+    /// rows (scrollback included, each soft-wrapped row counted) that hold it. Blank rows
+    /// dragged over at either end are not counted. `None` without a selection, or one with
+    /// no text.
+    pub fn selection_snapshot(&self) -> Option<SelectionSnapshot> {
+        let selection = self.vt.selection().ok()??;
+        let start = selection.to_ordered(&self.vt, Order::Forward).ok()?.start();
+        let first_row = self
+            .vt
+            .point_from_grid_ref(&start, PointSpace::Screen)
+            .ok()??
+            .y;
+        let text = normalize_selection_text(&self.selection_text()?);
+        if text.is_empty() {
+            return None;
+        }
+        let rows = self
+            .vt
+            .format_selection_alloc(FormatOptions::new().with_trim(true))
+            .ok()??;
+        let (line_start, line_end) = line_range(first_row, &String::from_utf8_lossy(&rows))?;
+        Some(SelectionSnapshot {
+            text,
+            line_start,
+            line_end,
+        })
+    }
+
     /// The grid size in cells.
     pub fn size(&self) -> Size {
         Size {
@@ -332,6 +360,32 @@ impl Terminal {
     pub fn snapshot(&mut self) -> Snapshot {
         self.builder.snapshot(&self.vt)
     }
+}
+
+/// What a selection holds, for quoting it elsewhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionSnapshot {
+    /// The selected text with soft wraps joined, CRLF as LF and no leading or trailing newlines.
+    pub text: String,
+    /// The first buffer row holding text, one-based.
+    pub line_start: u32,
+    /// The last buffer row holding text, one-based.
+    pub line_end: u32,
+}
+
+/// CRLF as LF, without leading or trailing newlines.
+fn normalize_selection_text(text: &str) -> String {
+    text.replace("\r\n", "\n").trim_matches('\n').to_owned()
+}
+
+/// The one-based first and last rows with text, given the zero-based row the selection starts
+/// on and its text with one line per row. `None` when every row is blank.
+fn line_range(first_row: u32, rows_text: &str) -> Option<(u32, u32)> {
+    let rows = rows_text.replace("\r\n", "\n");
+    let lines: Vec<&str> = rows.split('\n').collect();
+    let first = lines.iter().position(|l| !l.is_empty())?;
+    let last = lines.iter().rposition(|l| !l.is_empty())?;
+    Some((first_row + 1 + first as u32, first_row + 1 + last as u32))
 }
 
 fn viewport(p: Point) -> VtPoint {

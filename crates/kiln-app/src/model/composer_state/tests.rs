@@ -359,6 +359,7 @@ fn queued(run: &str, text: &str) -> QueuedMessage {
         message_id: ItemId::new(format!("m-{run}")),
         text: text.into(),
         attachments: Vec::new(),
+        context: None,
     }
 }
 
@@ -478,7 +479,8 @@ fn editing_loads_the_message_and_saving_edits_that_run() {
         Some(Command::EditQueuedRun {
             thread_id: ThreadId::new("t1"),
             run_id: "r2".into(),
-            text: "second, better".into()
+            text: "second, better".into(),
+            context: None,
         })
     );
     // The draft that was there comes back.
@@ -583,4 +585,122 @@ fn a_pick_whose_word_has_moved_on_is_dropped_not_misapplied() {
     // The text changed under the popup: its range no longer sits on character boundaries.
     assert_eq!(s.accept_menu_item(None, "ééé"), None);
     assert!(s.composer_menu().is_none());
+}
+
+// ---- quoted terminal output ----------------------------------------------------------------
+
+fn excerpt(id: &str) -> TerminalExcerpt {
+    TerminalExcerpt::new(id, "term-1", "Build", (12, 13), "error: one\nerror: two")
+}
+
+fn quote(s: &mut AppState, id: &str, before: &str) -> String {
+    let reference = s
+        .add_terminal_excerpt(&ThreadId::new("t1"), excerpt(id))
+        .unwrap();
+    s.set_draft(format!("{before}{reference}"));
+    reference
+}
+
+#[test]
+fn a_quoted_excerpt_is_sent_as_context_and_the_draft_is_left_empty() {
+    let mut s = state();
+    let reference = quote(&mut s, "a", "why ");
+    assert_eq!(
+        reference,
+        "[Build lines 12-13](t3-context://v1/terminal/terminal_a)"
+    );
+    let Some(Command::SendMessage { text, context, .. }) = s.submit_composer(t(1)) else {
+        panic!("sent")
+    };
+    assert_eq!(text, format!("why {reference}"));
+    let context = context.unwrap();
+    assert_eq!(context["records"][0]["text"], "error: one\nerror: two");
+    assert_eq!(context["records"][0]["lineStart"], 12);
+    assert!(s.composer_excerpts().is_empty());
+    // The sent message keeps the excerpt for its chip.
+    let items = s.transcript(&ThreadId::new("t1")).items();
+    let ItemKind::UserMessage { context, .. } = &items.last().unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(context[0].text, "error: one\nerror: two");
+}
+
+#[test]
+fn a_chip_alone_can_be_sent() {
+    let mut s = state();
+    quote(&mut s, "a", "");
+    assert_eq!(s.composer_action(), ComposerAction::Send { enabled: true });
+    assert!(s.submit_composer(t(1)).is_some());
+}
+
+#[test]
+fn removing_the_chip_drops_the_excerpt() {
+    let mut s = state();
+    quote(&mut s, "a", "keep ");
+    assert_eq!(s.composer_excerpts().len(), 1);
+    s.set_draft("keep ");
+    assert!(s.composer_excerpts().is_empty());
+}
+
+#[test]
+fn excerpts_stay_with_their_own_thread_draft() {
+    let mut s = state();
+    quote(&mut s, "a", "");
+    assert_eq!(s.composer_excerpts().len(), 1);
+    // Output quoted for a thread that is not on screen is refused.
+    assert!(
+        s.add_terminal_excerpt(&ThreadId::new("t2"), excerpt("b"))
+            .is_none()
+    );
+    assert_eq!(s.composer_excerpts().len(), 1);
+}
+
+#[test]
+fn a_link_with_no_excerpt_is_not_sent() {
+    let mut s = state();
+    s.set_draft("look [x](t3-context://v1/terminal/terminal_gone) here");
+    let Some(Command::SendMessage { text, context, .. }) = s.submit_composer(t(1)) else {
+        panic!("sent")
+    };
+    assert_eq!(text, "look  here");
+    assert!(context.is_none());
+}
+
+#[test]
+fn editing_a_queued_message_keeps_its_excerpt_and_the_stashed_drafts() {
+    let mut s = state();
+    running(&mut s);
+    quote(&mut s, "mine", "draft ");
+    let first = s
+        .add_terminal_excerpt(&ThreadId::new("t1"), excerpt("q"))
+        .unwrap();
+    let context = wire_context(&[excerpt("q")]);
+    s.set_queue(
+        ThreadId::new("t1"),
+        ThreadQueue {
+            messages: vec![QueuedMessage {
+                text: format!("again {first}"),
+                context: Some(context),
+                ..queued("r1", "")
+            }],
+            ..ThreadQueue::default()
+        },
+    );
+    s.begin_edit_queued("r1").unwrap();
+    // The stashed draft's excerpt survives the text changing.
+    s.set_draft(format!("again, edited {first}"));
+    assert_eq!(s.composer_excerpts().len(), 2);
+    let Some(Command::EditQueuedRun { text, context, .. }) = s.submit_composer(t(2)) else {
+        panic!("saved")
+    };
+    assert_eq!(text, format!("again, edited {first}"));
+    assert_eq!(context.unwrap()["records"][0]["contextId"], "terminal_q");
+    assert!(s.draft().starts_with("draft "));
+    assert_eq!(s.composer_excerpts().len(), 1);
+}
+
+fn wire_context(excerpts: &[TerminalExcerpt]) -> serde_json::Value {
+    kiln_protocol::composer_context::message_context(
+        excerpts.iter().map(TerminalExcerpt::record).collect(),
+    )
 }

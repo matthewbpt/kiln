@@ -24,6 +24,7 @@ fn user(id: &str, seconds: i64) -> TranscriptItem {
         kind: ItemKind::UserMessage {
             text: "Build it".into(),
             attachments: Vec::new(),
+            context: Vec::new(),
         },
     }
 }

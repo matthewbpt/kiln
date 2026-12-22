@@ -157,6 +157,7 @@ fn streamed_changes_become_item_upserts() {
         kind: ItemKind::UserMessage {
             text: "hi".into(),
             attachments: Vec::new(),
+            context: Vec::new(),
         },
     }));
     let updates = transcript_updates(&tid(), Some(&prev), &mut next);

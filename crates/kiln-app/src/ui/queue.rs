@@ -368,6 +368,7 @@ impl Workspace {
             message_id: crate::model::ItemId::new(format!("m-{run}")),
             text: text.to_owned(),
             attachments: Vec::new(),
+            context: None,
         };
         self.apply_update(
             Update::QueueLoaded {

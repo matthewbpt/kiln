@@ -13,6 +13,7 @@ pub mod attachments;
 pub mod background;
 pub mod catalog;
 pub mod checkpoints;
+pub mod composer_context;
 pub mod composer_menu;
 mod composer_state;
 pub mod diff;
@@ -423,6 +424,8 @@ pub enum Command {
         runtime_mode: RuntimeMode,
         /// Uploaded before the message is sent.
         attachments: Vec<kiln_client::attachments::OutgoingAttachment>,
+        /// The records the text's `t3-context://` links name, as the message's `context`.
+        context: Option<serde_json::Value>,
         /// Start a run, queue behind the running one, or steer it.
         mode: SendMode,
     },
@@ -445,6 +448,8 @@ pub enum Command {
         thread_id: ThreadId,
         run_id: String,
         text: String,
+        /// The message's records after the edit; `None` leaves them as they were.
+        context: Option<serde_json::Value>,
     },
     /// Drop a queued message (`queued-run.cancel`).
     CancelQueuedRun {
@@ -1083,6 +1088,8 @@ pub struct AppState {
     drafts: HashMap<ThreadId, String>,
     /// The files waiting in each thread's composer.
     composer_attachments: HashMap<ThreadId, ComposerAttachments>,
+    /// The terminal output quoted in each thread's draft (see `composer_context`).
+    composer_excerpts: HashMap<ThreadId, Vec<TerminalExcerpt>>,
     /// What Enter does while the agent runs.
     follow_up: FollowUp,
     /// The messages waiting behind each thread's running agent.
@@ -1648,6 +1655,7 @@ impl AppState {
             self.background_details = None;
         }
         self.drafts.remove(id);
+        self.composer_excerpts.remove(id);
         self.composer_overrides.remove(id);
         self.pending_send.remove(id);
         self.queues.remove(id);
@@ -2041,7 +2049,9 @@ impl AppState {
         }
         match &self.selected {
             Some(id) => {
+                let id = id.clone();
                 self.drafts.insert(id.clone(), text);
+                self.prune_excerpts(&id);
             }
             None => self.orphan_draft = text,
         }
@@ -2474,16 +2484,19 @@ impl AppState {
         self.menu = None;
         if self.editing_queued.contains_key(&thread_id) {
             // A queued message cannot be emptied: remove it instead.
-            if self.draft().trim().is_empty() {
+            let original = self.editing_queued[&thread_id].original_context.clone();
+            let (text, context) = self.message_context(&thread_id, self.draft(), original.as_ref());
+            if text.is_empty() {
                 return None;
             }
             let editing = self.editing_queued.remove(&thread_id).expect("checked");
-            let text = self.draft().trim().to_string();
             self.drafts.insert(thread_id.clone(), editing.stashed);
+            self.prune_excerpts(&thread_id);
             return Some(Command::EditQueuedRun {
                 thread_id,
                 run_id: editing.run_id,
                 text,
+                context,
             });
         }
         let (model, runtime_mode) = self.composer_selection(&thread_id)?;
@@ -2493,7 +2506,10 @@ impl AppState {
             alternate,
             self.composer_can_steer(),
         );
-        let text = self.draft().trim().to_string();
+        let (text, context) = self.message_context(&thread_id, self.draft(), None);
+        if text.is_empty() && self.composer_attachments().is_empty() {
+            return None;
+        }
         let message_id = ItemId::new(uuid::Uuid::new_v4().to_string());
         let (attachments, shown) = self
             .composer_attachments
@@ -2502,6 +2518,7 @@ impl AppState {
             .unwrap_or_default();
 
         self.drafts.remove(&thread_id);
+        self.composer_excerpts.remove(&thread_id);
         // A queued message is not part of the conversation yet: it waits above the composer
         // until its run starts.
         if mode != SendMode::Queue {
@@ -2515,6 +2532,7 @@ impl AppState {
                     kind: ItemKind::UserMessage {
                         text: text.clone(),
                         attachments: shown,
+                        context: TerminalExcerpt::in_context(context.as_ref()),
                     },
                 });
             if let Some(shell) = self.threads.get_mut(&thread_id) {
@@ -2529,6 +2547,7 @@ impl AppState {
             model,
             runtime_mode,
             attachments,
+            context,
             mode,
         })
     }

@@ -5574,6 +5574,7 @@ mod composer_f2 {
             message_id: ItemId::new(format!("m-{run}")),
             text: text.into(),
             attachments: Vec::new(),
+            context: None,
         }
     }
 
@@ -6350,6 +6351,7 @@ fn messages_are_selectable_and_copy_their_whole_text(cx: &mut TestAppContext) {
                 ItemKind::UserMessage {
                     text: asked.into(),
                     attachments: vec![],
+                    context: Vec::new(),
                 },
             ),
             item(
@@ -6438,6 +6440,7 @@ fn user_bubbles_fit_short_text_on_one_line_and_wrap_long_text(cx: &mut TestAppCo
             kind: ItemKind::UserMessage {
                 text: text.into(),
                 attachments: vec![],
+                context: Vec::new(),
             },
         })
     };
@@ -8571,6 +8574,7 @@ fn open_with_three_images(cx: &mut TestAppContext) -> Hooked {
                     image(2, "two.png"),
                     image(3, "three.png"),
                 ],
+                context: Vec::new(),
             },
         })],
     })

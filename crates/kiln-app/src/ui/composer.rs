@@ -134,11 +134,26 @@ impl Workspace {
             })
             .when_some(menu, |card, menu| card.child(menu))
             .when_some(editing_banner, |card, banner| card.child(banner))
+            .when_some(self.render_composer_excerpt(&tokens, cx), |card, e| {
+                card.child(e)
+            })
             .when_some(strip, |card, strip| card.child(strip))
             .child(
                 div().px_2().pt_2().child(
                     Textarea::new(&self.composer)
                         .token(|context, _, cx| super::composer_menu::mention_chip(context, cx))
+                        .on_token_click({
+                            let entity = entity.clone();
+                            move |event, _, cx| {
+                                if let Some((_, id)) =
+                                    kiln_protocol::composer_context::parse_href(event.token().id())
+                                {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        this.inspect_composer_context(id, cx)
+                                    });
+                                }
+                            }
+                        })
                         .aria_label("Message")
                         .appearance(false)
                         .bordered(false)

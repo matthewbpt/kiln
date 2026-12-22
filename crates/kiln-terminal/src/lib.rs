@@ -18,7 +18,7 @@ mod theme;
 pub use input::{Key, KeyEvent, Modifiers};
 pub use pty::{ExitStatus, Output, OutputReceiver, SpawnOptions};
 pub use snapshot::{Attrs, Cell, CellWidth, Cursor, CursorShape, Row, Scroll, Snapshot, Underline};
-pub use terminal::{Input, InputReceiver, Point, Size, Terminal, TerminalEvent};
+pub use terminal::{Input, InputReceiver, Point, SelectionSnapshot, Size, Terminal, TerminalEvent};
 pub use theme::{Rgb, Theme};
 
 /// Errors from the terminal model.

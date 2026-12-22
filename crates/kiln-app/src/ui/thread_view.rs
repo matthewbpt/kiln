@@ -977,9 +977,14 @@ impl Workspace {
             .filter(|target| target.message_id.as_deref() == Some(item.id.as_str()))
             .map(|target| target.query.clone());
         match &item.kind {
-            ItemKind::UserMessage { text, attachments } => {
+            ItemKind::UserMessage {
+                text,
+                attachments,
+                context,
+            } => {
                 let attachments =
                     self.render_message_attachments(&item.id, attachments, tokens, cx);
+                let excerpts = self.render_message_excerpts(&item.id, text, context, tokens, cx);
                 // "Edit from here": back to before this message (T3's pencil on a user message).
                 let can_edit = self
                     .list_thread
@@ -1025,6 +1030,7 @@ impl Workspace {
                             .gap_2()
                             .min_w_0()
                             .when_some(attachments, |d, a| d.child(a))
+                            .when_some(excerpts, |d, e| d.child(e))
                             .when(!text.is_empty(), |d| {
                                 d.child(
                                     // The copy button sits under the bubble's right edge.
