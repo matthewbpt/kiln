@@ -9,6 +9,7 @@ use std::cell::Cell as StdCell;
 use std::ops::Range;
 use std::rc::Rc;
 
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::*;
 use kiln_terminal::{
     CellWidth, CursorShape, InputReceiver, Output, OutputReceiver, Point as GridPoint, Rgb, Size,
@@ -35,6 +36,12 @@ pub enum PaneEvent {
     /// The child exited; `success` is a zero exit code.
     Exited {
         success: bool,
+    },
+    /// "Add to chat" was chosen from the selection menu. `text` is the selection the menu was
+    /// opened on: the owner re-reads the selection and goes on only if it still says this (output
+    /// may have moved it while the menu was open).
+    AddToChat {
+        text: String,
     },
 }
 
@@ -276,6 +283,41 @@ impl TerminalPane {
         self.term.selection_text()
     }
 
+    /// The selected text and the buffer rows holding it, as "Add to chat" quotes them.
+    pub fn selection_snapshot(&self) -> Option<kiln_terminal::SelectionSnapshot> {
+        self.term.selection_snapshot()
+    }
+
+    /// The selection menu: Add to chat and Copy while something is selected, and Paste.
+    fn build_menu(
+        pane: &Entity<Self>,
+        menu: gpui_kit::component::menu::PopupMenu,
+        cx: &App,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        let selection = pane.read(cx).term.selection_snapshot();
+        let mut menu = menu;
+        if let Some(selection) = selection {
+            let (add, copy) = (pane.clone(), pane.clone());
+            let quoted = selection.text;
+            menu = menu
+                .item(PopupMenuItem::new("Add to chat").on_click(move |_, _, cx| {
+                    let text = quoted.clone();
+                    add.update(cx, |_, cx| cx.emit(PaneEvent::AddToChat { text }));
+                }))
+                .item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
+                    if let Some(text) = copy.read(cx).term.selection_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }));
+        }
+        let paste = pane.clone();
+        menu.item(PopupMenuItem::new("Paste").on_click(move |_, _, cx| {
+            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                paste.update(cx, |pane, cx| pane.paste_text(&text, cx));
+            }
+        }))
+    }
+
     fn refresh(&mut self) {
         self.snapshot = self.term.snapshot();
         self.cache.update(&self.snapshot);
@@ -485,6 +527,7 @@ impl Render for TerminalPane {
         let bounds_cell = self.bounds.clone();
         let paint_entity = entity.clone();
 
+        let menu_pane = entity.clone();
         div()
             .id("terminal-pane")
             .key_context("Terminal")
@@ -497,6 +540,7 @@ impl Render for TerminalPane {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .context_menu(move |menu, _, cx| Self::build_menu(&menu_pane, menu, cx))
             .child(
                 canvas(
                     move |bounds, _window, cx| {

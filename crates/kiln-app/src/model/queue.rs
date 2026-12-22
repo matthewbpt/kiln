@@ -82,6 +82,9 @@ pub struct QueuedMessage {
     pub message_id: ItemId,
     pub text: String,
     pub attachments: Vec<MessageAttachment>,
+    /// The message's `context` as sent, kept whole so an edit leaves the records it does not
+    /// touch alone.
+    pub context: Option<serde_json::Value>,
 }
 
 /// A thread's queue, as its projection says.
@@ -131,6 +134,8 @@ pub struct EditingQueued {
     pub original: String,
     /// The draft that was in the composer, restored when editing ends.
     pub stashed: String,
+    /// The `context` the message had when editing began.
+    pub original_context: Option<serde_json::Value>,
 }
 
 #[cfg(test)]

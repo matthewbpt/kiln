@@ -33,11 +33,31 @@ const SEARCH_DELAY: Duration = Duration::from_millis(90);
 /// The message's text with its file mentions marked as chips (atomic units of the field).
 pub(super) fn content_with_mentions(text: &str) -> InputContent {
     let mut content = InputContent::new(text.to_owned());
-    for mention in find_mentions(text) {
-        let source = text[mention.range.clone()].to_owned();
-        let token =
-            InlineToken::new(mention.path.clone(), source).with_label(basename(&mention.path));
-        if let Ok(next) = content.clone().with_token(mention.range, token) {
+    let mut tokens: Vec<(std::ops::Range<usize>, InlineToken)> = find_mentions(text)
+        .into_iter()
+        .map(|mention| {
+            let source = text[mention.range.clone()].to_owned();
+            let token =
+                InlineToken::new(mention.path.clone(), source).with_label(basename(&mention.path));
+            (mention.range, token)
+        })
+        .collect();
+    // Quoted terminal output is a chip too; its token is named by the link's destination.
+    tokens.extend(
+        crate::model::composer_context::terminal_links(text)
+            .into_iter()
+            .map(|link| {
+                let token = InlineToken::new(
+                    kiln_protocol::composer_context::href("terminal", &link.context_id),
+                    text[link.range.clone()].to_owned(),
+                )
+                .with_label(link.label);
+                (link.range, token)
+            }),
+    );
+    tokens.sort_by_key(|(range, _)| range.start);
+    for (range, token) in tokens {
+        if let Ok(next) = content.clone().with_token(range, token) {
             content = next;
         }
     }
@@ -51,6 +71,11 @@ pub(super) fn mention_chip(
 ) -> AnyElement {
     let tokens = *cx.tokens();
     let path = context.token().id().to_string();
+    if path.starts_with("t3-context://") {
+        return InputToken::new(context)
+            .icon(Icon::new(IconName::SquareTerminal).text_color(tokens.muted_foreground))
+            .into_any_element();
+    }
     let (icon, color) = file_icon(icon_kind(&path), false, &tokens);
     InputToken::new(context)
         .icon(icon.text_color(color))

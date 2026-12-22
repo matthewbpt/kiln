@@ -214,3 +214,50 @@ fn selection_survives_scrolling_the_viewport() {
     t.scroll_to_bottom();
     assert_eq!(t.selection_text().as_deref(), Some("first"));
 }
+
+#[test]
+fn selection_snapshot_rows_follow_scrollback_and_ignore_blank_rows() {
+    let mut t = term(10, 3);
+    // Six rows of output in a three-row grid: "a".."c" scroll into history.
+    t.feed(b"a\r\nb\r\nc\r\nd\r\ne\r\nf");
+    assert!(t.selection_snapshot().is_none());
+
+    // Viewport row 0 is now buffer row 3 (zero-based) -> line 4.
+    t.selection_start(Point { col: 0, row: 0 });
+    t.selection_extend(Point { col: 0, row: 1 });
+    let s = t.selection_snapshot().unwrap();
+    assert_eq!(s.text, "d\ne");
+    assert_eq!((s.line_start, s.line_end), (4, 5));
+
+    // Scrolling the viewport does not move the buffer rows.
+    t.scroll_lines(-2);
+    let s = t.selection_snapshot().unwrap();
+    assert_eq!((s.line_start, s.line_end), (4, 5));
+
+    // A backwards drag reports the same rows.
+    t.scroll_to_bottom();
+    t.selection_start(Point { col: 0, row: 1 });
+    t.selection_extend(Point { col: 0, row: 0 });
+    let s = t.selection_snapshot().unwrap();
+    assert_eq!((s.line_start, s.line_end), (4, 5));
+}
+
+#[test]
+fn selection_snapshot_counts_wrapped_rows_and_trims_blank_edges() {
+    let mut t = term(6, 6);
+    // "abcdefgh" wraps over rows 0-1; row 2 blank; row 3 "xyz".
+    t.feed(b"abcdefgh\r\n\r\nxyz");
+    t.selection_start(Point { col: 0, row: 0 });
+    t.selection_extend(Point { col: 5, row: 3 });
+    let s = t.selection_snapshot().unwrap();
+    // Copy keeps soft wraps joined; rows are buffer rows.
+    assert_eq!(s.text, "abcdefgh\n\nxyz");
+    assert_eq!((s.line_start, s.line_end), (1, 4));
+
+    // Blank rows dragged over at either end add no lines.
+    t.selection_start(Point { col: 0, row: 2 });
+    t.selection_extend(Point { col: 5, row: 3 });
+    let s = t.selection_snapshot().unwrap();
+    assert_eq!(s.text, "xyz");
+    assert_eq!((s.line_start, s.line_end), (4, 4));
+}

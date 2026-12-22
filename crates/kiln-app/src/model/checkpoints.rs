@@ -136,6 +136,7 @@ mod tests {
                     kind: ItemKind::UserMessage {
                         text: "fix the build".into(),
                         attachments: Vec::new(),
+                        context: Vec::new(),
                     },
                 })],
             )],

@@ -397,6 +397,7 @@ impl DemoInner {
                 kind: ItemKind::UserMessage {
                     text: queued.text.clone(),
                     attachments: queued.attachments,
+                    context: Vec::new(),
                 },
             }),
         });
@@ -640,6 +641,7 @@ impl Backend for DemoBackend {
                 runtime_mode,
                 model,
                 attachments,
+                context: _,
                 mode,
             } => {
                 let shown_attachments: Vec<MessageAttachment> = attachments
@@ -668,6 +670,7 @@ impl Backend for DemoBackend {
                             message_id,
                             text,
                             attachments: shown_attachments,
+                            context: None,
                         });
                     inner.publish_queue(&thread_id);
                     return;
@@ -683,6 +686,7 @@ impl Backend for DemoBackend {
                             kind: ItemKind::UserMessage {
                                 text: text.clone(),
                                 attachments: shown_attachments,
+                                context: Vec::new(),
                             },
                         }),
                     });
@@ -704,6 +708,7 @@ impl Backend for DemoBackend {
                 thread_id,
                 run_id,
                 text,
+                context: _,
             } => {
                 let mut inner = self.inner.lock().unwrap();
                 if let Some(queued) = inner
@@ -950,6 +955,7 @@ impl Backend for DemoBackend {
                     model,
                     runtime_mode,
                     attachments,
+                    context: None,
                     mode: SendMode::Start,
                 });
             }
@@ -2032,7 +2038,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 text: "Build the GPUI app shell: sidebar with environments → projects → threads, \
                        a transcript and a composer. Keep the view-model pure."
                     .into(),
-                attachments: Vec::new(),
+                attachments: Vec::new(), context: Vec::new(),
             },
         ),
         item(
@@ -2117,7 +2123,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             ItemKind::UserMessage {
                 text: "checkpoint::restore_roundtrip fails ~1 in 20 runs on Linux. Find out why."
                     .into(),
-                attachments: Vec::new(),
+                attachments: Vec::new(), context: Vec::new(),
             },
         ),
         item(
@@ -2189,7 +2195,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             "d1",
             ItemKind::UserMessage {
                 text: "Add a side-by-side diff view for checkpoints.".into(),
-                attachments: Vec::new(),
+                attachments: Vec::new(), context: Vec::new(),
             },
         ),
         item(
@@ -2233,7 +2239,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             ItemKind::UserMessage {
                 text: "Run the workspace tests in the background and tell me when they finish."
                     .into(),
-                attachments: Vec::new(),
+                attachments: Vec::new(), context: Vec::new(),
             },
         ),
         item(
@@ -2359,6 +2365,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             ItemKind::UserMessage {
                 text: "Draft the migration plan for the orchestration tables.".into(),
                 attachments: Vec::new(),
+                context: Vec::new(),
             },
         ),
         turn_item(
@@ -2440,6 +2447,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             ItemKind::UserMessage {
                 text: "Add a rollback section and link it from the README.".into(),
                 attachments: Vec::new(),
+                context: Vec::new(),
             },
         ),
         turn_item("r4a", "run-r2", at_secs(20, 3), edit("docs/migration.md")),
@@ -2503,6 +2511,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                     i + 1
                 ),
                 attachments: Vec::new(),
+                context: Vec::new(),
             },
         ));
         long_items.push(item(
@@ -2642,6 +2651,7 @@ pub fn demo_linked_transcript(with_earlier: bool) -> Vec<TranscriptItem> {
             kind: ItemKind::UserMessage {
                 text: "Set up the benchmark harness on this machine first.".into(),
                 attachments: Vec::new(),
+                context: Vec::new(),
             },
         });
         items.push(TranscriptItem {
@@ -2661,6 +2671,7 @@ pub fn demo_linked_transcript(with_earlier: bool) -> Vec<TranscriptItem> {
         kind: ItemKind::UserMessage {
             text: "Run the benchmarks on the devbox and report anything slower than main.".into(),
             attachments: Vec::new(),
+            context: Vec::new(),
         },
     });
     items.push(TranscriptItem {

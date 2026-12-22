@@ -763,6 +763,7 @@ fn sending_a_message_dispatches_message_dispatch_with_the_composers_model() {
         runtime_mode: RuntimeMode::FullAccess,
         attachments: Vec::new(),
         mode: SendMode::Start,
+        context: None,
     };
     let wire = dispatch_command(
         &command,
@@ -1000,6 +1001,7 @@ fn a_changed_composer_mode_is_applied_before_the_message() {
         runtime_mode: RuntimeMode::ApprovalRequired,
         attachments: Vec::new(),
         mode: SendMode::Start,
+        context: None,
     };
     let facts = |mode| ThreadFacts {
         runtime_mode: mode,
@@ -2482,6 +2484,7 @@ fn send(mode: SendMode) -> Command {
         runtime_mode: RuntimeMode::FullAccess,
         attachments: Vec::new(),
         mode,
+        context: None,
     }
 }
 
@@ -2519,6 +2522,7 @@ fn the_queue_commands_match_t3s_contract() {
                 thread_id: thread_id.clone(),
                 run_id: run_id.clone(),
                 text: "changed".into(),
+                context: None,
             },
             &facts,
         )

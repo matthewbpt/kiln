@@ -595,6 +595,7 @@ fn composer_submit_emits_send_appends_user_message_clears_draft_and_bumps_thread
             kind: ItemKind::UserMessage {
                 text: "fix the bug".into(),
                 attachments: Vec::new(),
+                context: Vec::new(),
             },
         }),
     });
@@ -2164,6 +2165,7 @@ fn images_the_server_has_are_fetched_once_and_a_sent_message_keeps_its_own_bytes
         kind: ItemKind::UserMessage {
             text: "see".into(),
             attachments,
+            context: Vec::new(),
         },
     };
     s.apply(Update::ItemUpserted {
@@ -2213,6 +2215,7 @@ fn images_the_server_has_are_fetched_once_and_a_sent_message_keeps_its_own_bytes
             kind: ItemKind::UserMessage {
                 text: String::new(),
                 attachments: vec![echoed.clone()],
+                context: Vec::new(),
             },
         }),
     });
@@ -3236,6 +3239,7 @@ fn user_message(id: &str, attachments: Vec<MessageAttachment>) -> Arc<Transcript
         kind: ItemKind::UserMessage {
             text: "see".into(),
             attachments,
+            context: Vec::new(),
         },
     })
 }
@@ -3362,6 +3366,7 @@ fn the_viewer_stays_on_the_same_image_when_the_servers_copy_replaces_a_just_sent
                     copy("a1-9", "a.png", png().len() as u64),
                     copy("a1-10", "b.png", png().len() as u64 + 2),
                 ],
+                context: Vec::new(),
             },
         }),
     });

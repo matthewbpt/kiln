@@ -11,6 +11,7 @@ mod branch_picker;
 mod composer;
 mod composer_menu;
 mod confirm_settings;
+mod context_chips;
 mod diff_panel;
 mod draft;
 mod editor;
@@ -234,6 +235,8 @@ pub struct Workspace {
     viewer_return_focus: Option<Option<FocusHandle>>,
     /// Focus of each image thumbnail in the transcript, by element id.
     thumbnail_focus: HashMap<SharedString, FocusHandle>,
+    /// The context id of the quoted output whose excerpt the composer shows.
+    inspected_context: Option<String>,
     /// Settings → Usage: what it shows and what it has read.
     usage: crate::model::usage_page::UsagePage,
     usage_filter: Option<usage_page::UsageFilter>,
@@ -462,6 +465,7 @@ impl Workspace {
             viewer_focus: image_viewer::ViewerFocus::new(cx),
             viewer_return_focus: None,
             thumbnail_focus: HashMap::new(),
+            inspected_context: None,
             usage: Default::default(),
             usage_filter: None,
             scheduled: None,

@@ -106,6 +106,7 @@ impl AppState {
                 if self.selected.as_ref() == Some(&thread_id) {
                     self.composer_reset = Some(editing.stashed);
                 }
+                self.prune_excerpts(&thread_id);
             }
         }
         self.queues.insert(thread_id, queue);
@@ -151,20 +152,24 @@ impl AppState {
     /// (`None`: no such message).
     pub fn begin_edit_queued(&mut self, run_id: &str) -> Option<String> {
         let thread_id = self.selected.clone()?;
-        let text = self.queues.get(&thread_id)?.message(run_id)?.text.clone();
+        let queued = self.queues.get(&thread_id)?.message(run_id)?;
+        let (text, original_context) = (queued.text.clone(), queued.context.clone());
         // Editing a second message keeps the first's stashed draft, not the first's text.
         let stashed = match self.editing_queued.remove(&thread_id) {
             Some(previous) => previous.stashed,
             None => self.draft().to_owned(),
         };
         self.editing_queued.insert(
-            thread_id,
+            thread_id.clone(),
             EditingQueued {
                 run_id: run_id.to_owned(),
                 original: text.clone(),
                 stashed,
+                original_context: original_context.clone(),
             },
         );
+        // Its quoted output goes back in the draft's pool before the text, which links to it.
+        self.restore_excerpts(&thread_id, original_context.as_ref());
         self.set_draft(text.clone());
         self.menu = None;
         Some(text)

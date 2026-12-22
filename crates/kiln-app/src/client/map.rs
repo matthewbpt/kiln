@@ -30,6 +30,7 @@ use crate::model::{
     DelegatedFrom, Lineage, QueuedMessage, RemoteTask, SendMode, Task, TaskStatus, ThreadQueue,
 };
 use crate::model::{IssueRef, IssueStatus, IssueTone, ThreadIssues};
+use kiln_protocol::composer_context::TerminalExcerpt;
 
 // ---- environments, projects, threads ---------------------------------------------------
 
@@ -1151,6 +1152,7 @@ pub fn queue(projection: &wire::ThreadProjection) -> ThreadQueue {
                 attachments: message
                     .map(|m| m.attachments.iter().map(Into::into).collect())
                     .unwrap_or_default(),
+                context: message.and_then(|m| m.context.clone()),
             }
         })
         .collect();
@@ -1226,6 +1228,7 @@ fn transcript_item(
             ItemKind::UserMessage {
                 text: m.text.clone(),
                 attachments: m.attachments.iter().map(Into::into).collect(),
+                context: TerminalExcerpt::in_context(m.context.as_ref()),
             },
         ),
         B::AssistantMessage(m) => {
@@ -1961,6 +1964,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             runtime_mode: _,
             // Uploaded first; the backend puts the uploaded attachments in.
             attachments: _,
+            context,
             mode,
         } => Some(wire::Command::MessageDispatch(Box::new(
             wire::MessageDispatch {
@@ -1978,7 +1982,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
                 thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
                 message_id: wire_ids::MessageId::new(message_id.as_str()),
                 text: text.clone(),
-                context: None,
+                context: context.clone(),
                 attachments: Vec::new(),
                 title_seed: facts
                     .untitled
@@ -2010,9 +2014,10 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
             thread_id,
             run_id,
             text,
+            context,
         } => Some(wire::Command::QueuedRunEdit {
             model_selection: None,
-            context: None,
+            context: context.clone(),
             command_id: command_id(),
             thread_id: wire_ids::ThreadId::new(thread_id.as_str()),
             run_id: wire_ids::RunId::new(run_id.as_str()),
