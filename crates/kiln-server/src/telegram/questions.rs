@@ -12,6 +12,7 @@ use kiln_store::{
     TelegramButton, TelegramChoice, TelegramQuestionChoice as Choice, TelegramQuestionDraft,
 };
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 
 use super::{Service, notify::Recipient};
 use crate::orchestrator::DispatchError;
@@ -134,6 +135,7 @@ impl Service {
         topic_thread: &ThreadId,
         command_id: &str,
         text: &str,
+        connection: &watch::Receiver<u64>,
     ) -> Result<TextAnswer, &'static str> {
         let store = &self.0.storage.store;
         let drafts = store
@@ -182,6 +184,7 @@ impl Service {
                     questions,
                     command_id,
                     Input::Text(text),
+                    connection,
                 )
                 .await?;
             return Ok(TextAnswer::Handled(
@@ -197,19 +200,15 @@ impl Service {
 
     pub(super) async fn answer_question_press(
         &self,
-        (bot, chat): (i64, i64),
+        recipient: Recipient,
         command_id: &str,
         button: TelegramButton,
+        connection: &watch::Receiver<u64>,
     ) -> Result<String, &'static str> {
         let TelegramChoice::Question { step, action } = button.choice else {
             return Ok(STALE.into());
         };
-        let Some(recipient) = self
-            .recipient()
-            .filter(|recipient| recipient.bot_id == bot && recipient.account.chat_id == chat)
-        else {
-            return Ok(STALE.into());
-        };
+        let (bot, chat) = (recipient.bot_id, recipient.account.chat_id);
         let draft = self
             .0
             .storage
@@ -233,6 +232,7 @@ impl Service {
             questions,
             command_id,
             Input::Button(action),
+            connection,
         )
         .await
     }
@@ -244,6 +244,7 @@ impl Service {
         questions: &[UserInputQuestion],
         command_id: &str,
         input: Input<'_>,
+        connection: &watch::Receiver<u64>,
     ) -> Result<String, &'static str> {
         let question = &questions[draft.step];
         if matches!(input, Input::Text(_)) {
@@ -273,6 +274,7 @@ impl Service {
             // Held so a revoked chat cannot save an answer under its old pairing.
             let state = self.0.state.lock().unwrap();
             if state.config.mode != Mode::FullContent
+                || connection.has_changed().unwrap_or(true)
                 || state.config.paired != Some(recipient.account)
                 || state.config.bot.as_ref().map(|bot| bot.id) != Some(recipient.bot_id)
                 || !self

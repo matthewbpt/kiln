@@ -62,6 +62,22 @@ pub enum Target<Id> {
     Hidden,
 }
 
+/// Whether a shell has its own row or reports through an ancestor.
+pub fn thread_target(shell: &ThreadShell) -> Target<ThreadId> {
+    let lineage = &shell.lineage;
+    if lineage.relationship_to_parent == Some(ThreadRelationship::Subagent)
+        || lineage.side_chat == Some(true)
+        || lineage.workflow_step == Some(true)
+    {
+        lineage
+            .parent_thread_id
+            .clone()
+            .map_or(Target::Hidden, Target::Parent)
+    } else {
+        Target::Thread
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestKind {
     Approval,
@@ -104,18 +120,6 @@ impl ThreadState {
     fn from_shell(shell: &ThreadShell) -> Self {
         use ShellThreadStatus as Status;
 
-        let lineage = &shell.lineage;
-        let unlisted = lineage.relationship_to_parent == Some(ThreadRelationship::Subagent)
-            || lineage.side_chat == Some(true)
-            || lineage.workflow_step == Some(true);
-        let target = if unlisted {
-            lineage
-                .parent_thread_id
-                .clone()
-                .map_or(Target::Hidden, Target::Parent)
-        } else {
-            Target::Thread
-        };
         let tasks = shell
             .pending_background_tasks
             .as_deref()
@@ -124,7 +128,7 @@ impl ThreadState {
         Self {
             id: shell.id.clone(),
             title: shell.title.clone(),
-            target,
+            target: thread_target(shell),
             archived: shell.archived_at.is_some(),
             snoozed_at: shell.snoozed_at.flatten().map(|at| at.as_datetime()),
             snoozed_until: shell.snoozed_until.flatten().map(|at| at.as_datetime()),

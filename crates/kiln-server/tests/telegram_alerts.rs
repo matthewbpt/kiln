@@ -784,10 +784,17 @@ async fn typed_text_answers_the_question_even_while_new_waits_in_the_same_topic(
     scene.launch("Review").await;
 
     let (topic, _) = scene.alert("Publish the draft?").await;
-    scene.type_in_topic(2, topic, "/new");
+    scene.type_in_topic(2, topic, "/help");
+    scene
+        .bot
+        .wait_sent(OWNER, "/stop — Stop the current run")
+        .await;
+    assert!(scene.fake.responses().is_empty());
+
+    scene.type_in_topic(3, topic, "/new");
     let projects = scene.buttons("Which project?").await;
     let (_, project) = projects.iter().find(|(label, _)| label == "Demo").unwrap();
-    let mut picked = press(3, OWNER, project);
+    let mut picked = press(4, OWNER, project);
     picked["callback_query"]["message"]["message_thread_id"] = json!(topic);
     scene.bot.push(picked);
     scene
@@ -797,8 +804,8 @@ async fn typed_text_answers_the_question_even_while_new_waits_in_the_same_topic(
         })
         .await;
 
-    scene.type_in_topic(4, topic, "Wait until Friday");
-    scene.bot.handled(4).await;
+    scene.type_in_topic(5, topic, "Wait until Friday");
+    scene.bot.handled(5).await;
     until(|| !scene.fake.responses().is_empty()).await;
     assert_eq!(
         scene.fake.responses()[0].answers,

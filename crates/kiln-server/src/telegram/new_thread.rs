@@ -18,12 +18,13 @@ use kiln_protocol::{
 use kiln_store::{TelegramAccount, TelegramMenuAction, TelegramNewThread};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::orchestrator::{InitialMessage, LaunchInput};
 
 use super::{
     Service,
-    client::{BotClient, Button, Text},
+    client::{BotClient, Text},
     messages::NOT_DELIVERED,
     notify::Recipient,
     outbox::Patience,
@@ -69,7 +70,11 @@ impl Service {
     }
 
     /// The projects, one button each, with more pages if they do not fit.
-    pub(super) fn project_list(&self, page: usize) -> Result<Text, &'static str> {
+    pub(super) fn project_list(
+        &self,
+        page: usize,
+        connection: &watch::Receiver<u64>,
+    ) -> Result<Text, &'static str> {
         let store = &self.0.storage.store;
         let mut projects = store.projects().map_err(|_| NOT_DELIVERED)?;
         if projects.is_empty() {
@@ -100,41 +105,15 @@ impl Service {
         }
         rows.extend((!turn.is_empty()).then_some(turn));
         rows.push(vec![("Cancel".to_owned(), TelegramMenuAction::NewCancel)]);
-        let mut text = Text::from(
+        self.menu_text(
             if pages > 1 {
                 format!("Which project? (page {} of {pages})", page + 1)
             } else {
                 "Which project?".into()
-            }
-            .as_str(),
-        );
-        text.buttons = self.menu_buttons(rows)?;
-        Ok(text)
-    }
-
-    fn menu_buttons(
-        &self,
-        rows: Vec<Vec<(String, TelegramMenuAction)>>,
-    ) -> Result<Vec<Vec<Button>>, &'static str> {
-        let mut records = Vec::new();
-        let rows = rows
-            .into_iter()
-            .map(|row| {
-                row.into_iter()
-                    .map(|(label, action)| {
-                        let data = uuid::Uuid::new_v4().simple().to_string();
-                        records.push((data.clone(), action));
-                        Button { label, data }
-                    })
-                    .collect()
-            })
-            .collect();
-        self.0
-            .storage
-            .store
-            .save_telegram_menu_buttons(&records, self.now())
-            .map_err(|_| NOT_DELIVERED)?;
-        Ok(rows)
+            },
+            rows,
+            connection,
+        )
     }
 
     /// A tap on a button of `/new`: what to answer it with, and how its message changes.
@@ -143,6 +122,7 @@ impl Service {
         (bot_id, chat_id): (i64, i64),
         (action, offered_at): (TelegramMenuAction, i64),
         message: &PressedMessage,
+        connection: &watch::Receiver<u64>,
     ) -> Result<(String, Option<Reply>), &'static str> {
         if action != TelegramMenuAction::NewCancel
             && self.now().saturating_sub(offered_at) > LIFETIME_SECS
@@ -152,7 +132,7 @@ impl Service {
         let rewrite = |text| Some(Reply::rewrite(chat_id, message.message_id, text));
         Ok(match action {
             TelegramMenuAction::NewPage { page } => {
-                (String::new(), rewrite(self.project_list(page)?))
+                (String::new(), rewrite(self.project_list(page, connection)?))
             }
             TelegramMenuAction::NewCancel => {
                 self.forget_new_thread(bot_id, chat_id)?;
@@ -171,17 +151,15 @@ impl Service {
                     command_id: None,
                 };
                 self.save_waiting(bot_id, chat_id, Some(&waiting))?;
-                let mut text = Text::from(
-                    format!(
-                        "Send the prompt for a new thread in {}.",
-                        label(project, &projects)
-                    )
-                    .as_str(),
+                let prompt = format!(
+                    "Send the prompt for a new thread in {}.",
+                    label(project, &projects)
                 );
                 let cancel = ("Cancel".to_owned(), TelegramMenuAction::NewCancel);
-                text.buttons = self.menu_buttons(vec![vec![cancel]])?;
+                let text = self.menu_text(prompt, vec![vec![cancel]], connection)?;
                 (String::new(), rewrite(text))
             }
+            _ => return Err(NOT_DELIVERED),
         })
     }
 

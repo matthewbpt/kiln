@@ -27,6 +27,7 @@ mod poll;
 mod questions;
 mod rpc;
 mod storage;
+mod thread_menu;
 mod updates;
 
 use std::{
