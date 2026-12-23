@@ -16,6 +16,8 @@ pub const COMMIT: &str = "commit";
 pub const WORKSPACE: &str = "workspace";
 /// The next message to be sent, composed and not yet on its way.
 pub const SEND: &str = "send";
+/// A button answer is about to send its Bot API request.
+pub const CALLBACK_SEND: &str = "callback-send";
 /// Telegram accepted a part, but its delivery is not yet recorded.
 pub const RECORD_PART: &str = "record-part";
 

@@ -7,6 +7,7 @@ use super::{
     gate::Grant,
     messages,
     notify::Recipient,
+    outbox::Patience,
     poll::Reply,
     updates::Press,
 };
@@ -60,7 +61,7 @@ impl Service {
                 .map_err(|_| UNREADABLE)?,
             Some(TelegramRoute::Menu)
         ) {
-            answer_press(client, press, "").await;
+            self.answer_press(client, press, "", grant).await;
             return Ok(Vec::new());
         }
         if let Some(data) = &press.data
@@ -78,11 +79,11 @@ impl Service {
                     let answer = self
                         .snooze_thread(thread_id, minutes, command_id, grant)
                         .await?;
-                    answer_press(client, press, &answer).await;
+                    self.answer_press(client, press, &answer, grant).await;
                     Vec::new()
                 }
                 TelegramMenuAction::ThreadPage { page } => {
-                    answer_press(client, press, "").await;
+                    self.answer_press(client, press, "", grant).await;
                     vec![here(self.threads_page(page, menu).await?)]
                 }
                 TelegramMenuAction::OpenThread { thread_id } => {
@@ -90,14 +91,14 @@ impl Service {
                         .open_thread(client, recipient, &thread_id, grant)
                         .await?;
                     self.record_menu(menu, &[], TelegramMenuWait::Keep).await?;
-                    answer_press(client, press, "").await;
+                    self.answer_press(client, press, "", grant).await;
                     vec![here(text)]
                 }
                 action => {
                     let (answer, reply) = self
                         .on_menu(menu, (action, offered_at), &press.message)
                         .await?;
-                    answer_press(client, press, &answer).await;
+                    self.answer_press(client, press, &answer, grant).await;
                     reply.into_iter().collect()
                 }
             });
@@ -111,17 +112,20 @@ impl Service {
                 .map_err(|_| UNREADABLE)?,
             None => None,
         };
-        let answer = match button {
-            Some(button) if matches!(button.choice, TelegramChoice::Decision(_)) => {
-                self.respond(command_id, button, grant).await?
-            }
-            Some(button) => {
+        let (answer, response_grant) = match button {
+            Some(button) if matches!(button.choice, TelegramChoice::Decision(_)) => (
+                self.respond(command_id, button, grant).await?,
+                grant.for_approvals(),
+            ),
+            Some(button) => (
                 self.answer_question_press(recipient, &command_id, button, grant)
-                    .await?
-            }
-            None => GONE.into(),
+                    .await?,
+                grant,
+            ),
+            None => (GONE.into(), grant),
         };
-        answer_press(client, press, &answer).await;
+        self.answer_press(client, press, &answer, response_grant)
+            .await;
         Ok(Vec::new())
     }
 
@@ -230,12 +234,37 @@ impl Service {
                 })
         }))
     }
-}
 
-async fn answer_press(client: &BotClient, press: &Press, answer: &str) {
-    // A late answer is refused; that is no reason to handle the press again.
-    let answer: String = answer.chars().take(ANSWER_LIMIT).collect();
-    let _ = client.answer_press(&press.id, &answer).await;
+    async fn answer_press(&self, client: &BotClient, press: &Press, answer: &str, grant: Grant) {
+        // Empty acknowledgements and the fixed revoked-button reply carry no thread content.
+        if answer.is_empty() || answer == GONE {
+            let _ = client.answer_press(&press.id, answer).await;
+            return;
+        }
+
+        let answer: String = answer.chars().take(ANSWER_LIMIT).collect();
+        let sent = self
+            .0
+            .outbox
+            .run(
+                Patience::Brief,
+                Some(grant),
+                async || self.may_act(grant),
+                || async {
+                    self.0
+                        .options
+                        .pauses
+                        .reach(super::pauses::CALLBACK_SEND)
+                        .await;
+                    client.answer_press(&press.id, &answer).await
+                },
+            )
+            .await;
+        if matches!(sent, Ok(None)) {
+            // Clear the spinner even if the chat has lost access to the answer.
+            let _ = client.answer_press(&press.id, "").await;
+        }
+    }
 }
 
 /// The row that turns the pages of a menu, if it has more than one.

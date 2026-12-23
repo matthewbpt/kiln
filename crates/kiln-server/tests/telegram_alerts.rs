@@ -655,6 +655,32 @@ async fn typed_text_answers_the_question_even_while_new_waits_in_the_same_topic(
 }
 
 #[tokio::test]
+async fn revocation_cancels_callback_text_with_question_labels() {
+    let mut scene = Scene::paired().await;
+    scene.fake.script(|ctx| asks_several(ctx, "pick"));
+    scene.launch("Colours").await;
+    let buttons = scene.buttons("Which colours?").await;
+
+    let mut send = scene
+        .pauses
+        .hold(kiln_server::telegram::pauses::CALLBACK_SEND);
+    scene.bot.push(press(2, OWNER, &buttons[0].1));
+    send.reached().await;
+    scene
+        .configure(json!({"action": "setMode", "mode": "alertsOnly"}))
+        .await;
+
+    let answer = scene
+        .bot
+        .wait_for("answerCallbackQuery", |p| p["callback_query_id"] == "2")
+        .await;
+    assert_eq!(
+        answer["text"], "",
+        "the old callback response carried content"
+    );
+}
+
+#[tokio::test]
 async fn replaying_clear_does_not_clear_a_later_question_selection() {
     let mut scene = Scene::paired().await;
     scene.fake.script(|ctx| asks_several(ctx, "pick"));
