@@ -312,7 +312,16 @@ impl Workspace {
                 (Mode::FullContent, true) => "Adds Approve and Decline buttons to approval alerts. Approve allows that request once.",
             }))
             .when_some(status.pairing_code, |d, code| d.child(
-                telegram_text("telegram-pairing-code", format!("Send this one-time code to the bot in a private chat within 10 minutes: {code}"))
+                div().flex().flex_col().gap_1()
+                    .child(telegram_text("telegram-pairing-info", "Send this one-time code to the bot in a private chat within 10 minutes:"))
+                    .child(div().flex().items_center().gap_2()
+                        .child(telegram_text("telegram-pairing-code", code.clone())
+                            .font_family(crate::theme::mono_font()))
+                        .child(Button::new("telegram-copy-pairing-code")
+                            .small().outline().label("Copy code")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_text(&code, "Pairing code copied", cx)
+                            }))))
             ))
             .when(connected, |d| d.child(div().flex().flex_wrap().gap_2()
                 .when(!paired, |d| d.child(
@@ -402,13 +411,22 @@ mod tests {
                 ("telegram-notice", "Telegram rejected the bot token."),
                 ("telegram-privacy-warning", "Bot chat text passes through Telegram and is not end-to-end encrypted."),
                 ("telegram-mode-warning", "With full content, whoever controls your Telegram account can direct code execution on this server."),
-                ("telegram-pairing-code", "Send this one-time code to the bot in a private chat within 10 minutes: example-code"),
+                ("telegram-pairing-info", "Send this one-time code to the bot in a private chat within 10 minutes:"),
+                ("telegram-pairing-code", "example-code"),
             ] {
                 let label = window.find(id);
                 assert_eq!(label.role(), Some(Role::Label));
                 assert_eq!(label.label(), Some(text));
             }
             assert_eq!(window.find("settings-close").label(), Some("Close Settings"));
+            let copy = window.find("telegram-copy-pairing-code");
+            assert_eq!(copy.role(), Some(Role::Button));
+            assert_eq!(copy.label(), Some("Copy code"));
+            window.click("telegram-copy-pairing-code", cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("example-code"),
+            );
         })
         .unwrap();
     }
