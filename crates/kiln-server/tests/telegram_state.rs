@@ -241,7 +241,7 @@ async fn a_press_is_not_taken_for_an_earlier_one_when_update_ids_start_over() {
 
 #[tokio::test]
 async fn an_old_new_button_does_nothing_to_a_later_new() {
-    let mut scene = Scene::paired().await;
+    let scene = Scene::paired().await;
     scene.bot.push(message(2, OWNER, "private", "/new"));
     let list = scene.buttons_of("Which project?").await;
     let demo = data(&list, "Demo").to_owned();
@@ -273,7 +273,7 @@ async fn an_old_new_button_does_nothing_to_a_later_new() {
 
 #[tokio::test]
 async fn text_from_a_topic_with_no_thread_is_not_the_prompt_of_new() {
-    let mut scene = Scene::paired().await;
+    let scene = Scene::paired().await;
     scene.bot.push(message(2, OWNER, "private", "/new"));
     let list = scene.buttons_of("Which project?").await;
     scene.tap(3, data(&list, "Demo")).await;

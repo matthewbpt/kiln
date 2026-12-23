@@ -3,18 +3,17 @@
 
 use std::collections::HashMap;
 
-use crate::orchestrator::DispatchError;
 use kiln_domain::alerts::{Target, listed_ancestor, thread_target};
 use kiln_protocol::{
     ids::ThreadId,
     orchestration::{Command, ThreadProjection},
     telegram::Mode,
 };
-use kiln_store::{TelegramAccount, TelegramRoute};
+use kiln_store::TelegramRoute;
 use serde_json::json;
 
 use super::{
-    Service,
+    Committed, Service,
     client::{BotClient, Text},
     commands,
     describe::{Ask, asks, asks_for_a_secret, is_secret_card},
@@ -73,14 +72,12 @@ impl Service {
     pub(super) async fn on_message(
         &self,
         client: &BotClient,
-        bot_id: i64,
+        recipient: Recipient,
         update_id: i64,
-        account: TelegramAccount,
         message: &Message,
         grant: Grant,
     ) -> Result<Vec<Reply>, &'static str> {
-        let chat = account.chat_id;
-        let recipient = Recipient { bot_id, account };
+        let (bot_id, chat) = (recipient.bot_id, recipient.account.chat_id);
         let command_id = command_id(bot_id, chat, update_id, message.message_id);
         let recorded = self
             .0
@@ -236,17 +233,10 @@ impl Service {
             "dispatchMode": {"type": "queue_after_active"},
         }))
         .map_err(|_| NOT_DELIVERED)?;
-        let Some(_pass) = self.authorize(grant).await else {
-            return Ok(None);
-        };
-        match self.0.orchestrator.dispatch(command).await {
-            Ok(_) => Ok(None),
-            Err(DispatchError::Rejected(reason)) => Ok(Some(self.why_not(thread, &reason))),
-            Err(error) => {
-                tracing::warn!(%thread, %error, "Could not dispatch a Telegram message");
-                Err(NOT_DELIVERED)
-            }
-        }
+        Ok(match self.commit(command, grant, NOT_DELIVERED).await? {
+            Committed::Done | Committed::Revoked => None,
+            Committed::Rejected(reason) => Some(self.why_not(thread, &reason)),
+        })
     }
 
     /// The thread a topic belongs to and the unlisted threads that report through it, which

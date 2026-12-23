@@ -316,7 +316,7 @@ async fn threads_puts_requests_first_and_opens_a_thread_from_the_next_page() {
         .await;
     let first = keyboard(&first);
     assert_eq!(first[0].0, "Needs review — Needs an answer");
-    let next = data(&first, "Next");
+    let next = data(&first, "Next ›");
     scene.bot.push(press(3, OWNER, next));
     let second = scene
         .bot

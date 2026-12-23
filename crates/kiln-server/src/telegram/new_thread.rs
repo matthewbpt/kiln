@@ -152,11 +152,12 @@ impl Service {
     /// A tap on a button of `/new`: what to answer it with, and how its message changes.
     pub(super) fn on_menu(
         &self,
-        (bot_id, chat_id): (i64, i64),
+        recipient: Recipient,
         (action, offered_at): (TelegramMenuAction, i64),
         message: &PressedMessage,
         grant: Grant,
     ) -> Result<(String, Option<Reply>), &'static str> {
+        let (bot_id, chat_id) = (recipient.bot_id, recipient.account.chat_id);
         let launch = match &action {
             TelegramMenuAction::NewPage { launch, .. }
             | TelegramMenuAction::NewProject { launch, .. } => {

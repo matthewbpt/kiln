@@ -1,7 +1,6 @@
 //! The bot's slash commands: the one list its command menu shows, and the one place a command
 //! is routed. A new command needs an entry in [`MENU`] and an arm in `on_command`.
 
-use crate::orchestrator::DispatchError;
 use kiln_protocol::{
     ids::{RunId, ThreadId},
     orchestration::{Command, ThreadShell},
@@ -9,7 +8,7 @@ use kiln_protocol::{
 };
 use kiln_store::{TelegramMenuAction, TelegramRoute};
 
-use super::{CHANGED, Service, client::Text, gate::Grant, notify::Recipient};
+use super::{CHANGED, Committed, Service, client::Text, gate::Grant, notify::Recipient};
 
 pub(super) const THREAD_GONE: &str = "That thread is archived or deleted.";
 pub(super) const COMMAND_FAILED: &str = "Could not act on a Telegram command.";
@@ -231,16 +230,10 @@ impl Service {
         success: &str,
         grant: Grant,
     ) -> Result<String, &'static str> {
-        let Some(_pass) = self.authorize(grant).await else {
-            return Ok(CHANGED.into());
-        };
-        match self.0.orchestrator.dispatch(command).await {
-            Ok(_) => Ok(success.into()),
-            Err(DispatchError::Rejected(reason)) => Ok(reason),
-            Err(DispatchError::Internal(error)) => {
-                tracing::warn!(%error, "A Telegram thread command failed");
-                Err(COMMAND_FAILED)
-            }
-        }
+        Ok(match self.commit(command, grant, COMMAND_FAILED).await? {
+            Committed::Done => success.into(),
+            Committed::Rejected(reason) => reason,
+            Committed::Revoked => CHANGED.into(),
+        })
     }
 }

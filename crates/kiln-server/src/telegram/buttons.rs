@@ -2,7 +2,7 @@
 //! stands for is looked up, so it survives a restart and can be revoked.
 
 use super::{
-    CHANGED, Service,
+    CHANGED, Committed, Service,
     client::{BotClient, Button, Text},
     gate::Grant,
     messages,
@@ -10,7 +10,6 @@ use super::{
     poll::Reply,
     updates::Press,
 };
-use crate::orchestrator::DispatchError;
 use kiln_protocol::orchestration::{ApprovalDecision, Command, RuntimeRequestStatus};
 use kiln_store::{TelegramButton, TelegramChoice, TelegramMenuAction};
 use serde_json::json;
@@ -67,12 +66,8 @@ impl Service {
                     )]
                 }
                 action => {
-                    let (answer, reply) = self.on_menu(
-                        (bot_id, chat_id),
-                        (action, offered_at),
-                        &press.message,
-                        grant,
-                    )?;
+                    let (answer, reply) =
+                        self.on_menu(recipient, (action, offered_at), &press.message, grant)?;
                     answer_press(client, press, &answer).await;
                     reply.into_iter().collect()
                 }
@@ -161,25 +156,16 @@ impl Service {
             "decision": decision,
         }))
         .map_err(|_| UNREADABLE)?;
-        let Some(_pass) = self.authorize(grant).await else {
-            return Ok(GONE.into());
-        };
-        match self.0.orchestrator.dispatch(command).await {
-            Ok(_) => Ok(match decision {
-                ApprovalDecision::Accept => "Approved.",
-                _ => "Declined.",
-            }
-            .into()),
+        Ok(match self.commit(command, grant, UNREADABLE).await? {
+            Committed::Done => match decision {
+                ApprovalDecision::Accept => "Approved.".into(),
+                _ => "Declined.".into(),
+            },
             // Answered elsewhere between the look and the answer.
-            Err(DispatchError::Rejected(_)) if !self.is_pending(&button).await? => {
-                Ok(NOT_PENDING.into())
-            }
-            Err(DispatchError::Rejected(reason)) => Ok(reason),
-            Err(DispatchError::Internal(error)) => {
-                tracing::warn!(%error, "A Telegram approval failed");
-                Err(UNREADABLE)
-            }
-        }
+            Committed::Rejected(_) if !self.is_pending(&button).await? => NOT_PENDING.into(),
+            Committed::Rejected(reason) => reason,
+            Committed::Revoked => GONE.into(),
+        })
     }
 
     async fn is_pending(&self, button: &TelegramButton) -> Result<bool, &'static str> {

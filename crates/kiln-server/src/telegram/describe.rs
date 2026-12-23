@@ -2,7 +2,10 @@
 //! longer applies says nothing.
 
 use chrono::{DateTime, Utc};
-use kiln_domain::{alerts::ThreadState, final_answer};
+use kiln_domain::{
+    alerts::{ThreadState, pending_guest_messages},
+    final_answer,
+};
 use kiln_protocol::telegram::Mode;
 use kiln_protocol::{
     ids::{RunId, RuntimeRequestId, ThreadId, TurnItemId},
@@ -107,14 +110,7 @@ pub(super) fn asks(projection: &ThreadProjection) -> Vec<Ask> {
 
 /// The newest guest message still waiting, if any.
 pub(super) fn pending_guest_message(projection: &ThreadProjection) -> Option<&serde_json::Value> {
-    projection
-        .thread
-        .guest_share
-        .as_ref()
-        .and_then(Option::as_ref)
-        .and_then(|share| share["messages"].as_array())?
-        .iter()
-        .rfind(|message| message["status"] == "pending")
+    pending_guest_messages(projection).next_back()
 }
 
 /// The buttons an alert can carry: ways to answer one request of the thread it is in.
@@ -184,7 +180,7 @@ pub(super) fn describe(
             }
         }
         What::Completion(run) => {
-            let snoozed = state.snoozed_until.is_some_and(|until| now < until);
+            let snoozed = kiln_domain::is_snoozed(&kiln_domain::thread_shell(thread), now);
             (latest(run) && state.latest_run_ok && !snoozed).then(|| completed(thread, run))
         }
         // Asked for from Telegram, so later runs and a snooze do not hold it back.

@@ -155,6 +155,17 @@ It is a cargo feature because Tailscale's tsnet is Go: build with `--features ta
 no logs to Tailscale (`ts_omit_logtail`); `KILN_TAILSCALE_VERBOSE=1` prints its log to stderr.
 `cargo run -p kiln-tailnet --features tailscale --example hello -- <dir>` tries the node alone.
 
+## Telegram
+
+A server can run your own Telegram bot, so that alerts, approvals, questions and chat reach your
+phone with no desktop open. Make a bot with @BotFather and turn on topics in private chats for it,
+then in Settings → Telegram connect its token, get a pairing code and send that code to the bot.
+*Full content* sends what agents say and takes messages and commands; *Alerts only* sends thread
+titles and reasons. Remote approvals are off until you turn them on. Bot chat text passes through
+Telegram and is not end-to-end encrypted.
+
+`KILN_TELEGRAM_API_BASE` points the server at another Bot API origin than Telegram's own.
+
 ## Machines: environments and links
 
 Settings → Connections lists every other machine this app knows of, one row each, with three

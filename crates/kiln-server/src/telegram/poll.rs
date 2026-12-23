@@ -214,7 +214,8 @@ impl Service {
             }
             Incoming::Paired(message) => {
                 let account = paired.expect("paired");
-                self.on_message(client, bot_id, update.update_id, account, message, grant)
+                let recipient = Recipient { bot_id, account };
+                self.on_message(client, recipient, update.update_id, message, grant)
                     .await?
             }
             Incoming::Pressed(press) => {

@@ -61,11 +61,11 @@ impl Error {
     pub(super) fn message(self) -> &'static str {
         match self {
             Self::InvalidToken => "Telegram rejected the bot token. Check it in @BotFather.",
-            Self::Unavailable => "Could not reach the Telegram Bot API. Kiln will retry polling.",
+            Self::Unavailable => "Could not reach the Telegram Bot API.",
             Self::Conflict => {
                 "Another process is polling this bot token, or the bot has a webhook. Stop the other connection to resume."
             }
-            Self::RateLimited(_) => "Telegram is limiting requests. Kiln will retry polling.",
+            Self::RateLimited(_) => "Telegram is limiting requests.",
             Self::Rejected | Self::TopicGone | Self::NotModified => {
                 "Telegram rejected the request. Check the bot and its chat."
             }

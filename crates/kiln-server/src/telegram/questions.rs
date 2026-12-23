@@ -1,7 +1,6 @@
 //! Answers to provider questions from the paired chat.
 
-use super::{Service, gate::Grant, messages::Routed, notify::Recipient};
-use crate::orchestrator::DispatchError;
+use super::{Committed, Service, gate::Grant, messages::Routed, notify::Recipient};
 use kiln_protocol::{
     ids::{RuntimeRequestId, ThreadId},
     orchestration::{
@@ -372,29 +371,20 @@ impl Service {
             "answers": answers,
         }))
         .map_err(|_| UNAVAILABLE)?;
-        let Some(_pass) = self.authorize(grant).await else {
-            return Ok(STALE.into());
-        };
-        match self.0.orchestrator.dispatch(command).await {
-            Ok(_) => Ok(ANSWERED.into()),
-            Err(DispatchError::Rejected(reason)) => {
+        Ok(match self.commit(command, grant, UNAVAILABLE).await? {
+            Committed::Done => ANSWERED.into(),
+            Committed::Rejected(reason) => {
                 let projection = self.question_source(thread).await?;
-                Ok(
-                    if projection
-                        .as_ref()
-                        .and_then(|source| pending_questions(source, request))
-                        .is_some()
-                    {
-                        reason
-                    } else {
-                        STALE.into()
-                    },
-                )
+                let pending = projection
+                    .as_ref()
+                    .and_then(|source| pending_questions(source, request));
+                if pending.is_some() {
+                    reason
+                } else {
+                    STALE.into()
+                }
             }
-            Err(DispatchError::Internal(error)) => {
-                tracing::warn!(%error, "A Telegram question answer failed");
-                Err(UNAVAILABLE)
-            }
-        }
+            Committed::Revoked => STALE.into(),
+        })
     }
 }

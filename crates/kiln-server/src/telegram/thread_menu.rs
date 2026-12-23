@@ -1,19 +1,20 @@
 //! Browsing active threads and opening their Telegram topics.
 
-use std::{
-    cmp::Reverse,
-    collections::{HashMap, HashSet},
-};
+use std::{cmp::Reverse, collections::HashMap};
 
 use super::{
-    CHANGED, Service,
+    CHANGED, Service, UNTITLED,
+    buttons::page_turns,
     client::{BotClient, Text},
-    commands::COMMAND_FAILED,
+    commands::{COMMAND_FAILED, THREAD_GONE},
     gate::Grant,
     notify::Recipient,
 };
 use chrono::{DateTime, Utc};
-use kiln_domain::alerts::{Target, listed_ancestor, thread_target};
+use kiln_domain::{
+    alerts::{RequestKind, Target, child_requests, thread_target},
+    is_snoozed,
+};
 use kiln_protocol::{
     ids::ThreadId,
     orchestration::{ProviderFailureClass, RuntimeRequestKind, ShellThreadStatus, ThreadShell},
@@ -43,11 +44,7 @@ fn status(
     if child_needs_user || thread.pending_guest_message_count.unwrap_or(0) > 0 {
         return (true, "Needs attention");
     }
-    if thread
-        .snoozed_until
-        .flatten()
-        .is_some_and(|until| until.as_datetime() > now)
-    {
+    if is_snoozed(thread, now) {
         return (false, "Snoozed");
     }
     match thread.status {
@@ -75,7 +72,7 @@ fn thread_label(title: &str, status: &str) -> String {
         label.push('…');
     }
     if label.is_empty() {
-        label = "Untitled thread".into();
+        label = UNTITLED.into();
     }
     format!("{label} — {status}")
 }
@@ -97,22 +94,20 @@ impl Service {
             .iter()
             .map(|thread| (&thread.id, thread_target(thread)))
             .collect();
-        let child_requests: HashSet<_> = snapshot
-            .threads
-            .iter()
-            .filter(|thread| thread.pending_runtime_request.is_some())
-            .filter_map(|thread| match targets.get(&thread.id)? {
-                Target::Parent(parent) => listed_ancestor(parent, |id| targets.get(id)),
-                _ => None,
-            })
-            .collect();
+        let child_requests = child_requests(snapshot.threads.iter().map(|thread| {
+            let waiting = thread.pending_runtime_request.as_ref();
+            // Which kind does not matter here, only that one is waiting.
+            let kind = waiting.map(|_| RequestKind::Approval);
+            (&thread.id, &targets[&thread.id], kind)
+        }));
         let now = self.0.options.clock.now();
         let mut threads: Vec<_> = snapshot
             .threads
             .iter()
             .filter(|thread| targets.get(&thread.id) == Some(&Target::Thread))
             .map(|thread| {
-                let (needs_user, status) = status(thread, child_requests.contains(&thread.id), now);
+                let (needs_user, status) =
+                    status(thread, child_requests.contains_key(&thread.id), now);
                 (thread, needs_user, status)
             })
             .collect();
@@ -138,22 +133,9 @@ impl Service {
                 )]
             })
             .collect();
-        let mut navigation = Vec::new();
-        if page > 0 {
-            navigation.push((
-                "Previous".into(),
-                TelegramMenuAction::ThreadPage { page: page - 1 },
-            ));
-        }
-        if page + 1 < pages {
-            navigation.push((
-                "Next".into(),
-                TelegramMenuAction::ThreadPage { page: page + 1 },
-            ));
-        }
-        if !navigation.is_empty() {
-            rows.push(navigation);
-        }
+        rows.extend(page_turns(page, pages, |page| {
+            TelegramMenuAction::ThreadPage { page }
+        }));
         self.menu_text(
             format!("Active threads ({}/{pages})", page + 1),
             rows,
@@ -169,7 +151,7 @@ impl Service {
         grant: Grant,
     ) -> Result<Text, &'static str> {
         if self.active_thread(thread)?.is_none() {
-            return Ok("That thread is archived or deleted.".into());
+            return Ok(THREAD_GONE.into());
         }
         let applies = async || {
             self.may_act(grant)

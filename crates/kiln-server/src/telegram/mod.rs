@@ -44,11 +44,17 @@ use std::{
     time::Duration,
 };
 
-use kiln_protocol::telegram::{Action, Mode, Status};
+use kiln_protocol::{
+    orchestration::Command,
+    telegram::{Action, Mode, Status},
+};
 use kiln_store::{Clock, SystemClock, TelegramBot, TelegramConfiguration};
 use tokio::sync::{Notify, watch};
 
-use crate::{ServerState, orchestrator::Orchestrator};
+use crate::{
+    ServerState,
+    orchestrator::{DispatchError, Orchestrator},
+};
 
 use self::{
     client::{Api, BotClient, Error},
@@ -101,6 +107,14 @@ const NOT_CONNECTED: &str = "Connect a Telegram bot first.";
 const UNTITLED: &str = "Untitled thread";
 /// The longest wait between retries of anything.
 const BACKOFF_CAP: Duration = Duration::from_secs(60);
+
+/// How a command from the chat ended.
+enum Committed {
+    Done,
+    Rejected(String),
+    /// The settings changed first, so it was not made.
+    Revoked,
+}
 
 #[derive(Clone)]
 pub(crate) struct Service(Arc<Inner>);
@@ -530,6 +544,27 @@ impl Service {
         self.0.options.pauses.reach(pauses::COMMIT).await;
         let pass = self.0.gate.pass(grant).await?;
         self.may_act(grant).then_some(pass)
+    }
+
+    /// Dispatches what the chat asked for, if it may still be done. `failed` is what to
+    /// report when the server could not, which leaves the update to be handled again.
+    async fn commit(
+        &self,
+        command: Command,
+        grant: Grant,
+        failed: &'static str,
+    ) -> Result<Committed, &'static str> {
+        let Some(_pass) = self.authorize(grant).await else {
+            return Ok(Committed::Revoked);
+        };
+        match self.0.orchestrator.dispatch(command).await {
+            Ok(_) => Ok(Committed::Done),
+            Err(DispatchError::Rejected(reason)) => Ok(Committed::Rejected(reason)),
+            Err(DispatchError::Internal(error)) => {
+                tracing::warn!(%error, "A Telegram action failed");
+                Err(failed)
+            }
+        }
     }
 
     pub(crate) fn spawn(self, mut shutdown: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {

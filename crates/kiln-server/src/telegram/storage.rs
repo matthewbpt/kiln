@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use super::SAVE_ERROR;
 use kiln_store::{Store, TelegramBot, TelegramConfiguration};
 
 use crate::provider_settings::{read_secret, secret_path, write_secret};
@@ -31,7 +32,7 @@ impl Storage {
             .map_err(|_| "Could not save the Telegram bot token.")?;
         if self.store.save_telegram(Some(config), None).is_err() {
             self.forget(bot);
-            return Err("Could not save Telegram settings.");
+            return Err(SAVE_ERROR);
         }
         Ok(())
     }
