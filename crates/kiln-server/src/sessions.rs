@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use kiln_protocol::ids::ProviderSessionId;
+use kiln_protocol::ids::{ProviderSessionId, RuntimeRequestId};
 use kiln_providers::error::{ProviderError, Result};
+use kiln_providers::events::{CodexChildRequestEvent, PrivateDetails, ProviderEvent};
 use kiln_providers::models::ModelSelection;
 use kiln_providers::provider::{ProviderSession, RuntimeRequestResponse, SteerInput, TurnInput};
 use tokio::sync::RwLock;
@@ -145,6 +146,9 @@ impl LiveSession {
 #[derive(Default)]
 pub(crate) struct Sessions {
     live: Mutex<HashMap<String, Arc<LiveSession>>>,
+    /// What providers told the server alone about pending requests, by provider session and
+    /// request. In memory is enough: a restart cancels live requests.
+    private: Mutex<HashMap<(ProviderSessionId, RuntimeRequestId), PrivateDetails>>,
 }
 
 impl Sessions {
@@ -164,10 +168,42 @@ impl Sessions {
         let mut live = self.live.lock().unwrap();
         if live.get(thread_id).is_some_and(|s| Arc::ptr_eq(s, session)) {
             live.remove(thread_id);
+            let id = &session.provider_session_id;
+            // Some providers share one session id between threads.
+            if !live.values().any(|other| other.provider_session_id == *id) {
+                self.private.lock().unwrap().retain(|(of, _), _| of != id);
+            }
             true
         } else {
             false
         }
+    }
+
+    /// Keeps what `event` says privately about a request, if anything.
+    pub fn remember(&self, session: &ProviderSessionId, event: &ProviderEvent) {
+        let request = match event {
+            ProviderEvent::RuntimeRequestUpdated { runtime_request } => runtime_request,
+            ProviderEvent::CodexSubagentRequest { event, .. } => match &**event {
+                CodexChildRequestEvent::Request(request) => request,
+                CodexChildRequestEvent::Item(_) => return,
+            },
+            _ => return,
+        };
+        if let Some(details) = &request.private {
+            self.private.lock().unwrap().insert(
+                (session.clone(), request.id.as_str().into()),
+                details.clone(),
+            );
+        }
+    }
+
+    pub fn private_details(
+        &self,
+        session: &ProviderSessionId,
+        request: &RuntimeRequestId,
+    ) -> Option<PrivateDetails> {
+        let key = (session.clone(), request.clone());
+        self.private.lock().unwrap().get(&key).cloned()
     }
 
     pub fn drain(&self) -> Vec<(String, Arc<LiveSession>)> {

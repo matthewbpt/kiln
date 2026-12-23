@@ -19,6 +19,7 @@ use kiln_protocol::{
     },
     telegram::Mode,
 };
+use kiln_providers::events::PrivateDetails;
 use kiln_store::{
     LoggedEvent, NewEvent, TelegramAccount, TelegramButton, TelegramPrompt, TelegramQuestionDraft,
     TelegramTopic,
@@ -530,6 +531,14 @@ impl Service {
         }
     }
 
+    fn private_details(&self, source: &ThreadProjection, ask: &Ask) -> Option<PrivateDetails> {
+        let (Ask::Request(id) | Ask::Question(id)) = ask else {
+            return None;
+        };
+        let request = source.runtime_requests.iter().find(|r| &r.id == id)?;
+        self.0.orchestrator.private_details(request)
+    }
+
     /// The alert's text parts in the current mode, or `None` once there is nothing to say.
     async fn compose(
         &self,
@@ -570,7 +579,11 @@ impl Service {
             What::Ask { .. } => source.as_ref().or(Some(&projection)),
             _ => None,
         };
-        let alert = describe(what, &projection, source, Utc::now())?;
+        let private = match (what, source) {
+            (What::Ask { ask, .. }, Some(source)) => self.private_details(source, ask),
+            _ => None,
+        };
+        let alert = describe(what, &projection, source, private.as_ref(), Utc::now())?;
         let title = projection.thread.title.clone();
         let mut alert = alert;
         let offer = alert

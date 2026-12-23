@@ -10,9 +10,9 @@ use super::usage;
 use crate::error::{ProviderError, Result};
 use crate::events::{
     ApprovalDecision, FailureClass, InputIntent, ItemStatus, McpSignInNotice, PlanStep,
-    PlanStepStatus, ProviderEvent, ProviderFailure, ProviderTurn, RequestKind, RuntimeRequest,
-    RuntimeRequestStatus, SteerStatus, ThreadDisposition, TokenUsage, TurnItem, TurnItemKind,
-    TurnStatus, TurnTerminal, UserInputOption, UserInputQuestion,
+    PlanStepStatus, PrivateDetails, ProviderEvent, ProviderFailure, ProviderTurn, RequestKind,
+    RuntimeRequest, RuntimeRequestStatus, SteerStatus, ThreadDisposition, TokenUsage, TurnItem,
+    TurnItemKind, TurnStatus, TurnTerminal, UserInputOption, UserInputQuestion,
 };
 use crate::pending::PendingRequests;
 use crate::provider::{RuntimeRequestResponse, TurnMessage};
@@ -862,7 +862,7 @@ impl ActiveTurn {
                     request_id: tool_use_id.clone(),
                     request_kind: kind,
                     prompt: Some(prompt),
-                    reason: approval_reason(&input),
+                    reason: None,
                     app_name: None,
                     options: None,
                 },
@@ -877,13 +877,20 @@ impl ActiveTurn {
             kind,
             item_id: item_id.clone(),
         };
-        out.push(self.request_event(
+        let mut opened = self.request_event(
             &tool_use_id,
             &entry,
             RuntimeRequestStatus::Pending,
             None,
             None,
-        ));
+        );
+        if kind != RequestKind::UserInput {
+            opened = opened.telling(PrivateDetails::ClaudeTool {
+                tool: tool_name.clone(),
+                input: entry.input.clone(),
+            });
+        }
+        out.push(opened);
         let mut item = self.item(item_id, Some(&tool_use_id), ItemStatus::Waiting, item_kind);
         item.title = Some(tool_name);
         self.publish(item, out);
@@ -908,6 +915,7 @@ impl ActiveTurn {
                 status,
                 decision,
                 answers,
+                private: None,
             },
         }
     }
@@ -1173,17 +1181,6 @@ pub(super) fn tool_item_kind(name: &str, input: &Value) -> TurnItemKind {
             input: input.clone(),
             output: None,
         },
-    }
-}
-
-/// What a tool call's prompt and card do not say about what approving it allows.
-fn approval_reason(input: &Value) -> Option<String> {
-    if input["dangerouslyDisableSandbox"] == true {
-        Some("Runs outside the sandbox.".into())
-    } else if input["replace_all"] == true {
-        Some("Replaces every occurrence.".into())
-    } else {
-        None
     }
 }
 
@@ -1500,34 +1497,41 @@ mod tests {
         );
     }
 
-    /// Someone approving from a short view must be told what the prompt leaves out.
+    /// The reason every client shows is untouched; the exact input goes only to the server.
     #[test]
-    fn an_approval_says_what_its_prompt_does_not() {
-        let asked = |input: Value| {
-            let mut out = Vec::new();
-            turn().on_permission_request(
-                "cli-1",
-                &json!({"tool_name": "Bash", "tool_use_id": "t1", "input": input}),
-                &mut out,
-            );
-            out.iter()
-                .find_map(|event| match event {
-                    ProviderEvent::TurnItemUpdated { turn_item } => match &turn_item.kind {
-                        TurnItemKind::ApprovalRequest { reason, .. } => Some(reason.clone()),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .expect("an approval")
-        };
-        assert_eq!(asked(json!({"command": "ls"})), None);
-        assert_eq!(
-            asked(json!({"command": "ls", "dangerouslyDisableSandbox": true})).as_deref(),
-            Some("Runs outside the sandbox.")
+    fn an_approval_tells_the_server_its_exact_input_and_clients_nothing_new() {
+        let input = json!({"command": "ls", "dangerouslyDisableSandbox": true});
+        let mut out = Vec::new();
+        turn().on_permission_request(
+            "cli-1",
+            &json!({"tool_name": "Bash", "tool_use_id": "t1", "input": input}),
+            &mut out,
         );
+        let reason = out.iter().find_map(|event| match event {
+            ProviderEvent::TurnItemUpdated { turn_item } => match &turn_item.kind {
+                TurnItemKind::ApprovalRequest { reason, .. } => Some(reason.clone()),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(reason, Some(None));
+        let private = out.iter().find_map(|event| match event {
+            ProviderEvent::RuntimeRequestUpdated { runtime_request } => {
+                assert!(
+                    !serde_json::to_string(runtime_request)
+                        .unwrap()
+                        .contains("private")
+                );
+                runtime_request.private.clone()
+            }
+            _ => None,
+        });
         assert_eq!(
-            asked(json!({"replace_all": true})).as_deref(),
-            Some("Replaces every occurrence.")
+            private,
+            Some(PrivateDetails::ClaudeTool {
+                tool: "Bash".into(),
+                input,
+            })
         );
     }
 }

@@ -1,7 +1,14 @@
 //! What a message from the paired account does: text in a thread's topic is sent to the thread
 //! as the user's own message. Anything else gets a short explanation and reaches no agent.
 
-use kiln_protocol::{ids::ThreadId, orchestration::Command, telegram::Mode};
+use std::collections::HashMap;
+
+use kiln_domain::alerts::{Target, listed_ancestor, thread_target};
+use kiln_protocol::{
+    ids::ThreadId,
+    orchestration::{Command, ThreadProjection},
+    telegram::Mode,
+};
 use kiln_store::TelegramAccount;
 use serde_json::json;
 use tokio::sync::watch;
@@ -12,6 +19,7 @@ use super::{
     Service,
     client::{BotClient, Text},
     commands,
+    describe::{Ask, asks, asks_for_a_secret, is_secret_card},
     new_thread::{EXPIRED, Prompt},
     notify::Recipient,
     poll::Reply,
@@ -22,6 +30,8 @@ use super::{
 const ALERTS_ONLY: &str = "Kiln is in alerts-only mode and takes no messages or commands.";
 const TEXT_ONLY: &str =
     "Kiln takes text only. Photos, files and voice notes aren't supported, so nothing was sent.";
+const SECRETS_IN_KILN: &str =
+    "Secrets can only be entered in Kiln, so nothing was sent. Answer in Kiln first.";
 const NO_TOPIC: &str = "This isn't a thread's topic, so nothing was sent.";
 const NO_THREAD: &str = "This topic has no thread, so nothing was sent.";
 const DELETED: &str = "That thread was deleted, so nothing was sent.";
@@ -86,6 +96,12 @@ impl Service {
                 .map_err(|_| NOT_DELIVERED)?,
             None => None,
         };
+        // A secret typed here must go nowhere: not to the agent, and not into anything kept.
+        if let Some(thread) = &thread
+            && self.secret_pending(&self.topic_sources(thread).await?)
+        {
+            return Ok(here(SECRETS_IN_KILN.into()));
+        }
         if let Some(thread) = &thread
             && let TextAnswer::Handled(reply) = self
                 .answer_question_text(
@@ -151,6 +167,50 @@ impl Service {
                 Err(NOT_DELIVERED)
             }
         }
+    }
+
+    /// The thread a topic belongs to and the unlisted threads that report through it, which
+    /// is everything whose requests show in that topic.
+    async fn topic_sources(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<Vec<ThreadProjection>, &'static str> {
+        let snapshot = self
+            .0
+            .orchestrator
+            .blocking(|store| store.shell_snapshot())
+            .await
+            .map_err(|_| NOT_DELIVERED)?;
+        let targets: HashMap<_, _> = snapshot
+            .threads
+            .iter()
+            .map(|thread| (&thread.id, thread_target(thread)))
+            .collect();
+        let children = snapshot.threads.iter().filter(|child| {
+            matches!(targets.get(&child.id), Some(Target::Parent(parent))
+                if listed_ancestor(parent, |id| targets.get(id)) == Some(&thread))
+        });
+        let mut sources = Vec::new();
+        for id in std::iter::once(thread).chain(children.map(|child| &child.id)) {
+            let projection = self.0.orchestrator.projection(id).await;
+            sources.extend(projection.map_err(|_| NOT_DELIVERED)?);
+        }
+        Ok(sources)
+    }
+
+    /// Whether a secret is being asked for, by a secret card or by a question.
+    fn secret_pending(&self, sources: &[ThreadProjection]) -> bool {
+        sources.iter().any(|source| {
+            asks(source).iter().any(|ask| match ask {
+                Ask::Card(id) => is_secret_card(source, id),
+                Ask::Question(id) => {
+                    let request = source.runtime_requests.iter().find(|r| &r.id == id);
+                    let private = request.and_then(|r| self.0.orchestrator.private_details(r));
+                    asks_for_a_secret(source, id, private.as_ref())
+                }
+                Ask::Request(_) => false,
+            })
+        })
     }
 
     fn why_not(&self, thread: &ThreadId, rejection: &str) -> String {

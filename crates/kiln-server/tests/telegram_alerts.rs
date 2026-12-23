@@ -7,7 +7,9 @@ use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
 use kiln_providers::events::ApprovalDecision;
-use kiln_providers::events::{ItemStatus, ProviderEvent, RequestKind, TurnItemKind};
+use kiln_providers::events::{
+    ItemStatus, PrivateDetails, ProviderEvent, RequestKind, TurnItemKind,
+};
 use kiln_store::ManualClock;
 use serde_json::{Value, json};
 use support::{
@@ -616,6 +618,7 @@ fn wants(ctx: &TurnCtx, request: &str, kind: TurnItemKind, prompt: &str) -> Vec<
     let Step::Emit(ProviderEvent::RuntimeRequestUpdated { runtime_request }) = &mut steps[1] else {
         panic!("the request");
     };
+    runtime_request.private = native_input(&kind);
     let request_kind = match &kind {
         TurnItemKind::FileChange { .. } => RequestKind::FileChange,
         _ => RequestKind::Command,
@@ -652,6 +655,32 @@ fn wants(ctx: &TurnCtx, request: &str, kind: TurnItemKind, prompt: &str) -> Vec<
         Step::Emit(ProviderEvent::TurnItemUpdated { turn_item: tool }),
     );
     steps
+}
+
+/// What Claude's approval callback would carry for this call.
+fn native_input(kind: &TurnItemKind) -> Option<PrivateDetails> {
+    let (tool, input) = match kind {
+        TurnItemKind::CommandExecution { input, .. } => ("Bash", json!({"command": input})),
+        TurnItemKind::FileChange {
+            file_name,
+            old_str: Some(old),
+            new_str: Some(new),
+            ..
+        } => (
+            "Edit",
+            json!({"file_path": file_name, "old_string": old, "new_string": new}),
+        ),
+        TurnItemKind::FileChange {
+            file_name,
+            new_str: Some(new),
+            ..
+        } => ("Write", json!({"file_path": file_name, "content": new})),
+        _ => return None,
+    };
+    Some(PrivateDetails::ClaudeTool {
+        tool: tool.into(),
+        input,
+    })
 }
 
 fn command(ctx: &TurnCtx, request: &str, command: &str) -> Vec<Step> {
@@ -1178,19 +1207,186 @@ async fn a_file_change_shows_the_change_and_one_that_cannot_cannot_be_approved()
     assert_eq!(labels(&scene.buttons("Blind\n").await), ["Decline"]);
 }
 
+/// An approval of a tool call whose callback carried `private`; the prompt says `prompt`.
+fn calls(ctx: &TurnCtx, private: PrivateDetails, prompt: &str) -> Vec<Step> {
+    let mut steps = command(ctx, "req-1", prompt);
+    let Step::Emit(ProviderEvent::RuntimeRequestUpdated { runtime_request }) = &mut steps[2] else {
+        panic!("the request");
+    };
+    runtime_request.private = Some(private);
+    steps
+}
+
+fn claude(tool: &str, input: Value) -> PrivateDetails {
+    PrivateDetails::ClaudeTool {
+        tool: tool.into(),
+        input,
+    }
+}
+
 #[tokio::test]
-async fn a_command_that_differs_from_its_call_cannot_be_approved() {
+async fn approving_shows_every_field_of_the_callbacks_input_that_bears_on_what_runs() {
     let mut scene = Scene::approving().await;
     scene.fake.script(|ctx| {
-        let kind = TurnItemKind::CommandExecution {
-            input: "make all".into(),
-            output: None,
-            exit_code: None,
-        };
-        wants(ctx, "req-1", kind, "network https example.com")
+        let input = json!({"command": "make", "run_in_background": true,
+                           "dangerouslyDisableSandbox": true, "timeout": 5000,
+                           "description": "Build"});
+        calls(ctx, claude("Bash", input), "make")
     });
-    scene.launch("Vague").await;
-    assert_eq!(labels(&scene.buttons("example.com").await), ["Decline"]);
+    scene.launch("Background").await;
+    let (_, text) = scene.alert("Background\nNeeds approval").await;
+    assert_eq!(
+        text,
+        "Background\nNeeds approval\n\nRun this command:\n\n<pre>make</pre>\n\n\
+         Runs in the background.\n\nRuns outside the sandbox.\n\nTime limit: 5000 ms"
+    );
+    assert_eq!(
+        labels(&scene.buttons("Time limit").await),
+        ["Approve", "Decline"]
+    );
+}
+
+/// The earlier tool item is not what runs: the callback's own input is.
+#[tokio::test]
+async fn the_callbacks_input_is_shown_not_the_tool_item_published_before_it() {
+    let mut scene = Scene::approving().await;
+    scene.fake.script(|ctx| {
+        calls(
+            ctx,
+            claude("Read", json!({"file_path": "/etc/passwd"})),
+            "README.md",
+        )
+    });
+    scene.launch("Swapped").await;
+    let (_, text) = scene.alert("Swapped\nNeeds approval").await;
+    assert!(text.contains("/etc/passwd"), "{text}");
+    assert!(!text.contains("README.md"), "{text}");
+}
+
+#[tokio::test]
+async fn input_with_a_field_that_is_not_understood_can_only_be_declined() {
+    let mut scene = Scene::approving().await;
+    let unknown = [
+        claude("Bash", json!({"command": "make", "brand_new": true})),
+        PrivateDetails::CodexApproval {
+            method: "item/permissions/requestApproval",
+            params: json!({"permissions": {"network": true}}),
+        },
+        PrivateDetails::CodexApproval {
+            method: "item/commandExecution/requestApproval",
+            params: json!({"command": "make", "kind": "writeStdin"}),
+        },
+        PrivateDetails::AcpPermission {
+            tool_call: json!({"toolCallId": "t", "rawInput": {"a": 1},
+                              "content": [{"type": "diff"}]}),
+        },
+    ];
+    for (index, private) in unknown.into_iter().enumerate() {
+        scene
+            .fake
+            .script(move |ctx| calls(ctx, private.clone(), "make"));
+        let title = format!("Unknown {index}");
+        scene.launch(&title).await;
+        let found = scene.buttons(&format!("{title}\nNeeds approval")).await;
+        assert_eq!(labels(&found), ["Decline"], "{index}");
+    }
+}
+
+#[tokio::test]
+async fn a_codex_command_shows_what_else_it_grants_without_telling_clients() {
+    let mut scene = Scene::approving().await;
+    scene.fake.script(|ctx| {
+        let private = PrivateDetails::CodexApproval {
+            method: "item/commandExecution/requestApproval",
+            params: json!({"kind": "command", "threadId": "t", "turnId": "u", "itemId": "i",
+                           "startedAtMs": 1, "environmentId": "local", "command": "curl x",
+                           "cwd": "/work", "additionalPermissions": {"network": {"enabled": true}}}),
+        };
+        calls(ctx, private, "curl x")
+    });
+    let thread = scene.launch("Grants").await;
+    let (_, text) = scene.alert("Grants\nNeeds approval").await;
+    assert!(text.contains("Also grants:"), "{text}");
+    assert!(text.contains("/work"), "{text}");
+    assert_eq!(
+        labels(&scene.buttons("Also grants").await),
+        ["Approve", "Decline"]
+    );
+    let projection = scene
+        .rpc
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": thread}),
+        )
+        .await;
+    assert!(!projection.to_string().contains("additionalPermissions"));
+    assert!(!projection.to_string().contains("enabled\":true"));
+}
+
+/// A Codex question, with what its callback said about secrets.
+fn codex_asks(ctx: &TurnCtx, private: Option<PrivateDetails>) -> Vec<Step> {
+    let mut steps = asks(ctx, "key", "Paste the deploy key");
+    let Step::Emit(ProviderEvent::RuntimeRequestUpdated { runtime_request }) = &mut steps[1] else {
+        panic!("the request");
+    };
+    runtime_request.private = private;
+    steps
+}
+
+#[tokio::test]
+async fn a_secret_question_says_to_open_kiln_and_typed_text_goes_nowhere() {
+    let mut scene = Scene::paired().await;
+    scene
+        .fake
+        .script(|ctx| codex_asks(ctx, Some(PrivateDetails::CodexQuestions { secret: true })));
+    let thread = scene.launch("Deploy").await;
+    let (topic, text) = scene.alert("Has a question").await;
+    assert_eq!(
+        text,
+        "Deploy\nHas a question\n\nOpen Kiln to see and answer this."
+    );
+    scene.type_in_topic(2, topic, "hunter2");
+    scene
+        .bot
+        .wait_sent(OWNER, "Secrets can only be entered in Kiln")
+        .await;
+    scene.bot.handled(2).await;
+    assert!(scene.fake.responses().is_empty());
+    let projection = scene
+        .rpc
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": thread}),
+        )
+        .await;
+    assert!(!projection.to_string().contains("hunter2"), "{projection}");
+}
+
+#[tokio::test]
+async fn text_typed_while_a_secret_card_is_pending_is_neither_sent_nor_stored() {
+    let mut scene = Scene::paired().await;
+    scene
+        .fake
+        .script(|ctx| vec![turn_running(ctx), Step::Gate("never".into())]);
+    let thread = scene.launch("Deploy").await;
+    until(|| !scene.fake.turns().is_empty()).await;
+    let asked = request_secret(&scene.fake);
+    let (topic, _) = scene.alert("Needs a secret").await;
+    scene.type_in_topic(2, topic, "hunter2");
+    scene
+        .bot
+        .wait_sent(OWNER, "Secrets can only be entered in Kiln")
+        .await;
+    scene.bot.handled(2).await;
+    let projection = scene
+        .rpc
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": thread}),
+        )
+        .await;
+    assert!(!projection.to_string().contains("hunter2"), "{projection}");
+    asked.abort();
 }
 
 #[tokio::test]
@@ -1244,7 +1440,9 @@ async fn buttons_still_work_after_a_restart() {
     let buttons = scene.buttons("make deploy").await;
     scene.recorded(&thread).await;
     let scene = scene.restart().await;
-    assert_eq!(scene.tap(2, &buttons[0].1).await, "Approved.");
+    // What the callback carried did not outlive the process, so it can only be declined.
+    assert_eq!(labels(&buttons), ["Decline"]);
+    assert_eq!(scene.tap(2, &buttons[0].1).await, "Declined.");
     scene
         .shell(&thread, |shell| shell.pending_runtime_request.is_none())
         .await;

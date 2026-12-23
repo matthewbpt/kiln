@@ -19,6 +19,7 @@ mod commands;
 mod content;
 mod describe;
 mod messages;
+mod native;
 mod new_thread;
 mod notify;
 mod outbox;
