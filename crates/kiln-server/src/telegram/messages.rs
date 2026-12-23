@@ -9,7 +9,7 @@ use kiln_protocol::{
     orchestration::{Command, ThreadProjection},
     telegram::Mode,
 };
-use kiln_store::TelegramRoute;
+use kiln_store::{Store, TelegramRoute};
 use serde_json::json;
 
 use super::{
@@ -28,7 +28,7 @@ use super::{
 const ALERTS_ONLY: &str = "Kiln is in alerts-only mode and takes no messages or commands.";
 const TEXT_ONLY: &str =
     "Kiln takes text only. Photos, files and voice notes aren't supported, so nothing was sent.";
-const SECRETS_IN_KILN: &str =
+pub(super) const SECRETS_IN_KILN: &str =
     "Secrets can only be entered in Kiln, so nothing was sent. Answer in Kiln first.";
 const NO_TOPIC: &str = "This isn't a thread's topic, so nothing was sent.";
 const NO_THREAD: &str = "This topic has no thread, so nothing was sent.";
@@ -36,6 +36,14 @@ const DELETED: &str = "That thread was deleted, so nothing was sent.";
 const ARCHIVED: &str =
     "That thread is archived, so nothing was sent. Unarchive it in Kiln to message it.";
 pub(super) const NOT_DELIVERED: &str = "Could not deliver a Telegram message.";
+
+/// The topic whose current requests can take priority over routed text.
+pub(super) enum TextCommit {
+    ChatOrPrompt(ThreadId),
+    Answer(ThreadId),
+}
+
+const QUESTION_PENDING: &str = "A question is waiting. Answer it before sending more text.";
 
 /// What a message turned out to be.
 pub(super) enum Routed {
@@ -107,8 +115,9 @@ impl Service {
                 request_id,
                 answers,
             } => {
+                let topic = self.text_topic(recipient, message)?.map(TextCommit::Answer);
                 let said = self
-                    .submit_question(&thread_id, &request_id, &command_id, answers, grant)
+                    .submit_question(&thread_id, &request_id, &command_id, answers, grant, topic)
                     .await?;
                 (said != ANSWERED).then_some(said)
             }
@@ -126,6 +135,8 @@ impl Service {
                         &command_id,
                         prompt,
                         grant,
+                        self.text_topic(recipient, message)?
+                            .map(TextCommit::ChatOrPrompt),
                     )
                     .await;
             }
@@ -173,15 +184,7 @@ impl Service {
             let reply = self.on_command(name, recipient, topic, grant).await?;
             return Ok(Routed::Reply(reply));
         }
-        let thread = match topic {
-            Some(topic) => self
-                .0
-                .storage
-                .store
-                .telegram_topic_thread(bot_id, chat_id, topic)
-                .map_err(|_| NOT_DELIVERED)?,
-            None => None,
-        };
+        let thread = self.text_topic(recipient, message)?;
         if let Some(thread) = &thread {
             let sources = self.topic_sources(thread).await?;
             // A secret typed here must go nowhere: not to the agent, and not into anything
@@ -211,6 +214,22 @@ impl Service {
         }
     }
 
+    fn text_topic(
+        &self,
+        recipient: Recipient,
+        message: &Message,
+    ) -> Result<Option<ThreadId>, &'static str> {
+        match message.message_thread_id {
+            Some(topic) => self
+                .0
+                .storage
+                .store
+                .telegram_topic_thread(recipient.bot_id, recipient.account.chat_id, topic)
+                .map_err(|_| NOT_DELIVERED),
+            None => Ok(None),
+        }
+    }
+
     /// Sends the text as the user's own message: it queues behind a run, and resumes a held
     /// queue. `Some` is why the thread did not take it.
     async fn send_to_thread(
@@ -233,10 +252,21 @@ impl Service {
             "dispatchMode": {"type": "queue_after_active"},
         }))
         .map_err(|_| NOT_DELIVERED)?;
-        Ok(match self.commit(command, grant, NOT_DELIVERED).await? {
-            Committed::Done | Committed::Revoked => None,
-            Committed::Rejected(reason) => Some(self.why_not(thread, &reason)),
-        })
+        let guard = TextCommit::ChatOrPrompt(thread.clone());
+        Ok(
+            match self
+                .commit_if(command, grant, NOT_DELIVERED, Some(guard))
+                .await?
+            {
+                Committed::Done | Committed::Revoked => None,
+                Committed::Rejected(reason)
+                    if [SECRETS_IN_KILN, QUESTION_PENDING].contains(&reason.as_str()) =>
+                {
+                    Some(reason)
+                }
+                Committed::Rejected(reason) => Some(self.why_not(thread, &reason)),
+            },
+        )
     }
 
     /// The thread a topic belongs to and the unlisted threads that report through it, which
@@ -245,27 +275,36 @@ impl Service {
         &self,
         thread: &ThreadId,
     ) -> Result<Vec<ThreadProjection>, &'static str> {
-        let snapshot = self
-            .0
+        let thread = thread.clone();
+        self.0
             .orchestrator
-            .blocking(|store| store.shell_snapshot())
+            .blocking(move |store| topic_sources(store, &thread))
             .await
-            .map_err(|_| NOT_DELIVERED)?;
-        let targets: HashMap<_, _> = snapshot
-            .threads
-            .iter()
-            .map(|thread| (&thread.id, thread_target(thread)))
-            .collect();
-        let children = snapshot.threads.iter().filter(|child| {
-            matches!(targets.get(&child.id), Some(Target::Parent(parent))
-                if listed_ancestor(parent, |id| targets.get(id)) == Some(thread))
-        });
-        let mut sources = Vec::new();
-        for id in std::iter::once(thread).chain(children.map(|child| &child.id)) {
-            let projection = self.0.orchestrator.projection(id).await;
-            sources.extend(projection.map_err(|_| NOT_DELIVERED)?);
+            .map_err(|_| NOT_DELIVERED)
+    }
+
+    pub(super) fn check_text_commit(
+        &self,
+        store: &Store,
+        route: &TextCommit,
+    ) -> Result<(), crate::orchestrator::DispatchError> {
+        use crate::orchestrator::DispatchError;
+        let thread = match route {
+            TextCommit::ChatOrPrompt(thread) | TextCommit::Answer(thread) => thread,
+        };
+        let sources = topic_sources(store, thread)?;
+        if self.secret_pending(&sources) {
+            return Err(DispatchError::Rejected(SECRETS_IN_KILN.into()));
         }
-        Ok(sources)
+        if matches!(route, TextCommit::ChatOrPrompt(_))
+            && sources
+                .iter()
+                .flat_map(asks)
+                .any(|ask| matches!(ask, Ask::Question(_)))
+        {
+            return Err(DispatchError::Rejected(QUESTION_PENDING.into()));
+        }
+        Ok(())
     }
 
     /// Whether a secret is being asked for, by a secret card or by a question.
@@ -290,4 +329,22 @@ impl Service {
             _ => format!("Not sent: {rejection}"),
         }
     }
+}
+
+fn topic_sources(store: &Store, thread: &ThreadId) -> kiln_store::Result<Vec<ThreadProjection>> {
+    let snapshot = store.shell_snapshot()?;
+    let targets: HashMap<_, _> = snapshot
+        .threads
+        .iter()
+        .map(|thread| (&thread.id, thread_target(thread)))
+        .collect();
+    let children = snapshot.threads.iter().filter(|child| {
+        matches!(targets.get(&child.id), Some(Target::Parent(parent))
+            if listed_ancestor(parent, |id| targets.get(id)) == Some(thread))
+    });
+    let mut sources = Vec::new();
+    for id in std::iter::once(thread).chain(children.map(|child| &child.id)) {
+        sources.extend(store.thread_projection(id)?);
+    }
+    Ok(sources)
 }

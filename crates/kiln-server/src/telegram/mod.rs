@@ -53,7 +53,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::{
     ServerState,
-    orchestrator::{DispatchError, Orchestrator},
+    orchestrator::{CommitPrecondition, DispatchError, Orchestrator},
 };
 
 use self::{
@@ -566,6 +566,24 @@ impl Service {
         self.may_act(grant).then_some(pass)
     }
 
+    fn precondition(&self, grant: Grant, text: Option<messages::TextCommit>) -> CommitPrecondition {
+        let service = self.clone();
+        Arc::new(move |store| {
+            // The lane also serializes request updates from reporting children. Do these
+            // reads before taking the settings gate, which is held only over the write.
+            if let Some(text) = &text {
+                service.check_text_commit(store, text)?;
+            }
+            let pass = service
+                .0
+                .gate
+                .pass_blocking(grant)
+                .filter(|_| service.may_act(grant))
+                .ok_or_else(|| DispatchError::Rejected(CHANGED.into()))?;
+            Ok(Box::new(pass))
+        })
+    }
+
     /// Dispatches what the chat asked for, if it may still be done. `failed` is what to
     /// report when the server could not, which leaves the update to be handled again.
     async fn commit(
@@ -574,11 +592,26 @@ impl Service {
         grant: Grant,
         failed: &'static str,
     ) -> Result<Committed, &'static str> {
-        let Some(_pass) = self.authorize(grant).await else {
-            return Ok(Committed::Revoked);
-        };
-        match self.0.orchestrator.dispatch(command).await {
+        self.commit_if(command, grant, failed, None).await
+    }
+
+    async fn commit_if(
+        &self,
+        command: Command,
+        grant: Grant,
+        failed: &'static str,
+        text: Option<messages::TextCommit>,
+    ) -> Result<Committed, &'static str> {
+        self.0.options.pauses.reach(pauses::COMMIT).await;
+        let precondition = self.precondition(grant, text);
+        match self
+            .0
+            .orchestrator
+            .dispatch_if(command, Some(precondition))
+            .await
+        {
             Ok(_) => Ok(Committed::Done),
+            Err(DispatchError::Rejected(reason)) if reason == CHANGED => Ok(Committed::Revoked),
             Err(DispatchError::Rejected(reason)) => Ok(Committed::Rejected(reason)),
             Err(DispatchError::Internal(error)) => {
                 tracing::warn!(%error, "A Telegram action failed");

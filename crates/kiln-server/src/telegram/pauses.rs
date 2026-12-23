@@ -10,6 +10,8 @@ use tokio::sync::oneshot;
 
 /// The next commit of something the paired chat asked for, after all that is slow about it.
 pub const COMMIT: &str = "commit";
+/// Just before the orchestrator prepares a launch workspace.
+pub const WORKSPACE: &str = "workspace";
 /// The next message to be sent, composed and not yet on its way.
 pub const SEND: &str = "send";
 
@@ -45,7 +47,7 @@ impl Pauses {
         Hold { reached, release }
     }
 
-    pub(super) async fn reach(&self, at: &'static str) {
+    pub(crate) async fn reach(&self, at: &'static str) {
         let armed = self.0.lock().unwrap().remove(at);
         if let Some((arrive, released)) = armed {
             let _ = arrive.send(());

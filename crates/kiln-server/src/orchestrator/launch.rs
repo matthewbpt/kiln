@@ -17,7 +17,7 @@ use kiln_store::{AggregateKind, CommandReceipt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{DispatchError, Orchestrator};
+use super::{CommitPrecondition, DispatchError, Orchestrator};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,6 +80,15 @@ impl Orchestrator {
         input: LaunchInput,
         created_by: Actor,
     ) -> Result<LaunchOutcome, LaunchError> {
+        self.launch_if(input, created_by, None).await
+    }
+
+    pub(crate) async fn launch_if(
+        &self,
+        input: LaunchInput,
+        created_by: Actor,
+        precondition: Option<CommitPrecondition>,
+    ) -> Result<LaunchOutcome, LaunchError> {
         let fail = |message: String| LaunchError {
             command_id: input.command_id.clone(),
             project_id: input.project_id.clone(),
@@ -120,9 +129,15 @@ impl Orchestrator {
                     strategy @ WorkspaceStrategy::Worktree { .. } => Some(strategy),
                     _ => None,
                 };
-                self.dispatch_initial_message(&input, &thread_id, created_by, strategy)
-                    .await
-                    .map_err(dispatch_failed)?;
+                self.dispatch_initial_message(
+                    &input,
+                    &thread_id,
+                    created_by,
+                    strategy,
+                    precondition,
+                )
+                .await
+                .map_err(dispatch_failed)?;
                 let projection = self
                     .projection(&thread_id)
                     .await
@@ -149,6 +164,10 @@ impl Orchestrator {
             .await
             .map_err(dispatch_failed)?
             .ok_or_else(|| fail(format!("Project {} was not found.", input.project_id)))?;
+        self.inner
+            .launch_pauses
+            .reach(crate::telegram::pauses::WORKSPACE)
+            .await;
         // A "No project" thread works in a folder of its own, never in a worktree.
         let mut strategy = input.workspace_strategy.clone();
         // The folder claimed for a scratch thread, until the thread exists to own it.
@@ -245,7 +264,7 @@ impl Orchestrator {
             "delegatedFrom": input.delegated_from,
         }))
         .map_err(|e| fail(e.to_string()))?;
-        let mut sequence = match self.dispatch(created).await {
+        let mut sequence = match self.dispatch_if(created, precondition.clone()).await {
             Ok(done) => done.sequence,
             Err(error) => {
                 release_claimed_folder(claimed_folder.as_deref()).await;
@@ -272,6 +291,7 @@ impl Orchestrator {
                     &thread_id,
                     created_by,
                     deferred.then_some(&strategy),
+                    precondition,
                 )
                 .await
                 .map_err(dispatch_failed)?;
@@ -297,6 +317,7 @@ impl Orchestrator {
         thread_id: &ThreadId,
         created_by: Actor,
         defer_into: Option<&WorkspaceStrategy>,
+        precondition: Option<CommitPrecondition>,
     ) -> Result<u64, DispatchError> {
         let Some(message) = &input.initial_message else {
             return Err(DispatchError::Internal("no initial message".into()));
@@ -323,7 +344,7 @@ impl Orchestrator {
             },
         }))
         .map_err(|e| DispatchError::Rejected(e.to_string()))?;
-        Ok(self.dispatch(dispatch).await?.sequence)
+        Ok(self.dispatch_if(dispatch, precondition).await?.sequence)
     }
 
     /// The branch and worktree path a thread is bound to.

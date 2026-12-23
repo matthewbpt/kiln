@@ -275,10 +275,14 @@ impl Service {
         command_id: &str,
         prompt: &str,
         grant: Grant,
+        text: Option<super::messages::TextCommit>,
     ) -> Result<Vec<Reply>, &'static str> {
         let chat = recipient.account.chat_id;
         let here = |text: &str| Reply::new(chat, topic, text.into());
-        let thread = match self.launch(command_id, project_id, prompt, grant).await? {
+        let thread = match self
+            .launch(command_id, project_id, prompt, grant, text)
+            .await?
+        {
             Ok(thread) => thread,
             Err(why) => {
                 let said = format!("Could not start the thread: {why}\nSend /new to try again.");
@@ -309,6 +313,7 @@ impl Service {
         project_id: &ProjectId,
         prompt: &str,
         grant: Grant,
+        text: Option<super::messages::TextCommit>,
     ) -> Result<Result<ThreadId, String>, &'static str> {
         let store = &self.0.storage.store;
         let made = store
@@ -363,14 +368,19 @@ impl Service {
             link_origin: None,
             delegated_from: None,
         };
-        // Everything slow is done; the launch itself is what a settings change may forbid.
-        let Some(_pass) = self.authorize(grant).await else {
-            return Ok(Err("Telegram settings changed.".into()));
-        };
-        Ok(match self.0.orchestrator.launch(input, Actor::User).await {
-            Ok(launched) => Ok(launched.thread_id),
-            Err(error) => Err(error.message),
-        })
+        self.0.options.pauses.reach(super::pauses::COMMIT).await;
+        let precondition = self.precondition(grant, text);
+        Ok(
+            match self
+                .0
+                .orchestrator
+                .launch_if(input, Actor::User, Some(precondition))
+                .await
+            {
+                Ok(launched) => Ok(launched.thread_id),
+                Err(error) => Err(error.message),
+            },
+        )
     }
 
     /// A server setting as it applies to one project: its override, else the server's.

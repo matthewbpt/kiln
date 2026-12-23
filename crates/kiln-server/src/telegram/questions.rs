@@ -275,7 +275,7 @@ impl Service {
                     request_id,
                     answers,
                 }) => {
-                    self.submit_question(&thread_id, &request_id, command_id, answers, grant)
+                    self.submit_question(&thread_id, &request_id, command_id, answers, grant, None)
                         .await?
                 }
                 Some(TelegramRoute::Say { text }) => text.unwrap_or_else(|| "Answer saved.".into()),
@@ -362,6 +362,7 @@ impl Service {
         command_id: &str,
         answers: Map<String, Value>,
         grant: Grant,
+        text: Option<super::messages::TextCommit>,
     ) -> Result<String, &'static str> {
         let command: Command = serde_json::from_value(json!({
             "type": "runtime-request.respond",
@@ -371,20 +372,22 @@ impl Service {
             "answers": answers,
         }))
         .map_err(|_| UNAVAILABLE)?;
-        Ok(match self.commit(command, grant, UNAVAILABLE).await? {
-            Committed::Done => ANSWERED.into(),
-            Committed::Rejected(reason) => {
-                let projection = self.question_source(thread).await?;
-                let pending = projection
-                    .as_ref()
-                    .and_then(|source| pending_questions(source, request));
-                if pending.is_some() {
-                    reason
-                } else {
-                    STALE.into()
+        Ok(
+            match self.commit_if(command, grant, UNAVAILABLE, text).await? {
+                Committed::Done => ANSWERED.into(),
+                Committed::Rejected(reason) => {
+                    let projection = self.question_source(thread).await?;
+                    let pending = projection
+                        .as_ref()
+                        .and_then(|source| pending_questions(source, request));
+                    if pending.is_some() {
+                        reason
+                    } else {
+                        STALE.into()
+                    }
                 }
-            }
-            Committed::Revoked => STALE.into(),
-        })
+                Committed::Revoked => STALE.into(),
+            },
+        )
     }
 }

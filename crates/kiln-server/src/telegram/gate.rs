@@ -7,15 +7,15 @@
 //! while waiting for Telegram.
 
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 
-use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, oneshot};
+use tokio::sync::{OwnedRwLockReadGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, oneshot};
 
 #[derive(Default)]
 pub(super) struct Gate {
-    lock: RwLock<()>,
+    lock: Arc<RwLock<()>>,
     content: AtomicU64,
     approvals: AtomicU64,
     narrowed: AtomicU64,
@@ -76,6 +76,11 @@ impl Gate {
     /// Held over a commit or registration of a send. `None`: the grant no longer holds.
     pub async fn pass(&self, grant: Grant) -> Option<RwLockReadGuard<'_, ()>> {
         let pass = self.lock.read().await;
+        self.holds(grant).then_some(pass)
+    }
+
+    pub fn pass_blocking(&self, grant: Grant) -> Option<OwnedRwLockReadGuard<()>> {
+        let pass = tokio::runtime::Handle::current().block_on(self.lock.clone().read_owned());
         self.holds(grant).then_some(pass)
     }
 

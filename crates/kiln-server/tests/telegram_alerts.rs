@@ -1200,6 +1200,43 @@ async fn text_typed_while_a_secret_card_is_pending_is_neither_sent_nor_stored() 
 }
 
 #[tokio::test]
+async fn a_secret_request_opened_after_routing_blocks_chat_at_commit() {
+    let mut scene = Scene::paired().await;
+    let (thread, topic) = scene.thread().await;
+    scene
+        .fake
+        .script(|ctx| vec![turn_running(ctx), Step::Gate("never".into())]);
+    scene.type_in_topic(2, topic, "keep running");
+    scene.bot.handled(2).await;
+    until(|| scene.fake.turns().len() == 2).await;
+
+    let mut held = scene.pauses.hold(kiln_server::telegram::pauses::COMMIT);
+    scene.type_in_topic(3, topic, "late secret");
+    held.reached().await;
+    let asked = request_secret(&scene.fake);
+    scene.alert("Needs a secret").await;
+    held.release();
+    scene.bot.handled(3).await;
+
+    let projection = scene
+        .rpc
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": thread}),
+        )
+        .await;
+    assert!(
+        !projection.to_string().contains("late secret"),
+        "{projection}"
+    );
+    scene
+        .bot
+        .wait_sent(OWNER, "Secrets can only be entered in Kiln")
+        .await;
+    asked.abort();
+}
+
+#[tokio::test]
 async fn a_long_command_is_split_and_only_the_last_part_has_buttons() {
     let mut scene = Scene::approving().await;
     let long = format!("make{}\nlast-line", " target".repeat(900));

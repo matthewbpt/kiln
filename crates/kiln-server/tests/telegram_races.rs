@@ -3,7 +3,7 @@
 
 mod support;
 
-use kiln_server::telegram::pauses::{COMMIT, SEND};
+use kiln_server::telegram::pauses::{COMMIT, SEND, WORKSPACE};
 use serde_json::json;
 use support::{
     fake_provider::*,
@@ -98,6 +98,25 @@ async fn a_new_thread_being_prepared_is_not_launched_after_alerts_only() {
     scene.bot.push(message(4, OWNER, "private", "go"));
     held.reached().await;
     alerts_only(&mut scene).await;
+    held.release();
+    scene.bot.handled(4).await;
+    assert!(scene.threads().is_empty());
+}
+
+#[tokio::test]
+async fn revocation_does_not_wait_for_launch_workspace_preparation() {
+    let mut scene = Scene::paired().await;
+    scene.bot.push(message(2, OWNER, "private", "/new"));
+    let list = scene.buttons_of("Which project?").await;
+    let (_, project) = list.iter().find(|(label, _)| label == "Demo").unwrap();
+    scene.bot.push(press(3, OWNER, project));
+    scene.bot.handled(3).await;
+    let mut held = scene.pauses.hold(WORKSPACE);
+    scene.bot.push(message(4, OWNER, "private", "go"));
+    held.reached().await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), alerts_only(&mut scene))
+        .await
+        .expect("settings must not wait for workspace preparation");
     held.release();
     scene.bot.handled(4).await;
     assert!(scene.threads().is_empty());
