@@ -201,15 +201,26 @@ mod tests {
     struct HeldDns {
         reached: tokio::sync::Notify,
         release: Arc<tokio::sync::Notify>,
+        dropped: Arc<tokio::sync::Notify>,
         address: std::net::SocketAddr,
+    }
+
+    struct LookupGuard(Arc<tokio::sync::Notify>);
+
+    impl Drop for LookupGuard {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
     }
 
     impl reqwest::dns::Resolve for HeldDns {
         fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
             let release = self.release.clone();
             let address = self.address;
+            let lookup = LookupGuard(self.dropped.clone());
             self.reached.notify_one();
             Box::pin(async move {
+                let _lookup = lookup;
                 release.notified().await;
                 Ok(Box::new(std::iter::once(address)) as reqwest::dns::Addrs)
             })
@@ -241,6 +252,7 @@ mod tests {
         let dns = Arc::new(HeldDns {
             reached: Default::default(),
             release: Default::default(),
+            dropped: Default::default(),
             address,
         });
         let client = reqwest::Client::builder()
@@ -278,6 +290,11 @@ mod tests {
                 .await
                 .expect("revocation does not wait for the connection");
         }
+        // Observe the unresolved lookup being dropped before making the address available.
+        // This rules out a detached request arriving after the assertion below.
+        tokio::time::timeout(Duration::from_secs(3), dns.dropped.notified())
+            .await
+            .expect("the original connection attempt was cancelled");
         dns.release.notify_one();
         let result = tokio::time::timeout(Duration::from_secs(3), sending)
             .await
