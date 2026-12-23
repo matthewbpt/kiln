@@ -510,6 +510,10 @@ impl DemoBackend {
 }
 
 impl Backend for DemoBackend {
+    fn telegram_session(&self, _: &EnvironmentId) -> Option<kiln_client::session::RpcSession> {
+        None
+    }
+
     fn subscribe(&self) -> async_channel::Receiver<Update> {
         let (tx, rx) = async_channel::unbounded();
         let mut inner = self.inner.lock().unwrap();
@@ -2541,6 +2545,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 connection: ConnectionState::Connected,
                 scratch_root: None,
                 pull_request_watch: true,
+                telegram: false,
             },
             Environment {
                 id: EnvironmentId::new("env-devbox"),
@@ -2549,6 +2554,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 connection: ConnectionState::Connected,
                 scratch_root: None,
                 pull_request_watch: false,
+                telegram: false,
             },
         ],
         projects: vec![

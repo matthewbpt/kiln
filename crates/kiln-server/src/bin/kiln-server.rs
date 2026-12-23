@@ -5,12 +5,10 @@ fn main() -> anyhow::Result<()> {
     // only thread.
     // SAFETY: no other thread exists yet (the tokio runtime is built below).
     let shell_env = unsafe { kiln_server::login_shell::hydrate_process_environment() };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    tracing_subscriber::util::SubscriberInitExt::init(kiln_server::log_subscriber(
+        kiln_server::log_filter("info"),
+        std::io::stderr,
+    ));
     kiln_server::login_shell::log_outcome(&shell_env);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

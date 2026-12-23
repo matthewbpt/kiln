@@ -81,8 +81,7 @@ fn init_logging() {
     use std::io::IsTerminal;
     use tracing_subscriber::fmt::writer::{BoxMakeWriter, MakeWriterExt};
 
-    let filter =
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into());
+    let filter = kiln_server::log_filter("warn");
     let log_file = (!std::io::stderr().is_terminal())
         .then(|| {
             let dir = kiln_server::default_home().join("logs");
@@ -99,11 +98,9 @@ fn init_logging() {
         ),
         None => (BoxMakeWriter::new(std::io::stderr), true),
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(ansi)
-        .with_writer(writer)
-        .init();
+    tracing_subscriber::util::SubscriberInitExt::init(kiln_server::log_subscriber_with(
+        filter, writer, ansi,
+    ));
 }
 
 /// Stops the server and exits on SIGINT, SIGTERM or SIGHUP. Send it the server once it has started; a

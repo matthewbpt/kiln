@@ -87,6 +87,8 @@ pub fn descriptor(
                 "linkClientPairing",
                 "linkPairingForLink",
                 "attachmentUploads",
+                // Kiln-only (#71): the server runs a Telegram bot.
+                kiln_protocol::telegram::CAPABILITY,
                 // PRW1: pull request watches wake the agent.
                 "threadPullRequestWatch",
                 // Kiln-only (LINK2): delegated tasks in a worktree of their own.

@@ -1,29 +1,14 @@
-//! Desktop notifications, decided the way T3 decides them (`ThreadNotificationCoordinator.tsx`,
-//! `.logic.ts` and `threadNotifications.ts` in `apps/web`): shell transitions of the threads in
-//! the list go in, [`Alert`]s come out, and [`present`] says how each is shown. No I/O and no
-//! clock of its own: the caller passes `now`, so every rule is testable.
-//!
-//! What alerts:
-//! - a thread starts waiting on an approval, an answer, a guest, or fails (also: hits a usage
-//!   limit), once for each request or failure;
-//! - a run completes (but not one the user stopped, not one a monitor still holds open, and a
-//!   background-wake run only after [`WAKE_GRACE`] with no follow-up run starting).
-//!
-//! What never alerts: a thread's first sighting (opening the app, reconnecting, a new machine
-//! coming online is a silent baseline), archived and snoozed threads (a completion that landed
-//! during a snooze stays silent after the wake), and threads that are not listed (subagents,
-//! side chats, workflow steps, delegated tasks: their parent's row speaks for them).
+//! Desktop notification settings, presentation, and adaptation of app thread state.
 
-use std::collections::{HashMap, HashSet};
-
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
+use kiln_domain::alerts::{self, PendingRequest, RequestKind, Target, ThreadState};
 
 use super::AppState;
 use super::types::{SessionStatus, ThreadId, ThreadShell};
 
-/// How long a background-wake completion waits for a final wake to follow (T3's
-/// `RELEASED_COMPLETION_GRACE_MS`).
-pub(super) const WAKE_GRACE: Duration = Duration::milliseconds(5_000);
+pub use alerts::Reason;
+pub type Alert = alerts::Alert<ThreadId>;
+pub(super) type Watcher = alerts::Watcher<ThreadId>;
 
 /// The most in-app toasts shown at once; the oldest give way.
 const MAX_TOASTS: usize = 4;
@@ -101,59 +86,16 @@ pub enum Sound {
     Input,
 }
 
-/// Why a thread wants the user.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reason {
-    Completion,
-    Approval,
-    /// The agent asked a question.
-    Input,
-    Failed,
-    /// A provider usage limit stopped the run.
-    Limited,
-    /// A guest wrote to the thread.
-    GuestRequest,
-}
-
-impl Reason {
-    /// The notification title, in T3's words.
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Completion => "Thread completed",
-            Self::Approval => "Approval needed",
-            Self::Input => "Input needed",
-            Self::Failed => "Thread failed",
-            Self::Limited => "Usage limit reached",
-            Self::GuestRequest => "Guest request",
-        }
+/// The notification title, in T3's words.
+pub fn title(reason: Reason) -> &'static str {
+    match reason {
+        Reason::Completion => "Thread completed",
+        Reason::Approval => "Approval needed",
+        Reason::Input => "Input needed",
+        Reason::Failed => "Thread failed",
+        Reason::Limited => "Usage limit reached",
+        Reason::GuestRequest => "Guest request",
     }
-
-    pub fn sound(self) -> Sound {
-        match self {
-            Self::Completion => Sound::Completion,
-            _ => Sound::Input,
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Self::Completion => "completion",
-            Self::Approval => "approval",
-            Self::Input => "input",
-            Self::Failed => "failed",
-            Self::Limited => "limited",
-            Self::GuestRequest => "request",
-        }
-    }
-}
-
-/// Something to tell the user about a thread.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Alert {
-    pub thread: ThreadId,
-    pub reason: Reason,
-    /// The thread's title: the notification body.
-    pub body: String,
 }
 
 /// Where the user is, which decides how an alert is shown.
@@ -180,315 +122,47 @@ pub fn present(alert: &Alert, settings: NotificationSettings, viewer: Viewer<'_>
     let toast =
         settings.in_app && viewer.window_focused && viewer.open_thread != Some(&alert.thread);
     Presentation {
-        sound: settings.mode.has_sound().then(|| alert.reason.sound()),
+        sound: settings.mode.has_sound().then_some(match alert.reason {
+            Reason::Completion => Sound::Completion,
+            _ => Sound::Input,
+        }),
         toast,
         desktop: !toast && settings.mode.has_desktop() && !viewer.window_focused,
     }
 }
 
-// ---- observing threads -------------------------------------------------------------------
-
-/// What the gate needs to know of a thread at one moment (T3's `ThreadNotificationObservation`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Observation {
-    /// Status and request (or run) while the thread needs the user.
-    attention: Option<String>,
-    /// What it needs: why the alert says what it says.
-    reason: Option<Reason>,
-    /// The pending request's id, when it has one.
-    request_id: Option<String>,
-    /// Idle and its latest run completed.
-    settled: bool,
-    completed_at: Option<DateTime<Utc>>,
-    /// The latest run answers a background-work wake.
-    background_wake: bool,
-}
-
-/// Why a thread may not alert (T3's gate options).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Silence {
-    archived: bool,
-    /// The user stopped the run.
-    quiet: bool,
-    snoozed: bool,
-}
-
-impl Silence {
-    fn any(self) -> bool {
-        self.archived || self.quiet || self.snoozed
-    }
-}
-
-/// What a thread's own subagents are waiting on (T3's `pendingSubagentRequest`): they have no row
-/// of their own, so their parent speaks for them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChildRequest {
-    Approval,
-    Input,
-}
-
-/// T3's `resolveSidebarThreadStatus` as far as notifications read it, and the run's outcome.
-fn observe_shell(
-    shell: &ThreadShell,
-    child: Option<ChildRequest>,
-    now: DateTime<Utc>,
-) -> (Observation, Silence) {
+fn thread_state(shell: &ThreadShell, target: Target<ThreadId>) -> ThreadState<ThreadId> {
     let a = &shell.activity;
-    let working = a.run_active
-        || matches!(
-            shell.session,
-            Some(SessionStatus::Starting | SessionStatus::Running)
-        );
-    let request = a.pending_request.as_ref();
-    let own_approval = request.is_some_and(|r| !r.is_question);
-    let own_input = request.is_some_and(|r| r.is_question);
-    let reason = if own_approval || child == Some(ChildRequest::Approval) {
-        Some(Reason::Approval)
-    } else if own_input || child == Some(ChildRequest::Input) {
-        Some(Reason::Input)
-    } else if a.pending_guest_messages > 0 {
-        Some(Reason::GuestRequest)
-    } else if working {
-        None
-    } else if shell.session == Some(SessionStatus::Error) {
-        Some(if a.usage_limited {
-            Reason::Limited
-        } else {
-            Reason::Failed
-        })
-    } else {
-        None
-    };
-    // Only the thread's own approval or question has an id (a subagent's is told by kind, a guest
-    // or a failure by its run).
-    let request_id = match reason {
-        Some(Reason::Approval) if own_approval => a.pending_request_id.clone(),
-        Some(Reason::Input) if own_input => a.pending_request_id.clone(),
-        _ => None,
-    };
-    let attention = reason.map(|reason| match &request_id {
-        Some(id) => format!("{}:{id}", reason.key()),
-        None => format!(
-            "{}:{}",
-            a.latest_run_id.as_deref().unwrap_or_default(),
-            reason.key()
-        ),
-    });
-    let completed = reason.is_none() && !working && !a.background_hold && a.latest_run_ok;
-    let settled = completed && !a.monitor_holds_wake;
-    let observation = Observation {
-        attention,
-        reason,
-        request_id,
-        settled,
-        completed_at: a.run_completed_at.filter(|_| settled),
+    ThreadState {
+        id: shell.id.clone(),
+        title: shell.title.clone(),
+        archived: shell.archived || (target == Target::Thread && a.archived_at.is_some()),
+        target,
+        snoozed_at: a.snoozed_at,
+        snoozed_until: a.snoozed_until,
+        pending_request: a.pending_request.as_ref().map(|request| PendingRequest {
+            kind: if request.is_question {
+                RequestKind::Input
+            } else {
+                RequestKind::Approval
+            },
+            id: a.pending_request_id.clone(),
+        }),
+        pending_guest_messages: a.pending_guest_messages,
+        latest_run_id: a.latest_run_id.clone(),
+        working: a.run_active
+            || matches!(
+                shell.session,
+                Some(SessionStatus::Starting | SessionStatus::Running)
+            ),
+        failed: shell.session == Some(SessionStatus::Error),
+        usage_limited: a.usage_limited,
+        latest_run_ok: a.latest_run_ok,
+        completed_at: a.run_completed_at,
+        stop_requested: a.stop_requested,
         background_wake: a.background_wake,
-    };
-    let silence = Silence {
-        archived: shell.archived || a.archived_at.is_some(),
-        quiet: a.stop_requested,
-        snoozed: snoozed_for_notification(shell, observation.completed_at, now),
-    };
-    (observation, silence)
-}
-
-/// T3's `isSnoozedForNotification`: a completion that landed during a snooze stays suppressed
-/// even when its update is processed after the wake.
-fn snoozed_for_notification(
-    shell: &ThreadShell,
-    completed_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> bool {
-    if shell.is_snoozed(now) {
-        return true;
-    }
-    let Some(completed_at) = completed_at else {
-        return false;
-    };
-    if shell
-        .activity
-        .snoozed_at
-        .is_some_and(|snoozed_at| completed_at < snoozed_at)
-    {
-        return false;
-    }
-    shell.is_snoozed(completed_at)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fire {
-    Input,
-    Completion,
-}
-
-struct Seen {
-    observation: Observation,
-    silence: Silence,
-    title: String,
-}
-
-/// Remembers what each thread last looked like and says when a change is worth an alert
-/// (T3's `createThreadNotificationGate` and the coordinator around it).
-#[derive(Default)]
-pub(super) struct Watcher {
-    seen: HashMap<ThreadId, Seen>,
-    /// The newest completion already alerted, or deliberately skipped.
-    handled: HashMap<ThreadId, DateTime<Utc>>,
-    /// Wake completions waiting out [`WAKE_GRACE`]: the completion's time and when it is due.
-    releases: HashMap<ThreadId, (DateTime<Utc>, DateTime<Utc>)>,
-    /// Requests seen since the thread last stopped needing the user.
-    attended: HashMap<ThreadId, HashSet<String>>,
-}
-
-impl Watcher {
-    /// Takes the threads as they are now (only the ones that have their own row) and returns
-    /// the alerts their changes earn. Threads not passed are forgotten.
-    fn observe<'a>(
-        &mut self,
-        threads: impl IntoIterator<Item = &'a ThreadShell>,
-        children: &HashMap<ThreadId, ChildRequest>,
-        now: DateTime<Utc>,
-    ) -> Vec<Alert> {
-        let mut alerts = Vec::new();
-        let mut present = HashSet::new();
-        for shell in threads {
-            present.insert(shell.id.clone());
-            let (observation, silence) =
-                observe_shell(shell, children.get(&shell.id).copied(), now);
-            if let Some(seen) = self.seen.get_mut(&shell.id)
-                && seen.observation == observation
-                && seen.silence == silence
-            {
-                // Nothing changed; only the title may have.
-                seen.title.clone_from(&shell.title);
-                continue;
-            }
-            let prior = self.seen.remove(&shell.id).map(|seen| seen.observation);
-            let fire = self.gate(&shell.id, prior.as_ref(), &observation, silence, now);
-            let reason = match fire {
-                Some(Fire::Input) => observation.reason,
-                Some(Fire::Completion) => Some(Reason::Completion),
-                None => None,
-            };
-            if let Some(reason) = reason {
-                alerts.push(Alert {
-                    thread: shell.id.clone(),
-                    reason,
-                    body: shell.title.clone(),
-                });
-            }
-            self.seen.insert(
-                shell.id.clone(),
-                Seen {
-                    observation,
-                    silence,
-                    title: shell.title.clone(),
-                },
-            );
-        }
-        self.seen.retain(|id, _| present.contains(id));
-        self.handled.retain(|id, _| present.contains(id));
-        self.releases.retain(|id, _| present.contains(id));
-        self.attended.retain(|id, _| present.contains(id));
-        alerts
-    }
-
-    /// The wake completions whose grace has run out.
-    fn poll(&mut self, now: DateTime<Utc>) -> Vec<Alert> {
-        let due: Vec<ThreadId> = self
-            .releases
-            .iter()
-            .filter(|(_, (_, due))| *due <= now)
-            .map(|(id, _)| id.clone())
-            .collect();
-        let mut alerts = Vec::new();
-        for id in due {
-            let Some((at, _)) = self.releases.remove(&id) else {
-                continue;
-            };
-            self.handled.insert(id.clone(), at);
-            if let Some(seen) = self.seen.get(&id) {
-                alerts.push(Alert {
-                    thread: id,
-                    reason: Reason::Completion,
-                    body: seen.title.clone(),
-                });
-            }
-        }
-        alerts
-    }
-
-    /// When [`Self::poll`] next has something.
-    pub(super) fn next_wake(&self) -> Option<DateTime<Utc>> {
-        self.releases.values().map(|(_, due)| *due).min()
-    }
-
-    /// Forgets everything: the next sighting of every thread is a silent baseline again.
-    fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    fn skip(&mut self, id: &ThreadId, at: Option<DateTime<Utc>>) {
-        if let Some(at) = at
-            && self.handled.get(id).is_none_or(|handled| at > *handled)
-        {
-            self.handled.insert(id.clone(), at);
-        }
-    }
-
-    /// Whether a request or failure is one the user has not been told of.
-    fn attend(&mut self, id: &ThreadId, prior: Option<&Observation>, next: &Observation) -> bool {
-        let Some(attention) = &next.attention else {
-            self.attended.remove(id);
-            return false;
-        };
-        if next.request_id.is_none() {
-            return prior.and_then(|p| p.attention.as_ref()) != Some(attention);
-        }
-        self.attended
-            .entry(id.clone())
-            .or_default()
-            .insert(attention.clone())
-    }
-
-    fn gate(
-        &mut self,
-        id: &ThreadId,
-        prior: Option<&Observation>,
-        next: &Observation,
-        silence: Silence,
-        now: DateTime<Utc>,
-    ) -> Option<Fire> {
-        // The grace survives updates that keep the wake's completion; anything else cancels it.
-        if let Some((at, _)) = self.releases.get(id)
-            && Some(*at) == next.completed_at
-            && !silence.any()
-        {
-            return None;
-        }
-        self.releases.remove(id);
-        // A first sighting, an archived or snoozed thread and a stopped run never alert a
-        // completion: what they finished is marked as handled.
-        if prior.is_none() || silence.any() {
-            self.skip(id, next.completed_at);
-        }
-        let fresh = self.attend(id, prior, next);
-        if prior.is_none() || silence.archived {
-            return None;
-        }
-        if fresh {
-            return Some(Fire::Input);
-        }
-        let at = next.completed_at?;
-        if !next.settled || self.handled.get(id).is_some_and(|handled| at <= *handled) {
-            return None;
-        }
-        if next.background_wake {
-            self.releases.insert(id.clone(), (at, now + WAKE_GRACE));
-            return None;
-        }
-        self.handled.insert(id.clone(), at);
-        Some(Fire::Completion)
+        background_hold: a.background_hold,
+        monitor_holds_wake: a.monitor_holds_wake,
     }
 }
 
@@ -568,36 +242,24 @@ impl AppState {
         if !self.notification_settings.enabled() {
             return Vec::new();
         }
-        let mut listed: Vec<&ThreadShell> = Vec::new();
-        // What the threads without a row of their own wait on, told under their listed ancestor.
-        let mut children: HashMap<ThreadId, ChildRequest> = HashMap::new();
-        for thread in self.threads.values() {
-            if self.is_listed(thread) {
-                listed.push(thread);
-                continue;
-            }
-            let Some(request) = &thread.activity.pending_request else {
-                continue;
-            };
-            if thread.archived {
-                continue;
-            }
-            let ancestor = self.listed_ancestor(&thread.id);
-            if ancestor == thread.id {
-                continue;
-            }
-            let kind = if request.is_question {
-                ChildRequest::Input
-            } else {
-                ChildRequest::Approval
-            };
-            // An approval outranks a question, as in T3.
-            let entry = children.entry(ancestor).or_insert(kind);
-            if kind == ChildRequest::Approval {
-                *entry = kind;
-            }
-        }
-        let mut alerts = self.watcher.observe(listed, &children, now);
+        let threads: Vec<_> = self
+            .threads
+            .values()
+            .filter_map(|thread| {
+                let target = if self.is_listed(thread) {
+                    Target::Thread
+                } else {
+                    thread.activity.pending_request.as_ref()?;
+                    let ancestor = self.listed_ancestor(&thread.id);
+                    if ancestor == thread.id {
+                        return None;
+                    }
+                    Target::Parent(ancestor)
+                };
+                Some(thread_state(thread, target))
+            })
+            .collect();
+        let mut alerts = self.watcher.observe(&threads, now);
         alerts.extend(self.watcher.poll(now));
         // A toast for a thread that is gone has nothing to open.
         let threads = &self.threads;

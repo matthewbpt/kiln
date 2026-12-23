@@ -17,6 +17,7 @@ mod scheduled_tasks;
 mod schema;
 mod search;
 mod shell;
+mod telegram;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use commit::{CommandReceipt, Commit, Committed};
@@ -39,3 +40,10 @@ pub use search::{
     ThreadUse,
 };
 pub use shell::SHELL_SCHEMA_VERSION;
+
+pub use telegram::{
+    TelegramAccount, TelegramBot, TelegramButton, TelegramChoice, TelegramConfiguration,
+    TelegramMenuAction, TelegramMenuWait, TelegramNewThread, TelegramOffset, TelegramPart,
+    TelegramProgress, TelegramPrompt, TelegramQuestionChoice, TelegramQuestionDraft,
+    TelegramRevocation, TelegramRoute, TelegramTopic, TelegramTypedAnswer, telegram_message_prefix,
+};

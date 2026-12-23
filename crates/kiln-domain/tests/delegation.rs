@@ -194,6 +194,12 @@ fn child_started(world: &mut World) {
 }
 
 fn child_says(world: &mut World, text: &str) {
+    child_says_with(world, text, None);
+}
+
+/// The child's answer, optionally sent with T3's `delivery` marker (`"async"`: mid-turn, apart
+/// from the turn's answer).
+fn child_says_with(world: &mut World, text: &str, delivery: Option<&str>) {
     let child = child_id();
     let driver = world.caps.driver.clone();
     let run = ids::run(&child, 1);
@@ -207,7 +213,7 @@ fn child_says(world: &mut World, text: &str) {
         "updatedAt": "2026-11-27T21:42:06.000Z",
         "type": "assistant_message",
         "messageId": ids::message_from_provider_item(&driver, "child-answer"),
-        "text": text, "streaming": false,
+        "text": text, "streaming": false, "delivery": delivery,
     }))
     .unwrap();
     world.ingest_child(ProviderInput::ItemUpdated {
@@ -418,6 +424,22 @@ fn a_finished_child_records_its_result_and_queues_a_wake_with_the_result_inline(
 
     // Settling twice does not wake twice.
     assert!(world.settle_child().unwrap().events.is_empty());
+}
+
+#[test]
+fn a_child_report_keeps_an_async_last_message_like_t3() {
+    // T3's `resultOfRun` takes the run's last assistant text whatever its delivery.
+    let mut world = World::with_running_parent();
+    world.dispatch(delegate_command(Some("always"))).unwrap();
+    child_started(&mut world);
+    child_says_with(&mut world, "sent mid-turn", Some("async"));
+    child_finishes(&mut world, TurnOutcome::Completed);
+    world.settle_child().unwrap();
+
+    assert_eq!(
+        world.parent().subagents[0].result.as_deref(),
+        Some("sent mid-turn")
+    );
 }
 
 #[test]

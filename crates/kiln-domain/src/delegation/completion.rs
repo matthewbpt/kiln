@@ -3,8 +3,8 @@
 
 use kiln_protocol::ids::{CommandId, MessageId, NodeId, RunId, encode_part};
 use kiln_protocol::orchestration::{
-    CohortDisposition, CompletionDelivery, CompletionDeliveryState, CompletionWake,
-    ConversationMessage, DelegatedCompletionCohort, DelegatedCompletionDelivery,
+    AssistantMessageItem, CohortDisposition, CompletionDelivery, CompletionDeliveryState,
+    CompletionWake, ConversationMessage, DelegatedCompletionCohort, DelegatedCompletionDelivery,
     DelegatedCompletionRef, EventBody, ItemStatus, MessageDispatch, NodeStatus, Run, RunStatus,
     Subagent, SubagentOrigin, ThreadForkedFrom, ThreadProjection, TurnItem, TurnItemBody,
 };
@@ -258,24 +258,44 @@ pub(crate) fn node_status(status: ItemStatus) -> NodeStatus {
     }
 }
 
+/// The last assistant text of a run: its answer, without the commentary before it or anything
+/// the provider sent apart from the turn's answer.
+pub fn final_answer(thread: &ThreadProjection, run_id: &RunId) -> Option<String> {
+    last_assistant_text(thread, run_id, |message| {
+        message.delivery.as_deref() != Some("async")
+    })
+}
+
+/// The run's last non-empty assistant text among the messages `keep` accepts.
+fn last_assistant_text(
+    thread: &ThreadProjection,
+    run_id: &RunId,
+    keep: impl Fn(&AssistantMessageItem) -> bool,
+) -> Option<String> {
+    thread
+        .turn_items
+        .iter()
+        .filter_map(TurnItem::known)
+        .filter(|item| item.run_id.as_ref() == Some(run_id))
+        .filter_map(|item| match &item.body {
+            TurnItemBody::AssistantMessage(message)
+                if keep(message) && !message.text.trim().is_empty() =>
+            {
+                Some((item.ordinal, &message.text))
+            }
+            _ => None,
+        })
+        .max_by_key(|(ordinal, _)| *ordinal)
+        .map(|(_, text)| text.clone())
+}
+
 /// The child's report: the last assistant text of the run, or why there is none
 /// (`resultOfRun`).
 fn result_text(child: &ThreadProjection, run: &Run) -> String {
     let in_run =
         |item: &&kiln_protocol::orchestration::KnownTurnItem| item.run_id.as_ref() == Some(&run.id);
-    let report = child
-        .turn_items
-        .iter()
-        .filter_map(TurnItem::known)
-        .filter(in_run)
-        .filter_map(|item| match &item.body {
-            TurnItemBody::AssistantMessage(message) if !message.text.trim().is_empty() => {
-                Some((item.ordinal, message.text.clone()))
-            }
-            _ => None,
-        })
-        .max_by_key(|(ordinal, _)| *ordinal)
-        .map(|(_, text)| text);
+    // T3's `resultOfRun` takes the last assistant text whatever its delivery.
+    let report = last_assistant_text(child, &run.id, |_| true);
     let failure = (run.status == RunStatus::Failed)
         .then(|| {
             child

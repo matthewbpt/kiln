@@ -10,9 +10,9 @@ use super::elicitation::Elicitation;
 use crate::error::{ProviderError, Result};
 use crate::events::{
     ApprovalDecision, FailureClass, FileChangeEntry, InputIntent, ItemStatus, McpSignInNotice,
-    PlanStep, PlanStepStatus, ProviderEvent, ProviderFailure, ProviderTurn, RequestKind,
-    RuntimeRequest, RuntimeRequestStatus, SteerStatus, ThreadDisposition, TokenUsage, TurnItem,
-    TurnItemKind, TurnStatus, TurnTerminal, UserInputOption, UserInputQuestion,
+    PlanStep, PlanStepStatus, PrivateDetails, ProviderEvent, ProviderFailure, ProviderTurn,
+    RequestKind, RuntimeRequest, RuntimeRequestStatus, SteerStatus, ThreadDisposition, TokenUsage,
+    TurnItem, TurnItemKind, TurnStatus, TurnTerminal, UserInputOption, UserInputQuestion,
 };
 use crate::pending::PendingRequests;
 use crate::provider::{RuntimeMode, RuntimeRequestResponse, TurnMessage};
@@ -863,13 +863,26 @@ impl ActiveTurn {
             permissions: params["permissions"].clone(),
             native_question_ids: Vec::new(),
         };
-        out.push(self.request_event(
-            &request_id,
-            &entry,
-            RuntimeRequestStatus::Pending,
-            None,
-            None,
-        ));
+        let method = match &entry.responder {
+            Responder::Command => "item/commandExecution/requestApproval",
+            Responder::FileChange => "item/fileChange/requestApproval",
+            Responder::Permissions => "item/permissions/requestApproval",
+            Responder::Elicitation(_) => super::elicitation::METHOD,
+            Responder::UserInput => "item/tool/requestUserInput",
+        };
+        out.push(
+            self.request_event(
+                &request_id,
+                &entry,
+                RuntimeRequestStatus::Pending,
+                None,
+                None,
+            )
+            .telling(PrivateDetails::CodexApproval {
+                method,
+                params: params.clone(),
+            }),
+        );
         let item = self.item(
             item_id,
             native_item,
@@ -960,13 +973,19 @@ impl ActiveTurn {
             permissions: Value::Null,
             native_question_ids,
         };
-        out.push(self.request_event(
-            native_ref,
-            &entry,
-            RuntimeRequestStatus::Pending,
-            None,
-            None,
-        ));
+        let secret = params["questions"]
+            .as_array()
+            .is_some_and(|questions| questions.iter().any(|q| q["isSecret"] == true));
+        out.push(
+            self.request_event(
+                native_ref,
+                &entry,
+                RuntimeRequestStatus::Pending,
+                None,
+                None,
+            )
+            .telling(PrivateDetails::CodexQuestions { secret }),
+        );
         let item = self.item(
             item_id,
             Some(native_ref),
@@ -1007,6 +1026,7 @@ impl ActiveTurn {
                 status,
                 decision,
                 answers,
+                private: None,
             },
         }
     }
@@ -1559,5 +1579,71 @@ mod tests {
             command_request(2, network, &mut policy, &mut turn),
             RequestAction::Wait
         ));
+    }
+
+    fn turn() -> ActiveTurn {
+        ActiveTurn::new(
+            "turn-1",
+            "native-turn-1",
+            "native-1",
+            RuntimeMode::FullAccess,
+            None,
+        )
+    }
+
+    /// What T3 clients receive is Codex's own reason; the rest stays in the server.
+    #[test]
+    fn a_request_tells_the_server_its_params_and_whether_it_asks_for_a_secret() {
+        let params = json!({
+            "itemId": "i1", "command": "ls", "reason": "needs the network",
+            "additionalPermissions": {"network": {"enabled": true}},
+        });
+        let mut out = Vec::new();
+        turn().open_approval(
+            &json!(0),
+            &params,
+            Responder::Command,
+            RequestKind::Command,
+            "i1",
+            Some("ls".into()),
+            &mut out,
+        );
+        let private = |out: &Events| {
+            out.iter().find_map(|event| match event {
+                ProviderEvent::RuntimeRequestUpdated { runtime_request } => {
+                    runtime_request.private.clone()
+                }
+                _ => None,
+            })
+        };
+        assert!(out.iter().any(|event| matches!(
+            event,
+            ProviderEvent::TurnItemUpdated { turn_item }
+                if matches!(&turn_item.kind, TurnItemKind::ApprovalRequest { reason, .. }
+                    if reason.as_deref() == Some("needs the network"))
+        )));
+        assert_eq!(
+            private(&out),
+            Some(PrivateDetails::CodexApproval {
+                method: "item/commandExecution/requestApproval",
+                params,
+            })
+        );
+
+        for secret in [false, true] {
+            let mut out = Vec::new();
+            turn().open_user_input(
+                &json!(1),
+                &json!({"itemId": "i2", "questions": [
+                    {"id": "a", "question": "Name?"},
+                    {"id": "b", "question": "Key?", "isSecret": secret},
+                ]}),
+                &mut out,
+            );
+            assert_eq!(
+                private(&out),
+                Some(PrivateDetails::CodexQuestions { secret })
+            );
+        }
     }
 }

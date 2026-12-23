@@ -179,6 +179,15 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
             .to_owned(),
         // Version 5 backfills projected shell JSON in Rust.
         String::new(),
+        crate::telegram::MIGRATION.to_owned(),
+        crate::telegram::ALERTS_MIGRATION.to_owned(),
+        crate::telegram::BUTTONS_MIGRATION.to_owned(),
+        crate::telegram::MENU_BUTTONS_MIGRATION.to_owned(),
+        crate::telegram::NEW_THREAD_MIGRATION.to_owned(),
+        crate::telegram::QUESTIONS_MIGRATION.to_owned(),
+        crate::telegram::DELIVERY_MIGRATION.to_owned(),
+        // Version 13 adds the alert title if a previous migration run did not add it.
+        String::new(),
     ];
     let applied = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? as usize;
     if applied > migrations.len() {
@@ -192,6 +201,8 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(sql)?;
         if index + 1 == 5 {
             crate::shell::backfill_running_subagents(&tx)?;
+        } else if index + 1 == 13 {
+            crate::telegram::migrate_delivery_title(&tx)?;
         }
         tx.pragma_update(None, "user_version", (index + 1) as i64)?;
         tx.commit()?;

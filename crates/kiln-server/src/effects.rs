@@ -1000,6 +1000,11 @@ impl OrchestratorEffects {
                     if is_dismissed_sign_in_notice(&event, &orchestrator.inner.home) {
                         continue;
                     }
+                    // Before the request is published, so whoever sees it can ask.
+                    orchestrator
+                        .inner
+                        .sessions
+                        .remember(&live.provider_session_id, &event);
                     let (target, inputs) = live.mapper.lock().unwrap().map_routed(event, now);
                     for input in inputs {
                         if let Err(error) = orchestrator.ingest(&target, input).await {

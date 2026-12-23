@@ -16,6 +16,7 @@ pub enum SettingsSection {
     ScheduledTasks,
     Environments,
     Access,
+    Telegram,
     Workspaces,
     Labs,
     Archive,
@@ -46,7 +47,7 @@ pub const NAV_GROUPS: [NavGroup; 4] = {
         NavGroup {
             heading: "Connections",
             heading_hidden: false,
-            sections: &[Environments, Access],
+            sections: &[Environments, Access, Telegram],
         },
         NavGroup {
             heading: "More",
@@ -58,7 +59,7 @@ pub const NAV_GROUPS: [NavGroup; 4] = {
 
 impl SettingsSection {
     /// Every section in nav order.
-    pub const ALL: [SettingsSection; 13] = {
+    pub const ALL: [SettingsSection; 14] = {
         use SettingsSection::*;
         [
             General,
@@ -71,6 +72,7 @@ impl SettingsSection {
             ScheduledTasks,
             Environments,
             Access,
+            Telegram,
             Workspaces,
             Labs,
             Archive,
@@ -90,6 +92,7 @@ impl SettingsSection {
             Self::ScheduledTasks => "Scheduled tasks",
             Self::Environments => "Environments",
             Self::Access => "Sharing & access",
+            Self::Telegram => "Telegram",
             Self::Workspaces => "Workspaces",
             Self::Labs => "Labs",
             Self::Archive => "Archive",
@@ -109,6 +112,7 @@ impl SettingsSection {
             Self::ScheduledTasks => "scheduled-tasks",
             Self::Environments => "connections",
             Self::Access => "access",
+            Self::Telegram => "telegram",
             Self::Workspaces => "workspaces",
             Self::Labs => "labs",
             Self::Archive => "archived",
@@ -199,7 +203,7 @@ mod tests {
                 (
                     "Connections",
                     false,
-                    vec!["Environments", "Sharing & access"]
+                    vec!["Environments", "Sharing & access", "Telegram"]
                 ),
                 ("More", true, vec!["Workspaces", "Labs", "Archive"]),
             ]
