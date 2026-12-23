@@ -181,10 +181,20 @@ impl Service {
             let route = self
                 .take_answer(recipient, draft, questions, input, command_id, grant)
                 .await?;
-            return Ok(Some(match route {
-                Some(route) => Routed::To(route),
-                None => Routed::Reply(STALE.into()),
-            }));
+            let route = match route {
+                Some(route) => route,
+                None => self
+                    .record_route(
+                        recipient,
+                        command_id,
+                        TelegramRoute::Say {
+                            text: Some(STALE.into()),
+                        },
+                        grant,
+                    )
+                    .map_err(|_| UNAVAILABLE)?,
+            };
+            return Ok(Some(Routed::To(route)));
         }
         let snoozed = self
             .active_thread(thread)?
@@ -192,16 +202,8 @@ impl Service {
         let route = TelegramRoute::Say {
             text: Some(if snoozed { SNOOZED } else { ON_ITS_WAY }.into()),
         };
-        self.0
-            .storage
-            .store
-            .save_telegram_route(
-                recipient.bot_id,
-                recipient.account.chat_id,
-                command_id,
-                &route,
-                self.now(),
-            )
+        let route = self
+            .record_route(recipient, command_id, route, grant)
             .map_err(|_| UNAVAILABLE)?;
         Ok(Some(Routed::To(route)))
     }
@@ -347,22 +349,27 @@ impl Service {
                 TelegramRoute::Say { text: None }
             }
         };
+        self.0.options.pauses.reach(super::pauses::ROUTE).await;
         // Passed, so that a revoked chat cannot save an answer under its old pairing.
         let pass = self.0.gate.pass(grant).await;
+        if pass.is_none() || !self.may_act(grant) {
+            return self
+                .record_route(recipient, command_id, TelegramRoute::Revoked, grant)
+                .map(Some)
+                .map_err(|_| UNAVAILABLE);
+        }
         let record = (command_id, &route, self.now());
-        if pass.is_none()
-            || !self.may_act(grant)
-            || !self
-                .0
-                .storage
-                .store
-                .save_telegram_question_draft(
-                    recipient.bot_id,
-                    recipient.account.chat_id,
-                    &draft,
-                    record,
-                )
-                .map_err(|_| UNAVAILABLE)?
+        if !self
+            .0
+            .storage
+            .store
+            .save_telegram_question_draft(
+                recipient.bot_id,
+                recipient.account.chat_id,
+                &draft,
+                record,
+            )
+            .map_err(|_| UNAVAILABLE)?
         {
             return Ok(None);
         }

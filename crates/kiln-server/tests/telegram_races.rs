@@ -3,12 +3,12 @@
 
 mod support;
 
-use kiln_server::telegram::pauses::{COMMIT, SEND, WORKSPACE};
+use kiln_server::telegram::pauses::{COMMIT, ROUTE, SEND, WORKSPACE};
 use serde_json::json;
 use support::{
     fake_provider::*,
     fake_telegram::{OTHER_TOKEN, message, press},
-    telegram::{OWNER, Scene, until},
+    telegram::{OWNER, Scene, replay, typed, until},
 };
 
 async fn alerts_only(scene: &mut Scene) {
@@ -246,4 +246,44 @@ async fn settings_cancel_an_in_flight_test_send() {
         );
         drop(release);
     }
+}
+
+#[tokio::test]
+async fn chat_revoked_before_its_route_is_saved_stays_revoked_on_replay() {
+    revoke_before_saving_route(false).await;
+}
+
+#[tokio::test]
+async fn an_answer_revoked_before_its_route_is_saved_stays_revoked_on_replay() {
+    revoke_before_saving_route(true).await;
+}
+
+async fn revoke_before_saving_route(answering: bool) {
+    let mut scene = Scene::paired().await;
+    let (thread, topic) = scene.thread().await;
+    if answering {
+        scene
+            .fake
+            .script(|ctx| question_then_reply(ctx, "pick", "Done"));
+        scene.type_in_topic(2, topic, "ask me");
+        scene.alert("Post it?").await;
+    }
+    let mut route = scene.pauses.hold(ROUTE);
+    let update = typed(3, topic, "routed under the old grant");
+    scene.bot.push(update.clone());
+    route.reached().await;
+    alerts_only(&mut scene).await;
+    full_content(&mut scene).await;
+    route.release();
+    scene.bot.handled(3).await;
+
+    let scene = scene.restart().await;
+    replay(&scene, update).await;
+    assert!(
+        scene
+            .messages(&thread)
+            .await
+            .iter()
+            .all(|message| message["text"] != "routed under the old grant")
+    );
 }

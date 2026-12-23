@@ -169,16 +169,9 @@ impl Service {
         grant: Grant,
     ) -> Result<Routed, &'static str> {
         let (bot_id, chat_id) = (recipient.bot_id, recipient.account.chat_id);
-        let record = |route: TelegramRoute| {
-            let _state = self.0.state.lock().unwrap();
-            if !self.0.gate.holds(grant) {
-                return Ok(Routed::To(TelegramRoute::Revoked));
-            }
-            self.0
-                .storage
-                .store
-                .save_telegram_route(bot_id, chat_id, command_id, &route, self.now())
-                .map(|()| Routed::To(route))
+        let record = |route| {
+            self.record_route(recipient, command_id, route, grant)
+                .map(Routed::To)
                 .map_err(|_| NOT_DELIVERED)
         };
         let say = |text: &str| {
@@ -231,6 +224,7 @@ impl Service {
                 return Ok(routed);
             }
         }
+        self.0.options.pauses.reach(super::pauses::ROUTE).await;
         match self.prompt_for(bot_id, chat_id, message, &thread)? {
             Prompt::For(project_id) => return record(TelegramRoute::NewThread { project_id }),
             Prompt::Expired => return say(EXPIRED),
@@ -243,6 +237,30 @@ impl Service {
                 say(&format!("{why} {}", commands::TOPIC_POINTER))
             }
         }
+    }
+
+    pub(super) fn record_route(
+        &self,
+        recipient: Recipient,
+        command_id: &str,
+        route: TelegramRoute,
+        grant: Grant,
+    ) -> kiln_store::Result<TelegramRoute> {
+        let _state = self.0.state.lock().unwrap();
+        let route = if self.0.gate.holds(grant) {
+            route
+        } else {
+            // A replay must find a record even when settings changed before this was routed.
+            TelegramRoute::Revoked
+        };
+        self.0.storage.store.save_telegram_route(
+            recipient.bot_id,
+            recipient.account.chat_id,
+            command_id,
+            &route,
+            self.now(),
+        )?;
+        Ok(route)
     }
 
     fn text_topic(
@@ -341,21 +359,18 @@ impl Service {
             return Ok(());
         };
 
-        // Preserve the refusal before releasing the commit lane. Settings and this write
-        // both take the state lock, so it cannot overwrite a revocation tombstone.
-        let _state = self.0.state.lock().unwrap();
-        if !self.0.gate.holds(grant) {
-            return Err(DispatchError::Rejected(super::CHANGED.into()));
-        }
-        store.save_telegram_route(
-            route.recipient.bot_id,
-            route.recipient.account.chat_id,
+        // Preserve the refusal before releasing the commit lane.
+        let saved = self.record_route(
+            route.recipient,
             &route.command_id,
-            &TelegramRoute::Say {
+            TelegramRoute::Say {
                 text: Some(reason.into()),
             },
-            self.now(),
+            grant,
         )?;
+        if matches!(saved, TelegramRoute::Revoked) {
+            return Err(DispatchError::Rejected(super::CHANGED.into()));
+        }
         Err(DispatchError::Rejected(reason.into()))
     }
 

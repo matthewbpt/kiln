@@ -8,6 +8,8 @@ use std::{
 
 use tokio::sync::oneshot;
 
+/// A text or answer is about to record its route, after reading the thread.
+pub const ROUTE: &str = "route";
 /// The next commit of something the paired chat asked for, after all that is slow about it.
 pub const COMMIT: &str = "commit";
 /// Just before the orchestrator prepares a launch workspace.
