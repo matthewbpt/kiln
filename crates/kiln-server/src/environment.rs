@@ -87,6 +87,7 @@ pub fn descriptor(
                 "linkClientPairing",
                 "linkPairingForLink",
                 "attachmentUploads",
+                kiln_protocol::telegram::CAPABILITY,
                 // PRW1: pull request watches wake the agent.
                 "threadPullRequestWatch",
                 // Kiln-only (LINK2): delegated tasks in a worktree of their own.

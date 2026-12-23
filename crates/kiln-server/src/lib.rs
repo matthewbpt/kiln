@@ -57,6 +57,7 @@ pub mod settings_store;
 pub mod settle_scripts;
 pub mod settlement;
 pub mod tailnet;
+pub mod telegram;
 pub mod terminal;
 mod text_writer;
 mod thread_search;
@@ -90,6 +91,15 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 pub const DEFAULT_PORT: u16 = 3774;
 pub use home::{HOME_ENV, default_home, env_var};
 pub use tailnet::TailscaleOptions;
+
+/// The log filter for Kiln's binaries: `RUST_LOG`, else `default`. `tungstenite` is capped at
+/// `info` whatever `RUST_LOG` says, because below that it logs whole WebSocket frames, and RPC
+/// frames carry secrets such as a Telegram bot token.
+pub fn log_filter(default: &str) -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| default.into())
+        .add_directive("tungstenite=info".parse().expect("a static log directive"))
+}
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -132,6 +142,8 @@ pub struct ServerOptions {
     pub branch_name_timeout: std::time::Duration,
     /// What scheduled tasks read time and their zone from. `None`: the system's.
     pub scheduler: Option<scheduled_tasks::SchedulerOptions>,
+    /// The Telegram bot's API origin, clock and retry waits.
+    pub telegram: telegram::Options,
     /// How long one settle script holds the server-wide settle slot before the next may start.
     pub settle_script_slot_timeout: Duration,
     /// The environment terminal shells start from. `None`: the server's own.
@@ -172,6 +184,7 @@ impl ServerOptions {
             text_generation: None,
             branch_name_timeout: branch_names::TIMEOUT,
             scheduler: None,
+            telegram: telegram::Options::default(),
             settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
             terminal_env: None,
             usage_roots: None,
@@ -251,6 +264,7 @@ pub struct App {
     pull_request_watcher: pull_requests::PullRequestWatcher,
     issues: issues::IssueService,
     scheduled_tasks: scheduled_tasks::ScheduledTaskService,
+    telegram: telegram::Service,
 }
 
 impl App {
@@ -373,6 +387,11 @@ impl App {
             state.orchestrator.clone(),
             options.scheduler.clone().unwrap_or_default(),
         );
+        let telegram = telegram::Service::new(
+            state.orchestrator.store().clone(),
+            &options.home,
+            options.telegram.clone(),
+        );
         Ok(App {
             state,
             options,
@@ -383,6 +402,7 @@ impl App {
             pull_request_watcher,
             issues,
             scheduled_tasks,
+            telegram,
         })
     }
 
@@ -400,6 +420,7 @@ impl App {
     pub fn default_registry(&self) -> Registry {
         let mut registry = Registry::default();
         methods::register(&mut registry, self.state.clone());
+        self.telegram.register(&mut registry);
         mcp_sign_in::register(&mut registry, self.state.clone());
         editor::register(&mut registry, self.state.editor.clone());
         access::register(&mut registry, self.state.clone());
@@ -616,6 +637,7 @@ impl App {
                 .spawn(self.state.shutdown.clone()),
         );
         workers.extend(self.scheduled_tasks.spawn(self.state.shutdown.clone()));
+        workers.push(self.telegram.spawn(self.state.shutdown.clone()));
         orchestrator.wake_effects();
         // Tasks that were waiting on another environment when the last run stopped.
         self.peer.remote_delegation().resume().await;

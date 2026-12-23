@@ -1,0 +1,310 @@
+use gpui_kit::component::{
+    Disableable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputState},
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use kiln_client::session::RpcError;
+use kiln_protocol::telegram::{self, Action, Mode, Status};
+use serde_json::{Value, json};
+
+use super::Workspace;
+use crate::model::{ConnectionState, EnvironmentId};
+use crate::theme::ActiveTokens as _;
+
+pub(super) struct TelegramUi {
+    environment: EnvironmentId,
+    online: bool,
+    token: Entity<InputState>,
+    status: Option<Status>,
+    notice: Option<(String, bool)>,
+    _subscription: Option<Task<()>>,
+    request: Option<Task<()>>,
+}
+
+impl Workspace {
+    pub(super) fn has_telegram(&self) -> bool {
+        self.state.environments().iter().any(|env| env.telegram)
+    }
+
+    fn telegram_ui(
+        &self,
+        environment: EnvironmentId,
+        online: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TelegramUi {
+        let session = self.backend.telegram_session(&environment);
+        let subscription = session.map(|session| {
+            let mut stream = session.stream(telegram::SUBSCRIBE, json!({}));
+            cx.spawn(async move |this, cx| {
+                while let Some(item) = stream.next().await {
+                    let result = item.map_err(error_message).and_then(decode_status);
+                    let failed = result.is_err();
+                    if this
+                        .update(cx, |this, cx| {
+                            if let Some(ui) = this.telegram.as_mut() {
+                                match result {
+                                    Ok(status) => ui.status = Some(status),
+                                    Err(error) => {
+                                        ui.status = None;
+                                        ui.notice = Some((error, true));
+                                    }
+                                }
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                        || failed
+                    {
+                        break;
+                    }
+                }
+            })
+        });
+        let token = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("Token from @BotFather");
+            input.set_masked(true, window, cx);
+            input
+        });
+        TelegramUi {
+            environment,
+            online,
+            token,
+            status: None,
+            // Say so rather than load for ever when there is no connection to ask.
+            notice: (online && subscription.is_none()).then(|| {
+                (
+                    "Could not reach this server's Telegram settings.".into(),
+                    true,
+                )
+            }),
+            _subscription: subscription,
+            request: None,
+        }
+    }
+
+    fn telegram_request(
+        &mut self,
+        tag: &'static str,
+        payload: Value,
+        success: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ui) = self.telegram.as_mut().filter(|ui| ui.request.is_none()) else {
+            return;
+        };
+        let Some(session) = self.backend.telegram_session(&ui.environment) else {
+            ui.notice = Some(("The server is offline.".into(), true));
+            cx.notify();
+            return;
+        };
+        ui.notice = None;
+        ui.request = Some(cx.spawn(async move |this, cx| {
+            let result = session.call(tag, payload).await.map_err(error_message);
+            let _ = this.update(cx, |this, cx| {
+                if let Some(ui) = this.telegram.as_mut() {
+                    ui.request = None;
+                    ui.notice = match result {
+                        Ok(_) => success.map(|message| (message.into(), false)),
+                        Err(error) => Some((error, true)),
+                    };
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn telegram_action(&mut self, action: Action, cx: &mut Context<Self>) {
+        self.telegram_request(
+            telegram::CONFIGURE,
+            json!(action),
+            matches!(action, Action::Test).then_some("Test message sent."),
+            cx,
+        );
+    }
+
+    pub(super) fn settings_telegram(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let environments: Vec<_> = self
+            .state
+            .environments()
+            .iter()
+            .filter(|env| env.telegram)
+            .map(|env| {
+                (
+                    env.id.clone(),
+                    env.label.clone(),
+                    env.connection == ConnectionState::Connected,
+                )
+            })
+            .collect();
+        let selection = self
+            .telegram
+            .as_ref()
+            .and_then(|ui| environments.iter().find(|env| env.0 == ui.environment))
+            .or_else(|| environments.first());
+        let Some((id, _, online)) = selection else {
+            return div().into_any_element();
+        };
+        if !self
+            .telegram
+            .as_ref()
+            .is_some_and(|ui| &ui.environment == id && ui.online == *online)
+        {
+            self.telegram = Some(self.telegram_ui(id.clone(), *online, window, cx));
+        }
+        let ui = self.telegram.as_ref().expect("Telegram settings open");
+        let status = ui.status.clone();
+        let busy = ui.request.is_some();
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .id("settings-telegram")
+            .test_support()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Telegram"),
+            );
+        if environments.len() > 1 {
+            content = content.child(div().flex().flex_wrap().gap_2().children(
+                environments.iter().map(|(environment, label, online)| {
+                    let active = environment == id;
+                    let env = environment.clone();
+                    let online = *online;
+                    let button = Button::new(SharedString::from(format!(
+                        "telegram-server-{}",
+                        environment.as_str()
+                    )))
+                    .label(label.clone())
+                    .small()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.telegram = Some(this.telegram_ui(env.clone(), online, window, cx));
+                        cx.notify();
+                    }));
+                    let button = button.toggled(active);
+                    if active {
+                        button.primary()
+                    } else {
+                        button.outline()
+                    }
+                }),
+            ));
+        }
+        if let Some((notice, error)) = &ui.notice {
+            let color = if *error {
+                cx.tokens().error
+            } else {
+                cx.tokens().foreground
+            };
+            content = content.child(div().text_sm().text_color(color).child(notice.clone()));
+        }
+        if !online {
+            return content.child("The server is offline.").into_any_element();
+        }
+        let Some(status) = status else {
+            return content
+                .when(ui.notice.is_none(), |d| {
+                    d.child("Loading Telegram settings…")
+                })
+                .into_any_element();
+        };
+        let connected = status.bot_name.is_some();
+        let paired = status.paired_user_id.is_some();
+        let token = ui.token.clone();
+        let state_label = match (connected, paired, status.problem.is_some()) {
+            (_, _, true) => "Telegram needs attention",
+            (_, true, false) => "Paired",
+            (true, false, false) => "Connected",
+            _ => "No bot connected",
+        };
+        content
+            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(state_label))
+            .when_some(status.problem, |d, problem| d.child(div().text_sm().child(problem)))
+            .when_some(status.bot_name, |d, name| d.child(div().text_sm().child(name)))
+            .when_some(status.paired_user_id, |d, id| {
+                d.child(
+                    div()
+                        .text_sm()
+                        .child(format!("Paired with Telegram user ID {id}")),
+                )
+            })
+            .when_some(status.chat_url, |d, url| d.child(
+                div().flex().child(Button::new("telegram-open-chat")
+                    .small().outline().label("Open bot chat")
+                    .on_click(move |_, _, cx| {
+                        if url.starts_with("https://t.me/") {
+                            cx.open_url(&url);
+                        }
+                    }))
+            ))
+            .child(div().flex().items_center().gap_2()
+                .child(Input::new(&token).small().aria_label("Telegram bot token").disabled(busy))
+                .child(Button::new("telegram-connect")
+                    .small().primary().disabled(busy)
+                    .label(if connected { "Replace token" } else { "Connect bot" })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let value = token.read(cx).value().trim().to_owned();
+                        token.update(cx, |input, cx| input.set_value("", window, cx));
+                        this.telegram_request(telegram::CONNECT, json!({"token": value}), None, cx);
+                    }))))
+            .child(div().text_sm().child("Bot chat text passes through Telegram and is not end-to-end encrypted."))
+            .child(div().flex().gap_2().children(
+                [("full", "Full content", Mode::FullContent), ("alerts", "Alerts only", Mode::AlertsOnly)]
+                    .into_iter().map(|(id, label, mode)| {
+                        let button = Button::new(SharedString::from(format!("telegram-mode-{id}")))
+                            .small().label(label)
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| this.telegram_action(Action::SetMode { mode }, cx)));
+                        let button = button.toggled(status.mode == mode);
+                        if status.mode == mode {
+                            button.primary()
+                        } else {
+                            button.outline()
+                        }
+                    })))
+            .child(div().text_sm().child(match status.mode {
+                Mode::FullContent => "With full content, whoever controls your Telegram account can direct code execution on this server.",
+                Mode::AlertsOnly => "Alerts only shares thread titles and reasons. The bot takes no messages or commands.",
+            }))
+            .when_some(status.pairing_code, |d, code| d.child(
+                div().text_sm().child(format!("Send this one-time code to the bot in a private chat within 10 minutes: {code}"))
+            ))
+            .when(connected, |d| d.child(div().flex().flex_wrap().gap_2()
+                .when(!paired, |d| d.child(
+                    Button::new("telegram-pair").small().primary().label("Get pairing code").disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.telegram_action(Action::BeginPairing, cx)))
+                ))
+                .when(paired, |d| d.child(
+                    Button::new("telegram-test").small().outline().label("Send test message").disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.telegram_action(Action::Test, cx)))
+                ).child(
+                    Button::new("telegram-unpair").small().outline().label("Unpair").disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.telegram_action(Action::Unpair, cx)))
+                ))
+                .child(Button::new("telegram-remove").small().outline().label("Remove token").disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.telegram_action(Action::Remove, cx))))))
+            .into_any_element()
+    }
+}
+
+fn decode_status(value: Value) -> Result<Status, String> {
+    serde_json::from_value(value).map_err(|_| "Could not read the Telegram settings.".into())
+}
+
+fn error_message(error: RpcError) -> String {
+    if let RpcError::Fail(value) = error
+        && let Some(message) = value["message"].as_str()
+    {
+        return message.into();
+    }
+    "Could not complete the Telegram request.".into()
+}

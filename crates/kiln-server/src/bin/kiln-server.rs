@@ -6,9 +6,7 @@ fn main() -> anyhow::Result<()> {
     // SAFETY: no other thread exists yet (the tokio runtime is built below).
     let shell_env = unsafe { kiln_server::login_shell::hydrate_process_environment() };
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
+        .with_env_filter(kiln_server::log_filter("info"))
         .with_writer(std::io::stderr)
         .init();
     kiln_server::login_shell::log_outcome(&shell_env);

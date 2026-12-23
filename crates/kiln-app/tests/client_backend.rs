@@ -146,6 +146,35 @@ async fn the_embedded_server_pairs_automatically_and_appears_as_local_then_remot
     launched.shutdown().await;
 }
 
+/// The backend the app actually runs is a wrapper around `ClientBackend`: Settings must get a
+/// session through it, with the scope the Telegram methods need.
+#[tokio::test]
+async fn telegram_settings_can_reach_the_embedded_server() {
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        local_options(home.path()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    let local = next(&rx, |u| connected(u, "Local").filter(|env| env.telegram)).await;
+
+    let session = launched
+        .backend
+        .telegram_session(&local.id)
+        .expect("a session");
+    let status = within(
+        "status",
+        session.call(kiln_protocol::telegram::STATUS, serde_json::json!({})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status["botName"], serde_json::Value::Null);
+
+    launched.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_bad_code_reports_an_error_and_adds_nothing() {
     let home = tempfile::tempdir().unwrap();

@@ -1,0 +1,389 @@
+//! An owner-configured Telegram bot, running in the server whether or not a desktop is open.
+//!
+//! - `client`: the Bot API methods Kiln uses. The token is in every URL, so no HTTP error
+//!   leaves that module.
+//! - `updates`: parsing and the paired-user, private-chat check.
+//! - `pairing`: the one-time code.
+//! - `poll`: the long poll and what each update does.
+//! - `outbox`: rate-limited sending.
+//! - `storage`: the token (an owner-only secret file) and the SQLite state.
+//! - `rpc`: the `kiln.telegram.*` methods.
+
+mod client;
+mod outbox;
+mod pairing;
+mod poll;
+mod rpc;
+mod storage;
+mod updates;
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use kiln_protocol::telegram::{Action, Status};
+use kiln_store::{Clock, Store, SystemClock, TelegramBot, TelegramConfiguration};
+use tokio::sync::watch;
+
+use self::{
+    client::{Api, BotClient, Error},
+    outbox::Outbox,
+    pairing::Challenge,
+    storage::Storage,
+};
+
+/// Where the bot talks to and how it waits.
+#[derive(Clone)]
+pub struct Options {
+    /// The Bot API origin. `KILN_TELEGRAM_API_BASE` overrides Telegram's own.
+    pub api_base: String,
+    /// What pairing expiry and update checkpoints read the time from.
+    pub clock: Arc<dyn Clock>,
+    /// The first wait after a failed poll. It doubles up to a minute.
+    pub retry: Duration,
+    /// The wait after finding another consumer of the token.
+    pub conflict_retry: Duration,
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("api_base", &self.api_base)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            api_base: std::env::var("KILN_TELEGRAM_API_BASE")
+                .unwrap_or_else(|_| "https://api.telegram.org".into()),
+            clock: Arc::new(SystemClock),
+            retry: Duration::from_secs(1),
+            conflict_retry: Duration::from_secs(60),
+        }
+    }
+}
+
+const TOPICS_HELP: &str = "Topic mode is off. Open the @BotFather Mini App, choose your bot, and turn on topics in private chats. Then get a pairing code.";
+const SAVE_ERROR: &str = "Could not save Telegram settings.";
+const CHANGED: &str = "Telegram settings changed. Try again.";
+const NOT_CONNECTED: &str = "Connect a Telegram bot first.";
+
+#[derive(Clone)]
+pub(crate) struct Service(Arc<Inner>);
+
+struct Inner {
+    options: Options,
+    api: Api,
+    storage: Storage,
+    state: Mutex<State>,
+    /// Bumped by every change to the configuration. Work started for the old one is dropped.
+    revision: watch::Sender<u64>,
+    status: watch::Sender<Status>,
+    outbox: Outbox,
+}
+
+struct State {
+    config: TelegramConfiguration,
+    challenge: Option<Challenge>,
+    poll_problem: Option<&'static str>,
+    send_problem: Option<&'static str>,
+}
+
+impl Service {
+    pub(crate) fn new(store: Store, home: &std::path::Path, options: Options) -> Self {
+        let (config, problem) = match store.telegram_configuration() {
+            Ok(config) => (config, None),
+            Err(_) => (
+                TelegramConfiguration::default(),
+                Some("Could not read Telegram settings."),
+            ),
+        };
+        let service = Self(Arc::new(Inner {
+            api: Api::new(options.api_base.clone()),
+            options,
+            storage: Storage::new(store, home),
+            state: Mutex::new(State {
+                config,
+                challenge: None,
+                poll_problem: problem,
+                send_problem: None,
+            }),
+            revision: watch::channel(0).0,
+            status: watch::channel(Status::default()).0,
+            outbox: Outbox::new(),
+        }));
+        service.publish(&service.0.state.lock().unwrap());
+        service
+    }
+
+    fn now(&self) -> i64 {
+        self.0.options.clock.now().timestamp()
+    }
+
+    fn status(&self, state: &State) -> Status {
+        let bot = state.config.bot.as_ref();
+        let problem = state
+            .poll_problem
+            .or(state.send_problem)
+            .or_else(|| bot.filter(|bot| !bot.topics_enabled).map(|_| TOPICS_HELP));
+        Status {
+            bot_name: bot.map(|bot| bot.name.clone()),
+            chat_url: bot.map(|bot| format!("https://t.me/{}", bot.username)),
+            topics_enabled: bot.is_some_and(|bot| bot.topics_enabled),
+            paired_user_id: state.config.paired.map(|account| account.user_id),
+            mode: state.config.mode,
+            problem: problem.map(str::to_owned),
+            pairing_code: state
+                .challenge
+                .as_ref()
+                .and_then(|challenge| challenge.code(self.now()))
+                .map(str::to_owned),
+        }
+    }
+
+    fn current_status(&self) -> Status {
+        self.status(&self.0.state.lock().unwrap())
+    }
+
+    fn watch_status(&self) -> watch::Receiver<Status> {
+        self.0.status.subscribe()
+    }
+
+    fn publish(&self, state: &State) {
+        let status = self.status(state);
+        self.0.status.send_if_modified(|previous| {
+            let modified = *previous != status;
+            *previous = status;
+            modified
+        });
+    }
+
+    fn invalidate(&self) {
+        self.0.revision.send_modify(|revision| *revision += 1);
+    }
+
+    async fn connect(&self, token: &str) -> Result<Status, &'static str> {
+        let token = token.trim();
+        let client = self.0.api.bot(token).map_err(Error::message)?;
+        // A token removed or replaced while Telegram answers must not be undone by the answer.
+        let revision = self.0.revision.subscribe();
+        let mut info = client.identity().await.map_err(Error::message)?;
+        if !info.has_topics_enabled {
+            client.enable_topics().await;
+            if let Ok(verified) = client.identity().await {
+                info = verified;
+            }
+        }
+        let mut state = self.0.state.lock().unwrap();
+        if revision.has_changed().unwrap_or(true) {
+            return Err(CHANGED);
+        }
+        let old = state.config.bot.clone();
+        let same_token = old
+            .as_ref()
+            .and_then(|bot| self.0.storage.token(bot))
+            .as_deref()
+            == Some(token);
+        let config = TelegramConfiguration {
+            bot: Some(TelegramBot {
+                secret_name: format!("kiln-telegram-{}", uuid::Uuid::new_v4()),
+                id: info.id,
+                name: info.first_name.replace(token, "[redacted]"),
+                username: info.username,
+                topics_enabled: info.has_topics_enabled,
+            }),
+            mode: state.config.mode,
+            paired: state.config.paired.filter(|_| same_token),
+        };
+        self.0.storage.replace(&config, token)?;
+        state.config = config;
+        state.challenge = None;
+        state.poll_problem = None;
+        state.send_problem = None;
+        self.invalidate();
+        self.publish(&state);
+        if let Some(old) = &old {
+            self.0.storage.forget(old);
+        }
+        Ok(self.status(&state))
+    }
+
+    async fn configure(&self, action: Action) -> Result<Status, &'static str> {
+        match action {
+            Action::BeginPairing => self.begin_pairing().await,
+            Action::Test => self.test_message().await,
+            Action::SetMode { mode } => self.change(|state| state.config.mode = mode),
+            Action::Unpair => self.change(|state| {
+                state.config.paired = None;
+                state.challenge = None;
+            }),
+            Action::Remove => self.change(|state| {
+                state.config.paired = None;
+                state.config.bot = None;
+                state.challenge = None;
+                state.poll_problem = None;
+                state.send_problem = None;
+            }),
+        }
+    }
+
+    /// Saves a change to the configuration and revokes what was started under the old one.
+    fn change(&self, change: impl FnOnce(&mut State)) -> Result<Status, &'static str> {
+        let mut state = self.0.state.lock().unwrap();
+        let mut next = State {
+            config: state.config.clone(),
+            challenge: state.challenge.clone(),
+            ..*state
+        };
+        change(&mut next);
+        self.0
+            .storage
+            .store
+            .save_telegram(Some(&next.config), None)
+            .map_err(|_| SAVE_ERROR)?;
+        let old = std::mem::replace(&mut *state, next).config.bot;
+        self.invalidate();
+        self.publish(&state);
+        if state.config.bot.is_none()
+            && let Some(old) = old
+        {
+            self.0.storage.forget(&old);
+        }
+        Ok(self.status(&state))
+    }
+
+    /// The bot as configured now, and a receiver that fires when that changes.
+    fn connection(&self) -> Result<(TelegramBot, BotClient, watch::Receiver<u64>), &'static str> {
+        let state = self.0.state.lock().unwrap();
+        let bot = state.config.bot.clone().ok_or(NOT_CONNECTED)?;
+        let token = self
+            .0
+            .storage
+            .token(&bot)
+            .ok_or("The Telegram bot token is missing. Connect the bot again.")?;
+        let client = self.0.api.bot(&token).map_err(Error::message)?;
+        Ok((bot, client, self.0.revision.subscribe()))
+    }
+
+    async fn begin_pairing(&self) -> Result<Status, &'static str> {
+        let (_, client, revision) = self.connection()?;
+        // Ask again: the owner may have changed topic mode in @BotFather since connecting.
+        let mut info = client.identity().await.map_err(Error::message)?;
+        if !info.has_topics_enabled {
+            client.enable_topics().await;
+            info = client.identity().await.map_err(Error::message)?;
+        }
+        let mut state = self.0.state.lock().unwrap();
+        if revision.has_changed().unwrap_or(true) {
+            return Err(CHANGED);
+        }
+        if state.config.paired.is_some() {
+            return Err("Unpair the current Telegram account first.");
+        }
+        let mut config = state.config.clone();
+        config.bot.as_mut().ok_or(NOT_CONNECTED)?.topics_enabled = info.has_topics_enabled;
+        self.0
+            .storage
+            .store
+            .save_telegram(Some(&config), None)
+            .map_err(|_| SAVE_ERROR)?;
+        state.config = config;
+        state.challenge = info.has_topics_enabled.then(|| Challenge::new(self.now()));
+        self.publish(&state);
+        if info.has_topics_enabled {
+            Ok(self.status(&state))
+        } else {
+            Err(TOPICS_HELP)
+        }
+    }
+
+    async fn test_message(&self) -> Result<Status, &'static str> {
+        let (_, client, mut revision) = self.connection()?;
+        let account = self
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .config
+            .paired
+            .ok_or("Pair a Telegram account first.")?;
+        tokio::select! {
+            biased;
+            _ = revision.changed() => Err(CHANGED),
+            sent = self.0.outbox.send(&client, account.chat_id, None, "Test message from Kiln.") => {
+                sent.map_err(Error::message)?;
+                let mut state = self.0.state.lock().unwrap();
+                state.send_problem = None;
+                self.publish(&state);
+                Ok(self.status(&state))
+            }
+        }
+    }
+
+    fn set_poll_problem(&self, connection: &watch::Receiver<u64>, problem: Option<&'static str>) {
+        let mut state = self.0.state.lock().unwrap();
+        if connection.has_changed().unwrap_or(true) {
+            return;
+        }
+        if state.poll_problem != problem {
+            match problem {
+                Some(problem) => tracing::warn!("Telegram polling is failing: {problem}"),
+                None => tracing::info!("Telegram polling recovered"),
+            }
+        }
+        state.poll_problem = problem;
+        self.publish(&state);
+    }
+
+    fn set_send_problem(&self, connection: &watch::Receiver<u64>, problem: Option<&'static str>) {
+        let mut state = self.0.state.lock().unwrap();
+        if !connection.has_changed().unwrap_or(true) {
+            state.send_problem = problem;
+            self.publish(&state);
+        }
+    }
+
+    pub(crate) fn spawn(self, mut shutdown: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            // A code expires without any event, so look once a second.
+            let expire = async {
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    ticker.tick().await;
+                    self.publish(&self.0.state.lock().unwrap());
+                }
+            };
+            let run = async {
+                loop {
+                    let mut changed = self.0.revision.subscribe();
+                    match self.connection() {
+                        Ok((bot, client, connection)) => {
+                            tokio::select! {
+                                biased;
+                                _ = changed.changed() => {}
+                                () = self.poll(bot, client, connection) => {}
+                            }
+                        }
+                        Err(problem) => {
+                            if problem != NOT_CONNECTED {
+                                self.set_poll_problem(&changed, Some(problem));
+                            }
+                            if changed.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => {}
+                () = expire => {}
+                () = run => {}
+            }
+        })
+    }
+}

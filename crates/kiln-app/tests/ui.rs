@@ -38,6 +38,13 @@ thread_local! {
 }
 
 impl Backend for RecordingBackend {
+    fn telegram_session(
+        &self,
+        _: &kiln_app::model::EnvironmentId,
+    ) -> Option<kiln_client::session::RpcSession> {
+        None
+    }
+
     fn subscribe(&self) -> async_channel::Receiver<Update> {
         let (tx, rx) = async_channel::unbounded();
         tx.try_send(Update::Snapshot(demo_snapshot(Utc::now())))
@@ -1691,6 +1698,7 @@ fn environment(id: &str, kind: kiln_app::model::EnvironmentKind) -> kiln_app::mo
         connection: kiln_app::model::ConnectionState::Connected,
         scratch_root: None,
         pull_request_watch: false,
+        telegram: false,
     }
 }
 
@@ -8363,6 +8371,7 @@ mod usage_page {
                 connection,
                 scratch_root: None,
                 pull_request_watch: false,
+                telegram: false,
             })
         };
         page.push(cx, devbox(ConnectionState::Connecting));
@@ -9847,4 +9856,32 @@ fn choosing_other_lines_moves_the_comment_being_written(cx: &mut TestAppContext)
     });
     let made = diff_comments(&workspace, cx);
     assert_eq!((&*made[0].label, &*made[0].text), ("sidebar.rs L5", "why?"));
+}
+
+#[gpui_kit::test]
+fn telegram_settings_appear_only_for_a_server_that_offers_them(cx: &mut TestAppContext) {
+    use kiln_app::model::EnvironmentKind::Local;
+    let ((window, _, _, _, _), tx) = empty_world(cx, &[("local", Local)]);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-,", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-nav-access").is_some());
+        assert!(window.try_find("settings-nav-telegram").is_none());
+    });
+
+    let mut capable = environment("local", Local);
+    capable.telegram = true;
+    tx.try_send(Update::EnvironmentUpserted(capable)).unwrap();
+    cx.run_until_parked();
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.click("settings-nav-telegram", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-telegram").is_some());
+    });
 }
