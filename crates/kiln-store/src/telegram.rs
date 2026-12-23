@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, Store};
 use kiln_protocol::{
-    ids::{RuntimeRequestId, ThreadId},
+    ids::{ProjectId, RuntimeRequestId, ThreadId},
     orchestration::ApprovalDecision,
     telegram::Mode,
 };
@@ -61,6 +61,48 @@ pub(crate) const BUTTONS_MIGRATION: &str = "
         PRIMARY KEY (bot_id, chat_id, thread_id, request_id)
     );
 ";
+
+pub(crate) const MENU_BUTTONS_MIGRATION: &str = "
+    CREATE TABLE IF NOT EXISTS telegram_menu_buttons (
+        id TEXT PRIMARY KEY,
+        action TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+";
+
+pub(crate) const NEW_THREAD_MIGRATION: &str = "
+    CREATE TABLE IF NOT EXISTS telegram_new_thread (
+        bot_id INTEGER NOT NULL,
+        chat_id INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        PRIMARY KEY (bot_id, chat_id)
+    );
+";
+
+/// What tapping a button of one of the bot's own menus does. These are about no request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum TelegramMenuAction {
+    /// Shows another page of the projects `/new` offers.
+    NewPage { page: usize },
+    /// Waits for the prompt of a new thread in this project.
+    #[serde(rename_all = "camelCase")]
+    NewProject { project_id: ProjectId },
+    /// Gives up on `/new`.
+    NewCancel,
+}
+
+/// A project picked with `/new`, waiting for its prompt.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramNewThread {
+    pub project_id: ProjectId,
+    pub picked_at: i64,
+    /// The topic the project was picked in.
+    pub topic: Option<i64>,
+    /// The launch the prompt was given to. Only a replay of that message may repeat it.
+    pub command_id: Option<String>,
+}
 
 /// What tapping a button does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,13 +401,97 @@ impl Store {
         })
     }
 
-    /// Makes buttons dead: the approval ones, or every one.
+    /// Makes buttons dead: the approval ones, or every one. With every one go the menu buttons
+    /// and whatever a menu was waiting for.
     pub fn revoke_telegram_buttons(&self, approvals_only: bool) -> Result<()> {
         self.write(|conn| {
-            conn.execute(
+            let tx = conn.transaction()?;
+            tx.execute(
                 "DELETE FROM telegram_buttons WHERE approval OR NOT ?1",
                 [approvals_only],
             )?;
+            if !approvals_only {
+                tx.execute("DELETE FROM telegram_menu_buttons", [])?;
+                tx.execute("DELETE FROM telegram_new_thread", [])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Records menu buttons as `(id, action)` before they are sent.
+    pub fn save_telegram_menu_buttons(
+        &self,
+        buttons: &[(String, TelegramMenuAction)],
+        created_at: i64,
+    ) -> Result<()> {
+        self.write(|conn| {
+            let tx = conn.transaction()?;
+            for (id, action) in buttons {
+                tx.execute(
+                    "INSERT INTO telegram_menu_buttons (id, action, created_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![id, serde_json::to_string(action)?, created_at],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// A menu button's action and when it was offered.
+    pub fn telegram_menu_button(&self, id: &str) -> Result<Option<(TelegramMenuAction, i64)>> {
+        self.read(|conn| {
+            let found = conn
+                .query_row(
+                    "SELECT action, created_at FROM telegram_menu_buttons WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?;
+            let Some((action, created_at)) = found else {
+                return Ok(None);
+            };
+            Ok(Some((serde_json::from_str(&action)?, created_at)))
+        })
+    }
+
+    pub fn telegram_new_thread(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+    ) -> Result<Option<TelegramNewThread>> {
+        self.read(|conn| {
+            let state = conn
+                .query_row(
+                    "SELECT state FROM telegram_new_thread WHERE bot_id = ?1 AND chat_id = ?2",
+                    params![bot_id, chat_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(state.map(|s| serde_json::from_str(&s)).transpose()?)
+        })
+    }
+
+    /// Records what a chat's `/new` is waiting for, or forgets it with `None`.
+    pub fn save_telegram_new_thread(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        state: Option<&TelegramNewThread>,
+    ) -> Result<()> {
+        self.write(|conn| {
+            match state {
+                Some(state) => conn.execute(
+                    "INSERT OR REPLACE INTO telegram_new_thread (bot_id, chat_id, state)
+                     VALUES (?1, ?2, ?3)",
+                    params![bot_id, chat_id, serde_json::to_string(state)?],
+                )?,
+                None => conn.execute(
+                    "DELETE FROM telegram_new_thread WHERE bot_id = ?1 AND chat_id = ?2",
+                    params![bot_id, chat_id],
+                )?,
+            };
             Ok(())
         })
     }
