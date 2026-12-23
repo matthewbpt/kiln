@@ -4,13 +4,7 @@
 //! Each item says whether it still applies. That is checked when its turn comes and again
 //! before every retry, so what is stale by then is dropped instead of sent.
 
-use std::{
-    future::{Future, poll_fn},
-    pin::pin,
-    sync::Arc,
-    task::Poll,
-    time::Duration,
-};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use tokio::{
     sync::Mutex,
@@ -90,20 +84,23 @@ impl Outbox {
             }
             *next = Instant::now() + SPACING;
             attempts += 1;
-            let pass = match grant {
-                Some(grant) => match self.gate.pass(grant).await {
-                    Some(pass) => Some(pass),
-                    None => return Ok(None),
-                },
-                None => None,
-            };
-            // The gate is held until the request has started, never while it is answered.
-            let mut request = pin!(call());
-            let started = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
-            drop(pass);
-            let result = match started {
-                Poll::Ready(result) => result,
-                Poll::Pending => request.await,
+            let result = if let Some(grant) = grant {
+                let Some((cancelled, drop_ack)) = self.gate.register_send(grant).await else {
+                    return Ok(None);
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = cancelled => None,
+                    result = call() => Some(result),
+                };
+                // The request future has been dropped, even if its outcome is unknown.
+                drop(drop_ack);
+                let Some(result) = result else {
+                    return Ok(None);
+                };
+                result
+            } else {
+                call().await
             };
             match (result, patience) {
                 (Err(Error::RateLimited(delay)), _) => {
@@ -200,6 +197,95 @@ mod tests {
     use super::{super::client::Api, Outbox, Patience, Text};
 
     type Payloads = Arc<Mutex<Vec<Value>>>;
+
+    struct HeldDns {
+        reached: tokio::sync::Notify,
+        release: Arc<tokio::sync::Notify>,
+        address: std::net::SocketAddr,
+    }
+
+    impl reqwest::dns::Resolve for HeldDns {
+        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let release = self.release.clone();
+            let address = self.address;
+            self.reached.notify_one();
+            Box::pin(async move {
+                release.notified().await;
+                Ok(Box::new(std::iter::once(address)) as reqwest::dns::Addrs)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_content_never_reaches_a_cold_connection() {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://telegram.test:{}/sendMessage", address.port());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let router = Router::new().route(
+            "/sendMessage",
+            post({
+                let seen = seen.clone();
+                move || async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let dns = Arc::new(HeldDns {
+            reached: Default::default(),
+            release: Default::default(),
+            address,
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(dns.clone())
+            .build()
+            .unwrap();
+        let gate = Arc::new(super::Gate::default());
+        let outbox = Outbox::new(gate.clone(), Default::default());
+        let grant = gate.grant();
+        let sending = tokio::spawn(async move {
+            outbox
+                .run(
+                    Patience::Brief,
+                    Some(grant),
+                    async || true,
+                    || async {
+                        client
+                            .post(&url)
+                            .body("private answer")
+                            .send()
+                            .await
+                            .map_err(|_| super::Error::Unavailable)
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), dns.reached.notified())
+            .await
+            .unwrap();
+        {
+            let _change = gate.change().await;
+            gate.revoke();
+            tokio::time::timeout(Duration::from_secs(3), gate.cancel_revoked_send())
+                .await
+                .expect("revocation does not wait for the connection");
+        }
+        dns.release.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(3), sending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+        assert!(matches!(result, Ok(None)));
+    }
 
     #[tokio::test]
     async fn an_edit_falls_back_to_plain_text_and_a_stale_one_is_dropped() {

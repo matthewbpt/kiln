@@ -249,45 +249,51 @@ impl Service {
         let info = client.identity().await.map_err(Error::message)?;
         let info = settle_topics(&client, info).await;
         let _change = self.0.gate.change().await;
-        let mut state = self.0.state.lock().unwrap();
-        if revision.has_changed().unwrap_or(true) {
-            return Err(CHANGED);
-        }
-        let old = state.config.bot.clone();
-        let same_token = old
-            .as_ref()
-            .and_then(|bot| self.0.storage.token(bot))
-            .as_deref()
-            == Some(token);
-        let config = TelegramConfiguration {
-            bot: Some(TelegramBot {
-                secret_name: format!("kiln-telegram-{}", uuid::Uuid::new_v4()),
-                id: info.id,
-                name: info.first_name.replace(token, "[redacted]"),
-                username: info.username,
-                topics_enabled: info.has_topics_enabled,
-            }),
-            mode: state.config.mode,
-            paired: state.config.paired.filter(|_| same_token),
-            completions_muted: state.config.completions_muted,
-            remote_approvals: state.config.remote_approvals && same_token,
+        let status = {
+            let mut state = self.0.state.lock().unwrap();
+            if revision.has_changed().unwrap_or(true) {
+                return Err(CHANGED);
+            }
+            let old = state.config.bot.clone();
+            let same_token = old
+                .as_ref()
+                .and_then(|bot| self.0.storage.token(bot))
+                .as_deref()
+                == Some(token);
+            let config = TelegramConfiguration {
+                bot: Some(TelegramBot {
+                    secret_name: format!("kiln-telegram-{}", uuid::Uuid::new_v4()),
+                    id: info.id,
+                    name: info.first_name.replace(token, "[redacted]"),
+                    username: info.username,
+                    topics_enabled: info.has_topics_enabled,
+                }),
+                mode: state.config.mode,
+                paired: state.config.paired.filter(|_| same_token),
+                completions_muted: state.config.completions_muted,
+                remote_approvals: state.config.remote_approvals && same_token,
+            };
+            if !same_token {
+                self.revoke_buttons(false)?;
+            }
+            self.0.storage.replace(&config, token)?;
+            if !same_token {
+                self.0.gate.revoke();
+                self.0.gate.narrow();
+            }
+            state.config = config;
+            state.challenge = None;
+            state.poll_problem = None;
+            state.send_problem = None;
+            self.invalidate();
+            self.publish(&state);
+            if let Some(old) = &old {
+                self.0.storage.forget(old);
+            }
+            self.status(&state)
         };
-        if !same_token {
-            self.revoke_buttons(false)?;
-            self.0.gate.revoke();
-            self.0.gate.narrow();
-        }
-        self.0.storage.replace(&config, token)?;
-        state.config = config;
-        state.challenge = None;
-        state.poll_problem = None;
-        state.send_problem = None;
-        self.invalidate();
-        self.publish(&state);
-        if let Some(old) = &old {
-            self.0.storage.forget(old);
-        }
-        Ok(self.status(&state))
+        self.0.gate.cancel_revoked_send().await;
+        Ok(status)
     }
 
     async fn configure(&self, action: Action) -> Result<Status, &'static str> {
@@ -345,58 +351,62 @@ impl Service {
 
     /// Saves a change to the configuration and revokes what was started under the old one.
     async fn change(&self, change: impl FnOnce(&mut State)) -> Result<Status, &'static str> {
-        // Waits for what is already committing or starting to send.
+        // Waits for any commit already in progress.
         let _change = self.0.gate.change().await;
-        let mut state = self.0.state.lock().unwrap();
-        let mut next = State {
-            config: state.config.clone(),
-            challenge: state.challenge.clone(),
-            ..*state
-        };
-        change(&mut next);
-        // Buttons die with whatever let them be tapped, and do not come back.
-        let closed = next.config.paired.is_none() || next.config.mode == Mode::AlertsOnly;
-        if closed {
-            next.config.remote_approvals = false;
-            self.revoke_buttons(false)?;
-        } else if !next.config.remote_approvals {
-            self.revoke_buttons(true)?;
-        }
-        self.0
-            .storage
-            .store
-            .save_telegram(Some(&next.config), None)
-            .map_err(|_| SAVE_ERROR)?;
-        let previous = std::mem::replace(&mut *state, next).config;
-        let now = &state.config;
-        if previous.paired != now.paired
-            || previous.mode != now.mode
-            || previous.bot.as_ref().map(|bot| bot.id) != now.bot.as_ref().map(|bot| bot.id)
-        {
-            self.0.gate.revoke();
-            // Only widening the mode takes nothing away.
-            if !(previous.mode == Mode::AlertsOnly
-                && now.mode == Mode::FullContent
-                && previous.paired == now.paired)
-            {
-                self.0.gate.narrow();
+        let status = {
+            let mut state = self.0.state.lock().unwrap();
+            let mut next = State {
+                config: state.config.clone(),
+                challenge: state.challenge.clone(),
+                ..*state
+            };
+            change(&mut next);
+            // Buttons die with whatever let them be tapped, and do not come back.
+            let closed = next.config.paired.is_none() || next.config.mode == Mode::AlertsOnly;
+            if closed {
+                next.config.remote_approvals = false;
+                self.revoke_buttons(false)?;
+            } else if !next.config.remote_approvals {
+                self.revoke_buttons(true)?;
             }
-        } else if previous.remote_approvals && !now.remote_approvals {
-            self.0.gate.revoke_approvals();
-        }
-        // A question the chat could not answer until now is put to it again.
-        if previous.mode == Mode::AlertsOnly && now.mode == Mode::FullContent {
-            self.ask_again();
-        }
-        let old = previous.bot;
-        self.invalidate();
-        self.publish(&state);
-        if state.config.bot.is_none()
-            && let Some(old) = old
-        {
-            self.0.storage.forget(&old);
-        }
-        Ok(self.status(&state))
+            self.0
+                .storage
+                .store
+                .save_telegram(Some(&next.config), None)
+                .map_err(|_| SAVE_ERROR)?;
+            let previous = std::mem::replace(&mut *state, next).config;
+            let now = &state.config;
+            if previous.paired != now.paired
+                || previous.mode != now.mode
+                || previous.bot.as_ref().map(|bot| bot.id) != now.bot.as_ref().map(|bot| bot.id)
+            {
+                self.0.gate.revoke();
+                // Only widening the mode takes nothing away.
+                if !(previous.mode == Mode::AlertsOnly
+                    && now.mode == Mode::FullContent
+                    && previous.paired == now.paired)
+                {
+                    self.0.gate.narrow();
+                }
+            } else if previous.remote_approvals && !now.remote_approvals {
+                self.0.gate.revoke_approvals();
+            }
+            // A question the chat could not answer until now is put to it again.
+            if previous.mode == Mode::AlertsOnly && now.mode == Mode::FullContent {
+                self.ask_again();
+            }
+            let old = previous.bot;
+            self.invalidate();
+            self.publish(&state);
+            if state.config.bot.is_none()
+                && let Some(old) = old
+            {
+                self.0.storage.forget(&old);
+            }
+            self.status(&state)
+        };
+        self.0.gate.cancel_revoked_send().await;
+        Ok(status)
     }
 
     /// Forgets that the waiting questions were ever sent, so that each is presented afresh,
