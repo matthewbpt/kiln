@@ -3148,6 +3148,58 @@ mod files {
     }
 
     #[gpui_kit::test]
+    fn a_tree_row_adds_its_path_to_the_chat_from_its_context_menu(cx: &mut TestAppContext) {
+        let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+        let tx = pushed.borrow().clone().unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("secondary-shift-e", cx);
+        })
+        .unwrap();
+        let root = cx
+            .update_window(window.into(), |_, _, cx| root(&workspace, cx))
+            .unwrap();
+        tx.try_send(listed(
+            &root,
+            "",
+            vec![
+                entry("My Notes (1).md", EntryKind::File),
+                entry("src", EntryKind::Directory),
+            ],
+        ))
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click("tree-row-src", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            click_workspace_menu_item(window, "Add to chat", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click("tree-row-My Notes (1).md", cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            click_workspace_menu_item(window, "Add to chat", cx);
+            window.render_frame(cx);
+            let ws = workspace.read(cx);
+            assert_eq!(
+                ws.composer_value(cx),
+                "[src](./src) [My Notes (1).md](My%20Notes%20%281%29.md) "
+            );
+            assert_eq!(ws.composer_chips(cx), ["src", "My Notes (1).md"]);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn the_files_panel_lists_lazily_and_a_click_opens_a_tab(cx: &mut TestAppContext) {
         let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
         let tx = pushed.borrow().clone().unwrap();

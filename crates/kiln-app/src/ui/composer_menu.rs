@@ -20,9 +20,9 @@ use super::context_chips::excerpt_icon;
 use super::files::file_icon;
 use super::{ComposerMenuAccept, ComposerMenuDismiss, ComposerMenuNext, ComposerMenuPrevious};
 use crate::model::composer_menu::TriggerKind;
-use crate::model::composer_menu::{MenuItem, basename, find_mentions};
+use crate::model::composer_menu::{MenuItem, append_mention, basename, find_mentions};
 use crate::model::files::icon_kind;
-use crate::model::{Command, IconKind, MenuAccept};
+use crate::model::{Command, ComposerTarget, IconKind, MenuAccept, TabId};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 /// How many rows show before the list scrolls.
@@ -140,6 +140,33 @@ impl Workspace {
         let content = content_with_mentions(text);
         self.composer
             .update(cx, |composer, cx| composer.set_value(content, window, cx));
+    }
+
+    /// The Files tree's "Add to chat": appends a mention of the workspace-relative `path` to the
+    /// open composer's draft (the same link a `@` pick writes), brings the chat forward and
+    /// focuses the composer. With no thread or draft open, or a question waiting, it says so.
+    pub(super) fn add_path_to_chat(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.state.composer_target(), ComposerTarget::Nothing) {
+            self.info = Some("Open a thread to add files to its chat".to_owned());
+            cx.notify();
+            return;
+        }
+        if self.state.pending_question().is_some() {
+            self.info = Some(super::context_chips::QUESTION_PENDING.to_owned());
+            cx.notify();
+            return;
+        }
+        let draft = self.composer.read(cx).value().to_string();
+        let added = append_mention(&draft, path);
+        self.set_composer_text(&added.text, window, cx);
+        self.activate_file_tab(&TabId::Chat, cx);
+        self.composer.focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
     /// Shows, updates or closes the popup to match the text and caret as they are now.
