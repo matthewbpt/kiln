@@ -509,30 +509,33 @@ impl Service {
     async fn keep_menu(&self) {
         let mut status = self.watch_status();
         let mut shown = None;
+        let mut failed = false;
         let mut backoff = self.0.options.retry;
         loop {
             status.borrow_and_update();
             let mode = self.0.state.lock().unwrap().config.mode;
             let wanted = self.recipient().map(|recipient| (recipient, mode));
-            let mut failed = false;
-            if wanted != shown
+            if (wanted != shown || failed)
                 && let Ok((bot, client, _)) = self.connection()
             {
-                let mut set = true;
+                failed = false;
                 if let Some((old, _)) = shown
                     && old.bot_id == bot.id
                     && wanted.is_none_or(|(new, _)| new != old)
                 {
-                    set &= client.set_menu(old.account.chat_id, &[]).await.is_ok();
+                    failed = client.set_menu(old.account.chat_id, &[]).await.is_err();
                 }
-                if let Some((new, mode)) = wanted {
-                    let menu = commands::menu(mode);
-                    set &= client.set_menu(new.account.chat_id, menu).await.is_ok();
-                }
-                if set {
+                if !failed {
+                    // Telegram may install a menu even when its response is lost. Remember
+                    // the attempt so unpairing clears it as well.
                     shown = wanted;
+                    if let Some((new, mode)) = wanted {
+                        failed = client
+                            .set_menu(new.account.chat_id, commands::menu(mode))
+                            .await
+                            .is_err();
+                    }
                 }
-                failed = !set;
             }
             // A change is acted on at once; a failure is also tried again, ever less often.
             tokio::select! {

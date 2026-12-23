@@ -539,6 +539,41 @@ async fn a_question_raised_after_a_snooze_still_alerts() {
 }
 
 #[tokio::test]
+async fn unpair_clears_a_command_menu_even_if_installation_lost_its_response() {
+    let mut scene = Scene::paired().await;
+    until(|| !scene.bot.calls("setMyCommands").is_empty()).await;
+    scene.configure(json!({"action": "unpair"})).await;
+    let cleared = || {
+        scene
+            .bot
+            .calls("setMyCommands")
+            .iter()
+            .filter(|call| call.payload["commands"] == json!([]))
+            .count()
+    };
+    until(|| cleared() == 1).await;
+
+    let old_count = scene.bot.calls("setMyCommands").len();
+    let release = scene.bot.stall("setMyCommands");
+    scene.pair(10).await;
+    until(|| scene.bot.calls("setMyCommands").len() > old_count).await;
+    scene.bot.reply("setMyCommands", down());
+    scene.configure(json!({"action": "unpair"})).await;
+    drop(release);
+
+    until(|| {
+        scene
+            .bot
+            .calls("setMyCommands")
+            .iter()
+            .filter(|call| call.payload["commands"] == json!([]))
+            .count()
+            == 2
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_command_menu_update_that_fails_is_retried() {
     let mut scene = Scene::paired().await;
     until(|| !scene.bot.calls("setMyCommands").is_empty()).await;
