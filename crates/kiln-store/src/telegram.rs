@@ -121,8 +121,19 @@ pub(crate) const DELIVERY_MIGRATION: &str = "
     );
 ";
 
-pub(crate) const DELIVERY_TITLE_MIGRATION: &str =
-    "ALTER TABLE telegram_progress ADD COLUMN title TEXT;";
+const DELIVERY_TITLE_MIGRATION: &str = "ALTER TABLE telegram_progress ADD COLUMN title TEXT;";
+
+pub(crate) fn migrate_delivery_title(conn: &Connection) -> Result<()> {
+    let has_title = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('telegram_progress') WHERE name = 'title')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_title {
+        conn.execute_batch(DELIVERY_TITLE_MIGRATION)?;
+    }
+    Ok(())
+}
 
 /// Routes older than this are forgotten: Telegram keeps an unconfirmed update for a day.
 const ROUTE_LIFETIME_SECS: i64 = 7 * 24 * 60 * 60;
