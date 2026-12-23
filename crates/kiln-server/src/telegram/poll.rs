@@ -22,10 +22,33 @@ const OFFSET_LIFETIME_SECS: i64 = 6 * 24 * 60 * 60;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// A message to send once its update is saved.
-struct Reply {
+pub(super) struct Reply {
     chat_id: i64,
     topic: Option<i64>,
     text: Text,
+    /// The sent message to rewrite instead of sending another.
+    edit: Option<i64>,
+}
+
+impl Reply {
+    pub(super) fn new(chat_id: i64, topic: Option<i64>, text: Text) -> Self {
+        Self {
+            chat_id,
+            topic,
+            text,
+            edit: None,
+        }
+    }
+
+    /// Replaces what a sent message says, and its buttons.
+    pub(super) fn rewrite(chat_id: i64, message_id: i64, text: Text) -> Self {
+        Self {
+            chat_id,
+            topic: None,
+            text,
+            edit: Some(message_id),
+        }
+    }
 }
 
 impl Service {
@@ -52,33 +75,44 @@ impl Service {
     ) {
         while let Some(reply) = queue.recv().await {
             let applies = async || !connection.has_changed().unwrap_or(true);
-            let sent = self
-                .0
-                .outbox
-                .send(
-                    client,
-                    (reply.chat_id, reply.topic),
-                    &reply.text,
-                    Patience::Brief,
-                    applies,
-                )
-                .await;
-            let problem = match sent {
-                Ok(Some(sent)) if reply.topic.is_some() && sent.topic != reply.topic => {
-                    let _ = self
-                        .0
-                        .outbox
-                        .run(
+            let outbox = &self.0.outbox;
+            let sent = match reply.edit {
+                Some(message) => outbox
+                    .edit(
+                        client,
+                        (reply.chat_id, message),
+                        &reply.text,
+                        Patience::Brief,
+                        applies,
+                    )
+                    .await
+                    .map(drop),
+                None => {
+                    let sent = outbox
+                        .send(
+                            client,
+                            (reply.chat_id, reply.topic),
+                            &reply.text,
                             Patience::Brief,
-                            async || true,
-                            || client.delete(reply.chat_id, sent.message_id),
+                            applies,
                         )
                         .await;
-                    Some(Error::TopicGone.message())
+                    match sent {
+                        Ok(Some(sent)) if reply.topic.is_some() && sent.topic != reply.topic => {
+                            let _ = outbox
+                                .run(
+                                    Patience::Brief,
+                                    async || true,
+                                    || client.delete(reply.chat_id, sent.message_id),
+                                )
+                                .await;
+                            Err(Error::TopicGone)
+                        }
+                        result => result.map(drop),
+                    }
                 }
-                result => result.err().map(Error::message),
             };
-            self.set_send_problem(connection, problem);
+            self.set_send_problem(connection, sent.err().map(Error::message));
         }
         std::future::pending().await
     }
@@ -161,11 +195,11 @@ impl Service {
         replies: &mpsc::UnboundedSender<Reply>,
     ) -> Result<(), (&'static str, Option<Duration>)> {
         for update in updates {
-            let reply = self
+            let said = self
                 .handle(bot.id, client, &update, connection)
                 .await
                 .map_err(|problem| (problem, None))?;
-            if let Some(reply) = reply {
+            for reply in said {
                 let _ = replies.send(reply);
             }
         }
@@ -180,12 +214,12 @@ impl Service {
         client: &BotClient,
         update: &Update,
         connection: &watch::Receiver<u64>,
-    ) -> Result<Option<Reply>, &'static str> {
+    ) -> Result<Vec<Reply>, &'static str> {
         let paired = {
             let state = self.0.state.lock().unwrap();
             // Nothing is done for an account that has just been revoked.
             if connection.has_changed().unwrap_or(true) {
-                return Ok(None);
+                return Ok(Vec::new());
             }
             state.config.paired
         };
@@ -195,13 +229,15 @@ impl Service {
             }
             Incoming::Paired(message) => {
                 let account = paired.expect("paired");
-                self.on_message(bot_id, update.update_id, account, message, connection)
-                    .await?
-                    .map(|text| Reply {
-                        chat_id: account.chat_id,
-                        topic: message.message_thread_id,
-                        text,
-                    })
+                self.on_message(
+                    client,
+                    bot_id,
+                    update.update_id,
+                    account,
+                    message,
+                    connection,
+                )
+                .await?
             }
             Incoming::Pressed(press) => {
                 let account = paired.expect("paired");
@@ -213,13 +249,8 @@ impl Service {
                     connection,
                 )
                 .await?
-                .map(|text| Reply {
-                    chat_id: account.chat_id,
-                    topic: press.topic(),
-                    text,
-                })
             }
-            Incoming::Ignored => None,
+            Incoming::Ignored => Vec::new(),
         };
         self.checkpoint(bot_id, update.update_id, None)?;
         Ok(reply)
@@ -250,10 +281,10 @@ impl Service {
         account: TelegramAccount,
         message: &Message,
         connection: &watch::Receiver<u64>,
-    ) -> Result<Option<Reply>, &'static str> {
+    ) -> Result<Vec<Reply>, &'static str> {
         let mut state = self.0.state.lock().unwrap();
         if connection.has_changed().unwrap_or(true) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let now = self.now();
         let matched = state.config.paired.is_none()
@@ -271,16 +302,15 @@ impl Service {
         // Pairing and offset advance in one transaction. The reply is sent afterwards and is
         // best-effort: a replay after a restart must not send one twice.
         self.checkpoint(bot_id, update_id, pairs.as_ref())?;
-        let reply = pairs.as_ref().map(|_| Reply {
-            chat_id: account.chat_id,
-            topic: message.message_thread_id,
-            text: "Telegram is paired with Kiln.".into(),
+        let reply = pairs.as_ref().map(|_| {
+            let text = "Telegram is paired with Kiln.".into();
+            Reply::new(account.chat_id, message.message_thread_id, text)
         });
         if let Some(config) = pairs {
             state.config = config;
             state.challenge = None;
         }
         self.publish(&state);
-        Ok(reply)
+        Ok(reply.into_iter().collect())
     }
 }

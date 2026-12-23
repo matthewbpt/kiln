@@ -702,7 +702,7 @@ async fn help_lists_the_same_commands_as_the_paired_chat_menu() {
     let menu = scene.bot.wait_for("setMyCommands", |_| true).await;
     assert_eq!(menu["scope"], json!({"type": "chat", "chat_id": OWNER}));
     let entries = menu["commands"].as_array().unwrap();
-    for command in ["threads", "stop", "snooze", "help"] {
+    for command in ["new", "threads", "stop", "snooze", "help"] {
         assert!(
             entries.iter().any(|entry| entry["command"] == command),
             "{menu}"

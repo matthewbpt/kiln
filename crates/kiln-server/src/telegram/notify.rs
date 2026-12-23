@@ -774,7 +774,7 @@ impl Service {
     }
 
     /// The thread's topic, made if it has none.
-    async fn ensure_topic<A: Future<Output = bool>>(
+    pub(super) async fn ensure_topic<A: Future<Output = bool>>(
         &self,
         recipient: Recipient,
         client: &BotClient,
@@ -782,6 +782,7 @@ impl Service {
         patience: Patience,
         applies: impl Fn() -> A,
     ) -> Result<Option<i64>, Error> {
+        let _one_at_a_time = self.0.topics.lock().await;
         if let Some(topic) = self.topic(recipient, thread) {
             return Ok(Some(topic.topic_id));
         }
@@ -790,21 +791,12 @@ impl Service {
         };
         let name = topic_name(&projection.thread.title);
         let chat = recipient.account.chat_id;
-        let create = || async {
-            // A picker and an alert can both request this topic. Check and save while
-            // holding the outbox slot so only one of them creates it.
-            if let Some(topic) = self.topic(recipient, thread) {
-                return Ok(topic.topic_id);
-            }
-            let topic_id = client.create_topic(chat, &name).await?;
-            let topic = TelegramTopic {
-                topic_id,
-                name: name.clone(),
-            };
-            self.save_topic(recipient, thread, &topic)?;
-            Ok(topic_id)
+        let create = || client.create_topic(chat, &name);
+        let Some(topic_id) = self.0.outbox.run(patience, applies, create).await? else {
+            return Ok(None);
         };
-        self.0.outbox.run(patience, applies, create).await
+        self.save_topic(recipient, thread, &TelegramTopic { topic_id, name })?;
+        Ok(Some(topic_id))
     }
 
     pub(super) async fn open_thread_topic<A: Future<Output = bool>>(

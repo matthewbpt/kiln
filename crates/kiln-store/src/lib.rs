@@ -43,5 +43,5 @@ pub use shell::SHELL_SCHEMA_VERSION;
 
 pub use telegram::{
     TelegramAccount, TelegramBot, TelegramButton, TelegramChoice, TelegramConfiguration,
-    TelegramMenuAction, TelegramOffset, TelegramPrompt, TelegramTopic,
+    TelegramMenuAction, TelegramNewThread, TelegramOffset, TelegramPrompt, TelegramTopic,
 };

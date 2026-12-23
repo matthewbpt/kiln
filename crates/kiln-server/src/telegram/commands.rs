@@ -27,6 +27,10 @@ pub(super) struct Entry {
 /// The commands that work.
 const MENU: &[Entry] = &[
     Entry {
+        command: "new",
+        description: "Start a new thread",
+    },
+    Entry {
         command: "threads",
         description: "Browse active threads and open their topics",
     },
@@ -52,13 +56,8 @@ pub(super) fn menu(mode: Mode) -> &'static [Entry] {
     }
 }
 
-pub(super) fn topic_pointer() -> &'static str {
-    if MENU.iter().any(|entry| entry.command == "new") {
-        "Use /threads to open a thread or /new to start one. See /help for commands."
-    } else {
-        "Use /threads to open a thread. See /help for commands."
-    }
-}
+pub(super) const TOPIC_POINTER: &str =
+    "Use /threads to open a thread, or send /new to start one. See /help for commands.";
 
 /// The command a message gives, if it is one: `/name` or `/name@bot`, then anything. A path
 /// such as `/usr/bin` is not.
@@ -81,6 +80,7 @@ impl Service {
         connection: &watch::Receiver<u64>,
     ) -> Result<Text, &'static str> {
         let reply = match name {
+            "new" => return self.project_list(0, connection),
             "threads" => return self.threads_page(0, connection).await,
             "stop" => {
                 match self.command_thread(recipient.bot_id, recipient.account.chat_id, topic)? {

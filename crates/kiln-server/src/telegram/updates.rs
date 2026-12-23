@@ -28,6 +28,8 @@ fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(
 #[derive(Deserialize)]
 pub(super) struct Message {
     pub message_id: i64,
+    /// When the user sent it, in Unix seconds.
+    pub date: Option<i64>,
     chat: Chat,
     from: Option<User>,
     pub text: Option<String>,
@@ -83,19 +85,14 @@ pub(super) struct Press {
     pub data: Option<String>,
     from: User,
     /// The message the button is on; Telegram may say no more about it than where it is.
-    message: PressedMessage,
-}
-
-impl Press {
-    pub fn topic(&self) -> Option<i64> {
-        self.message.message_thread_id
-    }
+    pub message: PressedMessage,
 }
 
 #[derive(Deserialize)]
-struct PressedMessage {
+pub(super) struct PressedMessage {
+    pub message_id: i64,
+    pub message_thread_id: Option<i64>,
     chat: Chat,
-    message_thread_id: Option<i64>,
 }
 
 #[derive(Deserialize)]

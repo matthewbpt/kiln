@@ -13,6 +13,7 @@ use super::{
     CHANGED, Service,
     client::{BotClient, Button, Text},
     notify::Recipient,
+    poll::Reply,
     updates::Press,
 };
 use crate::orchestrator::DispatchError;
@@ -33,10 +34,10 @@ impl Service {
         update_id: i64,
         press: &Press,
         connection: &watch::Receiver<u64>,
-    ) -> Result<Option<Text>, &'static str> {
+    ) -> Result<Vec<Reply>, &'static str> {
         let (bot_id, chat_id) = (recipient.bot_id, recipient.account.chat_id);
         if let Some(data) = &press.data
-            && let Some(action) = self
+            && let Some((action, offered_at)) = self
                 .0
                 .storage
                 .store
@@ -44,7 +45,8 @@ impl Service {
                 .map_err(|_| UNREADABLE)?
             && self.full_content(connection)
         {
-            let reply = match action {
+            let here = |text| Reply::new(chat_id, press.message.message_thread_id, text);
+            return Ok(match action {
                 TelegramMenuAction::SnoozeThread { thread_id, minutes } => {
                     let command_id = format!(
                         "telegram:{bot_id}:{chat_id}:{update_id}:snooze:{}",
@@ -52,21 +54,30 @@ impl Service {
                     );
                     let answer = self.snooze_thread(thread_id, minutes, command_id).await?;
                     answer_press(client, press, &answer).await;
-                    None
+                    Vec::new()
                 }
                 TelegramMenuAction::ThreadPage { page } => {
                     answer_press(client, press, "").await;
-                    Some(self.threads_page(page, connection).await?)
+                    vec![here(self.threads_page(page, connection).await?)]
                 }
                 TelegramMenuAction::OpenThread { thread_id } => {
                     answer_press(client, press, "").await;
-                    Some(
+                    vec![here(
                         self.open_thread(client, recipient, &thread_id, connection)
                             .await?,
-                    )
+                    )]
                 }
-            };
-            return Ok(reply);
+                action => {
+                    let (answer, reply) = self.on_menu(
+                        (bot_id, chat_id),
+                        (action, offered_at),
+                        &press.message,
+                        connection,
+                    )?;
+                    answer_press(client, press, &answer).await;
+                    reply.into_iter().collect()
+                }
+            });
         }
         let button = match &press.data {
             Some(data) => self
@@ -85,7 +96,7 @@ impl Service {
             None => GONE.into(),
         };
         answer_press(client, press, &answer).await;
-        Ok(None)
+        Ok(Vec::new())
     }
 
     pub(super) fn full_content(&self, connection: &watch::Receiver<u64>) -> bool {
