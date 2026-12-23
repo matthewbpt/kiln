@@ -646,7 +646,7 @@ impl Scene {
         let answer = self
             .bot
             .wait_for("answerCallbackQuery", |p| {
-                p["callback_query_id"] == update.to_string()
+                p["callback_query_id"].as_str() == Some(&update.to_string())
             })
             .await;
         answer["text"].as_str().unwrap().to_owned()
