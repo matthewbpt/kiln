@@ -136,6 +136,9 @@ pub(super) struct Alert {
 }
 
 const OPEN_KILN: &str = "Open Kiln to see and answer this.";
+/// An approval this message cannot show whole is offered for decline only.
+const NO_APPROVE: &str = "Approve is offered only when this message can show everything it \
+                          would allow. Open Kiln to approve it.";
 
 fn open_kiln(reason: &'static str) -> Alert {
     Alert {
@@ -415,7 +418,8 @@ fn approval(
             }
         });
     let reason = asked.reason.as_deref().into_iter().flat_map(blocks);
-    let details = match whole {
+    let declinable_only = offer.is_some() && whole.is_none();
+    let mut details = match whole {
         Some(mut shown) => {
             shown.extend(reason);
             shown
@@ -442,6 +446,11 @@ fn approval(
             }
         }
     };
+    if declinable_only {
+        // Say why there is no Approve, in place of the general pointer to Kiln.
+        details.pop();
+        details.push(Block::Text(NO_APPROVE.into()));
+    }
     Alert {
         reason: "Needs approval",
         details,

@@ -1052,6 +1052,10 @@ async fn a_strangers_tap_answers_nothing() {
     assert_eq!(scene.decisions(), []);
 }
 
+/// What a Decline-only approval says about the missing Approve button.
+const NO_APPROVE: &str = "Approve is offered only when this message can show everything it \
+                          would allow. Open Kiln to approve it.";
+
 #[tokio::test]
 async fn a_file_change_shows_the_change_and_one_that_cannot_cannot_be_approved() {
     let mut scene = Scene::approving().await;
@@ -1082,7 +1086,7 @@ async fn a_file_change_shows_the_change_and_one_that_cannot_cannot_be_approved()
         .script(move |ctx| wants(ctx, "req-2", change(None, None), "Claude wants to edit"));
     scene.launch("Blind").await;
     let (_, text) = scene.alert("Blind\nNeeds approval").await;
-    assert!(text.contains("Open Kiln"), "{text}");
+    assert!(text.ends_with(NO_APPROVE), "{text}");
     assert_eq!(labels(&scene.buttons("Blind\n").await), ["Decline"]);
 }
 
@@ -1166,6 +1170,8 @@ async fn input_with_a_field_that_is_not_understood_can_only_be_declined() {
             .script(move |ctx| calls(ctx, private.clone(), "make"));
         let title = format!("Unknown {index}");
         scene.launch(&title).await;
+        let (_, text) = scene.alert(&format!("{title}\nNeeds approval")).await;
+        assert!(text.ends_with(NO_APPROVE), "{index}: {text}");
         let found = scene.buttons(&format!("{title}\nNeeds approval")).await;
         assert_eq!(labels(&found), ["Decline"], "{index}");
     }
