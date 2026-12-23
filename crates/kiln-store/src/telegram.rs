@@ -124,6 +124,11 @@ pub(crate) const DELIVERY_MIGRATION: &str = "
 /// Routes older than this are forgotten: Telegram keeps an unconfirmed update for a day.
 const ROUTE_LIFETIME_SECS: i64 = 7 * 24 * 60 * 60;
 
+/// Prefix of message IDs that identify a run whose final answer is owed to this chat.
+pub fn telegram_message_prefix(bot_id: i64, chat_id: i64) -> String {
+    format!("message:telegram:{bot_id}:{chat_id}:")
+}
+
 /// What a message from the paired chat was taken to be. It is recorded before, or together
 /// with, what it does, so that the same update delivered again does the same or nothing.
 #[derive(Clone, Serialize, Deserialize)]
@@ -486,6 +491,16 @@ impl Store {
         })
     }
 
+    pub fn telegram_answer_suppressed(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        thread: &ThreadId,
+        run: &RunId,
+    ) -> Result<bool> {
+        self.telegram_alert_sent(bot_id, chat_id, &format!("revoked-answer:{thread}:{run}"))
+    }
+
     /// Records an alert as done with, so that it is not sent (again). `message_id` is the last
     /// message that carried it, or 0 if it was dropped.
     pub fn save_telegram_alert(
@@ -712,6 +727,7 @@ impl Store {
                 )?;
             }
             if matches!(revoke, TelegramRevocation::Chat) {
+                suppress_completed_answers(&tx)?;
                 tx.execute("DELETE FROM telegram_menu_buttons", [])?;
                 tx.execute("DELETE FROM telegram_new_thread", [])?;
                 tx.execute("DELETE FROM telegram_question_state", [])?;
@@ -997,6 +1013,42 @@ fn save_waiting(
             params![bot_id, chat_id],
         )?,
     };
+    Ok(())
+}
+
+/// Leave the title-only completion available while preventing startup from rebuilding an
+/// answer for a run that had already finished when the chat lost full content.
+fn suppress_completed_answers(conn: &Connection) -> Result<()> {
+    let previous: Option<String> = conn
+        .query_row(
+            "SELECT configuration FROM telegram_connection WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(previous) = previous else {
+        return Ok(());
+    };
+    let config: TelegramConfiguration = serde_json::from_str(&previous)?;
+    let (Some(bot), Some(paired), Mode::FullContent) = (config.bot, config.paired, config.mode)
+    else {
+        return Ok(());
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO telegram_sent (bot_id, chat_id, alert_key, message_id)
+         SELECT ?1, ?2, 'revoked-answer:' || run.thread_id || ':' || run.id, 0
+         FROM projection_runs AS run
+         WHERE run.status = 'completed' AND EXISTS (
+             SELECT 1 FROM projection_messages AS message
+             WHERE message.thread_id = run.thread_id AND message.run_id = run.id
+               AND instr(message.id, ?3) = 1
+         )",
+        params![
+            bot.id,
+            paired.chat_id,
+            telegram_message_prefix(bot.id, paired.chat_id)
+        ],
+    )?;
     Ok(())
 }
 

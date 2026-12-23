@@ -22,7 +22,7 @@ use kiln_protocol::{
 use kiln_providers::events::PrivateDetails;
 use kiln_store::{
     LoggedEvent, NewEvent, TelegramAccount, TelegramButton, TelegramPart, TelegramPrompt,
-    TelegramQuestionDraft,
+    TelegramQuestionDraft, telegram_message_prefix,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc};
@@ -33,7 +33,6 @@ use super::{
     content::{LIMIT, split},
     describe::{self, Ask, Offer, What, asks, describe, pending_guest_message},
     gate::Grant,
-    messages::message_prefix,
     outbox::Patience,
 };
 
@@ -108,7 +107,7 @@ struct Known {
 
 impl Known {
     fn new(projection: &ThreadProjection, recipient: Recipient) -> Self {
-        let prefix = message_prefix(recipient.bot_id, recipient.account.chat_id);
+        let prefix = telegram_message_prefix(recipient.bot_id, recipient.account.chat_id);
         let answers = projection
             .runs
             .iter()
@@ -418,7 +417,10 @@ impl Service {
             for run in &known.answers {
                 let what = What::Answer(run.clone());
                 match mode {
-                    Mode::FullContent => queue(id, what),
+                    Mode::FullContent if !self.answer_suppressed(recipient, id, run) => {
+                        queue(id, what)
+                    }
+                    Mode::FullContent => {}
                     Mode::AlertsOnly if muted => self.give_up(recipient, &what.key(id), grant),
                     // Its completion alert says all that may be said.
                     Mode::AlertsOnly => {}
@@ -522,6 +524,15 @@ impl Service {
         }
     }
 
+    fn answer_suppressed(&self, recipient: Recipient, thread: &ThreadId, run: &RunId) -> bool {
+        // If the marker cannot be read, keep the full answer private.
+        self.0
+            .storage
+            .store
+            .telegram_answer_suppressed(recipient.bot_id, recipient.account.chat_id, thread, run)
+            .unwrap_or(true)
+    }
+
     fn private_details(&self, source: &ThreadProjection, ask: &Ask) -> Option<PrivateDetails> {
         let (Ask::Request(id) | Ask::Question(id)) = ask else {
             return None;
@@ -539,7 +550,7 @@ impl Service {
     ) -> Option<Composed> {
         // Taken first: a change while this is composed leaves it stale.
         let grant = self.0.gate.grant();
-        let (mode, muted, approvals) = {
+        let (mut mode, muted, approvals) = {
             let state = self.0.state.lock().unwrap();
             let config = &state.config;
             (
@@ -550,6 +561,15 @@ impl Service {
         };
         if self.recipient() != Some(recipient) || (muted && matches!(what, What::Completion(_))) {
             return None;
+        }
+        if mode == Mode::FullContent
+            && let What::Answer(run) | What::Completion(run) = what
+            && self.answer_suppressed(recipient, thread, run)
+        {
+            if matches!(what, What::Answer(_)) {
+                return None;
+            }
+            mode = Mode::AlertsOnly;
         }
         if muted && mode == Mode::AlertsOnly && matches!(what, What::Answer(_)) {
             self.give_up(recipient, &what.key(thread), grant);

@@ -65,12 +65,6 @@ pub(super) fn command_id(
     format!("telegram:{bot_id}:{chat_id}:{update_id}:{from}")
 }
 
-/// How the thread messages sent from this chat are named: `message:{command id}`, and whatever
-/// follows it. It is what marks a run as started from Telegram.
-pub(super) fn message_prefix(bot_id: i64, chat_id: i64) -> String {
-    format!("message:telegram:{bot_id}:{chat_id}:")
-}
-
 impl Service {
     /// Acts on a message before its update is saved, so anything done here must be safe to do
     /// again. Returns what to say back; `Err` leaves the update to be handled again.

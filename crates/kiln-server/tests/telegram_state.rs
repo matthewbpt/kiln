@@ -448,6 +448,26 @@ async fn a_question_delayed_by_an_outage_is_not_sent_once_its_thread_is_snoozed(
 }
 
 #[tokio::test]
+async fn a_revoked_final_answer_is_not_rediscovered_after_restart() {
+    let mut scene = Scene::paired().await;
+    let (_, topic) = scene.thread().await;
+    scene.fake.script(|ctx| reply(ctx, "A private answer."));
+    let mut send = scene.pauses.hold(SEND);
+    scene.type_in_topic(2, topic, "tell me");
+    send.reached().await;
+    set_mode(&mut scene, "alertsOnly").await;
+    set_mode(&mut scene, "fullContent").await;
+    let mut scene = scene.restart().await;
+    send.release();
+
+    scene.fake.script(|ctx| reply(ctx, "A fresh answer."));
+    scene.launch("Back online").await;
+    scene.alert("A fresh answer.").await;
+    scene.settled().await;
+    assert_eq!(scene.said("A private answer."), 0);
+}
+
+#[tokio::test]
 async fn a_failed_progress_write_recovers_without_resending_the_accepted_part() {
     let mut scene = Scene::paired().await;
     let db = rusqlite::Connection::open(scene.harness.home.path().join("state.sqlite")).unwrap();

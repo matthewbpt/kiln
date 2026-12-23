@@ -45,5 +45,5 @@ pub use telegram::{
     TelegramAccount, TelegramBot, TelegramButton, TelegramChoice, TelegramConfiguration,
     TelegramMenuAction, TelegramMenuWait, TelegramNewThread, TelegramOffset, TelegramPart,
     TelegramPrompt, TelegramQuestionChoice, TelegramQuestionDraft, TelegramRevocation,
-    TelegramRoute, TelegramTopic,
+    TelegramRoute, TelegramTopic, telegram_message_prefix,
 };
