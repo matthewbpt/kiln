@@ -159,6 +159,7 @@ impl Service {
             "dispatchMode": {"type": "queue_after_active"},
         }))
         .map_err(|_| NOT_DELIVERED)?;
+        self.0.options.pauses.reach(super::pauses::COMMIT).await;
         match self.0.orchestrator.dispatch(command).await {
             Ok(_) => Ok(None),
             Err(DispatchError::Rejected(reason)) => Ok(Some(self.why_not(thread, &reason))),

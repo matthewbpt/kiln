@@ -13,9 +13,9 @@ use support::{
     fake_provider::FakeProvider,
     fake_telegram::{FakeTelegram, OTHER_TOKEN, TOKEN, message},
     rpc::Rpc,
+    telegram::{OWNER, start},
 };
 
-const OWNER: i64 = 4242;
 const STRANGER: i64 = 6666;
 
 struct Scene {
@@ -25,21 +25,18 @@ struct Scene {
     rpc: Rpc,
 }
 
-async fn start(bot: &FakeTelegram, clock: &Arc<ManualClock>, home: tempfile::TempDir) -> Harness {
-    Harness::start_fake_in_with(home, &FakeProvider::default(), |options| {
-        options.telegram.api_base = bot.base.clone();
-        options.telegram.clock = clock.clone();
-        options.telegram.retry = Duration::from_millis(20);
-        options.telegram.conflict_retry = Duration::from_millis(100);
-    })
-    .await
-}
-
 impl Scene {
     async fn new() -> Self {
         let bot = FakeTelegram::start().await;
         let clock = Arc::new(ManualClock::new(Utc::now()));
-        let harness = start(&bot, &clock, tempfile::tempdir().unwrap()).await;
+        let harness = start(
+            &bot,
+            &FakeProvider::default(),
+            &clock,
+            &Default::default(),
+            tempfile::tempdir().unwrap(),
+        )
+        .await;
         let rpc = harness.rpc().await;
         Self {
             bot,
@@ -65,7 +62,14 @@ impl Scene {
 
     async fn restart(mut self) -> Self {
         let home = self.harness.stop().await;
-        self.harness = start(&self.bot, &self.clock, home).await;
+        self.harness = start(
+            &self.bot,
+            &FakeProvider::default(),
+            &self.clock,
+            &Default::default(),
+            home,
+        )
+        .await;
         self.rpc = self.harness.rpc().await;
         self
     }
@@ -401,7 +405,14 @@ async fn a_week_old_offset_does_not_swallow_new_updates() {
     let mut scene = {
         let home = scene.harness.stop().await;
         scene.clock.advance(TimeDelta::days(8));
-        let harness = start(&scene.bot, &scene.clock, home).await;
+        let harness = start(
+            &scene.bot,
+            &FakeProvider::default(),
+            &scene.clock,
+            &Default::default(),
+            home,
+        )
+        .await;
         let rpc = harness.rpc().await;
         Scene {
             harness,

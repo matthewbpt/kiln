@@ -304,6 +304,7 @@ impl Service {
             link_origin: None,
             delegated_from: None,
         };
+        self.0.options.pauses.reach(super::pauses::COMMIT).await;
         Ok(match self.0.orchestrator.launch(input, Actor::User).await {
             Ok(launched) => Ok(launched.thread_id),
             Err(error) => Err(error.message),

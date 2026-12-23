@@ -13,6 +13,7 @@ pub mod mcp;
 pub mod oracle;
 pub mod peers;
 pub mod rpc;
+pub mod telegram;
 
 pub use rpc::Rpc;
 

@@ -38,6 +38,7 @@ struct Script {
     calls: Vec<Call>,
     once: HashMap<String, VecDeque<Value>>,
     failing: HashMap<String, Value>,
+    stalled: HashMap<String, tokio::sync::watch::Receiver<()>>,
     updates: Vec<Value>,
     topics: bool,
     topics_locked: bool,
@@ -86,6 +87,13 @@ impl FakeTelegram {
 
     pub fn recover(&self, method: &str) {
         self.script().failing.remove(method);
+    }
+
+    /// Leaves calls of `method` unanswered until the returned guard is dropped.
+    pub fn stall(&self, method: &str) -> tokio::sync::watch::Sender<()> {
+        let (release, stalled) = tokio::sync::watch::channel(());
+        self.script().stalled.insert(method.into(), stalled);
+        release
     }
 
     /// Queues an update as Telegram would.
@@ -223,6 +231,10 @@ async fn request(
     if method == "getUpdates" {
         // A short long poll: tests see many of them.
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let stalled = script.lock().unwrap().stalled.get(&method).cloned();
+    if let Some(mut stalled) = stalled {
+        while stalled.changed().await.is_ok() {}
     }
     let mut script = script.lock().unwrap();
     if let Some(reply) = script.once.get_mut(&method).and_then(VecDeque::pop_front) {

@@ -172,6 +172,7 @@ impl Service {
             "decision": decision,
         }))
         .map_err(|_| UNREADABLE)?;
+        self.0.options.pauses.reach(super::pauses::COMMIT).await;
         match self.0.orchestrator.dispatch(command).await {
             Ok(_) => Ok(match decision {
                 ApprovalDecision::Accept => "Approved.",

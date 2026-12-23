@@ -2,110 +2,19 @@
 
 mod support;
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, time::Duration};
 
 use chrono::Utc;
-use kiln_store::{ManualClock, TelegramOffset};
+use kiln_store::TelegramOffset;
 use serde_json::{Value, json};
 use support::{
-    Harness,
     fake_provider::*,
-    fake_telegram::{FIRST_TOPIC, FakeTelegram, TOKEN, message, press},
+    fake_telegram::{FIRST_TOPIC, message, press},
     init_repo,
-    rpc::Rpc,
+    telegram::{OWNER, Scene, data, keyboard, labels},
 };
 
-const OWNER: i64 = 4242;
-
-struct Scene {
-    bot: FakeTelegram,
-    fake: FakeProvider,
-    clock: Arc<ManualClock>,
-    harness: Harness,
-    rpc: Rpc,
-    repos: Vec<tempfile::TempDir>,
-}
-
-async fn start(
-    bot: &FakeTelegram,
-    fake: &FakeProvider,
-    clock: &Arc<ManualClock>,
-    home: tempfile::TempDir,
-) -> Harness {
-    Harness::start_fake_in_with(home, fake, |options| {
-        options.telegram.api_base = bot.base.clone();
-        options.telegram.clock = clock.clone();
-        options.telegram.retry = Duration::from_millis(20);
-    })
-    .await
-}
-
-/// The `(label, data)` of the buttons of a sent or rewritten message.
-fn buttons(payload: &Value) -> Vec<(String, String)> {
-    payload["reply_markup"]["inline_keyboard"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|row| row.as_array().unwrap())
-        .map(|button| {
-            let text = |key: &str| button[key].as_str().unwrap().to_owned();
-            (text("text"), text("callback_data"))
-        })
-        .collect()
-}
-
-fn labels(payload: &Value) -> Vec<String> {
-    buttons(payload)
-        .into_iter()
-        .map(|(label, _)| label)
-        .collect()
-}
-
-fn data(payload: &Value, label: &str) -> String {
-    buttons(payload)
-        .into_iter()
-        .find(|(found, _)| found == label)
-        .unwrap_or_else(|| panic!("no {label} button: {payload}"))
-        .1
-}
-
 impl Scene {
-    /// A server with no project, and a bot paired with [`OWNER`].
-    async fn paired() -> Self {
-        let bot = FakeTelegram::start().await;
-        let fake = FakeProvider::new();
-        let clock = Arc::new(ManualClock::new(Utc::now()));
-        let harness = start(&bot, &fake, &clock, tempfile::tempdir().unwrap()).await;
-        let mut rpc = harness.rpc().await;
-        rpc.ok("kiln.telegram.connect", json!({"token": TOKEN}))
-            .await;
-        let status = rpc
-            .ok("kiln.telegram.configure", json!({"action": "beginPairing"}))
-            .await;
-        bot.push(message(
-            1,
-            OWNER,
-            "private",
-            status["pairingCode"].as_str().unwrap(),
-        ));
-        bot.wait_sent(OWNER, "paired").await;
-        Self {
-            bot,
-            fake,
-            clock,
-            harness,
-            rpc,
-            repos: Vec::new(),
-        }
-    }
-
-    async fn restart(mut self) -> Self {
-        let home = self.harness.stop().await;
-        self.harness = start(&self.bot, &self.fake, &self.clock, home).await;
-        self.rpc = self.harness.rpc().await;
-        self
-    }
-
     /// A project in its own git repository on `main`, with these fields changed.
     async fn project(&mut self, id: &str, title: &str, changes: Value) -> &Path {
         let repo = init_repo();
@@ -150,9 +59,10 @@ impl Scene {
     }
 
     /// Taps a button and returns how the message it is on was rewritten.
-    async fn tap(&self, update: i64, on: &Value, label: &str) -> Value {
+    async fn choose(&self, update: i64, on: &Value, label: &str) -> Value {
         let edits = self.bot.calls("editMessageText").len();
-        self.bot.push(press(update, OWNER, &data(on, label)));
+        self.bot
+            .push(press(update, OWNER, data(&keyboard(on), label)));
         self.bot.handled(update).await;
         for _ in 0..500 {
             if let Some(edit) = self.bot.calls("editMessageText").get(edits) {
@@ -166,22 +76,7 @@ impl Scene {
     /// `/new` and a project, ready for the prompt.
     async fn picked(&self, first_update: i64, project: &str) -> Value {
         let list = self.list(first_update).await;
-        self.tap(first_update + 1, &list, project).await
-    }
-
-    fn threads(&self) -> Vec<Value> {
-        let snapshot = self
-            .harness
-            .server
-            .orchestrator()
-            .store()
-            .shell_snapshot()
-            .unwrap();
-        snapshot
-            .threads
-            .iter()
-            .map(|thread| serde_json::to_value(thread).unwrap())
-            .collect()
+        self.choose(first_update + 1, &list, project).await
     }
 
     fn projection(&self, thread: &Value) -> Value {
@@ -195,38 +90,19 @@ impl Scene {
             .unwrap();
         serde_json::to_value(projection).unwrap()
     }
-
-    /// Types this and waits for the bot to say something containing `reply` back.
-    async fn refused(&self, update: Value, reply: &str) {
-        self.bot.push(update);
-        self.bot.wait_sent(OWNER, reply).await;
-    }
-
-    /// The answer to a tap that changes nothing.
-    async fn toast(&self, update: i64, data: &str) -> String {
-        self.bot.push(press(update, OWNER, data));
-        let id = update.to_string();
-        let answer = self
-            .bot
-            .wait_for("answerCallbackQuery", |p| {
-                p["callback_query_id"] == id.as_str()
-            })
-            .await;
-        answer["text"].as_str().unwrap().to_owned()
-    }
 }
 
 #[tokio::test]
 async fn the_message_after_picking_a_project_starts_a_thread_in_its_own_topic() {
-    let mut scene = Scene::paired().await;
+    let mut scene = Scene::bare().await;
     scene.project("b", "Beta", json!(null)).await;
     scene.project("a", "alpha", json!(null)).await;
 
     let list = scene.list(2).await;
-    assert_eq!(labels(&list), ["alpha", "Beta", "Cancel"]);
-    let asked = scene.tap(3, &list, "Beta").await;
+    assert_eq!(labels(&keyboard(&list)), ["alpha", "Beta", "Cancel"]);
+    let asked = scene.choose(3, &list, "Beta").await;
     assert_eq!(asked["text"], "Send the prompt for a new thread in Beta.");
-    assert_eq!(labels(&asked), ["Cancel"]);
+    assert_eq!(labels(&keyboard(&asked)), ["Cancel"]);
     assert!(scene.threads().is_empty());
 
     scene.fake.script(|ctx| reply(ctx, "Done."));
@@ -266,7 +142,7 @@ async fn the_message_after_picking_a_project_starts_a_thread_in_its_own_topic() 
 
 #[tokio::test]
 async fn the_thread_gets_the_projects_defaults_then_the_servers() {
-    let mut scene = Scene::paired().await;
+    let mut scene = Scene::bare().await;
     scene
         .rpc
         .ok(
@@ -333,7 +209,7 @@ fn worktrees(repo: &Path) -> usize {
 
 #[tokio::test]
 async fn a_replayed_prompt_makes_no_second_thread_or_worktree() {
-    let mut scene = Scene::paired().await;
+    let mut scene = Scene::bare().await;
     let repo = scene
         .project("p", "Demo", json!({"defaultThreadEnvMode": "worktree"}))
         .await
@@ -378,7 +254,7 @@ async fn a_replayed_prompt_makes_no_second_thread_or_worktree() {
 
 #[tokio::test]
 async fn projects_that_do_not_fit_in_one_message_are_paged() {
-    let mut scene = Scene::paired().await;
+    let mut scene = Scene::bare().await;
     for index in 0..10 {
         let id = format!("p{index}");
         scene
@@ -387,14 +263,14 @@ async fn projects_that_do_not_fit_in_one_message_are_paged() {
     }
     let first = scene.list(2).await;
     assert_eq!(first["text"], "Which project? (page 1 of 2)");
-    assert_eq!(labels(&first).len(), 10);
-    assert_eq!(labels(&first)[8..], ["Next ›", "Cancel"]);
-    let second = scene.tap(3, &first, "Next ›").await;
+    assert_eq!(labels(&keyboard(&first)).len(), 10);
+    assert_eq!(labels(&keyboard(&first))[8..], ["Next ›", "Cancel"]);
+    let second = scene.choose(3, &first, "Next ›").await;
     assert_eq!(
-        labels(&second),
+        labels(&keyboard(&second)),
         ["Project 8", "Project 9", "‹ Previous", "Cancel"]
     );
-    let asked = scene.tap(4, &second, "Project 9").await;
+    let asked = scene.choose(4, &second, "Project 9").await;
     assert_eq!(
         asked["text"],
         "Send the prompt for a new thread in Project 9."
@@ -403,13 +279,13 @@ async fn projects_that_do_not_fit_in_one_message_are_paged() {
 
 #[tokio::test]
 async fn a_cancelled_or_abandoned_new_takes_no_later_message_as_a_prompt() {
-    let mut scene = Scene::paired().await;
+    let mut scene = Scene::bare().await;
     scene.project("p", "Demo", json!(null)).await;
 
     let asked = scene.picked(2, "Demo").await;
-    let cancelled = scene.tap(4, &asked, "Cancel").await;
+    let cancelled = scene.choose(4, &asked, "Cancel").await;
     assert_eq!(cancelled["text"], "Cancelled. No thread was started.");
-    assert!(labels(&cancelled).is_empty());
+    assert!(labels(&keyboard(&cancelled)).is_empty());
     scene
         .refused(message(5, OWNER, "private", "after cancel"), "send /new")
         .await;
@@ -442,17 +318,17 @@ async fn a_cancelled_or_abandoned_new_takes_no_later_message_as_a_prompt() {
 
 #[tokio::test]
 async fn an_old_list_of_projects_no_longer_works() {
-    let mut scene = Scene::paired().await;
+    let mut scene = Scene::bare().await;
     scene.project("p", "Demo", json!(null)).await;
     let list = scene.list(2).await;
     scene.clock.advance(chrono::Duration::minutes(11));
-    let answer = scene.toast(3, &data(&list, "Demo")).await;
+    let answer = scene.tap(3, data(&keyboard(&list), "Demo")).await;
     assert_eq!(answer, "That list has expired. Send /new again.");
 }
 
 #[tokio::test]
 async fn a_message_to_another_threads_topic_goes_there_and_ends_the_wait() {
-    let mut scene = Scene::paired().await;
+    let mut scene = Scene::bare().await;
     scene.project("p", "Demo", json!(null)).await;
     scene.picked(2, "Demo").await;
     scene.bot.push(message(4, OWNER, "private", "first"));
@@ -481,7 +357,7 @@ async fn a_message_to_another_threads_topic_goes_there_and_ends_the_wait() {
 
 #[tokio::test]
 async fn the_user_is_told_why_a_thread_could_not_be_started() {
-    let mut scene = Scene::paired().await;
+    let mut scene = Scene::bare().await;
     scene
         .project(
             "p",
@@ -502,7 +378,7 @@ async fn the_user_is_told_why_a_thread_could_not_be_started() {
 
 #[tokio::test]
 async fn alerts_only_mode_refuses_new_and_its_old_buttons() {
-    let mut scene = Scene::paired().await;
+    let mut scene = Scene::bare().await;
     scene.project("p", "Demo", json!(null)).await;
     let list = scene.list(2).await;
     scene.picked(3, "Demo").await;
@@ -519,7 +395,7 @@ async fn alerts_only_mode_refuses_new_and_its_old_buttons() {
         .refused(message(5, OWNER, "private", "/new"), "alerts-only mode")
         .await;
     assert_eq!(scene.lists().len(), lists);
-    let answer = scene.toast(6, &data(&list, "Demo")).await;
+    let answer = scene.tap(6, data(&keyboard(&list), "Demo")).await;
     assert_eq!(answer, "That button no longer works.");
 
     // Back to full content, neither the button nor the wait has come back.
@@ -530,7 +406,7 @@ async fn alerts_only_mode_refuses_new_and_its_old_buttons() {
             json!({"action": "setMode", "mode": "fullContent"}),
         )
         .await;
-    let answer = scene.toast(7, &data(&list, "Demo")).await;
+    let answer = scene.tap(7, data(&keyboard(&list), "Demo")).await;
     assert_eq!(answer, "That button no longer works.");
     scene
         .refused(message(8, OWNER, "private", "go"), "send /new")

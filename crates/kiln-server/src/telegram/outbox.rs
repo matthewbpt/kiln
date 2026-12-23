@@ -11,7 +11,10 @@ use tokio::{
     time::{Instant, sleep, sleep_until},
 };
 
-use super::client::{BotClient, Error, Sent, Text};
+use super::{
+    client::{BotClient, Error, Sent, Text},
+    pauses::{self, Pauses},
+};
 
 const SPACING: Duration = Duration::from_secs(1);
 /// The longest a [`Patience::Brief`] item waits for Telegram to allow it.
@@ -30,11 +33,11 @@ pub(super) enum Patience {
 
 /// One Telegram user is paired per server, so there is one chat and one queue. It holds when
 /// the next item may go.
-pub(super) struct Outbox(Mutex<Instant>);
+pub(super) struct Outbox(Mutex<Instant>, Pauses);
 
 impl Outbox {
-    pub(super) fn new() -> Self {
-        Self(Mutex::new(Instant::now()))
+    pub(super) fn new(pauses: Pauses) -> Self {
+        Self(Mutex::new(Instant::now()), pauses)
     }
 
     /// Runs one Bot API call in its turn. `None` means the item no longer applied.
@@ -99,6 +102,7 @@ impl Outbox {
         applies: impl Fn() -> A,
     ) -> Result<Option<Sent>, Error> {
         let formatted = text.html.is_some();
+        self.1.reach(pauses::SEND).await;
         let sent = self
             .run(patience, &applies, || {
                 client.send(chat_id, topic, text, formatted)
@@ -177,7 +181,7 @@ mod tests {
             .with_state(payloads.clone());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let client = Api::new(base).bot("1:token").map_err(|_| ()).unwrap();
-        let outbox = Outbox::new();
+        let outbox = Outbox::new(Default::default());
         let text = Text {
             plain: "a < b".into(),
             html: Some("a &lt; b".into()),

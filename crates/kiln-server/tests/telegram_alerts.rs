@@ -3,104 +3,23 @@
 
 mod support;
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
-use chrono::Utc;
 use kiln_providers::events::ApprovalDecision;
 use kiln_providers::events::{
     ItemStatus, PrivateDetails, ProviderEvent, RequestKind, TurnItemKind,
 };
-use kiln_store::ManualClock;
 use serde_json::{Value, json};
 use support::{
-    Harness,
     fake_provider::*,
-    fake_telegram::{FIRST_TOPIC, FakeTelegram, OTHER_TOKEN, TOKEN, message, press},
-    init_repo,
+    fake_telegram::{FIRST_TOPIC, OTHER_TOKEN, TOKEN, message, press},
     mcp::Mcp,
-    rpc::Rpc,
+    telegram::{OWNER, Scene, keyboard, labels, until},
 };
 
-const OWNER: i64 = 4242;
-
-struct Scene {
-    bot: FakeTelegram,
-    fake: FakeProvider,
-    clock: Arc<ManualClock>,
-    harness: Harness,
-    rpc: Rpc,
-    _repo: tempfile::TempDir,
-}
-
-async fn start(
-    bot: &FakeTelegram,
-    fake: &FakeProvider,
-    clock: &Arc<ManualClock>,
-    home: tempfile::TempDir,
-) -> Harness {
-    Harness::start_fake_in_with(home, fake, |options| {
-        options.telegram.api_base = bot.base.clone();
-        options.telegram.clock = clock.clone();
-        options.telegram.retry = Duration::from_millis(20);
-        options.telegram.conflict_retry = Duration::from_millis(100);
-    })
-    .await
-}
-
 impl Scene {
-    /// A server with one project, and a bot paired with [`OWNER`].
-    async fn paired() -> Self {
-        let bot = FakeTelegram::start().await;
-        let fake = FakeProvider::new();
-        let clock = Arc::new(ManualClock::new(Utc::now()));
-        let harness = start(&bot, &fake, &clock, tempfile::tempdir().unwrap()).await;
-        let mut rpc = harness.rpc().await;
-        let repo = init_repo();
-        rpc.ok(
-            "projects.mutate",
-            json!({"type": "project.create", "commandId": "p", "projectId": "p",
-                   "title": "Demo", "workspaceRoot": repo.path()}),
-        )
-        .await;
-        rpc.ok("kiln.telegram.connect", json!({"token": TOKEN}))
-            .await;
-        let status = rpc
-            .ok("kiln.telegram.configure", json!({"action": "beginPairing"}))
-            .await;
-        bot.push(message(
-            1,
-            OWNER,
-            "private",
-            status["pairingCode"].as_str().unwrap(),
-        ));
-        bot.wait_sent(OWNER, "paired").await;
-        Self {
-            bot,
-            fake,
-            clock,
-            harness,
-            rpc,
-            _repo: repo,
-        }
-    }
-
-    async fn configure(&mut self, action: Value) {
-        self.rpc.ok("kiln.telegram.configure", action).await;
-    }
-
     async fn status_problem(&mut self) -> Value {
         self.rpc.ok("kiln.telegram.status", json!({})).await["problem"].clone()
-    }
-
-    async fn restart(mut self) -> Self {
-        let home = self.harness.stop().await;
-        self.harness = start(&self.bot, &self.fake, &self.clock, home).await;
-        self.rpc = self.harness.rpc().await;
-        self
-    }
-
-    async fn dispatch(&mut self, command: Value) {
-        self.rpc.ok("orchestration.dispatchCommand", command).await;
     }
 
     async fn rename(&mut self, thread: &str, title: &str) {
@@ -134,64 +53,6 @@ impl Scene {
         })
         .await;
     }
-
-    /// Texts sent to topics so far, once nothing has been sent for a while.
-    async fn settled(&self) -> Vec<String> {
-        loop {
-            let before = self.bot.in_topics().len();
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            let sent = self.bot.in_topics();
-            if sent.len() == before {
-                return sent.into_iter().map(|(_, text)| text).collect();
-            }
-        }
-    }
-
-    async fn launch(&mut self, title: &str) -> String {
-        let launched = self
-            .rpc
-            .ok(
-                "orchestration.launchThread",
-                json!({"commandId": format!("launch-{title}"), "projectId": "p", "title": title,
-                       "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
-                       "runtimeMode": "full-access", "interactionMode": "default",
-                       "workspaceStrategy": {"type": "root"},
-                       "initialMessage": {"text": "go", "attachments": []}}),
-            )
-            .await;
-        launched["threadId"].as_str().unwrap().to_owned()
-    }
-
-    /// The first message in a topic that contains `part`, as `(topic, text)`.
-    async fn alert(&self, part: &str) -> (i64, String) {
-        let sent = self
-            .bot
-            .wait_for("sendMessage", |p| {
-                p["message_thread_id"].is_i64()
-                    && p["text"].as_str().is_some_and(|text| text.contains(part))
-            })
-            .await;
-        (
-            sent["message_thread_id"].as_i64().unwrap(),
-            sent["text"].as_str().unwrap().to_owned(),
-        )
-    }
-
-    fn type_in_topic(&self, update: i64, topic: i64, text: &str) {
-        let mut incoming = message(update, OWNER, "private", text);
-        incoming["message"]["message_thread_id"] = json!(topic);
-        self.bot.push(incoming);
-    }
-}
-
-async fn until(mut ready: impl FnMut() -> bool) {
-    for _ in 0..500 {
-        if ready() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("timed out");
 }
 
 /// A turn that asks one question of the given text and waits.
@@ -693,38 +554,6 @@ fn command(ctx: &TurnCtx, request: &str, command: &str) -> Vec<Step> {
 }
 
 impl Scene {
-    /// A paired server with remote approvals on.
-    async fn approving() -> Self {
-        let mut scene = Self::paired().await;
-        scene
-            .configure(json!({"action": "setRemoteApprovals", "enabled": true}))
-            .await;
-        scene
-    }
-
-    /// The buttons of the message containing `part`, as `(label, data)`.
-    async fn buttons(&self, part: &str) -> Vec<(String, String)> {
-        let sent = self
-            .bot
-            .wait_for("sendMessage", |p| {
-                p["text"].as_str().is_some_and(|text| text.contains(part))
-            })
-            .await;
-        keyboard(&sent)
-    }
-
-    /// Taps a button and returns what Telegram shows the user.
-    async fn tap(&self, update: i64, data: &str) -> String {
-        self.bot.push(press(update, OWNER, data));
-        let answer = self
-            .bot
-            .wait_for("answerCallbackQuery", |p| {
-                p["callback_query_id"].as_str() == Some(&update.to_string())
-            })
-            .await;
-        answer["text"].as_str().unwrap().to_owned()
-    }
-
     /// Waits for the server to note which message has the buttons: it does that only once
     /// Telegram has answered the send, and a restart in between would forget it.
     async fn recorded(&self, thread: &str) {
@@ -758,25 +587,6 @@ impl Scene {
             .map(|response| response.decision)
             .collect()
     }
-}
-
-fn keyboard(payload: &Value) -> Vec<(String, String)> {
-    payload["reply_markup"]["inline_keyboard"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|row| row.as_array().unwrap())
-        .map(|button| {
-            (
-                button["text"].as_str().unwrap().to_owned(),
-                button["callback_data"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect()
-}
-
-fn labels(buttons: &[(String, String)]) -> Vec<&str> {
-    buttons.iter().map(|(label, _)| label.as_str()).collect()
 }
 
 #[tokio::test]

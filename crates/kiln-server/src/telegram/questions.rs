@@ -328,6 +328,7 @@ impl Service {
             "answers": answers,
         }))
         .map_err(|_| UNAVAILABLE)?;
+        self.0.options.pauses.reach(super::pauses::COMMIT).await;
         match self.0.orchestrator.dispatch(command).await {
             Ok(_) => Ok("Answered.".into()),
             Err(DispatchError::Rejected(reason)) => {

@@ -24,6 +24,7 @@ mod new_thread;
 mod notify;
 mod outbox;
 mod pairing;
+pub mod pauses;
 mod poll;
 mod questions;
 mod rpc;
@@ -60,6 +61,8 @@ pub struct Options {
     pub retry: Duration,
     /// The wait after finding another consumer of the token.
     pub conflict_retry: Duration,
+    /// Holds a step open for a test.
+    pub pauses: pauses::Pauses,
 }
 
 impl std::fmt::Debug for Options {
@@ -78,6 +81,7 @@ impl Default for Options {
             clock: Arc::new(SystemClock),
             retry: Duration::from_secs(1),
             conflict_retry: Duration::from_secs(60),
+            pauses: Default::default(),
         }
     }
 }
@@ -125,6 +129,7 @@ impl Service {
                 Some("Could not read Telegram settings."),
             ),
         };
+        let pauses = options.pauses.clone();
         let service = Self(Arc::new(Inner {
             api: Api::new(options.api_base.clone()),
             options,
@@ -140,7 +145,7 @@ impl Service {
             }),
             revision: watch::channel(0).0,
             status: watch::channel(Status::default()).0,
-            outbox: Outbox::new(),
+            outbox: Outbox::new(pauses),
             question_changed: Notify::new(),
         }));
         service.publish(&service.0.state.lock().unwrap());

@@ -214,6 +214,7 @@ impl Service {
         command: Command,
         success: &str,
     ) -> Result<String, &'static str> {
+        self.0.options.pauses.reach(super::pauses::COMMIT).await;
         match self.0.orchestrator.dispatch(command).await {
             Ok(_) => Ok(success.into()),
             Err(DispatchError::Rejected(reason)) => Ok(reason),
