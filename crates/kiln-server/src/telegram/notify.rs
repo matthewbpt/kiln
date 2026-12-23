@@ -403,9 +403,13 @@ impl Service {
         }
         // Before the alerts, so that an answer takes the place of its completion alert. Each run
         // is owed its own, whatever has been queued behind it.
-        let (mode, muted) = {
+        let (mode, muted, grant) = {
             let state = self.0.state.lock().unwrap();
-            (state.config.mode, state.config.completions_muted)
+            (
+                state.config.mode,
+                state.config.completions_muted,
+                self.0.gate.grant(),
+            )
         };
         for (id, known) in &observer.threads {
             if known.state.archived {
@@ -415,7 +419,7 @@ impl Service {
                 let what = What::Answer(run.clone());
                 match mode {
                     Mode::FullContent => queue(id, what),
-                    Mode::AlertsOnly if muted => self.give_up(recipient, &what.key(id)),
+                    Mode::AlertsOnly if muted => self.give_up(recipient, &what.key(id), grant),
                     // Its completion alert says all that may be said.
                     Mode::AlertsOnly => {}
                 }
@@ -462,7 +466,11 @@ impl Service {
     }
 
     /// Settles an alert that may not be sent, so that it is not sent later either.
-    fn give_up(&self, recipient: Recipient, key: &str) {
+    fn give_up(&self, recipient: Recipient, key: &str, grant: Grant) {
+        let _state = self.0.state.lock().unwrap();
+        if !self.0.gate.holds(grant) {
+            return;
+        }
         let (bot_id, chat_id) = (recipient.bot_id, recipient.account.chat_id);
         let store = &self.0.storage.store;
         if matches!(store.telegram_alert_sent(bot_id, chat_id, key), Ok(false))
@@ -497,6 +505,9 @@ impl Service {
                     // try it again; a restart does.
                     if result.is_ok() {
                         queued.drop(&key);
+                        if what.is_ask() && !self.0.gate.holds_content(under) {
+                            self.0.question_changed.notify_one();
+                        }
                     }
                     result
                 }
@@ -541,7 +552,7 @@ impl Service {
             return None;
         }
         if muted && mode == Mode::AlertsOnly && matches!(what, What::Answer(_)) {
-            self.give_up(recipient, &what.key(thread));
+            self.give_up(recipient, &what.key(thread), grant);
             return None;
         }
         if let What::Ask { source, ask, step } = what
@@ -616,40 +627,41 @@ impl Service {
             return Ok(false);
         };
         if self.outlawed(what, &alert, queued) {
-            self.give_up(recipient, &key);
+            self.give_up(recipient, &key, alert.grant);
             return Ok(false);
         }
-        let mut sent = self
-            .0
-            .storage
-            .store
-            .telegram_alert_progress(bot_id, chat_id, &key, &alert.content)
-            .map_err(|_| Error::Unavailable)?;
-        if sent == 0
-            && let What::Ask {
-                source,
-                ask: Ask::Question(request),
-                step,
-            } = what
-            && *step > 0
-        {
-            let prompts = self
-                .0
+        let progress = |alert: &Composed| {
+            self.0
                 .storage
                 .store
-                .telegram_prompts(bot_id, chat_id, source)
-                .map_err(|_| Error::Unavailable)?;
-            if let Some(prompt) = prompts
-                .into_iter()
-                .find(|prompt| &prompt.request_id == request)
-            {
-                // Keep tracking this message until the next part lands. If the request
-                // closes first, settlement can still say so on the last question shown.
-                self.rewrite_prompt(recipient, client, &prompt, "Answer recorded.")
-                    .await?;
-            }
-        }
+                .telegram_alert_progress(bot_id, chat_id, &key, &alert.content)
+                .map_err(|_| Error::Unavailable)
+        };
+        let mut sent = progress(&alert)?;
         while sent < alert.parts.len() {
+            if sent == 0
+                && let What::Ask {
+                    source,
+                    ask: Ask::Question(request),
+                    step,
+                } = what
+                && let Some(prompt) = self
+                    .0
+                    .storage
+                    .store
+                    .telegram_prompts(bot_id, chat_id, source)
+                    .map_err(|_| Error::Unavailable)?
+                    .into_iter()
+                    .find(|prompt| &prompt.request_id == request)
+            {
+                if *step > 0 {
+                    self.rewrite_prompt(recipient, client, &prompt, "Answer recorded.")
+                        .await?;
+                } else {
+                    self.clear_revoked_keyboard(client, chat_id, prompt.message_id)
+                        .await;
+                }
+            }
             // Still wanted, and still to be said this way.
             let applies = async || {
                 self.compose(recipient, thread, what)
@@ -682,28 +694,44 @@ impl Service {
             };
             match outcome {
                 Ok(Some(message)) => {
-                    sent += 1;
-                    self.record_part(recipient, &key, sent, &alert, message.message_id, part)?;
+                    self.0
+                        .options
+                        .pauses
+                        .reach(super::pauses::RECORD_PART)
+                        .await;
+                    let keyboard = !part.buttons.is_empty();
+                    if self.record_part(
+                        recipient,
+                        &key,
+                        sent + 1,
+                        &alert,
+                        message.message_id,
+                        part,
+                    )? {
+                        sent += 1;
+                        continue;
+                    }
+                    if keyboard {
+                        self.clear_revoked_keyboard(client, chat_id, message.message_id)
+                            .await;
+                    }
                 }
                 Err(Error::TopicGone) if !replaced => {
                     replaced = true;
                     if let Some(topic) = topic {
                         self.forget_topic(recipient, topic)?;
                     }
+                    continue;
                 }
                 Err(error) => return Err(error),
-                // What may be said changed before this part went.
-                Ok(None) => match self.again(recipient, thread, what, &alert, queued).await {
-                    Some(now) => {
-                        // Parts already sent stand only if the whole still reads the same.
-                        if now.content != alert.content {
-                            sent = 0;
-                        }
-                        alert = now;
-                    }
-                    None => return Ok(sent > 0),
-                },
+                Ok(None) => {}
             }
+            // The grant may have changed before the request went out or before recording it.
+            let Some(now) = self.again(recipient, thread, what, &alert, queued).await else {
+                return Ok(sent > 0);
+            };
+            sent = progress(&now)?;
+            alert = now;
         }
         Ok(true)
     }
@@ -726,7 +754,7 @@ impl Service {
     ) -> Option<Composed> {
         let now = self.compose(recipient, thread, what).await?;
         if self.outlawed(what, &now, queued) {
-            self.give_up(recipient, &what.key(thread));
+            self.give_up(recipient, &what.key(thread), now.grant);
             return None;
         }
         let changed = !now.says_the_same(was) || now.grant != was.grant;
@@ -741,7 +769,11 @@ impl Service {
         alert: &Composed,
         message_id: i64,
         part: Text,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        let _state = self.0.state.lock().unwrap();
+        if !self.0.gate.holds(alert.grant) {
+            return Ok(false);
+        }
         let complete = sent == alert.parts.len();
         let offer = alert.offer.as_ref();
         let prompt = offer.map(|offer| {
@@ -772,7 +804,22 @@ impl Service {
             .map_err(|error| {
                 tracing::warn!(%error, "Could not record a Telegram alert");
                 Error::Unavailable
-            })
+            })?;
+        Ok(true)
+    }
+
+    async fn clear_revoked_keyboard(&self, client: &BotClient, chat_id: i64, message_id: i64) {
+        let text = Text::from("Telegram settings changed. Open Kiln to view this request.");
+        let _ = self
+            .0
+            .outbox
+            .run(
+                Patience::Brief,
+                None,
+                async || true,
+                || client.edit(chat_id, message_id, &text, false),
+            )
+            .await;
     }
 
     /// Record the offer before sending it so the chat can answer as soon as it lands.

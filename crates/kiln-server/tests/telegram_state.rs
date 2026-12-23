@@ -151,6 +151,51 @@ async fn text_typed_before_its_question_arrives_is_neither_an_answer_nor_chat() 
 }
 
 #[tokio::test]
+async fn stale_question_receipts_cannot_seal_a_fresh_question() {
+    for old_mode in ["alertsOnly", "fullContent"] {
+        let mut scene = Scene::paired().await;
+        set_mode(&mut scene, old_mode).await;
+        scene.fake.script(|ctx| question(ctx, &[]));
+        let text = if old_mode == "alertsOnly" {
+            "Has a question"
+        } else {
+            "Post it?"
+        };
+        let mut receipt = scene
+            .pauses
+            .hold(kiln_server::telegram::pauses::RECORD_PART);
+        scene.launch("Ask").await;
+        receipt.reached().await;
+        let (topic, _) = scene.alert(text).await;
+
+        set_mode(&mut scene, "alertsOnly").await;
+        set_mode(&mut scene, "fullContent").await;
+        receipt.release();
+        scene
+            .bot
+            .wait_for("sendMessage", |p| {
+                p["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Post it?"))
+                    && !keyboard(p).is_empty()
+                    && scene.said("Post it?") == if old_mode == "alertsOnly" { 1 } else { 2 }
+            })
+            .await;
+        if old_mode == "fullContent" {
+            scene
+                .bot
+                .wait_for("editMessageText", |p| {
+                    p["reply_markup"]["inline_keyboard"] == json!([])
+                })
+                .await;
+        }
+        scene.type_in_topic(2, topic, "Because");
+        until(|| !scene.fake.responses().is_empty()).await;
+        assert_eq!(answers(&scene), [json!({"post": "Because"})]);
+    }
+}
+
+#[tokio::test]
 async fn a_pending_question_is_asked_again_after_returning_to_full_content_or_pairing() {
     let mut scene = Scene::paired().await;
     let (_, topic) = scene.thread().await;
