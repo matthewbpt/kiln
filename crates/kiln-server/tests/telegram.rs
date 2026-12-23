@@ -229,26 +229,15 @@ async fn pairs_one_private_user_and_ignores_everyone_else() {
 
     // The owner is answered, whatever they send.
     scene.deliver(message(10, OWNER, "private", "hello")).await;
-    scene.bot.wait_sent(OWNER, "Kiln is connected").await;
+    scene
+        .bot
+        .wait_sent(OWNER, "This isn't a thread's topic")
+        .await;
     let mut photo = message(11, OWNER, "private", "x");
     photo["message"].as_object_mut().unwrap().remove("text");
     photo["message"]["photo"] = json!([]);
     scene.deliver(photo).await;
-    let answers = || {
-        scene
-            .bot
-            .sent()
-            .iter()
-            .filter(|(_, text)| text.contains("Kiln is connected"))
-            .count()
-    };
-    for _ in 0..300 {
-        if answers() == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(answers(), 2);
+    scene.bot.wait_sent(OWNER, "aren't supported").await;
 
     let error = scene
         .rpc
@@ -381,7 +370,10 @@ async fn pairing_and_the_offset_survive_a_restart() {
     let scene = Scene::paired().await;
     let hello = message(2, OWNER, "private", "hello");
     scene.deliver(hello.clone()).await;
-    scene.bot.wait_sent(OWNER, "Kiln is connected").await;
+    scene
+        .bot
+        .wait_sent(OWNER, "This isn't a thread's topic")
+        .await;
 
     let before = scene.bot.calls("getUpdates").len();
     let mut scene = scene.restart().await;

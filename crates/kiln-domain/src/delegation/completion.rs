@@ -258,24 +258,33 @@ pub(crate) fn node_status(status: ItemStatus) -> NodeStatus {
     }
 }
 
+/// The last assistant text of a run: its answer, without the commentary before it or anything
+/// the provider sent apart from the turn's answer.
+pub fn final_answer(thread: &ThreadProjection, run_id: &RunId) -> Option<String> {
+    thread
+        .turn_items
+        .iter()
+        .filter_map(TurnItem::known)
+        .filter(|item| item.run_id.as_ref() == Some(run_id))
+        .filter_map(|item| match &item.body {
+            TurnItemBody::AssistantMessage(message)
+                if message.delivery.as_deref() != Some("async")
+                    && !message.text.trim().is_empty() =>
+            {
+                Some((item.ordinal, &message.text))
+            }
+            _ => None,
+        })
+        .max_by_key(|(ordinal, _)| *ordinal)
+        .map(|(_, text)| text.clone())
+}
+
 /// The child's report: the last assistant text of the run, or why there is none
 /// (`resultOfRun`).
 fn result_text(child: &ThreadProjection, run: &Run) -> String {
     let in_run =
         |item: &&kiln_protocol::orchestration::KnownTurnItem| item.run_id.as_ref() == Some(&run.id);
-    let report = child
-        .turn_items
-        .iter()
-        .filter_map(TurnItem::known)
-        .filter(in_run)
-        .filter_map(|item| match &item.body {
-            TurnItemBody::AssistantMessage(message) if !message.text.trim().is_empty() => {
-                Some((item.ordinal, message.text.clone()))
-            }
-            _ => None,
-        })
-        .max_by_key(|(ordinal, _)| *ordinal)
-        .map(|(_, text)| text);
+    let report = final_answer(child, &run.id);
     let failure = (run.status == RunStatus::Failed)
         .then(|| {
             child

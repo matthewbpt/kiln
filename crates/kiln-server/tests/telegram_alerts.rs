@@ -272,7 +272,7 @@ async fn completions_failures_and_usage_limits_alert_and_completions_can_be_off(
     let mut scene = Scene::paired().await;
     scene.launch("Done").await;
     let (_, text) = scene.alert("Completed").await;
-    assert_eq!(text, "Done\nCompleted");
+    assert_eq!(text, "Done\nCompleted\n\nok");
 
     scene.fake.script(|ctx| {
         let mut steps = usage_limited(ctx, "2099-01-01T00:00:00.000Z");
