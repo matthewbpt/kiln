@@ -121,6 +121,9 @@ pub(crate) const DELIVERY_MIGRATION: &str = "
     );
 ";
 
+pub(crate) const DELIVERY_TITLE_MIGRATION: &str =
+    "ALTER TABLE telegram_progress ADD COLUMN title TEXT;";
+
 /// Routes older than this are forgotten: Telegram keeps an unconfirmed update for a day.
 const ROUTE_LIFETIME_SECS: i64 = 7 * 24 * 60 * 60;
 
@@ -158,6 +161,14 @@ pub enum TelegramRoute {
     Stop { thread_id: ThreadId, run_id: RunId },
 }
 
+/// The checkpoint of a multipart alert, including the title that determined its split.
+pub struct TelegramProgress {
+    pub sent: usize,
+    pub content: String,
+    /// Absent for checkpoints written before the title was stored.
+    pub title: Option<String>,
+}
+
 /// One part of an alert that Telegram has accepted.
 pub struct TelegramPart<'a> {
     pub key: &'a str,
@@ -165,6 +176,7 @@ pub struct TelegramPart<'a> {
     pub sent: usize,
     /// Names what was composed, so that progress is only resumed on the same content.
     pub content: &'a str,
+    pub title: &'a str,
     pub message_id: i64,
     /// Whether that was all of it.
     pub complete: bool,
@@ -518,24 +530,27 @@ impl Store {
         })
     }
 
-    /// How many parts of an unfinished alert have been sent, if it still says `content`.
     pub fn telegram_alert_progress(
         &self,
         bot_id: i64,
         chat_id: i64,
         key: &str,
-        content: &str,
-    ) -> Result<usize> {
+    ) -> Result<Option<TelegramProgress>> {
         self.read(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT parts_sent FROM telegram_progress
-                     WHERE bot_id = ?1 AND chat_id = ?2 AND alert_key = ?3 AND content = ?4",
-                    params![bot_id, chat_id, key, content],
-                    |row| row.get::<_, i64>(0),
+                    "SELECT parts_sent, content, title FROM telegram_progress
+                     WHERE bot_id = ?1 AND chat_id = ?2 AND alert_key = ?3",
+                    params![bot_id, chat_id, key],
+                    |row| {
+                        Ok(TelegramProgress {
+                            sent: row.get::<_, i64>(0)? as usize,
+                            content: row.get(1)?,
+                            title: row.get(2)?,
+                        })
+                    },
                 )
-                .optional()?
-                .unwrap_or(0) as usize)
+                .optional()?)
         })
     }
 
@@ -553,9 +568,16 @@ impl Store {
             } else {
                 tx.execute(
                     "INSERT OR REPLACE INTO telegram_progress
-                        (bot_id, chat_id, alert_key, parts_sent, content)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![bot_id, chat_id, part.key, part.sent as i64, part.content],
+                        (bot_id, chat_id, alert_key, parts_sent, content, title)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        bot_id,
+                        chat_id,
+                        part.key,
+                        part.sent as i64,
+                        part.content,
+                        part.title
+                    ],
                 )?;
             }
             if let Some((thread_id, prompt)) = &part.prompt {

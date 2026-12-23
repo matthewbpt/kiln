@@ -65,6 +65,7 @@ struct Composed {
     grant: Grant,
     /// Names the parts, so that only the same ones are ever resumed.
     content: String,
+    title: String,
 }
 
 impl Composed {
@@ -547,6 +548,7 @@ impl Service {
         recipient: Recipient,
         thread: &ThreadId,
         what: &What,
+        title: Option<&str>,
     ) -> Option<Composed> {
         // Taken first: a change while this is composed leaves it stale.
         let grant = self.0.gate.grant();
@@ -597,7 +599,7 @@ impl Service {
             _ => None,
         };
         let mut alert = describe(what, &projection, source, private.as_ref(), Utc::now())?;
-        let title = projection.thread.title.clone();
+        let title = title.unwrap_or(&projection.thread.title).to_owned();
         let offer = alert
             .offer
             .take()
@@ -617,6 +619,7 @@ impl Service {
         };
         Some(Composed {
             content: content_of(&parts),
+            title,
             parts,
             mode,
             offer,
@@ -643,21 +646,37 @@ impl Service {
         let key = what.key(thread);
         // A topic the user deleted is found out by sending to it, and replaced once.
         let mut replaced = false;
-        let Some(mut alert) = self.compose(recipient, thread, what).await else {
+        let Some(mut alert) = self.compose(recipient, thread, what, None).await else {
             return Ok(false);
         };
+        let progress = || {
+            self.0
+                .storage
+                .store
+                .telegram_alert_progress(bot_id, chat_id, &key)
+                .map_err(|_| Error::Unavailable)
+        };
+        let saved = progress()?;
+        let mut resume_title = None;
+        if let Some(saved) = &saved
+            && let Some(title) = &saved.title
+            && alert.title != *title
+            && let Some(original) = self.compose(recipient, thread, what, Some(title)).await
+            && original.content == saved.content
+        {
+            // A rename alone does not change parts the chat has already seen. Split the
+            // same body with its original title so a different title length cannot move a
+            // word across the boundary between the sent and unsent parts.
+            alert = original;
+            resume_title = Some(title.clone());
+        }
         if self.outlawed(what, &alert, queued) {
             self.give_up(recipient, &key, alert.grant);
             return Ok(false);
         }
-        let progress = |alert: &Composed| {
-            self.0
-                .storage
-                .store
-                .telegram_alert_progress(bot_id, chat_id, &key, &alert.content)
-                .map_err(|_| Error::Unavailable)
-        };
-        let mut sent = progress(&alert)?;
+        let mut sent = saved
+            .filter(|saved| saved.content == alert.content)
+            .map_or(0, |saved| saved.sent);
         while sent < alert.parts.len() {
             if sent == 0
                 && let What::Ask {
@@ -684,7 +703,7 @@ impl Service {
             }
             // Still wanted, and still to be said this way.
             let applies = async || {
-                self.compose(recipient, thread, what)
+                self.compose(recipient, thread, what, resume_title.as_deref())
                     .await
                     .is_some_and(|now| now.says_the_same(&alert))
             };
@@ -746,7 +765,10 @@ impl Service {
             let Some(now) = self.again(recipient, thread, what, &alert, queued).await else {
                 return Ok(sent > 0);
             };
-            sent = progress(&now)?;
+            sent = progress()?
+                .filter(|saved| saved.content == now.content)
+                .map_or(0, |saved| saved.sent);
+            resume_title = None;
             alert = now;
         }
         Ok(true)
@@ -768,7 +790,7 @@ impl Service {
         was: &Composed,
         queued: Grant,
     ) -> Option<Composed> {
-        let now = self.compose(recipient, thread, what).await?;
+        let now = self.compose(recipient, thread, what, None).await?;
         if self.outlawed(what, &now, queued) {
             self.give_up(recipient, &what.key(thread), now.grant);
             return None;
@@ -804,6 +826,7 @@ impl Service {
             key,
             sent,
             content: &alert.content,
+            title: &alert.title,
             message_id,
             complete,
             prompt,

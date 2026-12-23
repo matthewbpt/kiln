@@ -1303,6 +1303,41 @@ async fn a_request_cancelled_by_a_restart_loses_its_buttons() {
 
 /// As for a request that was never sent, the one that outlives a restart is seeded.
 #[tokio::test]
+async fn renaming_a_thread_does_not_repeat_a_sent_alert_part_after_restart() {
+    use kiln_server::telegram::pauses::SEND;
+
+    let mut scene = Scene::approving().await;
+    let thread = scene.launch("Before").await;
+    scene.alert("Completed").await;
+    let command = format!(
+        "echo first-part-marker {} last-part-marker",
+        "word ".repeat(1200)
+    );
+    // The sweep finds this pending request on a finished run after both restarts.
+    seed_live_approval(&scene, &thread, &command);
+    let mut first = scene.pauses.hold(SEND);
+    let mut scene = scene.restart().await;
+    first.reached().await;
+    let mut second = scene.pauses.hold(SEND);
+    first.release();
+    second.reached().await;
+    let mut third = scene.pauses.hold(SEND);
+    second.release();
+    third.reached().await;
+    scene.alert("first-part-marker").await;
+    scene.rename(&thread, "After").await;
+    let scene = scene.restart().await;
+    third.release();
+
+    scene.alert("last-part-marker").await;
+    assert_eq!(scene.said("first-part-marker"), 1);
+    scene
+        .bot
+        .wait_for("editForumTopic", |p| p["name"] == "After")
+        .await;
+}
+
+#[tokio::test]
 async fn buttons_still_work_after_a_restart() {
     let mut scene = Scene::approving().await;
     let thread = scene.launch("Deploy").await;
