@@ -153,6 +153,7 @@ async fn a_pending_question_is_asked_again_after_returning_to_full_content_or_pa
 
     let newest = keyboard(&asked(&scene)[2]);
     assert_eq!(scene.tap(11, data(&newest, "Post")).await, "Answered.");
+    until(|| !scene.fake.responses().is_empty()).await;
     assert_eq!(answers(&scene), [json!({"post": "Post"})]);
 }
 
@@ -169,6 +170,20 @@ async fn a_replayed_message_does_not_become_the_answer_to_a_later_question() {
     replay(&scene, update).await;
     assert!(scene.fake.responses().is_empty());
     assert_eq!(texts(&scene.messages(&thread).await), ["go", "ask me"]);
+}
+
+#[tokio::test]
+async fn a_refused_message_stays_refused_when_replayed() {
+    let mut scene = Scene::paired().await;
+    let (thread, topic) = scene.thread().await;
+    set_mode(&mut scene, "alertsOnly").await;
+    let update = typed(2, topic, "not now");
+    scene.bot.push(update.clone());
+    scene.bot.handled(2).await;
+    set_mode(&mut scene, "fullContent").await;
+
+    replay(&scene, update).await;
+    assert_eq!(texts(&scene.messages(&thread).await), ["go"]);
 }
 
 #[tokio::test]
