@@ -15,6 +15,7 @@ pub(super) struct Gate {
     lock: RwLock<()>,
     content: AtomicU64,
     approvals: AtomicU64,
+    narrowed: AtomicU64,
 }
 
 /// The authority something was started or composed under.
@@ -22,6 +23,7 @@ pub(super) struct Gate {
 pub(super) struct Grant {
     content: u64,
     approvals: u64,
+    narrowed: u64,
     /// Whether it also stands on remote approvals being on.
     for_approvals: bool,
 }
@@ -40,6 +42,7 @@ impl Gate {
         Grant {
             content: self.content.load(Ordering::SeqCst),
             approvals: self.approvals.load(Ordering::SeqCst),
+            narrowed: self.narrowed.load(Ordering::SeqCst),
             for_approvals: false,
         }
     }
@@ -52,6 +55,12 @@ impl Gate {
     /// Whether the chat still has what it had then: the same bot, account and mode.
     pub fn holds_content(&self, grant: Grant) -> bool {
         grant.content == self.content.load(Ordering::SeqCst)
+    }
+
+    /// Whether the chat has since been allowed less: another account, or alerts only. What
+    /// was to be told in full then is not to be told now, even if it has been allowed again.
+    pub fn narrowed_since(&self, grant: Grant) -> bool {
+        grant.narrowed != self.narrowed.load(Ordering::SeqCst)
     }
 
     /// Held over a commit or the start of a request. `None`: the grant no longer holds.
@@ -68,6 +77,11 @@ impl Gate {
     /// Ends every grant. Call only while holding [`Self::change`].
     pub fn revoke(&self) {
         self.content.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Marks that the chat is now allowed less. Call only while holding [`Self::change`].
+    pub fn narrow(&self) {
+        self.narrowed.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Ends the grants that stand on remote approvals. Call only while holding [`Self::change`].

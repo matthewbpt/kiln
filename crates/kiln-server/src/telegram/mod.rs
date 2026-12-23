@@ -270,6 +270,7 @@ impl Service {
         if !same_token {
             self.revoke_buttons(false)?;
             self.0.gate.revoke();
+            self.0.gate.narrow();
         }
         self.0.storage.replace(&config, token)?;
         state.config = config;
@@ -368,6 +369,13 @@ impl Service {
             || previous.bot.as_ref().map(|bot| bot.id) != now.bot.as_ref().map(|bot| bot.id)
         {
             self.0.gate.revoke();
+            // Only widening the mode takes nothing away.
+            if !(previous.mode == Mode::AlertsOnly
+                && now.mode == Mode::FullContent
+                && previous.paired == now.paired)
+            {
+                self.0.gate.narrow();
+            }
         } else if previous.remote_approvals && !now.remote_approvals {
             self.0.gate.revoke_approvals();
         }

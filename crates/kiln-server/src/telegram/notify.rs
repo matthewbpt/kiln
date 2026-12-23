@@ -615,9 +615,7 @@ impl Service {
         let Some(mut alert) = self.compose(recipient, thread, what).await else {
             return Ok(false);
         };
-        // A request still waiting is told under whatever holds now. Anything else queued for
-        // the chat as it was is over, even if the setting has since been put back.
-        if !what.is_ask() && alert.mode == Mode::FullContent && !self.0.gate.holds_content(queued) {
+        if self.outlawed(what, &alert, queued) {
             self.give_up(recipient, &key);
             return Ok(false);
         }
@@ -695,13 +693,26 @@ impl Service {
                 }
                 Err(error) => return Err(error),
                 // What may be said changed before this part went.
-                Ok(None) => match self.again(recipient, thread, what, &alert, sent).await {
-                    Some(now) => alert = now,
+                Ok(None) => match self.again(recipient, thread, what, &alert, queued).await {
+                    Some(now) => {
+                        // Parts already sent stand only if the whole still reads the same.
+                        if now.content != alert.content {
+                            sent = 0;
+                        }
+                        alert = now;
+                    }
                     None => return Ok(sent > 0),
                 },
             }
         }
         Ok(true)
+    }
+
+    /// Whether this may no longer be told in full. A request still waiting is told under
+    /// whatever holds now. Anything else is over once the chat has been allowed less than
+    /// when it was queued, even if the setting has since been put back.
+    fn outlawed(&self, what: &What, alert: &Composed, queued: Grant) -> bool {
+        !what.is_ask() && alert.mode == Mode::FullContent && self.0.gate.narrowed_since(queued)
     }
 
     /// How to go on with an alert that may no longer be said as composed; `None` to stop.
@@ -711,20 +722,15 @@ impl Service {
         thread: &ThreadId,
         what: &What,
         was: &Composed,
-        sent: usize,
+        queued: Grant,
     ) -> Option<Composed> {
         let now = self.compose(recipient, thread, what).await?;
-        if !self.0.gate.holds_content(was.grant) {
-            // The chat changed, so what was composed for it is dropped. A request still
-            // waiting is presented afresh, and an alert now says less; anything else is over.
-            if sent == 0 && (what.is_ask() || now.mode != was.mode) {
-                return Some(now);
-            }
+        if self.outlawed(what, &now, queued) {
             self.give_up(recipient, &what.key(thread));
             return None;
         }
         let changed = !now.says_the_same(was) || now.grant != was.grant;
-        (changed && (sent == 0 || now.content == was.content)).then_some(now)
+        changed.then_some(now)
     }
 
     fn record_part(

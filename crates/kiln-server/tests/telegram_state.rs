@@ -441,14 +441,12 @@ async fn a_split_alert_that_changes_part_way_is_sent_again_whole() {
         )
         .await;
     second.release();
-    let texts = scene.settled().await;
-    let renamed = texts
-        .iter()
-        .position(|text| text.starts_with("Renamed\nCompleted"))
-        .expect("sent again under the new name");
-    assert!(
-        texts[renamed..]
-            .iter()
-            .any(|text| text.contains("second second"))
-    );
+    // The whole of it again, under the new name.
+    until(|| {
+        let sent = scene.bot.in_topics();
+        sent.iter()
+            .position(|(_, text)| text.starts_with("Renamed\nCompleted"))
+            .is_some_and(|at| sent[at..].iter().any(|(_, t)| t.contains("second second")))
+    })
+    .await;
 }
