@@ -7,18 +7,26 @@ use serde_json::json;
 
 use crate::orchestrator::DispatchError;
 
-use super::{Service, commands, updates::Message};
+use super::{
+    Service,
+    client::{BotClient, Text},
+    commands,
+    new_thread::{EXPIRED, Prompt},
+    poll::Reply,
+    updates::Message,
+};
 
 const ALERTS_ONLY: &str = "Kiln is in alerts-only mode and takes no messages or commands.";
 const TEXT_ONLY: &str =
     "Kiln takes text only. Photos, files and voice notes aren't supported, so nothing was sent.";
-const NO_TOPIC: &str =
-    "This isn't a thread's topic, so nothing was sent. Type in a thread's topic to message it.";
-const NO_THREAD: &str = "This topic has no thread, so nothing was sent.";
+const NO_TOPIC: &str = "This isn't a thread's topic, so nothing was sent. Type in a thread's \
+                        topic to message it, or send /new to start a thread.";
+const NO_THREAD: &str =
+    "This topic has no thread, so nothing was sent. Send /new to start a thread.";
 const DELETED: &str = "That thread was deleted, so nothing was sent.";
 const ARCHIVED: &str =
     "That thread is archived, so nothing was sent. Unarchive it in Kiln to message it.";
-const NOT_DELIVERED: &str = "Could not deliver a Telegram message.";
+pub(super) const NOT_DELIVERED: &str = "Could not deliver a Telegram message.";
 
 /// Names what one Telegram message asks of the server, so that a replayed update finds the
 /// command already done. `update_id`s can start over, hence the message's own id too.
@@ -37,35 +45,54 @@ impl Service {
     /// again. Returns what to say back; `Err` leaves the update to be handled again.
     pub(super) async fn on_message(
         &self,
+        client: &BotClient,
         bot_id: i64,
         update_id: i64,
         account: TelegramAccount,
         message: &Message,
-    ) -> Result<Option<String>, &'static str> {
+    ) -> Result<Vec<Reply>, &'static str> {
+        let here = |text: Text| vec![Reply::new(account.chat_id, message.message_thread_id, text)];
         if self.0.state.lock().unwrap().config.mode == Mode::AlertsOnly {
-            return Ok(Some(ALERTS_ONLY.into()));
+            return Ok(here(ALERTS_ONLY.into()));
         }
         let Some(text) = message.text.as_deref() else {
-            return Ok(Some(TEXT_ONLY.into()));
+            return Ok(here(TEXT_ONLY.into()));
         };
         // A command is never a message to an agent, wherever it is typed.
         if let Some(name) = commands::named(text) {
-            return Ok(Some(self.on_command(name)));
+            // Whatever `/new` was waiting for, the user has moved on.
+            self.forget_new_thread(bot_id, account.chat_id)?;
+            return Ok(here(self.on_command(name)?));
         }
-        let Some(topic) = message.message_thread_id else {
-            return Ok(Some(NO_TOPIC.into()));
-        };
-        let thread = self
-            .0
-            .storage
-            .store
-            .telegram_topic_thread(bot_id, account.chat_id, topic)
-            .map_err(|_| NOT_DELIVERED)?;
-        let Some(thread) = thread else {
-            return Ok(Some(NO_THREAD.into()));
+        let topic = message.message_thread_id;
+        let thread = match topic {
+            Some(topic) => self
+                .0
+                .storage
+                .store
+                .telegram_topic_thread(bot_id, account.chat_id, topic)
+                .map_err(|_| NOT_DELIVERED)?,
+            None => None,
         };
         let command_id = command_id(bot_id, account.chat_id, update_id, message.message_id);
-        self.send_to_thread(&thread, &command_id, text).await
+        let prompt = self.prompt_for(bot_id, account.chat_id, &command_id, message, &thread)?;
+        match prompt {
+            Prompt::For(waiting) => {
+                return self
+                    .start_thread(client, (bot_id, account), waiting, message, text)
+                    .await;
+            }
+            Prompt::Expired => return Ok(here(EXPIRED.into())),
+            Prompt::No => {}
+        }
+        let Some(thread) = thread else {
+            let why = if topic.is_some() { NO_THREAD } else { NO_TOPIC };
+            return Ok(here(why.into()));
+        };
+        let refused = self.send_to_thread(&thread, &command_id, text).await?;
+        Ok(refused
+            .map(|why| here(why.as_str().into()))
+            .unwrap_or_default())
     }
 
     /// Sends the text as the user's own message: it queues behind a run, and resumes a held

@@ -275,11 +275,7 @@ fn instance(v: &Value) -> Option<ProviderInstance> {
     let instance_id = str_of(v, "instanceId")?.to_owned();
     let driver = str_of(v, "driver").unwrap_or(&instance_id);
     let flag = |key: &str, default: bool| v.get(key).and_then(Value::as_bool).unwrap_or(default);
-    let status = str_of(v, "status").unwrap_or("ready");
-    let usable = flag("enabled", true)
-        && flag("installed", true)
-        && !matches!(status, "error" | "disabled")
-        && str_of(v, "availability") != Some("unavailable");
+    let usable = kiln_domain::new_thread::provider_usable(v);
     let kind = ProviderKind::from_instance(driver);
     Some(ProviderInstance {
         name: str_of(v, "displayName")
@@ -479,17 +475,12 @@ impl Catalog {
     /// The selection a new thread starts with when nothing else says: the first usable
     /// provider's default model.
     pub fn default_selection(&self) -> Option<ModelSelection> {
-        let instance = self
-            .instances
-            .iter()
-            .filter(|i| !i.models.is_empty())
-            .find(|i| i.usable)
-            .or_else(|| self.instances.iter().find(|i| !i.models.is_empty()))?;
-        let model = instance
-            .models
-            .iter()
-            .find(|m| m.is_default)
-            .unwrap_or(&instance.models[0]);
+        let instance = kiln_domain::new_thread::default_provider(
+            &self.instances,
+            |i| !i.models.is_empty(),
+            |i| i.usable,
+        )?;
+        let model = kiln_domain::new_thread::default_model(&instance.models, |m| m.is_default)?;
         self.select_model(&instance.instance_id, &model.slug)
     }
 

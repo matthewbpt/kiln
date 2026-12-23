@@ -19,6 +19,7 @@ mod ids;
 mod ingest;
 mod limit_recovery;
 mod native_subagent;
+pub mod new_thread;
 mod projection;
 pub mod pull_request_watch;
 mod query;
