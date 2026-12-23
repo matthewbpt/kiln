@@ -57,7 +57,7 @@ use crate::{
 };
 
 use self::{
-    client::{Api, BotClient, Error},
+    client::{Api, BotClient, BotInfo, Error},
     gate::{Gate, Grant},
     outbox::{Outbox, Patience},
     pairing::Challenge,
@@ -114,6 +114,16 @@ enum Committed {
     Rejected(String),
     /// The settings changed first, so it was not made.
     Revoked,
+}
+
+/// Asks for the topic settings Kiln needs, if the bot lacks either, and returns what
+/// Telegram says of the bot afterwards.
+async fn settle_topics(client: &BotClient, info: BotInfo) -> BotInfo {
+    if info.has_topics_enabled && !info.allows_users_to_create_topics {
+        return info;
+    }
+    client.enable_topics().await;
+    client.identity().await.unwrap_or(info)
 }
 
 #[derive(Clone)]
@@ -236,13 +246,8 @@ impl Service {
         let client = self.0.api.bot(token).map_err(Error::message)?;
         // A token removed or replaced while Telegram answers must not be undone by the answer.
         let revision = self.0.revision.subscribe();
-        let mut info = client.identity().await.map_err(Error::message)?;
-        if !info.has_topics_enabled {
-            client.enable_topics().await;
-            if let Ok(verified) = client.identity().await {
-                info = verified;
-            }
-        }
+        let info = client.identity().await.map_err(Error::message)?;
+        let info = settle_topics(&client, info).await;
         let _change = self.0.gate.change().await;
         let mut state = self.0.state.lock().unwrap();
         if revision.has_changed().unwrap_or(true) {
@@ -419,11 +424,8 @@ impl Service {
     async fn begin_pairing(&self) -> Result<Status, &'static str> {
         let (_, client, revision) = self.connection()?;
         // Ask again: the owner may have changed topic mode in @BotFather since connecting.
-        let mut info = client.identity().await.map_err(Error::message)?;
-        if !info.has_topics_enabled {
-            client.enable_topics().await;
-            info = client.identity().await.map_err(Error::message)?;
-        }
+        let info = client.identity().await.map_err(Error::message)?;
+        let info = settle_topics(&client, info).await;
         let mut state = self.0.state.lock().unwrap();
         if revision.has_changed().unwrap_or(true) {
             return Err(CHANGED);
@@ -590,7 +592,15 @@ impl Service {
                     let mut changed = self.0.revision.subscribe();
                     match self.connection() {
                         Ok((bot, client, connection)) => {
-                            self.poll(bot, client, connection).await;
+                            // Alongside, so that polling does not wait for it.
+                            let settle = async {
+                                if let Ok(info) = client.identity().await
+                                    && info.allows_users_to_create_topics
+                                {
+                                    client.enable_topics().await;
+                                }
+                            };
+                            tokio::join!(settle, self.poll(bot, client.clone(), connection));
                         }
                         Err(problem) => {
                             if problem != NOT_CONNECTED {

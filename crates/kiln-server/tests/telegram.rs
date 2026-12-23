@@ -557,8 +557,8 @@ async fn a_bot_that_cannot_stop_users_creating_topics_still_works() {
     let status = scene.connect(TOKEN).await;
     assert_eq!(status["problem"], Value::Null);
     assert_eq!(scene.code().await.len(), 16);
-    let mut scene = scene.restart().await;
     let before = scene.bot.calls("setMySettings").len();
-    support::telegram::until(|| scene.bot.calls("setMySettings").len() >= before).await;
+    let mut scene = scene.restart().await;
+    support::telegram::until(|| scene.bot.calls("setMySettings").len() > before).await;
     assert_eq!(scene.status().await["problem"], Value::Null);
 }

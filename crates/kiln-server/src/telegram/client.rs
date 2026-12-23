@@ -27,6 +27,8 @@ pub(super) struct BotInfo {
     pub username: String,
     #[serde(default)]
     pub has_topics_enabled: bool,
+    #[serde(default)]
+    pub allows_users_to_create_topics: bool,
 }
 
 #[derive(Deserialize)]
@@ -264,6 +266,8 @@ impl BotClient {
         Ok(info)
     }
 
+    /// Turns topic mode on and keeps users from making topics of their own, which would have
+    /// no thread. A failure is left to show in what `getMe` says next.
     pub(super) async fn enable_topics(&self) {
         let _ = self
             .call::<bool>(
