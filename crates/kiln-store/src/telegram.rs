@@ -62,11 +62,52 @@ pub(crate) const BUTTONS_MIGRATION: &str = "
     );
 ";
 
+pub(crate) const QUESTIONS_MIGRATION: &str = "
+    CREATE TABLE IF NOT EXISTS telegram_question_drafts (
+        bot_id INTEGER NOT NULL,
+        chat_id INTEGER NOT NULL,
+        thread_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        topic_thread_id TEXT NOT NULL,
+        draft TEXT,
+        last_input TEXT,
+        PRIMARY KEY (bot_id, chat_id, thread_id, request_id)
+    );
+    CREATE INDEX IF NOT EXISTS telegram_question_drafts_topic
+        ON telegram_question_drafts (bot_id, chat_id, topic_thread_id);
+";
+
+/// A question shown in a topic, which may belong to a child of the listed thread.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TelegramQuestionDraft {
+    pub thread_id: ThreadId,
+    pub request_id: RuntimeRequestId,
+    pub topic_thread_id: ThreadId,
+    /// Retained through settlement so replay of the finishing text cannot start a turn.
+    pub last_input: Option<(String, usize)>,
+    pub step: usize,
+    pub answers: serde_json::Map<String, serde_json::Value>,
+    pub selected: Vec<usize>,
+}
+
 /// What tapping a button does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TelegramChoice {
     Decision(ApprovalDecision),
+    Question {
+        step: usize,
+        action: TelegramQuestionChoice,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TelegramQuestionChoice {
+    Option(usize),
+    Confirm,
+    Clear,
+    Skip,
 }
 
 /// What a button stands for: a choice about one request of one thread.
@@ -362,9 +403,130 @@ impl Store {
     /// Makes buttons dead: the approval ones, or every one.
     pub fn revoke_telegram_buttons(&self, approvals_only: bool) -> Result<()> {
         self.write(|conn| {
-            conn.execute(
+            let tx = conn.transaction()?;
+            tx.execute(
                 "DELETE FROM telegram_buttons WHERE approval OR NOT ?1",
                 [approvals_only],
+            )?;
+            if !approvals_only {
+                tx.execute("DELETE FROM telegram_question_drafts", [])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn open_telegram_question(
+        &self,
+        bot: i64,
+        chat: i64,
+        draft: &TelegramQuestionDraft,
+    ) -> Result<()> {
+        self.write(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO telegram_question_drafts
+                    (bot_id, chat_id, thread_id, request_id, topic_thread_id, draft)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    bot,
+                    chat,
+                    draft.thread_id.as_str(),
+                    draft.request_id.as_str(),
+                    draft.topic_thread_id.as_str(),
+                    serde_json::to_string(draft)?
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn telegram_question_drafts(
+        &self,
+        bot: i64,
+        chat: i64,
+        topic_thread: &ThreadId,
+        input: &str,
+    ) -> Result<Vec<Option<TelegramQuestionDraft>>> {
+        self.read(|conn| {
+            // A NULL draft is a settled question whose last input is being replayed.
+            let mut query = conn.prepare(
+                "SELECT draft FROM telegram_question_drafts
+                 WHERE bot_id = ?1 AND chat_id = ?2 AND topic_thread_id = ?3
+                   AND (draft IS NOT NULL OR last_input = ?4) ORDER BY rowid",
+            )?;
+            query
+                .query_map(params![bot, chat, topic_thread.as_str(), input], |row| {
+                    row.get::<_, Option<String>>(0)
+                })?
+                .map(|row| Ok(row?.map(|draft| serde_json::from_str(&draft)).transpose()?))
+                .collect()
+        })
+    }
+
+    pub fn telegram_question_draft(
+        &self,
+        bot: i64,
+        chat: i64,
+        thread: &ThreadId,
+        request: &RuntimeRequestId,
+    ) -> Result<Option<TelegramQuestionDraft>> {
+        self.read(|conn| {
+            let draft = conn
+                .query_row(
+                    "SELECT draft FROM telegram_question_drafts
+                 WHERE bot_id = ?1 AND chat_id = ?2 AND thread_id = ?3 AND request_id = ?4
+                   AND draft IS NOT NULL",
+                    params![bot, chat, thread.as_str(), request.as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(draft
+                .map(|draft| serde_json::from_str(&draft))
+                .transpose()?)
+        })
+    }
+
+    pub fn save_telegram_question_draft(
+        &self,
+        bot: i64,
+        chat: i64,
+        draft: &TelegramQuestionDraft,
+    ) -> Result<bool> {
+        self.write(|conn| {
+            let changed = conn.execute(
+                "UPDATE telegram_question_drafts SET draft = ?5, last_input = ?6
+                 WHERE bot_id = ?1 AND chat_id = ?2 AND thread_id = ?3 AND request_id = ?4
+                   AND draft IS NOT NULL",
+                params![
+                    bot,
+                    chat,
+                    draft.thread_id.as_str(),
+                    draft.request_id.as_str(),
+                    serde_json::to_string(draft)?,
+                    draft.last_input.as_ref().map(|(id, _)| id),
+                ],
+            )?;
+            Ok(changed != 0)
+        })
+    }
+
+    /// Drops saved answers after settlement, keeping the last text's ID for update replay.
+    pub fn close_settled_telegram_question_drafts(
+        &self,
+        bot: i64,
+        chat: i64,
+        thread: &ThreadId,
+    ) -> Result<()> {
+        self.write(|conn| {
+            conn.execute(
+                "UPDATE telegram_question_drafts SET draft = NULL
+                 WHERE bot_id = ?1 AND chat_id = ?2 AND thread_id = ?3 AND draft IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM projection_runtime_requests AS request
+                       WHERE request.thread_id = ?3 AND request.id = telegram_question_drafts.request_id
+                         AND request.status = 'pending'
+                   )",
+                params![bot, chat, thread.as_str()],
             )?;
             Ok(())
         })
@@ -376,9 +538,11 @@ impl Store {
         chat_id: i64,
         thread_id: &ThreadId,
         prompt: &TelegramPrompt,
+        alert_key: Option<&str>,
     ) -> Result<()> {
         self.write(|conn| {
-            conn.execute(
+            let tx = conn.transaction()?;
+            tx.execute(
                 "INSERT OR REPLACE INTO telegram_prompts
                     (bot_id, chat_id, thread_id, request_id, message_id, text, html)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -392,6 +556,14 @@ impl Store {
                     prompt.html
                 ],
             )?;
+            if let Some(key) = alert_key {
+                tx.execute(
+                    "INSERT OR REPLACE INTO telegram_sent (bot_id, chat_id, alert_key, message_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![bot_id, chat_id, key, prompt.message_id],
+                )?;
+            }
+            tx.commit()?;
             Ok(())
         })
     }

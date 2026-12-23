@@ -36,9 +36,15 @@ impl Service {
             None => None,
         };
         let answer = match button {
-            Some(button) => {
+            Some(button) if matches!(button.choice, TelegramChoice::Decision(_)) => {
                 let command_id = format!("telegram:{bot_id}:{update_id}");
                 self.respond(command_id, button).await?
+            }
+            Some(button) => {
+                let command_id =
+                    format!("telegram:{bot_id}:{chat_id}:{update_id}:press:{}", press.id);
+                self.answer_question_press((bot_id, chat_id), &command_id, button)
+                    .await?
             }
             None => GONE.into(),
         };
@@ -55,7 +61,9 @@ impl Service {
         command_id: String,
         button: TelegramButton,
     ) -> Result<String, &'static str> {
-        let TelegramChoice::Decision(decision) = button.choice;
+        let TelegramChoice::Decision(decision) = button.choice else {
+            return Ok(GONE.into());
+        };
         {
             let state = self.0.state.lock().unwrap();
             if !(state.config.remote_approvals && state.config.mode == Mode::FullContent) {

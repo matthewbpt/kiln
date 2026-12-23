@@ -22,6 +22,7 @@ mod notify;
 mod outbox;
 mod pairing;
 mod poll;
+mod questions;
 mod rpc;
 mod storage;
 mod updates;
@@ -33,7 +34,7 @@ use std::{
 
 use kiln_protocol::telegram::{Action, Mode, Status};
 use kiln_store::{Clock, SystemClock, TelegramBot, TelegramConfiguration};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::orchestrator::Orchestrator;
 
@@ -95,6 +96,7 @@ struct Inner {
     revision: watch::Sender<u64>,
     status: watch::Sender<Status>,
     outbox: Outbox,
+    question_changed: Notify,
 }
 
 struct State {
@@ -132,6 +134,7 @@ impl Service {
             revision: watch::channel(0).0,
             status: watch::channel(Status::default()).0,
             outbox: Outbox::new(),
+            question_changed: Notify::new(),
         }));
         service.publish(&service.0.state.lock().unwrap());
         service

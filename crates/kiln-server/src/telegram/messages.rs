@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::orchestrator::DispatchError;
 
-use super::{Service, commands, updates::Message};
+use super::{Service, commands, notify::Recipient, questions::TextAnswer, updates::Message};
 
 const ALERTS_ONLY: &str = "Kiln is in alerts-only mode and takes no messages or commands.";
 const TEXT_ONLY: &str =
@@ -65,6 +65,13 @@ impl Service {
             return Ok(Some(NO_THREAD.into()));
         };
         let command_id = command_id(bot_id, account.chat_id, update_id, message.message_id);
+        let recipient = Recipient { bot_id, account };
+        if let TextAnswer::Handled(reply) = self
+            .answer_question_text(recipient, &thread, &command_id, text)
+            .await?
+        {
+            return Ok(reply);
+        }
         self.send_to_thread(&thread, &command_id, text).await
     }
 
