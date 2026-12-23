@@ -306,7 +306,7 @@ impl Workspace {
                         })),
                 ),
             )
-            .child(div().text_sm().child(match (status.mode, paired) {
+            .child(telegram_text("telegram-remote-approvals-info", match (status.mode, paired) {
                 (Mode::AlertsOnly, _) => "Remote approvals need full content.",
                 (Mode::FullContent, false) => "Pair an account to turn on remote approvals.",
                 (Mode::FullContent, true) => "Adds Approve and Decline buttons to approval alerts. Approve allows that request once.",
