@@ -10,7 +10,7 @@ use kiln_protocol::{
 };
 use kiln_store::{
     TelegramButton, TelegramChoice, TelegramQuestionChoice as Choice, TelegramQuestionDraft,
-    TelegramRoute,
+    TelegramRoute, TelegramTypedAnswer,
 };
 use serde_json::{Map, Value, json};
 
@@ -259,6 +259,7 @@ impl Service {
                     thread_id,
                     request_id,
                     answers,
+                    ..
                 } => {
                     self.submit_question(&thread_id, &request_id, command_id, answers, grant, None)
                         .await
@@ -293,6 +294,7 @@ impl Service {
                     thread_id,
                     request_id,
                     answers,
+                    ..
                 }) => {
                     self.submit_question(&thread_id, &request_id, command_id, answers, grant, None)
                         .await?
@@ -317,15 +319,22 @@ impl Service {
     ) -> Result<Option<TelegramRoute>, &'static str> {
         let question = &questions[draft.step];
         let mut advanced = false;
+        let typed = matches!(input, Input::Text(_));
         let route = match apply_input(question, &mut draft, input) {
             Next::Stay(reply) => TelegramRoute::Say { text: Some(reply) },
             Next::Advance(value) if draft.step + 1 == questions.len() => {
                 let mut answers = draft.answers.clone();
-                answers.extend(value.map(|value| (question.id.clone(), value)));
+                if !typed {
+                    answers.extend(value.map(|value| (question.id.clone(), value)));
+                }
                 TelegramRoute::Answer {
                     thread_id: draft.thread_id.clone(),
                     request_id: draft.request_id.clone(),
                     answers,
+                    typed: typed.then(|| TelegramTypedAnswer {
+                        question_id: question.id.clone(),
+                        trim: question.initial_answer.is_none(),
+                    }),
                 }
             }
             Next::Advance(value) => {

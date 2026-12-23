@@ -1225,7 +1225,7 @@ async fn text_typed_while_a_secret_card_is_pending_is_neither_sent_nor_stored() 
 }
 
 #[tokio::test]
-async fn a_secret_request_opened_after_routing_blocks_chat_at_commit() {
+async fn a_late_secret_refusal_survives_restart_and_redelivery() {
     let mut scene = Scene::paired().await;
     let (thread, topic) = scene.thread().await;
     scene
@@ -1236,7 +1236,8 @@ async fn a_secret_request_opened_after_routing_blocks_chat_at_commit() {
     until(|| scene.fake.turns().len() == 2).await;
 
     let mut held = scene.pauses.hold(kiln_server::telegram::pauses::COMMIT);
-    scene.type_in_topic(3, topic, "late secret");
+    let update = support::telegram::typed(3, topic, "late secret");
+    scene.bot.push(update.clone());
     held.reached().await;
     let asked = request_secret(&scene.fake);
     scene.alert("Needs a secret").await;
@@ -1258,6 +1259,52 @@ async fn a_secret_request_opened_after_routing_blocks_chat_at_commit() {
         .bot
         .wait_sent(OWNER, "Secrets can only be entered in Kiln")
         .await;
+    asked.abort();
+
+    let scene = scene.restart().await;
+    support::telegram::replay(&scene, update).await;
+    assert!(
+        scene
+            .messages(&thread)
+            .await
+            .iter()
+            .all(|message| message["text"] != "late secret"),
+        "redelivery committed the refused text"
+    );
+    until(|| scene.said("Secrets can only be entered in Kiln") == 2).await;
+}
+
+#[tokio::test]
+async fn a_final_typed_answer_is_not_stored_before_its_secret_check() {
+    let mut scene = Scene::paired().await;
+    scene
+        .fake
+        .script(|ctx| question_then_reply(ctx, "pick", "Done"));
+    scene.launch("Ask").await;
+    let (topic, _) = scene.alert("Post it?").await;
+
+    let mut held = scene.pauses.hold(kiln_server::telegram::pauses::COMMIT);
+    scene.type_in_topic(2, topic, "typed before a late secret");
+    held.reached().await;
+    let store = scene.harness.server.orchestrator().store();
+    let route = store
+        .telegram_route(123456, "telegram:123456:4242:2:2")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&route)
+            .unwrap()
+            .contains("typed before a late secret")
+    );
+
+    let asked = request_secret(&scene.fake);
+    scene.alert("Needs a secret").await;
+    held.release();
+    scene
+        .bot
+        .wait_sent(OWNER, "Secrets can only be entered in Kiln")
+        .await;
+    assert!(scene.fake.responses().is_empty());
     asked.abort();
 }
 

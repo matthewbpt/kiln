@@ -37,10 +37,12 @@ const ARCHIVED: &str =
     "That thread is archived, so nothing was sent. Unarchive it in Kiln to message it.";
 pub(super) const NOT_DELIVERED: &str = "Could not deliver a Telegram message.";
 
-/// The topic whose current requests can take priority over routed text.
-pub(super) enum TextCommit {
-    ChatOrPrompt(ThreadId),
-    Answer(ThreadId),
+/// The saved update and topic whose current requests can take priority over routed text.
+pub(super) struct TextCommit {
+    pub recipient: Recipient,
+    pub command_id: String,
+    pub topic: ThreadId,
+    pub answering: bool,
 }
 
 const QUESTION_PENDING: &str = "A question is waiting. Answer it before sending more text.";
@@ -102,15 +104,28 @@ impl Service {
             TelegramRoute::Say { text } => text,
             TelegramRoute::Send { thread_id } => {
                 let text = message.text.as_deref().unwrap_or_default();
-                self.send_to_thread(&thread_id, &command_id, text, grant)
+                self.send_to_thread(recipient, &thread_id, &command_id, text, grant)
                     .await?
             }
             TelegramRoute::Answer {
                 thread_id,
                 request_id,
-                answers,
+                mut answers,
+                typed,
             } => {
-                let topic = self.text_topic(recipient, message)?.map(TextCommit::Answer);
+                if let Some(typed) = typed {
+                    let value = message.text.as_deref().unwrap_or_default();
+                    let value = if typed.trim { value.trim() } else { value };
+                    answers.insert(typed.question_id, json!(value));
+                }
+                let topic = self
+                    .text_topic(recipient, message)?
+                    .map(|topic| TextCommit {
+                        recipient,
+                        command_id: command_id.clone(),
+                        topic,
+                        answering: true,
+                    });
                 let said = self
                     .submit_question(&thread_id, &request_id, &command_id, answers, grant, topic)
                     .await?;
@@ -131,7 +146,12 @@ impl Service {
                         prompt,
                         grant,
                         self.text_topic(recipient, message)?
-                            .map(TextCommit::ChatOrPrompt),
+                            .map(|topic| TextCommit {
+                                recipient,
+                                command_id: command_id.clone(),
+                                topic,
+                                answering: false,
+                            }),
                     )
                     .await;
             }
@@ -245,6 +265,7 @@ impl Service {
     /// queue. `Some` is why the thread did not take it.
     async fn send_to_thread(
         &self,
+        recipient: Recipient,
         thread: &ThreadId,
         command_id: &str,
         text: &str,
@@ -263,7 +284,12 @@ impl Service {
             "dispatchMode": {"type": "queue_after_active"},
         }))
         .map_err(|_| NOT_DELIVERED)?;
-        let guard = TextCommit::ChatOrPrompt(thread.clone());
+        let guard = TextCommit {
+            recipient,
+            command_id: command_id.to_owned(),
+            topic: thread.clone(),
+            answering: false,
+        };
         Ok(
             match self
                 .commit_if(command, grant, NOT_DELIVERED, Some(guard))
@@ -298,24 +324,39 @@ impl Service {
         &self,
         store: &Store,
         route: &TextCommit,
+        grant: Grant,
     ) -> Result<(), crate::orchestrator::DispatchError> {
         use crate::orchestrator::DispatchError;
-        let thread = match route {
-            TextCommit::ChatOrPrompt(thread) | TextCommit::Answer(thread) => thread,
-        };
-        let sources = topic_sources(store, thread)?;
-        if self.secret_pending(&sources) {
-            return Err(DispatchError::Rejected(SECRETS_IN_KILN.into()));
-        }
-        if matches!(route, TextCommit::ChatOrPrompt(_))
+        let sources = topic_sources(store, &route.topic)?;
+        let reason = if self.secret_pending(&sources) {
+            SECRETS_IN_KILN
+        } else if !route.answering
             && sources
                 .iter()
                 .flat_map(asks)
                 .any(|ask| matches!(ask, Ask::Question(_)))
         {
-            return Err(DispatchError::Rejected(QUESTION_PENDING.into()));
+            QUESTION_PENDING
+        } else {
+            return Ok(());
+        };
+
+        // Preserve the refusal before releasing the commit lane. Settings and this write
+        // both take the state lock, so it cannot overwrite a revocation tombstone.
+        let _state = self.0.state.lock().unwrap();
+        if !self.0.gate.holds(grant) {
+            return Err(DispatchError::Rejected(super::CHANGED.into()));
         }
-        Ok(())
+        store.save_telegram_route(
+            route.recipient.bot_id,
+            route.recipient.account.chat_id,
+            &route.command_id,
+            &TelegramRoute::Say {
+                text: Some(reason.into()),
+            },
+            self.now(),
+        )?;
+        Err(DispatchError::Rejected(reason.into()))
     }
 
     /// Whether a secret is being asked for, by a secret card or by a question.

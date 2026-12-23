@@ -563,7 +563,7 @@ impl Service {
             // The lane also serializes request updates from reporting children. Do these
             // reads before taking the settings gate, which is held only over the write.
             if let Some(text) = &text {
-                service.check_text_commit(store, text)?;
+                service.check_text_commit(store, text, grant)?;
             }
             let pass = service
                 .0

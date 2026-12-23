@@ -165,6 +165,9 @@ pub enum TelegramRoute {
         thread_id: ThreadId,
         request_id: RuntimeRequestId,
         answers: serde_json::Map<String, serde_json::Value>,
+        /// The last typed value comes from the update itself, after its route is loaded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        typed: Option<TelegramTypedAnswer>,
     },
     /// It is the prompt of a new thread. Recording this ends the wait for one.
     NewThread { project_id: ProjectId },
@@ -178,6 +181,13 @@ pub struct TelegramProgress {
     pub content: String,
     /// Absent for checkpoints written before the title was stored.
     pub title: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramTypedAnswer {
+    pub question_id: String,
+    pub trim: bool,
 }
 
 /// One part of an alert that Telegram has accepted.
