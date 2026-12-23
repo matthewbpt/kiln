@@ -99,10 +99,7 @@ pub struct RefList {
 impl RefList {
     /// The branch a new worktree starts from unless told otherwise: the default, else the current.
     fn default_base(&self) -> Option<&GitRef> {
-        self.refs
-            .iter()
-            .find(|r| r.is_default)
-            .or_else(|| self.refs.iter().find(|r| r.current))
+        kiln_domain::new_thread::default_base(&self.refs, |r| r.is_default, |r| r.current)
     }
 
     fn current(&self) -> Option<&GitRef> {

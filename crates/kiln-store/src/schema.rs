@@ -182,6 +182,8 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         crate::telegram::MIGRATION.to_owned(),
         crate::telegram::ALERTS_MIGRATION.to_owned(),
         crate::telegram::BUTTONS_MIGRATION.to_owned(),
+        crate::telegram::MENU_BUTTONS_MIGRATION.to_owned(),
+        crate::telegram::NEW_THREAD_MIGRATION.to_owned(),
         crate::telegram::QUESTIONS_MIGRATION.to_owned(),
     ];
     let applied = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? as usize;

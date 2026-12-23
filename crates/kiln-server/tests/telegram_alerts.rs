@@ -776,7 +776,7 @@ async fn an_option_answers_a_question_with_remote_approvals_off() {
 }
 
 #[tokio::test]
-async fn typed_text_answers_the_question_instead_of_starting_another_turn() {
+async fn typed_text_answers_the_question_even_while_new_waits_in_the_same_topic() {
     let mut scene = Scene::paired().await;
     scene
         .fake
@@ -784,8 +784,21 @@ async fn typed_text_answers_the_question_instead_of_starting_another_turn() {
     scene.launch("Review").await;
 
     let (topic, _) = scene.alert("Publish the draft?").await;
-    scene.type_in_topic(2, topic, "Wait until Friday");
-    scene.bot.handled(2).await;
+    scene.type_in_topic(2, topic, "/new");
+    let projects = scene.buttons("Which project?").await;
+    let (_, project) = projects.iter().find(|(label, _)| label == "Demo").unwrap();
+    let mut picked = press(3, OWNER, project);
+    picked["callback_query"]["message"]["message_thread_id"] = json!(topic);
+    scene.bot.push(picked);
+    scene
+        .bot
+        .wait_for("editMessageText", |p| {
+            p["text"] == "Send the prompt for a new thread in Demo."
+        })
+        .await;
+
+    scene.type_in_topic(4, topic, "Wait until Friday");
+    scene.bot.handled(4).await;
     until(|| !scene.fake.responses().is_empty()).await;
     assert_eq!(
         scene.fake.responses()[0].answers,

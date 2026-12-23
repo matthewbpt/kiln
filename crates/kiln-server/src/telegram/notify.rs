@@ -623,7 +623,10 @@ impl Service {
             {
                 part.buttons = self.buttons(recipient, thread, offer)?;
             }
-            let outcome = match self.ensure_topic(recipient, client, thread, &applies).await {
+            let outcome = match self
+                .ensure_topic(recipient, client, thread, patience, &applies)
+                .await
+            {
                 Ok(Some(topic)) => self
                     .0
                     .outbox
@@ -862,13 +865,15 @@ impl Service {
     }
 
     /// The thread's topic, made if it has none.
-    async fn ensure_topic<A: Future<Output = bool>>(
+    pub(super) async fn ensure_topic<A: Future<Output = bool>>(
         &self,
         recipient: Recipient,
         client: &BotClient,
         thread: &ThreadId,
+        patience: Patience,
         applies: impl Fn() -> A,
     ) -> Result<Option<i64>, Error> {
+        let _one_at_a_time = self.0.topics.lock().await;
         if let Some(topic) = self.topic(recipient, thread) {
             return Ok(Some(topic.topic_id));
         }
@@ -877,7 +882,6 @@ impl Service {
         };
         let name = topic_name(&projection.thread.title);
         let chat = recipient.account.chat_id;
-        let patience = Patience::Persist(self.0.options.retry);
         let create = || client.create_topic(chat, &name);
         let Some(topic_id) = self.0.outbox.run(patience, applies, create).await? else {
             return Ok(None);

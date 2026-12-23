@@ -3,7 +3,7 @@
 
 use kiln_protocol::telegram::Mode;
 
-use super::Service;
+use super::{Service, client::Text};
 
 /// A command as the menu lists it.
 #[derive(serde::Serialize)]
@@ -14,7 +14,10 @@ pub(super) struct Entry {
 }
 
 /// The commands that work.
-const MENU: &[Entry] = &[];
+const MENU: &[Entry] = &[Entry {
+    command: "new",
+    description: "Start a new thread",
+}];
 
 /// The menu of the paired chat in this mode.
 pub(super) fn menu(mode: Mode) -> &'static [Entry] {
@@ -35,12 +38,21 @@ pub(super) fn named(text: &str) -> Option<&str> {
 }
 
 impl Service {
-    /// What to say to a command. None of them reaches an agent.
-    pub(super) fn on_command(&self, name: &str) -> String {
-        match name {
+    /// What to say to a command. None of them reaches an agent. `Err` leaves the update to be
+    /// handled again.
+    pub(super) fn on_command(&self, name: &str) -> Result<Text, &'static str> {
+        Ok(match name {
             // Telegram's own greeting, sent when the chat is opened.
-            "start" => "Kiln is connected. Type in a thread's topic to message it.".into(),
-            _ => format!("Kiln has no /{name} command, so nothing was sent."),
-        }
+            "start" => "Kiln is connected. Type in a thread's topic to message it, or send /new \
+                        to start a thread."
+                .into(),
+            "new" => self.project_list(0)?,
+            _ => Text::from(
+                format!(
+                    "Kiln has no /{name} command, so nothing was sent. Send /new to start a thread."
+                )
+                .as_str(),
+            ),
+        })
     }
 }

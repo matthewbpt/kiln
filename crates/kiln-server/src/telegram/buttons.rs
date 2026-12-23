@@ -8,7 +8,7 @@ use kiln_protocol::{
 use kiln_store::{TelegramButton, TelegramChoice};
 use serde_json::json;
 
-use super::{Service, client::BotClient, updates::Press};
+use super::{Service, client::BotClient, poll::Reply, updates::Press};
 use crate::orchestrator::DispatchError;
 
 const GONE: &str = "That button no longer works.";
@@ -25,7 +25,7 @@ impl Service {
         client: &BotClient,
         (bot_id, chat_id, update_id): (i64, i64, i64),
         press: &Press,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Vec<Reply>, &'static str> {
         let button = match &press.data {
             Some(data) => self
                 .0
@@ -35,6 +35,7 @@ impl Service {
                 .map_err(|_| UNREADABLE)?,
             None => None,
         };
+        let mut replies = Vec::new();
         let answer = match button {
             Some(button) if matches!(button.choice, TelegramChoice::Decision(_)) => {
                 let command_id = format!("telegram:{bot_id}:{update_id}");
@@ -46,12 +47,31 @@ impl Service {
                 self.answer_question_press((bot_id, chat_id), &command_id, button)
                     .await?
             }
-            None => GONE.into(),
+            None => {
+                let menu = match &press.data {
+                    Some(data) => self
+                        .0
+                        .storage
+                        .store
+                        .telegram_menu_button(data)
+                        .map_err(|_| UNREADABLE)?,
+                    None => None,
+                };
+                match menu {
+                    Some(menu) if self.0.state.lock().unwrap().config.mode == Mode::FullContent => {
+                        let (answer, reply) =
+                            self.on_menu((bot_id, chat_id), menu, &press.message)?;
+                        replies.extend(reply);
+                        answer
+                    }
+                    _ => GONE.into(),
+                }
+            }
         };
         // A late answer is refused; that is no reason to handle the press again.
         let answer: String = answer.chars().take(ANSWER_LIMIT).collect();
         let _ = client.answer_press(&press.id, &answer).await;
-        Ok(())
+        Ok(replies)
     }
 
     /// Makes the choice a button stands for, if its request is still waiting for one. Returns

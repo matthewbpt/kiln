@@ -327,8 +327,8 @@ async fn what_cannot_reach_a_thread_is_explained_and_reaches_no_agent() {
         .await;
     scene
         .refused(
-            typed(5, topic, "/new@kiln_test_bot now"),
-            "Kiln has no /new command",
+            typed(5, topic, "/next@kiln_test_bot now"),
+            "Kiln has no /next command",
         )
         .await;
     let mut photo = typed(6, topic, "");
@@ -412,6 +412,7 @@ async fn the_command_menu_of_the_paired_chat_is_kept_to_what_works() {
     let menu = scene.bot.wait_for("setMyCommands", |_| true).await;
     assert_eq!(
         menu,
-        json!({"scope": {"type": "chat", "chat_id": OWNER}, "commands": []})
+        json!({"scope": {"type": "chat", "chat_id": OWNER},
+               "commands": [{"command": "new", "description": "Start a new thread"}]})
     );
 }

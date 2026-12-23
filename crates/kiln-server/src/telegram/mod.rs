@@ -6,6 +6,7 @@
 //! - `pairing`: the one-time code.
 //! - `poll`: the long poll; `messages` and `buttons` are what the paired account's updates do.
 //! - `commands`: slash commands, and the menu that lists them.
+//! - `new_thread`: `/new`, from the list of projects to the thread its next message starts.
 //! - `notify`: watching threads and sending alerts into their topics; `describe` words them.
 //! - `content`: splitting and formatting.
 //! - `outbox`: the rate-limited queue everything is sent through.
@@ -18,6 +19,7 @@ mod commands;
 mod content;
 mod describe;
 mod messages;
+mod new_thread;
 mod notify;
 mod outbox;
 mod pairing;
@@ -36,7 +38,7 @@ use kiln_protocol::telegram::{Action, Mode, Status};
 use kiln_store::{Clock, SystemClock, TelegramBot, TelegramConfiguration};
 use tokio::sync::{Notify, watch};
 
-use crate::orchestrator::Orchestrator;
+use crate::{ServerState, orchestrator::Orchestrator};
 
 use self::{
     client::{Api, BotClient, Error},
@@ -91,6 +93,10 @@ struct Inner {
     api: Api,
     storage: Storage,
     orchestrator: Orchestrator,
+    /// The rest of the server, for its settings.
+    server: Arc<ServerState>,
+    /// Held while a topic is looked up and made, so that a thread gets only one.
+    topics: tokio::sync::Mutex<()>,
     state: Mutex<State>,
     /// Bumped by every change to the configuration. Work started for the old one is dropped.
     revision: watch::Sender<u64>,
@@ -107,11 +113,8 @@ struct State {
 }
 
 impl Service {
-    pub(crate) fn new(
-        orchestrator: Orchestrator,
-        home: &std::path::Path,
-        options: Options,
-    ) -> Self {
+    pub(crate) fn new(server: Arc<ServerState>, home: &std::path::Path, options: Options) -> Self {
+        let orchestrator = server.orchestrator.clone();
         let store = orchestrator.store().clone();
         let (config, problem) = match store.telegram_configuration() {
             Ok(config) => (config, None),
@@ -125,6 +128,8 @@ impl Service {
             options,
             storage: Storage::new(store, home),
             orchestrator,
+            server,
+            topics: Default::default(),
             state: Mutex::new(State {
                 config,
                 challenge: None,
