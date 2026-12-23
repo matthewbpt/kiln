@@ -7,11 +7,11 @@ use crate::{Result, Store};
 use kiln_protocol::telegram::Mode;
 
 pub(crate) const MIGRATION: &str = "
-    CREATE TABLE telegram_connection (
+    CREATE TABLE IF NOT EXISTS telegram_connection (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         configuration TEXT NOT NULL
     );
-    CREATE TABLE telegram_offsets (
+    CREATE TABLE IF NOT EXISTS telegram_offsets (
         bot_id INTEGER PRIMARY KEY,
         update_id INTEGER NOT NULL,
         handled_at INTEGER NOT NULL
