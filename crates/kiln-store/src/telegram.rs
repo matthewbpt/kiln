@@ -62,6 +62,27 @@ pub(crate) const BUTTONS_MIGRATION: &str = "
     );
 ";
 
+pub(crate) const MENU_BUTTONS_MIGRATION: &str = "
+    CREATE TABLE IF NOT EXISTS telegram_menu_buttons (
+        id TEXT PRIMARY KEY,
+        action TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+";
+
+/// What tapping a button outside a runtime request does.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum TelegramMenuAction {
+    OpenThread { thread_id: ThreadId },
+    ThreadPage { page: usize },
+    SnoozeThread { thread_id: ThreadId, minutes: i64 },
+}
+
 /// What tapping a button does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -264,6 +285,17 @@ impl Store {
         })
     }
 
+    /// Forgets a deleted topic only if another sender has not already replaced it.
+    pub fn forget_telegram_topic(&self, bot_id: i64, chat_id: i64, topic_id: i64) -> Result<()> {
+        self.write(|conn| {
+            conn.execute(
+                "DELETE FROM telegram_topics WHERE bot_id = ?1 AND chat_id = ?2 AND topic_id = ?3",
+                params![bot_id, chat_id, topic_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Whether the alert named `key` has reached this chat.
     pub fn telegram_alert_sent(&self, bot_id: i64, chat_id: i64, key: &str) -> Result<bool> {
         self.read(|conn| {
@@ -362,11 +394,49 @@ impl Store {
     /// Makes buttons dead: the approval ones, or every one.
     pub fn revoke_telegram_buttons(&self, approvals_only: bool) -> Result<()> {
         self.write(|conn| {
-            conn.execute(
+            let tx = conn.transaction()?;
+            tx.execute(
                 "DELETE FROM telegram_buttons WHERE approval OR NOT ?1",
                 [approvals_only],
             )?;
+            if !approvals_only {
+                tx.execute("DELETE FROM telegram_menu_buttons", [])?;
+            }
+            tx.commit()?;
             Ok(())
+        })
+    }
+
+    pub fn save_telegram_menu_buttons(
+        &self,
+        buttons: &[(String, TelegramMenuAction)],
+        created_at: i64,
+    ) -> Result<()> {
+        self.write(|conn| {
+            let tx = conn.transaction()?;
+            for (id, action) in buttons {
+                tx.execute(
+                    "INSERT INTO telegram_menu_buttons (id, action, created_at) VALUES (?1, ?2, ?3)",
+                    params![id, serde_json::to_string(action)?, created_at],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn telegram_menu_button(&self, id: &str) -> Result<Option<TelegramMenuAction>> {
+        self.read(|conn| {
+            let action: Option<String> = conn
+                .query_row(
+                    "SELECT action FROM telegram_menu_buttons WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            action
+                .map(|action| serde_json::from_str(&action).map_err(Into::into))
+                .transpose()
         })
     }
 

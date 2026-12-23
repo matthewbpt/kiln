@@ -432,15 +432,36 @@ impl Service {
             .unwrap_or_default()
     }
 
-    fn save_topic(&self, recipient: Recipient, thread: &ThreadId, topic: Option<&TelegramTopic>) {
-        if let Err(error) = self.0.storage.store.save_telegram_topic(
-            recipient.bot_id,
-            recipient.account.chat_id,
-            thread,
-            topic,
-        ) {
-            tracing::warn!(%thread, %error, "Could not save a Telegram topic");
-        }
+    fn save_topic(
+        &self,
+        recipient: Recipient,
+        thread: &ThreadId,
+        topic: &TelegramTopic,
+    ) -> Result<(), Error> {
+        self.0
+            .storage
+            .store
+            .save_telegram_topic(
+                recipient.bot_id,
+                recipient.account.chat_id,
+                thread,
+                Some(topic),
+            )
+            .map_err(|error| {
+                tracing::warn!(%thread, %error, "Could not save a Telegram topic");
+                Error::Rejected
+            })
+    }
+
+    fn forget_topic(&self, recipient: Recipient, topic: i64) -> Result<(), Error> {
+        self.0
+            .storage
+            .store
+            .forget_telegram_topic(recipient.bot_id, recipient.account.chat_id, topic)
+            .map_err(|error| {
+                tracing::warn!(%topic, %error, "Could not forget a Telegram topic");
+                Error::Rejected
+            })
     }
 
     fn check_name(
@@ -574,15 +595,17 @@ impl Service {
             {
                 part.buttons = vec![self.buttons(recipient, offer)?];
             }
-            let outcome = match self.ensure_topic(recipient, client, thread, &applies).await {
-                Ok(Some(topic)) => self
+            let topic = self
+                .ensure_topic(recipient, client, thread, patience, &applies)
+                .await?;
+            let outcome = match topic {
+                Some(topic) => self
                     .0
                     .outbox
                     .send(client, (chat, Some(topic)), &part, patience, &applies)
                     .await
                     .map(|message| message.map(|message| (topic, message))),
-                Ok(None) => Ok(None),
-                Err(error) => Err(error),
+                None => Ok(None),
             };
             match outcome {
                 Ok(Some((topic, message))) if message.topic == Some(topic) => {
@@ -603,18 +626,20 @@ impl Service {
                         self.save_prompt(recipient, offer, message.message_id, part);
                     }
                 }
-                Ok(Some((_, stray))) => {
+                Ok(Some((topic, stray))) => {
                     let delete = || client.delete(chat, stray.message_id);
                     let _ = self.0.outbox.run(patience, async || true, delete).await;
                     if replaced {
                         return Err(Error::Rejected);
                     }
                     replaced = true;
-                    self.save_topic(recipient, thread, None);
+                    self.forget_topic(recipient, topic)?;
                 }
                 Err(Error::TopicGone) if !replaced => {
                     replaced = true;
-                    self.save_topic(recipient, thread, None);
+                    if let Some(topic) = topic {
+                        self.forget_topic(recipient, topic)?;
+                    }
                 }
                 Err(error) => return Err(error),
                 Ok(None) => {
@@ -754,6 +779,7 @@ impl Service {
         recipient: Recipient,
         client: &BotClient,
         thread: &ThreadId,
+        patience: Patience,
         applies: impl Fn() -> A,
     ) -> Result<Option<i64>, Error> {
         if let Some(topic) = self.topic(recipient, thread) {
@@ -764,14 +790,57 @@ impl Service {
         };
         let name = topic_name(&projection.thread.title);
         let chat = recipient.account.chat_id;
-        let patience = Patience::Persist(self.0.options.retry);
-        let create = || client.create_topic(chat, &name);
-        let Some(topic_id) = self.0.outbox.run(patience, applies, create).await? else {
-            return Ok(None);
+        let create = || async {
+            // A picker and an alert can both request this topic. Check and save while
+            // holding the outbox slot so only one of them creates it.
+            if let Some(topic) = self.topic(recipient, thread) {
+                return Ok(topic.topic_id);
+            }
+            let topic_id = client.create_topic(chat, &name).await?;
+            let topic = TelegramTopic {
+                topic_id,
+                name: name.clone(),
+            };
+            self.save_topic(recipient, thread, &topic)?;
+            Ok(topic_id)
         };
-        let topic = TelegramTopic { topic_id, name };
-        self.save_topic(recipient, thread, Some(&topic));
-        Ok(Some(topic_id))
+        self.0.outbox.run(patience, applies, create).await
+    }
+
+    pub(super) async fn open_thread_topic<A: Future<Output = bool>>(
+        &self,
+        recipient: Recipient,
+        client: &BotClient,
+        thread: &ThreadId,
+        applies: impl Fn() -> A,
+    ) -> Result<Option<i64>, Error> {
+        if self.topic(recipient, thread).is_some() {
+            // Telegram doesn't report topic deletions. A same-name edit can verify that
+            // a saved topic still exists without posting a message to it.
+            let check = || async {
+                let Some(topic) = self.topic(recipient, thread) else {
+                    return Ok(None);
+                };
+                match client
+                    .rename_topic(recipient.account.chat_id, topic.topic_id, &topic.name)
+                    .await
+                {
+                    Ok(()) | Err(Error::NotModified) => Ok(Some(topic.topic_id)),
+                    Err(Error::TopicGone) => {
+                        self.forget_topic(recipient, topic.topic_id)?;
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            match self.0.outbox.run(Patience::Brief, &applies, check).await? {
+                None => return Ok(None),
+                Some(Some(topic)) => return Ok(Some(topic)),
+                Some(None) => {}
+            }
+        }
+        self.ensure_topic(recipient, client, thread, Patience::Brief, applies)
+            .await
     }
 
     async fn rename(
@@ -780,7 +849,7 @@ impl Service {
         client: &BotClient,
         thread: &ThreadId,
     ) -> Result<bool, Error> {
-        let Some(mut topic) = self.topic(recipient, thread) else {
+        let Some(topic) = self.topic(recipient, thread) else {
             return Ok(false);
         };
         let Some(projection) = self.load(thread).await else {
@@ -791,20 +860,30 @@ impl Service {
             return Ok(false);
         }
         let applies = async || self.recipient() == Some(recipient);
-        let rename = || client.rename_topic(recipient.account.chat_id, topic.topic_id, &name);
-        let patience = Patience::Persist(self.0.options.retry);
-        match self.0.outbox.run(patience, applies, rename).await {
-            Ok(None) => return Ok(false),
-            // Deleted by the user: the next alert makes another.
-            Err(Error::TopicGone) => {
-                self.save_topic(recipient, thread, None);
+        let rename = || async {
+            let Some(mut topic) = self.topic(recipient, thread) else {
                 return Ok(false);
+            };
+            match client
+                .rename_topic(recipient.account.chat_id, topic.topic_id, &name)
+                .await
+            {
+                Ok(()) | Err(Error::NotModified) => {}
+                Err(Error::TopicGone) => {
+                    self.forget_topic(recipient, topic.topic_id)?;
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
             }
-            Ok(Some(())) | Err(Error::NotModified) => {}
-            Err(error) => return Err(error),
-        }
-        topic.name = name;
-        self.save_topic(recipient, thread, Some(&topic));
-        Ok(true)
+            topic.name.clone_from(&name);
+            self.save_topic(recipient, thread, &topic)?;
+            Ok(true)
+        };
+        let patience = Patience::Persist(self.0.options.retry);
+        self.0
+            .outbox
+            .run(patience, applies, rename)
+            .await
+            .map(Option::unwrap_or_default)
     }
 }

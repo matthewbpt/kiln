@@ -5,10 +5,16 @@ use kiln_protocol::{
     orchestration::{ApprovalDecision, Command, RuntimeRequestStatus},
     telegram::Mode,
 };
-use kiln_store::{TelegramButton, TelegramChoice};
+use kiln_store::{TelegramButton, TelegramChoice, TelegramMenuAction};
 use serde_json::json;
+use tokio::sync::watch;
 
-use super::{Service, client::BotClient, updates::Press};
+use super::{
+    CHANGED, Service,
+    client::{BotClient, Button, Text},
+    notify::Recipient,
+    updates::Press,
+};
 use crate::orchestrator::DispatchError;
 
 const GONE: &str = "That button no longer works.";
@@ -23,9 +29,45 @@ impl Service {
     pub(super) async fn on_press(
         &self,
         client: &BotClient,
-        (bot_id, chat_id, update_id): (i64, i64, i64),
+        recipient: Recipient,
+        update_id: i64,
         press: &Press,
-    ) -> Result<(), &'static str> {
+        connection: &watch::Receiver<u64>,
+    ) -> Result<Option<Text>, &'static str> {
+        let (bot_id, chat_id) = (recipient.bot_id, recipient.account.chat_id);
+        if let Some(data) = &press.data
+            && let Some(action) = self
+                .0
+                .storage
+                .store
+                .telegram_menu_button(data)
+                .map_err(|_| UNREADABLE)?
+            && self.full_content(connection)
+        {
+            let reply = match action {
+                TelegramMenuAction::SnoozeThread { thread_id, minutes } => {
+                    let command_id = format!(
+                        "telegram:{bot_id}:{chat_id}:{update_id}:snooze:{}",
+                        press.id
+                    );
+                    let answer = self.snooze_thread(thread_id, minutes, command_id).await?;
+                    answer_press(client, press, &answer).await;
+                    None
+                }
+                TelegramMenuAction::ThreadPage { page } => {
+                    answer_press(client, press, "").await;
+                    Some(self.threads_page(page, connection).await?)
+                }
+                TelegramMenuAction::OpenThread { thread_id } => {
+                    answer_press(client, press, "").await;
+                    Some(
+                        self.open_thread(client, recipient, &thread_id, connection)
+                            .await?,
+                    )
+                }
+            };
+            return Ok(reply);
+        }
         let button = match &press.data {
             Some(data) => self
                 .0
@@ -42,10 +84,48 @@ impl Service {
             }
             None => GONE.into(),
         };
-        // A late answer is refused; that is no reason to handle the press again.
-        let answer: String = answer.chars().take(ANSWER_LIMIT).collect();
-        let _ = client.answer_press(&press.id, &answer).await;
-        Ok(())
+        answer_press(client, press, &answer).await;
+        Ok(None)
+    }
+
+    pub(super) fn full_content(&self, connection: &watch::Receiver<u64>) -> bool {
+        let state = self.0.state.lock().unwrap();
+        state.config.mode == Mode::FullContent && !connection.has_changed().unwrap_or(true)
+    }
+
+    /// Builds a keyboard of opaque actions before it can be delivered to the paired account.
+    pub(super) fn menu_text(
+        &self,
+        text: String,
+        rows: Vec<Vec<(String, TelegramMenuAction)>>,
+        connection: &watch::Receiver<u64>,
+    ) -> Result<Text, &'static str> {
+        let mut actions = Vec::new();
+        let buttons = rows
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|(label, action)| {
+                        let id = uuid::Uuid::new_v4().simple().to_string();
+                        actions.push((id.clone(), action));
+                        Button { label, data: id }
+                    })
+                    .collect()
+            })
+            .collect();
+        let state = self.0.state.lock().unwrap();
+        if state.config.mode != Mode::FullContent || connection.has_changed().unwrap_or(true) {
+            return Err(CHANGED);
+        }
+        self.0
+            .storage
+            .store
+            .save_telegram_menu_buttons(&actions, self.now())
+            .map_err(|_| UNREADABLE)?;
+        Ok(Text {
+            buttons,
+            ..Text::from(text)
+        })
     }
 
     /// Makes the choice a button stands for, if its request is still waiting for one. Returns
@@ -106,4 +186,10 @@ impl Service {
                 })
         }))
     }
+}
+
+async fn answer_press(client: &BotClient, press: &Press, answer: &str) {
+    // A late answer is refused; that is no reason to handle the press again.
+    let answer: String = answer.chars().take(ANSWER_LIMIT).collect();
+    let _ = client.answer_press(&press.id, &answer).await;
 }

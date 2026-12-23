@@ -11,6 +11,7 @@ use tokio::{
 use super::{
     SAVE_ERROR, Service,
     client::{BotClient, Error, Text},
+    notify::Recipient,
     outbox::Patience,
     updates::{Incoming, Message, Update},
 };
@@ -24,7 +25,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 struct Reply {
     chat_id: i64,
     topic: Option<i64>,
-    text: String,
+    text: Text,
 }
 
 impl Service {
@@ -51,19 +52,33 @@ impl Service {
     ) {
         while let Some(reply) = queue.recv().await {
             let applies = async || !connection.has_changed().unwrap_or(true);
-            let text = Text::from(reply.text.as_str());
             let sent = self
                 .0
                 .outbox
                 .send(
                     client,
                     (reply.chat_id, reply.topic),
-                    &text,
+                    &reply.text,
                     Patience::Brief,
                     applies,
                 )
                 .await;
-            self.set_send_problem(connection, sent.err().map(Error::message));
+            let problem = match sent {
+                Ok(Some(sent)) if reply.topic.is_some() && sent.topic != reply.topic => {
+                    let _ = self
+                        .0
+                        .outbox
+                        .run(
+                            Patience::Brief,
+                            async || true,
+                            || client.delete(reply.chat_id, sent.message_id),
+                        )
+                        .await;
+                    Some(Error::TopicGone.message())
+                }
+                result => result.err().map(Error::message),
+            };
+            self.set_send_problem(connection, problem);
         }
         std::future::pending().await
     }
@@ -180,7 +195,7 @@ impl Service {
             }
             Incoming::Paired(message) => {
                 let account = paired.expect("paired");
-                self.on_message(bot_id, update.update_id, account, message)
+                self.on_message(bot_id, update.update_id, account, message, connection)
                     .await?
                     .map(|text| Reply {
                         chat_id: account.chat_id,
@@ -189,10 +204,20 @@ impl Service {
                     })
             }
             Incoming::Pressed(press) => {
-                let chat_id = paired.expect("paired").chat_id;
-                self.on_press(client, (bot_id, chat_id, update.update_id), press)
-                    .await?;
-                None
+                let account = paired.expect("paired");
+                self.on_press(
+                    client,
+                    Recipient { bot_id, account },
+                    update.update_id,
+                    press,
+                    connection,
+                )
+                .await?
+                .map(|text| Reply {
+                    chat_id: account.chat_id,
+                    topic: press.topic(),
+                    text,
+                })
             }
             Incoming::Ignored => None,
         };

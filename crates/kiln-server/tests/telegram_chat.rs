@@ -5,12 +5,12 @@ mod support;
 use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
-use kiln_store::ManualClock;
+use kiln_store::{Clock, ManualClock};
 use serde_json::{Value, json};
 use support::{
     Harness,
     fake_provider::*,
-    fake_telegram::{FIRST_TOPIC, FakeTelegram, TOKEN, message},
+    fake_telegram::{FIRST_TOPIC, FakeTelegram, TOKEN, message, press},
     init_repo,
     rpc::Rpc,
 };
@@ -45,6 +45,24 @@ fn typed(update: i64, topic: i64, text: &str) -> Value {
     let mut update = message(update, OWNER, "private", text);
     update["message"]["message_thread_id"] = json!(topic);
     update
+}
+
+fn keyboard(payload: &Value) -> Vec<&Value> {
+    payload["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|row| row.as_array().unwrap())
+        .collect()
+}
+
+fn button_data<'a>(buttons: &[&'a Value], label: &str) -> &'a str {
+    buttons
+        .iter()
+        .find(|button| button["text"].as_str().unwrap().starts_with(label))
+        .unwrap_or_else(|| panic!("Missing {label} in {buttons:?}"))["callback_data"]
+        .as_str()
+        .unwrap()
 }
 
 impl Scene {
@@ -93,6 +111,22 @@ impl Scene {
 
     async fn configure(&mut self, action: Value) {
         self.rpc.ok("kiln.telegram.configure", action).await;
+    }
+
+    async fn create_thread(&mut self, thread: &str) {
+        self.rpc
+            .ok(
+                "orchestration.dispatchCommand",
+                json!({
+                    "type": "thread.create", "createdBy": "user", "creationSource": "web",
+                    "commandId": format!("create-{thread}"), "threadId": thread, "projectId": "p",
+                    "title": thread,
+                    "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                    "runtimeMode": "full-access", "interactionMode": "default",
+                    "branch": null, "worktreePath": null,
+                }),
+            )
+            .await;
     }
 
     /// A thread with one finished run, and the topic its completion opened.
@@ -316,7 +350,7 @@ async fn what_cannot_reach_a_thread_is_explained_and_reaches_no_agent() {
     scene
         .refused(
             message(2, OWNER, "private", "hello"),
-            "This isn't a thread's topic",
+            "Use /threads to open a thread",
         )
         .await;
     scene
@@ -326,10 +360,7 @@ async fn what_cannot_reach_a_thread_is_explained_and_reaches_no_agent() {
         .refused(typed(4, topic, "/compact"), "Kiln has no /compact command")
         .await;
     scene
-        .refused(
-            typed(5, topic, "/new@kiln_test_bot now"),
-            "Kiln has no /new command",
-        )
+        .refused(typed(5, topic, "/unknown@kiln_test_bot now"), "See /help")
         .await;
     let mut photo = typed(6, topic, "");
     let body = photo["message"].as_object_mut().unwrap();
@@ -359,12 +390,6 @@ async fn what_cannot_reach_a_thread_is_explained_and_reaches_no_agent() {
         .await;
 
     assert_eq!(scene.fake.turns().len(), 1);
-    for (_, text) in scene.bot.sent() {
-        assert!(
-            !text.contains("/threads") && !text.contains("/help"),
-            "{text}"
-        );
-    }
 }
 
 #[tokio::test]
@@ -374,6 +399,222 @@ async fn a_path_is_a_message_not_a_command() {
     scene.bot.push(typed(2, topic, "/usr/bin is full"));
     scene.bot.handled(2).await;
     assert_eq!(scene.messages(&thread).await[1]["text"], "/usr/bin is full");
+}
+
+#[tokio::test]
+async fn stop_only_targets_the_current_topics_run() {
+    let mut scene = Scene::paired().await;
+    let (thread, topic) = scene.thread().await;
+    scene
+        .refused(message(2, OWNER, "private", "/stop"), "Use /stop in")
+        .await;
+    scene
+        .refused(typed(3, topic, "/stop"), "Nothing is running")
+        .await;
+
+    scene
+        .fake
+        .script(|ctx| vec![turn_running(ctx), Step::Gate("keep running".into())]);
+    let shell = scene
+        .rpc
+        .subscribe("orchestration.subscribeShell", json!({}))
+        .await;
+    scene.bot.push(typed(4, topic, "start working"));
+    scene
+        .rpc
+        .next_matching(shell, |item| {
+            item["thread"]["id"] == thread && item["thread"]["status"] == "running"
+        })
+        .await;
+    scene
+        .refused(typed(5, topic, "/stop"), "Stopping the current run")
+        .await;
+    scene
+        .rpc
+        .next_matching(shell, |item| {
+            item["thread"]["id"] == thread && item["thread"]["status"] == "interrupted"
+        })
+        .await;
+    assert_eq!(scene.fake.interrupts().len(), 1);
+}
+
+#[tokio::test]
+async fn threads_puts_requests_first_and_opens_a_thread_from_the_next_page() {
+    let mut scene = Scene::paired().await;
+    scene.create_thread("Needs review").await;
+    scene.fake.script(|ctx| ask_question(ctx, "question"));
+    scene
+        .rpc
+        .ok(
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "message.dispatch", "createdBy": "user", "creationSource": "web",
+                "commandId": "review", "threadId": "Needs review", "messageId": "review",
+                "text": "review this", "attachments": [],
+                "dispatchMode": {"type": "queue_after_active"},
+            }),
+        )
+        .await;
+    scene.bot.wait_sent(OWNER, "Post it?").await;
+    for index in 0..12 {
+        scene.create_thread(&format!("Idle {index:02}")).await;
+    }
+    for (name, action) in [("Archived", "archive"), ("Deleted", "delete")] {
+        scene.create_thread(name).await;
+        scene
+            .rpc
+            .ok(
+                "orchestration.dispatchCommand",
+                json!({
+                    "type": format!("thread.{action}"), "commandId": action, "threadId": name,
+                }),
+            )
+            .await;
+    }
+    scene.bot.push(message(2, OWNER, "private", "/threads"));
+    let first = scene
+        .bot
+        .wait_for("sendMessage", |p| {
+            p["text"].as_str().unwrap().starts_with("Active threads")
+        })
+        .await;
+    let first = keyboard(&first);
+    assert_eq!(first[0]["text"], "Needs review — Needs an answer");
+    let next = button_data(&first, "Next");
+    scene.bot.push(press(3, OWNER, next));
+    let second = scene
+        .bot
+        .wait_for("sendMessage", |p| {
+            keyboard(p).iter().any(|b| b["text"] == "Idle 00 — Idle")
+        })
+        .await;
+    let second = keyboard(&second);
+    let labels: Vec<_> = first
+        .iter()
+        .chain(&second)
+        .map(|button| button["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        labels
+            .iter()
+            .filter(|label| label.starts_with("Idle "))
+            .count(),
+        12
+    );
+    assert!(
+        labels
+            .iter()
+            .all(|label| !label.starts_with("Archived") && !label.starts_with("Deleted"))
+    );
+    let open = button_data(&second, "Idle 00");
+    let mut scene = scene.restart().await;
+    scene.bot.push(press(4, OWNER + 1, open));
+    scene.bot.handled(4).await;
+    assert_eq!(scene.bot.topics().len(), 1);
+    scene.bot.push(press(5, OWNER, open));
+    let topic = FIRST_TOPIC + 1;
+    let link = format!("https://t.me/kiln_test_bot/{topic}");
+    scene.bot.wait_sent(OWNER, &link).await;
+    scene.bot.push(typed(6, topic, "hello there"));
+    scene.answered("ok").await;
+    let projection = scene
+        .rpc
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": "Idle 00"}),
+        )
+        .await;
+    assert!(
+        projection["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["text"] == "hello there")
+    );
+
+    scene.bot.delete_topic(topic);
+    scene.bot.push(press(7, OWNER, open));
+    scene
+        .bot
+        .wait_sent(OWNER, &format!("https://t.me/kiln_test_bot/{}", topic + 1))
+        .await;
+    assert_eq!(
+        scene
+            .bot
+            .topics()
+            .iter()
+            .filter(|(title, _)| title == "Idle 00")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn snoozing_a_topic_updates_the_thread_for_other_clients() {
+    let mut scene = Scene::paired().await;
+    let (thread, topic) = scene.thread().await;
+    scene
+        .refused(typed(2, 999, "/snooze"), "Use /snooze in")
+        .await;
+
+    let mut other = scene.harness.rpc().await;
+    let stream = other
+        .subscribe("orchestration.subscribeShell", json!({}))
+        .await;
+    assert_eq!(other.next(stream).await["kind"], "snapshot");
+    scene.bot.push(typed(3, topic, "/snooze"));
+    let offer = scene
+        .bot
+        .wait_for("sendMessage", |p| {
+            p["message_thread_id"] == topic && !keyboard(p).is_empty()
+        })
+        .await;
+    let choices = keyboard(&offer);
+    assert!(choices.len() >= 3);
+    let one_hour = button_data(&choices, "1 hour");
+    scene.bot.push(press(4, OWNER, one_hour));
+    scene
+        .bot
+        .wait_for("answerCallbackQuery", |p| {
+            p["text"] == "Snoozed for 1 hour."
+        })
+        .await;
+    let update = other
+        .next_matching(stream, |p| {
+            p["thread"]["id"] == thread && p["thread"]["snoozedUntil"].is_string()
+        })
+        .await;
+    let until: chrono::DateTime<Utc> = update["thread"]["snoozedUntil"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (until - scene.clock.now() - chrono::Duration::hours(1)).abs()
+            < chrono::Duration::seconds(1)
+    );
+
+    scene
+        .configure(json!({"action": "setMode", "mode": "alertsOnly"}))
+        .await;
+    scene.bot.push(press(5, OWNER, one_hour));
+    scene
+        .bot
+        .wait_for("answerCallbackQuery", |p| {
+            p["callback_query_id"] == "5" && p["text"] == "That button no longer works."
+        })
+        .await;
+    scene
+        .configure(json!({"action": "setMode", "mode": "fullContent"}))
+        .await;
+    scene.bot.push(press(6, OWNER, one_hour));
+    scene
+        .bot
+        .wait_for("answerCallbackQuery", |p| {
+            p["callback_query_id"] == "6" && p["text"] == "That button no longer works."
+        })
+        .await;
+    assert_eq!(scene.fake.turns().len(), 1);
 }
 
 #[tokio::test]
@@ -407,11 +648,83 @@ async fn alerts_only_mode_takes_no_message() {
 }
 
 #[tokio::test]
-async fn the_command_menu_of_the_paired_chat_is_kept_to_what_works() {
+async fn alerts_only_clears_the_menu_and_refuses_commands() {
+    let mut scene = Scene::paired().await;
+    let (thread, topic) = scene.thread().await;
+    scene
+        .bot
+        .wait_for("setMyCommands", |p| {
+            p["commands"].as_array().is_some_and(|c| !c.is_empty())
+        })
+        .await;
+    scene
+        .configure(json!({"action": "setMode", "mode": "alertsOnly"}))
+        .await;
+    scene
+        .bot
+        .wait_for("setMyCommands", |p| p["commands"] == json!([]))
+        .await;
+    let before = scene.bot.calls("sendMessage").len();
+    for (update, text) in [(2, "/threads"), (3, "/stop"), (4, "/snooze")] {
+        scene.bot.push(typed(update, topic, text));
+    }
+    // The General chat reply follows the three topic replies in the outbox.
+    scene.bot.push(message(5, OWNER, "private", "/help"));
+    scene
+        .bot
+        .wait_for("sendMessage", |p| {
+            p["message_thread_id"] == topic
+                && p["text"].as_str().unwrap().contains("alerts-only mode")
+        })
+        .await;
+    scene
+        .bot
+        .wait_for("sendMessage", |p| {
+            p["message_thread_id"].is_null()
+                && p["text"].as_str().unwrap().contains("alerts-only mode")
+        })
+        .await;
+    let replies = scene.bot.calls("sendMessage");
+    assert_eq!(replies.len() - before, 4);
+    assert!(replies[before..].iter().all(|call| {
+        call.payload["text"]
+            .as_str()
+            .unwrap()
+            .contains("alerts-only mode")
+            && keyboard(&call.payload).is_empty()
+    }));
+    assert_eq!(scene.messages(&thread).await.len(), 1);
+}
+
+#[tokio::test]
+async fn help_lists_the_same_commands_as_the_paired_chat_menu() {
     let scene = Scene::paired().await;
     let menu = scene.bot.wait_for("setMyCommands", |_| true).await;
-    assert_eq!(
-        menu,
-        json!({"scope": {"type": "chat", "chat_id": OWNER}, "commands": []})
-    );
+    assert_eq!(menu["scope"], json!({"type": "chat", "chat_id": OWNER}));
+    let entries = menu["commands"].as_array().unwrap();
+    for command in ["threads", "stop", "snooze", "help"] {
+        assert!(
+            entries.iter().any(|entry| entry["command"] == command),
+            "{menu}"
+        );
+    }
+    scene.bot.push(message(2, OWNER, "private", "/help"));
+    let help = scene
+        .bot
+        .wait_for("sendMessage", |p| {
+            p["text"].as_str().is_some_and(|text| text.starts_with("/"))
+        })
+        .await;
+    let expected = entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "/{} — {}",
+                entry["command"].as_str().unwrap(),
+                entry["description"].as_str().unwrap()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(help["text"], expected);
 }

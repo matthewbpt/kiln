@@ -86,9 +86,16 @@ pub(super) struct Press {
     message: PressedMessage,
 }
 
+impl Press {
+    pub fn topic(&self) -> Option<i64> {
+        self.message.message_thread_id
+    }
+}
+
 #[derive(Deserialize)]
 struct PressedMessage {
     chat: Chat,
+    message_thread_id: Option<i64>,
 }
 
 #[derive(Deserialize)]

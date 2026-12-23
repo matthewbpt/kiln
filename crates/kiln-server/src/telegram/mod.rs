@@ -24,6 +24,7 @@ mod pairing;
 mod poll;
 mod rpc;
 mod storage;
+mod thread_menu;
 mod updates;
 
 use std::{

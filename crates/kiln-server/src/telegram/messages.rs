@@ -4,16 +4,16 @@
 use kiln_protocol::{ids::ThreadId, orchestration::Command, telegram::Mode};
 use kiln_store::TelegramAccount;
 use serde_json::json;
+use tokio::sync::watch;
 
 use crate::orchestrator::DispatchError;
 
-use super::{Service, commands, updates::Message};
+use super::{Service, client::Text, commands, notify::Recipient, updates::Message};
 
 const ALERTS_ONLY: &str = "Kiln is in alerts-only mode and takes no messages or commands.";
 const TEXT_ONLY: &str =
     "Kiln takes text only. Photos, files and voice notes aren't supported, so nothing was sent.";
-const NO_TOPIC: &str =
-    "This isn't a thread's topic, so nothing was sent. Type in a thread's topic to message it.";
+const NO_TOPIC: &str = "This isn't a thread's topic, so nothing was sent.";
 const NO_THREAD: &str = "This topic has no thread, so nothing was sent.";
 const DELETED: &str = "That thread was deleted, so nothing was sent.";
 const ARCHIVED: &str =
@@ -41,19 +41,32 @@ impl Service {
         update_id: i64,
         account: TelegramAccount,
         message: &Message,
-    ) -> Result<Option<String>, &'static str> {
+        connection: &watch::Receiver<u64>,
+    ) -> Result<Option<Text>, &'static str> {
         if self.0.state.lock().unwrap().config.mode == Mode::AlertsOnly {
             return Ok(Some(ALERTS_ONLY.into()));
         }
         let Some(text) = message.text.as_deref() else {
             return Ok(Some(TEXT_ONLY.into()));
         };
+        let command_id = command_id(bot_id, account.chat_id, update_id, message.message_id);
         // A command is never a message to an agent, wherever it is typed.
         if let Some(name) = commands::named(text) {
-            return Ok(Some(self.on_command(name)));
+            return self
+                .on_command(
+                    name,
+                    Recipient { bot_id, account },
+                    message.message_thread_id,
+                    &command_id,
+                    connection,
+                )
+                .await
+                .map(Some);
         }
         let Some(topic) = message.message_thread_id else {
-            return Ok(Some(NO_TOPIC.into()));
+            return Ok(Some(
+                format!("{NO_TOPIC} {}", commands::topic_pointer()).into(),
+            ));
         };
         let thread = self
             .0
@@ -62,10 +75,13 @@ impl Service {
             .telegram_topic_thread(bot_id, account.chat_id, topic)
             .map_err(|_| NOT_DELIVERED)?;
         let Some(thread) = thread else {
-            return Ok(Some(NO_THREAD.into()));
+            return Ok(Some(
+                format!("{NO_THREAD} {}", commands::topic_pointer()).into(),
+            ));
         };
-        let command_id = command_id(bot_id, account.chat_id, update_id, message.message_id);
-        self.send_to_thread(&thread, &command_id, text).await
+        self.send_to_thread(&thread, &command_id, text)
+            .await
+            .map(|reply| reply.map(Text::from))
     }
 
     /// Sends the text as the user's own message: it queues behind a run, and resumes a held
