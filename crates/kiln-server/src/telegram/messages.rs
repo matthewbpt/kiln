@@ -268,7 +268,7 @@ impl Service {
             .collect();
         let children = snapshot.threads.iter().filter(|child| {
             matches!(targets.get(&child.id), Some(Target::Parent(parent))
-                if listed_ancestor(parent, |id| targets.get(id)) == Some(&thread))
+                if listed_ancestor(parent, |id| targets.get(id)) == Some(thread))
         });
         let mut sources = Vec::new();
         for id in std::iter::once(thread).chain(children.map(|child| &child.id)) {

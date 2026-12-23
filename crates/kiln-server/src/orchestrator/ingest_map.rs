@@ -924,6 +924,7 @@ mod tests {
                 status: RuntimeRequestStatus::Pending,
                 decision: None,
                 answers: None,
+                private: None,
             },
         };
         assert!(mapper.map(request, now()).is_empty());
@@ -1281,6 +1282,7 @@ mod tests {
                     status: RuntimeRequestStatus::Pending,
                     decision: None,
                     answers: None,
+                    private: None,
                 },
             };
             assert!(mapper.map(request, now()).is_empty());

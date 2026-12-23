@@ -254,8 +254,7 @@ fn held_by_snooze(
                 user_only: None,
             }),
         Ask::Card(_) => None,
-    }
-    .into();
+    };
     let raised_since = match (ask, shell.snoozed_at.flatten()) {
         (Ask::Card(id), Some(snoozed_at)) => source
             .turn_items
@@ -394,7 +393,7 @@ fn approval(
     asked: &ApprovalRequestItem,
     private: Option<&PrivateDetails>,
 ) -> Alert {
-    let whole = private.and_then(|details| shown_whole(details, asked.request_kind.clone()));
+    let whole = private.and_then(|details| shown_whole(details, asked.request_kind));
     // Only a request a live session is waiting on can be answered. Declining one that cannot
     // be shown is safe; approving it is not.
     let offer = source
