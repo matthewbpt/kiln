@@ -212,6 +212,26 @@ impl Store {
         })
     }
 
+    /// The thread a topic belongs to.
+    pub fn telegram_topic_thread(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        topic_id: i64,
+    ) -> Result<Option<ThreadId>> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT thread_id FROM telegram_topics
+                     WHERE bot_id = ?1 AND chat_id = ?2 AND topic_id = ?3",
+                    params![bot_id, chat_id, topic_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .map(ThreadId::new))
+        })
+    }
+
     /// Records a thread's topic, or forgets it with `None`.
     pub fn save_telegram_topic(
         &self,

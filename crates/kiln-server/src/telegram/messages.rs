@@ -1,20 +1,110 @@
-//! What a message from the paired account does.
+//! What a message from the paired account does: text in a thread's topic is sent to the thread
+//! as the user's own message. Anything else gets a short explanation and reaches no agent.
 
-use kiln_protocol::telegram::Mode;
+use kiln_protocol::{ids::ThreadId, orchestration::Command, telegram::Mode};
+use kiln_store::TelegramAccount;
+use serde_json::json;
 
-use super::{Service, updates::Message};
+use crate::orchestrator::DispatchError;
+
+use super::{Service, commands, updates::Message};
+
+const ALERTS_ONLY: &str = "Kiln is in alerts-only mode and takes no messages or commands.";
+const TEXT_ONLY: &str =
+    "Kiln takes text only. Photos, files and voice notes aren't supported, so nothing was sent.";
+const NO_TOPIC: &str =
+    "This isn't a thread's topic, so nothing was sent. Type in a thread's topic to message it.";
+const NO_THREAD: &str = "This topic has no thread, so nothing was sent.";
+const DELETED: &str = "That thread was deleted, so nothing was sent.";
+const ARCHIVED: &str =
+    "That thread is archived, so nothing was sent. Unarchive it in Kiln to message it.";
+const NOT_DELIVERED: &str = "Could not deliver a Telegram message.";
+
+/// Names what one Telegram message asks of the server, so that a replayed update finds the
+/// command already done. `update_id`s can start over, hence the message's own id too.
+fn command_id(bot_id: i64, chat_id: i64, update_id: i64, message_id: i64) -> String {
+    format!("telegram:{bot_id}:{chat_id}:{update_id}:{message_id}")
+}
+
+/// How the thread messages sent from this chat are named: `message:{command id}`, and whatever
+/// follows it. It is what marks a run as started from Telegram.
+pub(super) fn message_prefix(bot_id: i64, chat_id: i64) -> String {
+    format!("message:telegram:{bot_id}:{chat_id}:")
+}
 
 impl Service {
     /// Acts on a message before its update is saved, so anything done here must be safe to do
     /// again. Returns what to say back; `Err` leaves the update to be handled again.
     pub(super) async fn on_message(
         &self,
+        bot_id: i64,
+        update_id: i64,
+        account: TelegramAccount,
         message: &Message,
-    ) -> Result<Option<&'static str>, &'static str> {
-        tracing::debug!(topic = message.message_thread_id, "A Telegram message");
-        Ok(Some(match self.0.state.lock().unwrap().config.mode {
-            Mode::FullContent => "Kiln is connected. Telegram thread chat is not available yet.",
-            Mode::AlertsOnly => "Kiln is in alerts-only mode and takes no messages or commands.",
+    ) -> Result<Option<String>, &'static str> {
+        if self.0.state.lock().unwrap().config.mode == Mode::AlertsOnly {
+            return Ok(Some(ALERTS_ONLY.into()));
+        }
+        let Some(text) = message.text.as_deref() else {
+            return Ok(Some(TEXT_ONLY.into()));
+        };
+        // A command is never a message to an agent, wherever it is typed.
+        if let Some(name) = commands::named(text) {
+            return Ok(Some(self.on_command(name)));
+        }
+        let Some(topic) = message.message_thread_id else {
+            return Ok(Some(NO_TOPIC.into()));
+        };
+        let thread = self
+            .0
+            .storage
+            .store
+            .telegram_topic_thread(bot_id, account.chat_id, topic)
+            .map_err(|_| NOT_DELIVERED)?;
+        let Some(thread) = thread else {
+            return Ok(Some(NO_THREAD.into()));
+        };
+        let command_id = command_id(bot_id, account.chat_id, update_id, message.message_id);
+        self.send_to_thread(&thread, &command_id, text).await
+    }
+
+    /// Sends the text as the user's own message: it queues behind a run, and resumes a held
+    /// queue. `Some` is why the thread did not take it.
+    async fn send_to_thread(
+        &self,
+        thread: &ThreadId,
+        command_id: &str,
+        text: &str,
+    ) -> Result<Option<String>, &'static str> {
+        let command: Command = serde_json::from_value(json!({
+            "type": "message.dispatch",
+            "createdBy": "user",
+            // T3 has no Telegram value; this is the one for a user away from their desk.
+            "creationSource": "mobile",
+            "commandId": command_id,
+            "threadId": thread,
+            "messageId": format!("message:{command_id}"),
+            "text": text,
+            "attachments": [],
+            "dispatchMode": {"type": "queue_after_active"},
         }))
+        .map_err(|_| NOT_DELIVERED)?;
+        match self.0.orchestrator.dispatch(command).await {
+            Ok(_) => Ok(None),
+            Err(DispatchError::Rejected(reason)) => Ok(Some(self.why_not(thread, &reason))),
+            Err(error) => {
+                tracing::warn!(%thread, %error, "Could not dispatch a Telegram message");
+                Err(NOT_DELIVERED)
+            }
+        }
+    }
+
+    fn why_not(&self, thread: &ThreadId, rejection: &str) -> String {
+        match self.0.storage.store.thread_shell(thread) {
+            Ok(None) => DELETED.into(),
+            Ok(Some(shell)) if shell.deleted_at.is_some() => DELETED.into(),
+            Ok(Some(shell)) if shell.archived_at.is_some() => ARCHIVED.into(),
+            _ => format!("Not sent: {rejection}"),
+        }
     }
 }

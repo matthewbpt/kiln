@@ -24,7 +24,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 struct Reply {
     chat_id: i64,
     topic: Option<i64>,
-    text: &'static str,
+    text: String,
 }
 
 impl Service {
@@ -51,7 +51,7 @@ impl Service {
     ) {
         while let Some(reply) = queue.recv().await {
             let applies = async || !connection.has_changed().unwrap_or(true);
-            let text = Text::from(reply.text);
+            let text = Text::from(reply.text.as_str());
             let sent = self
                 .0
                 .outbox
@@ -178,11 +178,16 @@ impl Service {
             Incoming::Unpaired { account, message } => {
                 return self.pair(bot_id, update.update_id, account, message, connection);
             }
-            Incoming::Paired(message) => self.on_message(message).await?.map(|text| Reply {
-                chat_id: paired.expect("paired").chat_id,
-                topic: message.message_thread_id,
-                text,
-            }),
+            Incoming::Paired(message) => {
+                let account = paired.expect("paired");
+                self.on_message(bot_id, update.update_id, account, message)
+                    .await?
+                    .map(|text| Reply {
+                        chat_id: account.chat_id,
+                        topic: message.message_thread_id,
+                        text,
+                    })
+            }
             Incoming::Pressed(press) => {
                 let chat_id = paired.expect("paired").chat_id;
                 self.on_press(client, (bot_id, chat_id, update.update_id), press)
@@ -244,7 +249,7 @@ impl Service {
         let reply = pairs.as_ref().map(|_| Reply {
             chat_id: account.chat_id,
             topic: message.message_thread_id,
-            text: "Telegram is paired with Kiln.",
+            text: "Telegram is paired with Kiln.".into(),
         });
         if let Some(config) = pairs {
             state.config = config;

@@ -6,7 +6,7 @@ use reqwest::Url;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::updates::Update;
+use super::{commands::Entry, updates::Update};
 
 #[derive(Clone)]
 pub(super) struct Api {
@@ -341,6 +341,14 @@ impl BotClient {
     ) -> Result<(), Error> {
         let payload = json!({"chat_id": chat_id, "message_thread_id": topic, "name": name});
         self.call::<bool>("editForumTopic", payload, Duration::from_secs(8))
+            .await?;
+        Ok(())
+    }
+
+    /// Sets the command menu of one private chat.
+    pub(super) async fn set_menu(&self, chat_id: i64, commands: &[Entry]) -> Result<(), Error> {
+        let payload = json!({"scope": {"type": "chat", "chat_id": chat_id}, "commands": commands});
+        self.call::<bool>("setMyCommands", payload, Duration::from_secs(8))
             .await?;
         Ok(())
     }

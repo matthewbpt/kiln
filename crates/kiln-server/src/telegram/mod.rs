@@ -5,6 +5,7 @@
 //! - `updates`: parsing and the paired-user, private-chat check.
 //! - `pairing`: the one-time code.
 //! - `poll`: the long poll; `messages` and `buttons` are what the paired account's updates do.
+//! - `commands`: slash commands, and the menu that lists them.
 //! - `notify`: watching threads and sending alerts into their topics; `describe` words them.
 //! - `content`: splitting and formatting.
 //! - `outbox`: the rate-limited queue everything is sent through.
@@ -13,6 +14,7 @@
 
 mod buttons;
 mod client;
+mod commands;
 mod content;
 mod describe;
 mod messages;
@@ -405,6 +407,39 @@ impl Service {
         }
     }
 
+    /// Keeps the paired chat's command menu to what works there, and clears it on unpairing.
+    async fn keep_menu(&self) {
+        let mut status = self.watch_status();
+        let mut shown = None;
+        loop {
+            status.borrow_and_update();
+            let mode = self.0.state.lock().unwrap().config.mode;
+            let wanted = self.recipient().map(|recipient| (recipient, mode));
+            if wanted != shown
+                && let Ok((bot, client, _)) = self.connection()
+            {
+                let mut set = true;
+                if let Some((old, _)) = shown
+                    && old.bot_id == bot.id
+                    && wanted.is_none_or(|(new, _)| new != old)
+                {
+                    set &= client.set_menu(old.account.chat_id, &[]).await.is_ok();
+                }
+                if let Some((new, mode)) = wanted {
+                    let menu = commands::menu(mode);
+                    set &= client.set_menu(new.account.chat_id, menu).await.is_ok();
+                }
+                // A failure is tried again at the next change.
+                if set {
+                    shown = wanted;
+                }
+            }
+            if status.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     pub(crate) fn spawn(self, mut shutdown: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             // A code expires without any event, so look once a second.
@@ -439,6 +474,7 @@ impl Service {
                 () = expire => {}
                 () = run => {}
                 () = self.notify() => {}
+                () = self.keep_menu() => {}
             }
         })
     }

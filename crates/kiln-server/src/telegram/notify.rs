@@ -13,7 +13,9 @@ use chrono::{DateTime, Utc};
 use kiln_domain::alerts::{Reason, Target, ThreadState, Watcher, listed_ancestor};
 use kiln_protocol::{
     ids::{RunId, ThreadId},
-    orchestration::{EventBody, MessageRole, RuntimeRequestStatus, ThreadProjection, TurnItemBody},
+    orchestration::{
+        EventBody, MessageRole, RunStatus, RuntimeRequestStatus, ThreadProjection, TurnItemBody,
+    },
     telegram::Mode,
 };
 use kiln_store::{
@@ -26,6 +28,7 @@ use super::{
     client::{BotClient, Button, Error, Text},
     content::{LIMIT, split},
     describe::{self, Ask, Offer, What, asks, describe, pending_guest_message},
+    messages::message_prefix,
     outbox::Patience,
 };
 
@@ -62,14 +65,30 @@ const CLOSING_ROOM: usize = 64;
 
 struct Known {
     state: ThreadState,
+    /// Runs started from the paired chat that have finished with an answer to give.
+    answers: Vec<RunId>,
     asks: Vec<Ask>,
     guest: Option<String>,
 }
 
-impl From<&ThreadProjection> for Known {
-    fn from(projection: &ThreadProjection) -> Self {
+impl Known {
+    fn new(projection: &ThreadProjection, recipient: Recipient) -> Self {
+        let prefix = message_prefix(recipient.bot_id, recipient.account.chat_id);
+        let answers = projection
+            .runs
+            .iter()
+            .filter(|run| run.status == RunStatus::Completed)
+            .filter(|run| {
+                projection.messages.iter().any(|message| {
+                    message.run_id.as_ref() == Some(&run.id)
+                        && message.id.as_str().starts_with(&prefix)
+                })
+            })
+            .map(|run| run.id.clone())
+            .collect();
         Self {
             state: ThreadState::from(projection),
+            answers,
             asks: asks(projection),
             guest: pending_guest_message(projection)
                 .map(|message| message["id"].as_str().unwrap_or_default().to_owned()),
@@ -192,7 +211,7 @@ impl Service {
                         }
                         observer
                             .threads
-                            .insert(id.clone(), Known::from(&projection));
+                            .insert(id.clone(), Known::new(&projection, recipient));
                         self.check_name(recipient, &id, &projection.thread.title, &jobs);
                         if projection
                             .runtime_requests
@@ -347,6 +366,26 @@ impl Service {
                 );
             }
         }
+        // Before the alerts, so that an answer takes the place of its completion alert. Each run
+        // is owed its own, whatever has been queued behind it.
+        let (mode, muted) = {
+            let state = self.0.state.lock().unwrap();
+            (state.config.mode, state.config.completions_muted)
+        };
+        for (id, known) in &observer.threads {
+            if known.state.archived {
+                continue;
+            }
+            for run in &known.answers {
+                let what = What::Answer(run.clone());
+                match mode {
+                    Mode::FullContent => queue(id, what),
+                    Mode::AlertsOnly if muted => self.drop_answer(recipient, &what.key(id)),
+                    // Its completion alert says all that may be said.
+                    Mode::AlertsOnly => {}
+                }
+            }
+        }
         for alert in alerts {
             let Some(known) = observer.threads.get(&alert.thread) else {
                 continue;
@@ -371,6 +410,17 @@ impl Service {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Settles an answer that may not be sent, so that it is not sent later either.
+    fn drop_answer(&self, recipient: Recipient, key: &str) {
+        let (bot, chat) = (recipient.bot_id, recipient.account.chat_id);
+        let store = &self.0.storage.store;
+        if matches!(store.telegram_alert_sent(bot, chat, key), Ok(false))
+            && let Err(error) = store.save_telegram_alert(bot, chat, key, 0)
+        {
+            tracing::warn!(%error, "Could not drop a Telegram answer");
         }
     }
 
@@ -460,6 +510,10 @@ impl Service {
         if self.recipient() != Some(recipient) || (muted && matches!(what, What::Completion(_))) {
             return None;
         }
+        if muted && mode == Mode::AlertsOnly && matches!(what, What::Answer(_)) {
+            self.drop_answer(recipient, &what.key(thread));
+            return None;
+        }
         let projection = self.load(thread).await?;
         let source = match what {
             What::Ask { source, .. } if source != thread => Some(self.load(source).await?),
@@ -478,7 +532,14 @@ impl Service {
             .take()
             .filter(|_| approvals && mode == Mode::FullContent);
         let limit = LIMIT - if offer.is_some() { CLOSING_ROOM } else { 0 };
-        let parts = split(describe::message(&title, alert, mode), limit);
+        // In a chat the answer speaks for itself.
+        let answered = matches!(what, What::Answer(_)) && !alert.details.is_empty();
+        let message = if answered && mode == Mode::FullContent {
+            alert.details
+        } else {
+            describe::message(&title, alert, mode)
+        };
+        let parts = split(message, limit);
         Some(Composed { parts, mode, offer })
     }
 
