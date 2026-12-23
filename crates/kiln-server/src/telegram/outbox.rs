@@ -84,23 +84,12 @@ impl Outbox {
             }
             *next = Instant::now() + SPACING;
             attempts += 1;
-            let result = if let Some(grant) = grant {
-                let Some((cancelled, drop_ack)) = self.gate.register_send(grant).await else {
-                    return Ok(None);
-                };
-                let result = tokio::select! {
-                    biased;
-                    _ = cancelled => None,
-                    result = call() => Some(result),
-                };
-                // The request future has been dropped, even if its outcome is unknown.
-                drop(drop_ack);
-                let Some(result) = result else {
-                    return Ok(None);
-                };
-                result
-            } else {
-                call().await
+            let result = match grant {
+                Some(grant) => match self.while_granted(grant, call()).await {
+                    Some(result) => result,
+                    None => return Ok(None),
+                },
+                None => call().await,
             };
             match (result, patience) {
                 (Err(Error::RateLimited(delay)), _) => {
@@ -118,6 +107,23 @@ impl Outbox {
                 (result, _) => return result.map(Some),
             }
         }
+    }
+
+    /// Runs a request at once, dropping it if its grant ends first. `None`: it no longer held.
+    pub(super) async fn while_granted<T>(
+        &self,
+        grant: Grant,
+        request: impl Future<Output = T>,
+    ) -> Option<T> {
+        let (cancelled, drop_ack) = self.gate.register_send(grant).await?;
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => None,
+            result = request => Some(result),
+        };
+        // The request future has been dropped, even if its outcome is unknown.
+        drop(drop_ack);
+        result
     }
 
     /// Sends a message, to a topic or outside any. Formatting Telegram rejects is sent again
@@ -286,7 +292,7 @@ mod tests {
         {
             let _change = gate.change().await;
             gate.revoke();
-            tokio::time::timeout(Duration::from_secs(3), gate.cancel_revoked_send())
+            tokio::time::timeout(Duration::from_secs(3), gate.cancel_revoked_sends())
                 .await
                 .expect("revocation does not wait for the connection");
         }

@@ -19,7 +19,7 @@ pub(super) struct Gate {
     content: AtomicU64,
     approvals: AtomicU64,
     narrowed: AtomicU64,
-    send: Mutex<Option<SendInFlight>>,
+    sends: Mutex<Vec<SendInFlight>>,
 }
 
 struct SendInFlight {
@@ -89,8 +89,8 @@ impl Gate {
         self.lock.write().await
     }
 
-    /// The outbox runs one request at a time. Register it under the read guard so that
-    /// revocation either sees it or prevents it from starting.
+    /// Registers a request under the read guard, so that revocation either sees it or prevents
+    /// it from starting. A button's answer may go alongside a message.
     pub async fn register_send(
         &self,
         grant: Grant,
@@ -98,7 +98,10 @@ impl Gate {
         let _pass = self.pass(grant).await?;
         let (cancel, cancelled) = oneshot::channel();
         let (drop_ack, dropped) = oneshot::channel();
-        *self.send.lock().unwrap() = Some(SendInFlight {
+        let mut sends = self.sends.lock().unwrap();
+        // Those that have finished no longer listen.
+        sends.retain(|send| !send.cancel.is_closed());
+        sends.push(SendInFlight {
             grant,
             cancel,
             dropped,
@@ -106,18 +109,16 @@ impl Gate {
         Some((cancelled, drop_ack))
     }
 
-    /// Finish revocation while holding the write guard. The acknowledgement only waits for
-    /// the request future to be dropped. Telegram may already have accepted that request.
-    pub async fn cancel_revoked_send(&self) {
-        let revoked = {
-            let mut active = self.send.lock().unwrap();
-            if active.as_ref().is_some_and(|send| !self.holds(send.grant)) {
-                active.take()
-            } else {
-                None
-            }
-        };
-        if let Some(send) = revoked {
+    /// Finish revocation while holding the write guard. The acknowledgements only wait for
+    /// the request futures to be dropped. Telegram may already have accepted those requests.
+    pub async fn cancel_revoked_sends(&self) {
+        let revoked: Vec<_> = self
+            .sends
+            .lock()
+            .unwrap()
+            .extract_if(.., |send| !self.holds(send.grant))
+            .collect();
+        for send in revoked {
             let _ = send.cancel.send(());
             let _ = send.dropped.await;
         }
@@ -136,5 +137,33 @@ impl Gate {
     /// Ends the grants that stand on remote approvals. Call only while holding [`Self::change`].
     pub fn revoke_approvals(&self) {
         self.approvals.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Gate;
+
+    #[tokio::test]
+    async fn revocation_cancels_every_send_in_flight_and_waits_for_each() {
+        let gate = std::sync::Arc::new(Gate::default());
+        let mut sends = Vec::new();
+        for _ in 0..2 {
+            sends.push(gate.register_send(gate.grant()).await.unwrap());
+        }
+        let change = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                let _change = gate.change().await;
+                gate.revoke();
+                gate.cancel_revoked_sends().await;
+            }
+        });
+        for (cancelled, dropped) in sends {
+            cancelled.await.expect("cancelled, not forgotten");
+            assert!(!change.is_finished());
+            drop(dropped);
+        }
+        change.await.unwrap();
     }
 }

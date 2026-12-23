@@ -7,7 +7,6 @@ use super::{
     gate::Grant,
     messages,
     notify::Recipient,
-    outbox::Patience,
     poll::Reply,
     updates::Press,
 };
@@ -243,24 +242,21 @@ impl Service {
         }
 
         let answer: String = answer.chars().take(ANSWER_LIMIT).collect();
-        let sent = self
-            .0
-            .outbox
-            .run(
-                Patience::Brief,
-                Some(grant),
-                async || self.may_act(grant),
-                || async {
-                    self.0
-                        .options
-                        .pauses
-                        .reach(super::pauses::CALLBACK_SEND)
-                        .await;
-                    client.answer_press(&press.id, &answer).await
-                },
-            )
-            .await;
-        if matches!(sent, Ok(None)) {
+        // Not queued: polling waits for this, and a rate limit on messages must not stop it.
+        let send = async {
+            self.0
+                .options
+                .pauses
+                .reach(super::pauses::CALLBACK_SEND)
+                .await;
+            client.answer_press(&press.id, &answer).await
+        };
+        let sent = if self.may_act(grant) {
+            self.0.outbox.while_granted(grant, send).await
+        } else {
+            None
+        };
+        if sent.is_none() {
             // Clear the spinner even if the chat has lost access to the answer.
             let _ = client.answer_press(&press.id, "").await;
         }

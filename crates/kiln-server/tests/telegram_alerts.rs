@@ -358,6 +358,24 @@ async fn a_rate_limited_alert_waits_as_long_as_telegram_says() {
 }
 
 #[tokio::test]
+async fn a_tap_is_answered_while_messages_wait_out_a_rate_limit() {
+    let mut scene = Scene::paired().await;
+    scene.fake.script(|ctx| asks_several(ctx, "pick"));
+    scene.launch("Colours").await;
+    let buttons = scene.buttons("Which colours?").await;
+    let sent = scene.bot.calls("sendMessage").len();
+    scene.bot.fail(
+        "sendMessage",
+        json!({"ok": false, "error_code": 429, "parameters": {"retry_after": 600}}),
+    );
+    scene.launch("Rate limited").await;
+    until(|| scene.bot.calls("sendMessage").len() > sent).await;
+
+    assert_eq!(scene.tap(2, &buttons[0].1).await, "Selected: Red");
+    scene.bot.handled(2).await;
+}
+
+#[tokio::test]
 async fn after_an_outage_only_what_still_applies_is_sent() {
     let mut scene = Scene::paired().await;
     scene.bot.fail("createForumTopic", down());

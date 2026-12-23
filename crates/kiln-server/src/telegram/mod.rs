@@ -294,7 +294,7 @@ impl Service {
             }
             self.status(&state)
         };
-        self.0.gate.cancel_revoked_send().await;
+        self.0.gate.cancel_revoked_sends().await;
         Ok(status)
     }
 
@@ -401,7 +401,7 @@ impl Service {
             }
             self.status(&state)
         };
-        self.0.gate.cancel_revoked_send().await;
+        self.0.gate.cancel_revoked_sends().await;
         Ok(status)
     }
 
