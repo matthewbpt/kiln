@@ -77,7 +77,7 @@ impl Service {
         grant: Grant,
     ) -> Result<Text, &'static str> {
         let reply = match name {
-            "new" => return self.new_command(recipient, grant),
+            "new" => return self.new_command(recipient, grant).await,
             "threads" => return self.threads_page(0, grant).await,
             "snooze" => {
                 let Some(thread) =
@@ -85,7 +85,7 @@ impl Service {
                 else {
                     return Ok("Use /snooze in a thread's topic. Use /threads to open one.".into());
                 };
-                return self.snooze_menu(thread, grant);
+                return self.snooze_menu(thread, grant).await;
             }
             // Telegram's own greeting, sent when the chat is opened.
             "start" => "Kiln is connected. See /help for commands.".into(),
@@ -128,7 +128,7 @@ impl Service {
             .map_err(|_| COMMAND_FAILED)
     }
 
-    fn snooze_menu(&self, thread_id: ThreadId, grant: Grant) -> Result<Text, &'static str> {
+    async fn snooze_menu(&self, thread_id: ThreadId, grant: Grant) -> Result<Text, &'static str> {
         if self.active_thread(&thread_id)?.is_none() {
             return Ok(THREAD_GONE.into());
         }
@@ -145,6 +145,7 @@ impl Service {
             })
             .collect();
         self.menu_text("Snooze this thread for…".into(), vec![row], grant)
+            .await
     }
 
     pub(super) async fn snooze_thread(

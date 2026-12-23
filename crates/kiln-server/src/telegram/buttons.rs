@@ -66,8 +66,9 @@ impl Service {
                     )]
                 }
                 action => {
-                    let (answer, reply) =
-                        self.on_menu(recipient, (action, offered_at), &press.message, grant)?;
+                    let (answer, reply) = self
+                        .on_menu(recipient, (action, offered_at), &press.message, grant)
+                        .await?;
                     answer_press(client, press, &answer).await;
                     reply.into_iter().collect()
                 }
@@ -97,7 +98,7 @@ impl Service {
     }
 
     /// Builds a keyboard of opaque actions before it can be delivered to the paired account.
-    pub(super) fn menu_text(
+    pub(super) async fn menu_text(
         &self,
         text: String,
         rows: Vec<Vec<(String, TelegramMenuAction)>>,
@@ -116,7 +117,9 @@ impl Service {
                     .collect()
             })
             .collect();
-        if !self.may_act(grant) {
+        // Held over the write, so that revoking cannot leave these buttons behind.
+        let pass = self.0.gate.pass(grant).await;
+        if pass.is_none() || !self.may_act(grant) {
             return Err(CHANGED);
         }
         self.0

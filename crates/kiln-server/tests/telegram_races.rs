@@ -120,6 +120,25 @@ async fn a_final_answer_is_not_submitted_after_unpairing() {
     assert!(scene.fake.responses().is_empty());
 }
 
+#[tokio::test]
+async fn a_project_picked_as_the_chat_closes_leaves_no_new_waiting() {
+    let mut scene = Scene::paired().await;
+    scene.bot.push(message(2, OWNER, "private", "/new"));
+    let list = scene.buttons_of("Which project?").await;
+    let (_, project) = list.iter().find(|(label, _)| label == "Demo").unwrap();
+    let mut held = scene.pauses.hold(COMMIT);
+    scene.bot.push(press(3, OWNER, project));
+    held.reached().await;
+    alerts_only(&mut scene).await;
+    held.release();
+    scene.bot.handled(3).await;
+    full_content(&mut scene).await;
+    scene
+        .refused(message(4, OWNER, "private", "go"), "send /new")
+        .await;
+    assert!(scene.threads().is_empty());
+}
+
 /// Everything sent that carries the run's answer.
 fn carrying(scene: &Scene, text: &str) -> usize {
     scene

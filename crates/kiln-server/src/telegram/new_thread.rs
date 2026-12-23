@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::{
-    Service,
+    CHANGED, Service,
     buttons::{GONE, page_turns},
     client::{BotClient, Text},
     gate::Grant,
@@ -92,7 +92,7 @@ impl Service {
     }
 
     /// `/new`: replaces any earlier one, whose buttons then do nothing.
-    pub(super) fn new_command(
+    pub(super) async fn new_command(
         &self,
         recipient: Recipient,
         grant: Grant,
@@ -103,12 +103,23 @@ impl Service {
             picked_at: self.now(),
             topic: None,
         };
-        self.save_waiting(recipient.bot_id, recipient.account.chat_id, Some(&waiting))?;
-        self.project_list(&waiting.launch, 0, grant)
+        {
+            let pass = self.0.gate.pass(grant).await;
+            if pass.is_none() || !self.may_act(grant) {
+                return Err(CHANGED);
+            }
+            self.save_waiting(recipient.bot_id, recipient.account.chat_id, Some(&waiting))?;
+        }
+        self.project_list(&waiting.launch, 0, grant).await
     }
 
     /// The projects, one button each, with more pages if they do not fit.
-    fn project_list(&self, launch: &str, page: usize, grant: Grant) -> Result<Text, &'static str> {
+    async fn project_list(
+        &self,
+        launch: &str,
+        page: usize,
+        grant: Grant,
+    ) -> Result<Text, &'static str> {
         let store = &self.0.storage.store;
         let mut projects = store.projects().map_err(|_| NOT_DELIVERED)?;
         if projects.is_empty() {
@@ -147,10 +158,11 @@ impl Service {
             rows,
             grant,
         )
+        .await
     }
 
     /// A tap on a button of `/new`: what to answer it with, and how its message changes.
-    pub(super) fn on_menu(
+    pub(super) async fn on_menu(
         &self,
         recipient: Recipient,
         (action, offered_at): (TelegramMenuAction, i64),
@@ -180,7 +192,7 @@ impl Service {
         Ok(match action {
             TelegramMenuAction::NewPage { page, .. } => (
                 String::new(),
-                rewrite(self.project_list(&launch, page, grant)?),
+                rewrite(self.project_list(&launch, page, grant).await?),
             ),
             TelegramMenuAction::NewCancel { .. } => {
                 self.save_waiting(bot_id, chat_id, None)?;
@@ -201,13 +213,22 @@ impl Service {
                     picked_at: self.now(),
                     topic: message.message_thread_id,
                 };
-                self.save_waiting(bot_id, chat_id, Some(&waiting))?;
+                {
+                    // Or the wait could outlive the settings that allowed it.
+                    let Some(_pass) = self.authorize(grant).await else {
+                        return Ok((GONE.into(), None));
+                    };
+                    self.save_waiting(bot_id, chat_id, Some(&waiting))?;
+                }
                 let prompt = format!(
                     "Send the prompt for a new thread in {}.",
                     label(project, &projects)
                 );
                 let rows = vec![vec![("Cancel".to_owned(), cancel)]];
-                (String::new(), rewrite(self.menu_text(prompt, rows, grant)?))
+                (
+                    String::new(),
+                    rewrite(self.menu_text(prompt, rows, grant).await?),
+                )
             }
             _ => return Err(NOT_DELIVERED),
         })

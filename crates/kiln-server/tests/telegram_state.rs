@@ -406,3 +406,49 @@ async fn a_command_menu_update_that_fails_is_retried() {
     let last = scene.bot.calls("setMyCommands").pop().unwrap();
     assert_eq!(last.payload["commands"], json!([]));
 }
+
+#[tokio::test]
+async fn alerts_delayed_by_an_outage_are_sent_in_full_after_leaving_alerts_only() {
+    let mut scene = Scene::paired().await;
+    set_mode(&mut scene, "alertsOnly").await;
+    scene.bot.fail("sendMessage", down());
+    // The second waits its turn behind the first, and is composed only once that has gone.
+    scene.launch("One").await;
+    scene.launch("Two").await;
+    until(|| scene.said("Completed") > 0).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    set_mode(&mut scene, "fullContent").await;
+    scene.bot.recover("sendMessage");
+    scene.answered("One\nCompleted\n\nok").await;
+    scene.answered("Two\nCompleted\n\nok").await;
+}
+
+#[tokio::test]
+async fn a_split_alert_that_changes_part_way_is_sent_again_whole() {
+    let mut scene = Scene::paired().await;
+    let answer = format!("{}\n\n{}", "first ".repeat(500), "second ".repeat(500));
+    scene.fake.script(move |ctx| reply(ctx, &answer));
+    let mut first = scene.pauses.hold(SEND);
+    let thread = scene.launch("Long").await;
+    first.reached().await;
+    let mut second = scene.pauses.hold(SEND);
+    first.release();
+    second.reached().await;
+    scene
+        .dispatch(
+            json!({"type": "thread.metadata.update", "commandId": "rename",
+                         "threadId": thread, "title": "Renamed"}),
+        )
+        .await;
+    second.release();
+    let texts = scene.settled().await;
+    let renamed = texts
+        .iter()
+        .position(|text| text.starts_with("Renamed\nCompleted"))
+        .expect("sent again under the new name");
+    assert!(
+        texts[renamed..]
+            .iter()
+            .any(|text| text.contains("second second"))
+    );
+}

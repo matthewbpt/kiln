@@ -141,6 +141,7 @@ impl Service {
             rows,
             grant,
         )
+        .await
     }
 
     pub(super) async fn open_thread(

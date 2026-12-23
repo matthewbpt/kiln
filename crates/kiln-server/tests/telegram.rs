@@ -526,3 +526,39 @@ async fn a_client_without_access_write_gets_nothing() {
         );
     }
 }
+
+#[tokio::test]
+async fn users_are_not_left_able_to_create_topics() {
+    let mut scene = Scene::new().await;
+    scene.bot.enable_topics();
+    scene.bot.allow_user_topics();
+    scene.connect(TOKEN).await;
+    assert!(!scene.bot.users_can_create_topics(), "on connecting");
+
+    scene.bot.allow_user_topics();
+    let code = scene.code().await;
+    assert!(!scene.bot.users_can_create_topics(), "on pairing");
+    scene.bot.push(message(1, OWNER, "private", &code));
+    scene.bot.wait_sent(OWNER, "paired").await;
+
+    scene.bot.allow_user_topics();
+    let scene = scene.restart().await;
+    support::telegram::until(|| !scene.bot.users_can_create_topics()).await;
+}
+
+#[tokio::test]
+async fn a_bot_that_cannot_stop_users_creating_topics_still_works() {
+    let mut scene = Scene::new().await;
+    scene.bot.enable_topics();
+    scene.bot.allow_user_topics();
+    scene
+        .bot
+        .fail("setMySettings", json!({"ok": false, "error_code": 502}));
+    let status = scene.connect(TOKEN).await;
+    assert_eq!(status["problem"], Value::Null);
+    assert_eq!(scene.code().await.len(), 16);
+    let mut scene = scene.restart().await;
+    let before = scene.bot.calls("setMySettings").len();
+    support::telegram::until(|| scene.bot.calls("setMySettings").len() >= before).await;
+    assert_eq!(scene.status().await["problem"], Value::Null);
+}
