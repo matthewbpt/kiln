@@ -554,14 +554,6 @@ impl Service {
         state.config.mode == Mode::FullContent && self.0.gate.holds(grant)
     }
 
-    /// The pass to commit something the chat asked for, held until it is committed. `None`:
-    /// the settings changed since it asked.
-    async fn authorize(&self, grant: Grant) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
-        self.0.options.pauses.reach(pauses::COMMIT).await;
-        let pass = self.0.gate.pass(grant).await?;
-        self.may_act(grant).then_some(pass)
-    }
-
     fn precondition(&self, grant: Grant, text: Option<messages::TextCommit>) -> CommitPrecondition {
         let service = self.clone();
         Arc::new(move |store| {

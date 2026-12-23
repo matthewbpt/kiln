@@ -104,7 +104,7 @@ impl Service {
         };
         let here = |text: &str| vec![Reply::new(chat, message.message_thread_id, text.into())];
         let said = match route {
-            TelegramRoute::Revoked => None,
+            TelegramRoute::Revoked | TelegramRoute::Menu => None,
             TelegramRoute::Say { text } => text,
             TelegramRoute::Send { thread_id } => {
                 let text = message.text.as_deref().unwrap_or_default();
@@ -182,11 +182,23 @@ impl Service {
         // A command is never a message to an agent, wherever it is typed.
         if let Some(name) = commands::named(text) {
             // Whatever `/new` was waiting for, the user has moved on.
-            self.stop_waiting_for_prompt(bot_id, chat_id)?;
+            if name != "new" {
+                self.stop_waiting_for_prompt(bot_id, chat_id)?;
+            }
             if name == "stop" {
                 return record(self.stop_route(recipient, topic)?);
             }
-            let reply = self.on_command(name, recipient, topic, grant).await?;
+            let reply = self
+                .on_command(
+                    name,
+                    super::buttons::MenuUpdate {
+                        recipient,
+                        command_id,
+                        grant,
+                    },
+                    topic,
+                )
+                .await?;
             return Ok(Routed::Reply(reply));
         }
         let thread = self.text_topic(recipient, message)?;

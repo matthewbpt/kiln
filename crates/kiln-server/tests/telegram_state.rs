@@ -277,6 +277,41 @@ async fn a_press_is_not_taken_for_an_earlier_one_when_update_ids_start_over() {
 }
 
 #[tokio::test]
+async fn replaying_new_and_its_project_press_keeps_the_original_menu() {
+    let scene = Scene::paired().await;
+    let new = message(2, OWNER, "private", "/new");
+    scene.bot.push(new.clone());
+    let list = scene.buttons_of("Which project?").await;
+    scene.bot.handled(2).await;
+
+    replay(&scene, new).await;
+    let select = press(3, OWNER, data(&list, "Demo"));
+    scene.bot.push(select.clone());
+    scene.bot.handled(3).await;
+    scene
+        .bot
+        .wait_for("editMessageText", |p| {
+            p["text"] == "Send the prompt for a new thread in Demo."
+        })
+        .await;
+
+    replay(&scene, select).await;
+    scene.bot.push(message(4, OWNER, "private", "go"));
+    scene.bot.handled(4).await;
+    assert_eq!(scene.threads().len(), 1);
+    assert_eq!(scene.said("Which project?"), 1);
+    assert_eq!(
+        scene
+            .bot
+            .calls("editMessageText")
+            .iter()
+            .filter(|call| call.payload["text"] == "Send the prompt for a new thread in Demo.")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn an_old_new_button_does_nothing_to_a_later_new() {
     let scene = Scene::paired().await;
     scene.bot.push(message(2, OWNER, "private", "/new"));

@@ -135,6 +135,8 @@ const ROUTE_LIFETIME_SECS: i64 = 7 * 24 * 60 * 60;
 pub enum TelegramRoute {
     /// This update lost its authority before it could finish.
     Revoked,
+    /// A menu update already recorded its effects.
+    Menu,
     /// Nothing to do but say this, or nothing.
     Say { text: Option<String> },
     /// The message's text goes to this thread.
@@ -242,6 +244,11 @@ pub struct TelegramQuestionDraft {
     pub shown: Option<usize>,
     pub answers: serde_json::Map<String, serde_json::Value>,
     pub selected: Vec<usize>,
+}
+
+pub enum TelegramMenuWait<'a> {
+    Keep,
+    Replace(Option<&'a TelegramNewThread>),
 }
 
 /// What tapping a button does.
@@ -722,11 +729,14 @@ impl Store {
         })
     }
 
-    /// Records menu buttons as `(id, action)` before they are sent.
-    pub fn save_telegram_menu_buttons(
+    /// Records a menu update, its new buttons, and any change to the launch it represents.
+    pub fn save_telegram_menu(
         &self,
-        buttons: &[(String, TelegramMenuAction)],
+        (bot_id, chat_id): (i64, i64),
+        command_id: &str,
         created_at: i64,
+        buttons: &[(String, TelegramMenuAction)],
+        waiting: TelegramMenuWait<'_>,
     ) -> Result<()> {
         self.write(|conn| {
             let tx = conn.transaction()?;
@@ -737,6 +747,10 @@ impl Store {
                     params![id, serde_json::to_string(action)?, created_at],
                 )?;
             }
+            if let TelegramMenuWait::Replace(state) = waiting {
+                save_waiting(&tx, bot_id, chat_id, state)?;
+            }
+            save_route(&tx, bot_id, command_id, &TelegramRoute::Menu, created_at)?;
             tx.commit()?;
             Ok(())
         })
@@ -859,20 +873,7 @@ impl Store {
         chat_id: i64,
         state: Option<&TelegramNewThread>,
     ) -> Result<()> {
-        self.write(|conn| {
-            match state {
-                Some(state) => conn.execute(
-                    "INSERT OR REPLACE INTO telegram_new_thread (bot_id, chat_id, state)
-                     VALUES (?1, ?2, ?3)",
-                    params![bot_id, chat_id, serde_json::to_string(state)?],
-                )?,
-                None => conn.execute(
-                    "DELETE FROM telegram_new_thread WHERE bot_id = ?1 AND chat_id = ?2",
-                    params![bot_id, chat_id],
-                )?,
-            };
-            Ok(())
-        })
+        self.write(|conn| save_waiting(conn, bot_id, chat_id, state))
     }
 
     /// The thread's messages that still show buttons.
@@ -977,6 +978,26 @@ fn update_draft(
         ],
     )?;
     Ok(changed != 0)
+}
+
+fn save_waiting(
+    conn: &Connection,
+    bot_id: i64,
+    chat_id: i64,
+    state: Option<&TelegramNewThread>,
+) -> Result<()> {
+    match state {
+        Some(state) => conn.execute(
+            "INSERT OR REPLACE INTO telegram_new_thread (bot_id, chat_id, state)
+                     VALUES (?1, ?2, ?3)",
+            params![bot_id, chat_id, serde_json::to_string(state)?],
+        )?,
+        None => conn.execute(
+            "DELETE FROM telegram_new_thread WHERE bot_id = ?1 AND chat_id = ?2",
+            params![bot_id, chat_id],
+        )?,
+    };
+    Ok(())
 }
 
 fn save_configuration(conn: &Connection, config: &TelegramConfiguration) -> Result<()> {

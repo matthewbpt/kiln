@@ -16,13 +16,13 @@ use kiln_protocol::{
         WorkspaceStrategy,
     },
 };
-use kiln_store::{TelegramMenuAction, TelegramNewThread};
+use kiln_store::{TelegramMenuAction, TelegramMenuWait, TelegramNewThread};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::{
-    CHANGED, Service,
-    buttons::{GONE, page_turns},
+    Service,
+    buttons::{GONE, MenuUpdate, page_turns},
     client::{BotClient, Text},
     gate::Grant,
     messages::NOT_DELIVERED,
@@ -92,25 +92,20 @@ impl Service {
     }
 
     /// `/new`: replaces any earlier one, whose buttons then do nothing.
-    pub(super) async fn new_command(
-        &self,
-        recipient: Recipient,
-        grant: Grant,
-    ) -> Result<Text, &'static str> {
+    pub(super) async fn new_command(&self, menu: MenuUpdate<'_>) -> Result<Text, &'static str> {
         let waiting = TelegramNewThread {
             launch: uuid::Uuid::new_v4().simple().to_string(),
             project_id: None,
             picked_at: self.now(),
             topic: None,
         };
-        {
-            let pass = self.0.gate.pass(grant).await;
-            if pass.is_none() || !self.may_act(grant) {
-                return Err(CHANGED);
-            }
-            self.save_waiting(recipient.bot_id, recipient.account.chat_id, Some(&waiting))?;
-        }
-        self.project_list(&waiting.launch, 0, grant).await
+        self.project_list(
+            &waiting.launch,
+            0,
+            menu,
+            TelegramMenuWait::Replace(Some(&waiting)),
+        )
+        .await
     }
 
     /// The projects, one button each, with more pages if they do not fit.
@@ -118,11 +113,13 @@ impl Service {
         &self,
         launch: &str,
         page: usize,
-        grant: Grant,
+        menu: MenuUpdate<'_>,
+        waiting: TelegramMenuWait<'_>,
     ) -> Result<Text, &'static str> {
         let store = &self.0.storage.store;
         let mut projects = store.projects().map_err(|_| NOT_DELIVERED)?;
         if projects.is_empty() {
+            self.record_menu(menu, &[], waiting).await?;
             return Ok("There are no projects yet. Add one in Kiln, then send /new again.".into());
         }
         projects.sort_by_cached_key(|project| project.title.to_lowercase());
@@ -156,7 +153,8 @@ impl Service {
                 "Which project?".into()
             },
             rows,
-            grant,
+            menu,
+            waiting,
         )
         .await
     }
@@ -164,11 +162,11 @@ impl Service {
     /// A tap on a button of `/new`: what to answer it with, and how its message changes.
     pub(super) async fn on_menu(
         &self,
-        recipient: Recipient,
+        menu: MenuUpdate<'_>,
         (action, offered_at): (TelegramMenuAction, i64),
         message: &PressedMessage,
-        grant: Grant,
     ) -> Result<(String, Option<Reply>), &'static str> {
+        let recipient = menu.recipient;
         let (bot_id, chat_id) = (recipient.bot_id, recipient.account.chat_id);
         let launch = match &action {
             TelegramMenuAction::NewPage { launch, .. }
@@ -192,10 +190,14 @@ impl Service {
         Ok(match action {
             TelegramMenuAction::NewPage { page, .. } => (
                 String::new(),
-                rewrite(self.project_list(&launch, page, grant).await?),
+                rewrite(
+                    self.project_list(&launch, page, menu, TelegramMenuWait::Keep)
+                        .await?,
+                ),
             ),
             TelegramMenuAction::NewCancel { .. } => {
-                self.save_waiting(bot_id, chat_id, None)?;
+                self.record_menu(menu, &[], TelegramMenuWait::Replace(None))
+                    .await?;
                 let text = "Cancelled. No thread was started.";
                 (text.into(), rewrite(text.into()))
             }
@@ -213,12 +215,9 @@ impl Service {
                     picked_at: self.now(),
                     topic: message.message_thread_id,
                 };
-                {
-                    // Or the wait could outlive the settings that allowed it.
-                    let Some(_pass) = self.authorize(grant).await else {
-                        return Ok((GONE.into(), None));
-                    };
-                    self.save_waiting(bot_id, chat_id, Some(&waiting))?;
+                self.0.options.pauses.reach(super::pauses::COMMIT).await;
+                if !self.may_act(menu.grant) {
+                    return Ok((GONE.into(), None));
                 }
                 let prompt = format!(
                     "Send the prompt for a new thread in {}.",
@@ -227,7 +226,15 @@ impl Service {
                 let rows = vec![vec![("Cancel".to_owned(), cancel)]];
                 (
                     String::new(),
-                    rewrite(self.menu_text(prompt, rows, grant).await?),
+                    rewrite(
+                        self.menu_text(
+                            prompt,
+                            rows,
+                            menu,
+                            TelegramMenuWait::Replace(Some(&waiting)),
+                        )
+                        .await?,
+                    ),
                 )
             }
             _ => return Err(NOT_DELIVERED),
