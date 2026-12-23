@@ -7,7 +7,7 @@ use kiln_server::telegram::pauses::{COMMIT, SEND, WORKSPACE};
 use serde_json::json;
 use support::{
     fake_provider::*,
-    fake_telegram::{message, press},
+    fake_telegram::{OTHER_TOKEN, message, press},
     telegram::{OWNER, Scene, until},
 };
 
@@ -207,4 +207,43 @@ async fn a_settings_change_does_not_wait_for_telegram_to_answer_a_send() {
         .await
         .expect("the change waits for no send");
     drop(release);
+}
+
+#[tokio::test]
+async fn settings_cancel_an_in_flight_test_send() {
+    for replace_token in [false, true] {
+        let mut scene = Scene::paired().await;
+        let release = scene.bot.stall("sendMessage");
+        let mut sender = scene.harness.rpc().await;
+        let sending = tokio::spawn(async move {
+            sender
+                .call("kiln.telegram.configure", json!({"action": "test"}))
+                .await
+        });
+        scene.bot.wait_sent(OWNER, "Test message from Kiln.").await;
+
+        // The Test RPC independently owns its send. Poller or observer shutdown cannot
+        // cancel it on behalf of the settings RPC.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            if replace_token {
+                scene
+                    .rpc
+                    .ok("kiln.telegram.connect", json!({"token": OTHER_TOKEN}))
+                    .await;
+            } else {
+                alerts_only(&mut scene).await;
+            }
+        })
+        .await
+        .expect("settings returned while Telegram was stalled");
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(3), sending)
+            .await
+            .unwrap_or_else(|_| panic!("the send is still in flight after settings changed (replace token: {replace_token})"))
+            .unwrap().unwrap_err();
+        assert!(
+            answer.to_string().contains("Telegram settings changed"),
+            "{answer}"
+        );
+        drop(release);
+    }
 }
