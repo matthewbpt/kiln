@@ -862,7 +862,7 @@ impl ActiveTurn {
                     request_id: tool_use_id.clone(),
                     request_kind: kind,
                     prompt: Some(prompt),
-                    reason: None,
+                    reason: approval_reason(&input),
                     app_name: None,
                     options: None,
                 },
@@ -1176,6 +1176,17 @@ pub(super) fn tool_item_kind(name: &str, input: &Value) -> TurnItemKind {
     }
 }
 
+/// What a tool call's prompt and card do not say about what approving it allows.
+fn approval_reason(input: &Value) -> Option<String> {
+    if input["dangerouslyDisableSandbox"] == true {
+        Some("Runs outside the sandbox.".into())
+    } else if input["replace_all"] == true {
+        Some("Replaces every occurrence.".into())
+    } else {
+        None
+    }
+}
+
 /// `claudeTodoSteps`.
 fn todo_steps(input: &Value) -> Vec<PlanStep> {
     input["todos"]
@@ -1486,6 +1497,37 @@ mod tests {
         assert_eq!(
             failure_of(&mut overage, &blocking_limit_result()).class,
             FailureClass::ProviderError
+        );
+    }
+
+    /// Someone approving from a short view must be told what the prompt leaves out.
+    #[test]
+    fn an_approval_says_what_its_prompt_does_not() {
+        let asked = |input: Value| {
+            let mut out = Vec::new();
+            turn().on_permission_request(
+                "cli-1",
+                &json!({"tool_name": "Bash", "tool_use_id": "t1", "input": input}),
+                &mut out,
+            );
+            out.iter()
+                .find_map(|event| match event {
+                    ProviderEvent::TurnItemUpdated { turn_item } => match &turn_item.kind {
+                        TurnItemKind::ApprovalRequest { reason, .. } => Some(reason.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("an approval")
+        };
+        assert_eq!(asked(json!({"command": "ls"})), None);
+        assert_eq!(
+            asked(json!({"command": "ls", "dangerouslyDisableSandbox": true})).as_deref(),
+            Some("Runs outside the sandbox.")
+        );
+        assert_eq!(
+            asked(json!({"replace_all": true})).as_deref(),
+            Some("Replaces every occurrence.")
         );
     }
 }

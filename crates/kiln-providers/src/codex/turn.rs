@@ -878,7 +878,7 @@ impl ActiveTurn {
                 request_id: request_id.to_owned(),
                 request_kind: kind,
                 prompt,
-                reason: params["reason"].as_str().map(String::from),
+                reason: approval_reason(params),
                 app_name,
                 options,
             },
@@ -1257,6 +1257,19 @@ fn command_prompt(params: &Value) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// Codex's reason, and any access approving the command would also grant.
+fn approval_reason(params: &Value) -> Option<String> {
+    let mut lines: Vec<String> = params["reason"]
+        .as_str()
+        .map(String::from)
+        .into_iter()
+        .collect();
+    if !params["additionalPermissions"].is_null() {
+        lines.push(format!("Also grants: {}", params["additionalPermissions"]));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// `providerRequestKindFromPermissions`.
 fn permission_request_kind(permissions: &Value) -> RequestKind {
     let requests = |access: &str| {
@@ -1559,5 +1572,18 @@ mod tests {
             command_request(2, network, &mut policy, &mut turn),
             RequestAction::Wait
         ));
+    }
+
+    #[test]
+    fn a_command_approval_says_what_else_it_grants() {
+        assert_eq!(approval_reason(&json!({})), None);
+        assert_eq!(
+            approval_reason(&json!({
+                "reason": "needs the network",
+                "additionalPermissions": {"network": true},
+            }))
+            .as_deref(),
+            Some("needs the network\nAlso grants: {\"network\":true}")
+        );
     }
 }

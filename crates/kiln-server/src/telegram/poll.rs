@@ -189,7 +189,9 @@ impl Service {
                     })
             }
             Incoming::Pressed(press) => {
-                self.on_press(client, press).await?;
+                let chat_id = paired.expect("paired").chat_id;
+                self.on_press(client, (bot_id, chat_id, update.update_id), press)
+                    .await?;
                 None
             }
             Incoming::Ignored => None,

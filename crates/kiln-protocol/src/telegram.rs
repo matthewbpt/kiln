@@ -22,6 +22,7 @@ pub enum Action {
     BeginPairing,
     SetMode { mode: Mode },
     SetCompletionAlerts { enabled: bool },
+    SetRemoteApprovals { enabled: bool },
     Unpair,
     Remove,
     Test,
@@ -36,6 +37,9 @@ pub struct Status {
     pub paired_user_id: Option<i64>,
     pub mode: Mode,
     pub completion_alerts: bool,
+    /// Whether approval requests can be answered from Telegram.
+    #[serde(default)]
+    pub remote_approvals: bool,
     pub problem: Option<String>,
     pub pairing_code: Option<String>,
 }

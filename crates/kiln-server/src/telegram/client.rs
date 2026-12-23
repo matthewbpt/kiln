@@ -96,11 +96,20 @@ fn refusal(description: &str) -> Error {
     }
 }
 
-/// A message's text, and its HTML form when it has formatting worth sending.
+/// A button under a message. `data` comes back when it is tapped; Telegram allows 64 bytes.
+#[derive(Clone)]
+pub(super) struct Button {
+    pub label: String,
+    pub data: String,
+}
+
+/// A message's text, its HTML form when it has formatting worth sending, and the rows of
+/// buttons under it.
 #[derive(Clone)]
 pub(super) struct Text {
     pub plain: String,
     pub html: Option<String>,
+    pub buttons: Vec<Vec<Button>>,
 }
 
 impl From<&str> for Text {
@@ -108,6 +117,7 @@ impl From<&str> for Text {
         Self {
             plain: plain.into(),
             html: None,
+            buttons: Vec::new(),
         }
     }
 }
@@ -121,6 +131,19 @@ impl Text {
             }
             None => payload["text"] = json!(self.plain),
         }
+    }
+
+    fn keyboard(&self) -> Value {
+        let rows: Vec<Vec<Value>> = self
+            .buttons
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|button| json!({"text": button.label, "callback_data": button.data}))
+                    .collect()
+            })
+            .collect();
+        json!({ "inline_keyboard": rows })
     }
 }
 
@@ -271,12 +294,15 @@ impl BotClient {
         if let Some(topic) = topic {
             payload["message_thread_id"] = json!(topic);
         }
+        if !text.buttons.is_empty() {
+            payload["reply_markup"] = text.keyboard();
+        }
         text.write(&mut payload, formatted);
         self.call("sendMessage", payload, Duration::from_secs(8))
             .await
     }
 
-    /// Rewrites a sent message. Buttons it had are removed.
+    /// Rewrites a sent message. It keeps only the buttons `text` has.
     pub(super) async fn edit(
         &self,
         chat_id: i64,
@@ -284,7 +310,8 @@ impl BotClient {
         text: &Text,
         formatted: bool,
     ) -> Result<(), Error> {
-        let mut payload = json!({"chat_id": chat_id, "message_id": message_id});
+        let mut payload = json!({"chat_id": chat_id, "message_id": message_id,
+                                 "reply_markup": text.keyboard()});
         text.write(&mut payload, formatted);
         self.call::<Value>("editMessageText", payload, Duration::from_secs(8))
             .await?;

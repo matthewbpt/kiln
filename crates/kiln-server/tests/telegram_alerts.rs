@@ -6,13 +6,14 @@ mod support;
 use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
-use kiln_providers::events::{ProviderEvent, TurnItemKind};
+use kiln_providers::events::ApprovalDecision;
+use kiln_providers::events::{ItemStatus, ProviderEvent, RequestKind, TurnItemKind};
 use kiln_store::ManualClock;
 use serde_json::{Value, json};
 use support::{
     Harness,
     fake_provider::*,
-    fake_telegram::{FIRST_TOPIC, FakeTelegram, TOKEN, message, press},
+    fake_telegram::{FIRST_TOPIC, FakeTelegram, OTHER_TOKEN, TOKEN, message, press},
     init_repo,
     mcp::Mcp,
     rpc::Rpc,
@@ -382,11 +383,12 @@ async fn a_message_that_lands_outside_its_deleted_topic_is_removed_and_resent() 
     scene.bot.misroute_deleted_topics();
     scene.bot.delete_topic(FIRST_TOPIC);
     scene.launch("Astray").await;
+    scene.bot.wait_for("deleteMessage", |_| true).await;
+    // Sends are a second apart, so the whole exchange outlasts one wait.
     scene
         .bot
         .wait_for("sendMessage", |p| p["message_thread_id"] == FIRST_TOPIC + 1)
         .await;
-    scene.bot.wait_for("deleteMessage", |_| true).await;
 }
 
 #[tokio::test]
@@ -484,8 +486,13 @@ async fn a_request_is_announced_once_and_completions_from_before_startup_stay_si
     scene.launch("Old news").await;
     scene.alert("Completed").await;
     scene.configure(json!({"action": "unpair"})).await;
-    scene.launch("Finished while unpaired").await;
-    until(|| scene.fake.turns().len() == 2).await;
+    let finished = scene.launch("Finished while unpaired").await;
+    // Finished, not only started: a run that ends after pairing is news.
+    scene
+        .shell(&finished, |shell| {
+            shell.latest_run_completed_at.flatten().is_some()
+        })
+        .await;
     scene.fake.script(|ctx| {
         let mut steps = asks(ctx, "q1", "Once?");
         steps.push(Step::Gate("never".into()));
@@ -559,6 +566,434 @@ async fn a_subagents_request_is_reported_in_its_parents_topic() {
     assert_eq!(scene.bot.topics(), [("Parent".into(), FIRST_TOPIC)]);
 }
 
+/// A turn that asks to use a tool and waits: the tool's own item, then the approval of it.
+fn wants(ctx: &TurnCtx, request: &str, kind: TurnItemKind, prompt: &str) -> Vec<Step> {
+    let mut steps = approval_then_reply(ctx, request, "done");
+    let Step::Emit(ProviderEvent::RuntimeRequestUpdated { runtime_request }) = &mut steps[1] else {
+        panic!("the request");
+    };
+    let request_kind = match &kind {
+        TurnItemKind::FileChange { .. } => RequestKind::FileChange,
+        _ => RequestKind::Command,
+    };
+    runtime_request.kind = request_kind;
+    let Step::Emit(ProviderEvent::TurnItemUpdated { turn_item }) = &mut steps[2] else {
+        panic!("the approval item");
+    };
+    let TurnItemKind::ApprovalRequest {
+        request_kind: kind_of_item,
+        prompt: shown,
+        ..
+    } = &mut turn_item.kind
+    else {
+        panic!("an approval");
+    };
+    *kind_of_item = request_kind;
+    *shown = Some(prompt.into());
+    let mut tool = turn_item.clone();
+    tool.id = format!("call-{request}");
+    tool.native_item_ref = Some(request.into());
+    tool.status = ItemStatus::Running;
+    tool.title = Some(
+        match &kind {
+            TurnItemKind::FileChange { old_str: None, .. } => "Write",
+            TurnItemKind::FileChange { .. } => "Edit",
+            _ => "Bash",
+        }
+        .into(),
+    );
+    tool.kind = kind;
+    steps.insert(
+        1,
+        Step::Emit(ProviderEvent::TurnItemUpdated { turn_item: tool }),
+    );
+    steps
+}
+
+fn command(ctx: &TurnCtx, request: &str, command: &str) -> Vec<Step> {
+    let kind = TurnItemKind::CommandExecution {
+        input: command.into(),
+        output: None,
+        exit_code: None,
+    };
+    wants(ctx, request, kind, command)
+}
+
+impl Scene {
+    /// A paired server with remote approvals on.
+    async fn approving() -> Self {
+        let mut scene = Self::paired().await;
+        scene
+            .configure(json!({"action": "setRemoteApprovals", "enabled": true}))
+            .await;
+        scene
+    }
+
+    /// The buttons of the message containing `part`, as `(label, data)`.
+    async fn buttons(&self, part: &str) -> Vec<(String, String)> {
+        let sent = self
+            .bot
+            .wait_for("sendMessage", |p| {
+                p["text"].as_str().is_some_and(|text| text.contains(part))
+            })
+            .await;
+        keyboard(&sent)
+    }
+
+    /// Taps a button and returns what Telegram shows the user.
+    async fn tap(&self, update: i64, data: &str) -> String {
+        self.bot.push(press(update, OWNER, data));
+        let answer = self
+            .bot
+            .wait_for("answerCallbackQuery", |p| {
+                p["callback_query_id"].as_str() == Some(&update.to_string())
+            })
+            .await;
+        answer["text"].as_str().unwrap().to_owned()
+    }
+
+    /// Waits for the server to note which message has the buttons: it does that only once
+    /// Telegram has answered the send, and a restart in between would forget it.
+    async fn recorded(&self, thread: &str) {
+        let id = kiln_protocol::ids::ThreadId::new(thread);
+        let store = self.harness.server.orchestrator().store();
+        until(|| {
+            !store
+                .telegram_prompts(123456, OWNER, &id)
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+    }
+
+    /// The text a message is rewritten to, which must leave it without buttons.
+    async fn rewritten(&self, part: &str) -> String {
+        let edit = self
+            .bot
+            .wait_for("editMessageText", |p| {
+                p["text"].as_str().is_some_and(|text| text.contains(part))
+            })
+            .await;
+        assert_eq!(keyboard(&edit), [], "{edit}");
+        edit["text"].as_str().unwrap().to_owned()
+    }
+
+    fn decisions(&self) -> Vec<Option<ApprovalDecision>> {
+        self.fake
+            .responses()
+            .into_iter()
+            .map(|response| response.decision)
+            .collect()
+    }
+}
+
+fn keyboard(payload: &Value) -> Vec<(String, String)> {
+    payload["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|row| row.as_array().unwrap())
+        .map(|button| {
+            (
+                button["text"].as_str().unwrap().to_owned(),
+                button["callback_data"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn labels(buttons: &[(String, String)]) -> Vec<&str> {
+    buttons.iter().map(|(label, _)| label.as_str()).collect()
+}
+
+#[tokio::test]
+async fn one_tap_approves_and_the_message_says_it_was_answered() {
+    let mut scene = Scene::approving().await;
+    scene
+        .fake
+        .script(|ctx| command(ctx, "req-1", "rm -rf build"));
+    scene.launch("Clean").await;
+
+    let buttons = scene.buttons("rm -rf build").await;
+    assert_eq!(labels(&buttons), ["Approve", "Decline"]);
+    assert!(
+        buttons.iter().all(|(_, data)| data.len() <= 64),
+        "{buttons:?}"
+    );
+    assert_eq!(scene.tap(2, &buttons[0].1).await, "Approved.");
+    until(|| !scene.decisions().is_empty()).await;
+    assert_eq!(scene.decisions(), [Some(ApprovalDecision::Accept)]);
+    let text = scene.rewritten("Answered").await;
+    assert!(text.contains("<pre>rm -rf build</pre>"), "{text}");
+
+    // Repeated, with either button: nothing more happens.
+    for (update, button) in [(3, 0), (4, 1)] {
+        assert_eq!(
+            scene.tap(update, &buttons[button].1).await,
+            "This request is no longer pending."
+        );
+    }
+    assert_eq!(scene.decisions(), [Some(ApprovalDecision::Accept)]);
+}
+
+#[tokio::test]
+async fn an_answer_from_another_client_takes_the_buttons_away() {
+    let mut scene = Scene::approving().await;
+    scene.fake.script(|ctx| command(ctx, "req-1", "make"));
+    let thread = scene.launch("Elsewhere").await;
+    let buttons = scene.buttons("make").await;
+    scene.answer(&thread, "req-1").await;
+    scene.rewritten("Answered").await;
+    assert_eq!(
+        scene.tap(2, &buttons[1].1).await,
+        "This request is no longer pending."
+    );
+    assert_eq!(scene.decisions(), [Some(ApprovalDecision::Accept)]);
+}
+
+#[tokio::test]
+async fn declining_declines() {
+    let mut scene = Scene::approving().await;
+    scene.fake.script(|ctx| command(ctx, "req-1", "make"));
+    scene.launch("No").await;
+    let buttons = scene.buttons("make").await;
+    assert_eq!(scene.tap(2, &buttons[1].1).await, "Declined.");
+    until(|| !scene.decisions().is_empty()).await;
+    assert_eq!(scene.decisions(), [Some(ApprovalDecision::Decline)]);
+}
+
+#[tokio::test]
+async fn remote_approvals_are_off_until_turned_on_and_taps_are_refused_once_off() {
+    let mut scene = Scene::paired().await;
+    let status = scene.rpc.ok("kiln.telegram.status", json!({})).await;
+    assert_eq!(status["remoteApprovals"], false);
+    scene.fake.script(|ctx| command(ctx, "req-1", "make one"));
+    scene.launch("Off").await;
+    assert_eq!(scene.buttons("make one").await, []);
+
+    scene
+        .configure(json!({"action": "setRemoteApprovals", "enabled": true}))
+        .await;
+    scene.fake.script(|ctx| command(ctx, "req-2", "make two"));
+    scene.launch("On").await;
+    let buttons = scene.buttons("make two").await;
+    scene
+        .configure(json!({"action": "setRemoteApprovals", "enabled": false}))
+        .await;
+    assert_eq!(
+        scene.tap(2, &buttons[0].1).await,
+        "That button no longer works."
+    );
+    // Turning them on again does not bring it back.
+    scene
+        .configure(json!({"action": "setRemoteApprovals", "enabled": true}))
+        .await;
+    scene.tap(3, &buttons[0].1).await;
+    assert_eq!(scene.decisions(), []);
+}
+
+#[tokio::test]
+async fn alerts_only_has_no_remote_approvals() {
+    let mut scene = Scene::approving().await;
+    scene.fake.script(|ctx| command(ctx, "req-1", "make"));
+    scene.launch("Switched").await;
+    let buttons = scene.buttons("make").await;
+    scene
+        .configure(json!({"action": "setMode", "mode": "alertsOnly"}))
+        .await;
+    assert_eq!(
+        scene.tap(2, &buttons[0].1).await,
+        "That button no longer works."
+    );
+    let refused = scene
+        .rpc
+        .call(
+            "kiln.telegram.configure",
+            json!({"action": "setRemoteApprovals", "enabled": true}),
+        )
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    scene.fake.script(|ctx| command(ctx, "req-2", "secret"));
+    scene.launch("Quiet").await;
+    assert_eq!(scene.buttons("Quiet\nNeeds approval").await, []);
+
+    // Back to full content, they are still off and the old button stays dead.
+    scene
+        .configure(json!({"action": "setMode", "mode": "fullContent"}))
+        .await;
+    let status = scene.rpc.ok("kiln.telegram.status", json!({})).await;
+    assert_eq!(status["remoteApprovals"], false);
+    scene.tap(3, &buttons[0].1).await;
+    assert_eq!(scene.decisions(), []);
+}
+
+#[tokio::test]
+async fn unpairing_and_changing_the_token_kill_buttons() {
+    for action in ["unpair", "token"] {
+        let mut scene = Scene::approving().await;
+        scene.fake.script(|ctx| command(ctx, "req-1", "make"));
+        scene.launch("Revoked").await;
+        let buttons = scene.buttons("make").await;
+        if action == "unpair" {
+            scene.configure(json!({"action": "unpair"})).await;
+        } else {
+            scene
+                .rpc
+                .ok("kiln.telegram.connect", json!({"token": OTHER_TOKEN}))
+                .await;
+            scene
+                .rpc
+                .ok("kiln.telegram.connect", json!({"token": TOKEN}))
+                .await;
+        }
+        // The same account pairs again, and taps the old button.
+        let status = scene
+            .rpc
+            .ok("kiln.telegram.configure", json!({"action": "beginPairing"}))
+            .await;
+        scene.bot.push(message(
+            2,
+            OWNER,
+            "private",
+            status["pairingCode"].as_str().unwrap(),
+        ));
+        scene.bot.handled(2).await;
+        let status = scene.rpc.ok("kiln.telegram.status", json!({})).await;
+        assert_eq!(status["remoteApprovals"], false, "{action}");
+        scene
+            .configure(json!({"action": "setRemoteApprovals", "enabled": true}))
+            .await;
+        assert_eq!(
+            scene.tap(3, &buttons[0].1).await,
+            "That button no longer works.",
+            "{action}"
+        );
+        assert_eq!(scene.decisions(), [], "{action}");
+    }
+}
+
+#[tokio::test]
+async fn a_strangers_tap_answers_nothing() {
+    let mut scene = Scene::approving().await;
+    scene.fake.script(|ctx| command(ctx, "req-1", "make"));
+    scene.launch("Mine").await;
+    let buttons = scene.buttons("make").await;
+    scene.bot.push(press(2, 6666, &buttons[0].1));
+    let mut grouped = press(3, OWNER, &buttons[0].1);
+    grouped["callback_query"]["message"]["chat"] = json!({"id": -5, "type": "group"});
+    scene.bot.push(grouped);
+    scene.bot.handled(3).await;
+    assert!(scene.bot.calls("answerCallbackQuery").is_empty());
+    assert_eq!(scene.decisions(), []);
+}
+
+#[tokio::test]
+async fn a_file_change_shows_the_change_and_one_that_cannot_cannot_be_approved() {
+    let mut scene = Scene::approving().await;
+    let change = |old: Option<&str>, new: Option<&str>| TurnItemKind::FileChange {
+        file_name: "src/main.rs".into(),
+        old_str: old.map(Into::into),
+        new_str: new.map(Into::into),
+        diff_str: None,
+        changes: Vec::new(),
+    };
+    scene
+        .fake
+        .script(move |ctx| wants(ctx, "req-1", change(Some("a < 1"), Some("a < 2")), "Edit"));
+    scene.launch("Edit").await;
+    let (_, text) = scene.alert("Edit\nNeeds approval").await;
+    assert_eq!(
+        text,
+        "Edit\nNeeds approval\n\nChange this file:\n\n<pre>src/main.rs</pre>\n\n\
+         Replace:\n\n<pre>a &lt; 1</pre>\n\nWith:\n\n<pre>a &lt; 2</pre>"
+    );
+    assert_eq!(
+        labels(&scene.buttons("a &lt; 2").await),
+        ["Approve", "Decline"]
+    );
+
+    scene
+        .fake
+        .script(move |ctx| wants(ctx, "req-2", change(None, None), "Claude wants to edit"));
+    scene.launch("Blind").await;
+    let (_, text) = scene.alert("Blind\nNeeds approval").await;
+    assert!(text.contains("Open Kiln"), "{text}");
+    assert_eq!(labels(&scene.buttons("Blind\n").await), ["Decline"]);
+}
+
+#[tokio::test]
+async fn a_command_that_differs_from_its_call_cannot_be_approved() {
+    let mut scene = Scene::approving().await;
+    scene.fake.script(|ctx| {
+        let kind = TurnItemKind::CommandExecution {
+            input: "make all".into(),
+            output: None,
+            exit_code: None,
+        };
+        wants(ctx, "req-1", kind, "network https example.com")
+    });
+    scene.launch("Vague").await;
+    assert_eq!(labels(&scene.buttons("example.com").await), ["Decline"]);
+}
+
+#[tokio::test]
+async fn a_long_command_is_split_and_only_the_last_part_has_buttons() {
+    let mut scene = Scene::approving().await;
+    let long = format!("make{}\nlast-line", " target".repeat(900));
+    scene.fake.script(move |ctx| command(ctx, "req-1", &long));
+    let thread = scene.launch("Long").await;
+    let buttons = scene.buttons("last-line").await;
+    assert_eq!(labels(&buttons), ["Approve", "Decline"]);
+    let keyed: Vec<bool> = scene
+        .bot
+        .calls("sendMessage")
+        .into_iter()
+        .filter(|call| call.payload["message_thread_id"].is_i64())
+        .map(|call| !keyboard(&call.payload).is_empty())
+        .collect();
+    let (last, earlier) = keyed.split_last().unwrap();
+    assert!(
+        *last && !earlier.is_empty() && !earlier.contains(&true),
+        "{keyed:?}"
+    );
+    scene.answer(&thread, "req-1").await;
+    let text = scene.rewritten("Answered").await;
+    assert!(text.contains("last-line"), "{text}");
+}
+
+#[tokio::test]
+async fn a_request_cancelled_by_a_restart_loses_its_buttons() {
+    let mut scene = Scene::approving().await;
+    scene.fake.script(|ctx| command(ctx, "req-1", "make"));
+    let thread = scene.launch("Interrupted").await;
+    let buttons = scene.buttons("make").await;
+    scene.recorded(&thread).await;
+    let scene = scene.restart().await;
+    scene.rewritten("No longer pending").await;
+    assert_eq!(
+        scene.tap(2, &buttons[0].1).await,
+        "This request is no longer pending."
+    );
+}
+
+/// As for a request that was never sent, the one that outlives a restart is seeded.
+#[tokio::test]
+async fn buttons_still_work_after_a_restart() {
+    let mut scene = Scene::approving().await;
+    let thread = scene.launch("Deploy").await;
+    scene.alert("Completed").await;
+    seed_live_approval(&scene, &thread, "make deploy");
+    let scene = scene.restart().await;
+    let buttons = scene.buttons("make deploy").await;
+    scene.recorded(&thread).await;
+    let scene = scene.restart().await;
+    assert_eq!(scene.tap(2, &buttons[0].1).await, "Approved.");
+    scene
+        .shell(&thread, |shell| shell.pending_runtime_request.is_none())
+        .await;
+    scene.rewritten("Answered").await;
+}
+
 #[tokio::test]
 async fn only_the_owners_button_presses_are_answered() {
     let scene = Scene::paired().await;
@@ -616,6 +1051,60 @@ fn seed_pending_approval(scene: &Scene, thread: &str) {
     }))
     .unwrap();
     commit(store, event);
+}
+
+/// A request the provider could still be told about, on a finished run.
+fn seed_live_approval(scene: &Scene, thread: &str, command: &str) {
+    use kiln_protocol::{ids::ThreadId, orchestration::DomainEvent};
+    let id = ThreadId::new(thread);
+    let store = scene.harness.server.orchestrator().store();
+    let projection = store.thread_projection(&id).unwrap().unwrap();
+    let at = projection.updated_at;
+    let node = &projection.nodes[0].id;
+    let run = &projection.runs[0].id;
+    let native = json!({"driver": "claudeAgent", "nativeId": "seeded", "strength": "strong"});
+    for (event, kind, payload) in [
+        (
+            "seeded-call",
+            "turn-item.updated",
+            json!({
+                "id": "seeded-call", "type": "command_execution", "input": command,
+                "threadId": thread, "runId": run, "nodeId": node, "nativeItemRef": native,
+                "providerThreadId": null, "providerTurnId": null, "parentItemId": null,
+                "ordinal": 900, "status": "running", "title": "Bash", "startedAt": at,
+                "completedAt": null, "updatedAt": at,
+            }),
+        ),
+        (
+            "seeded-approval",
+            "turn-item.updated",
+            json!({
+                "id": "seeded-approval", "type": "approval_request", "requestId": "seeded",
+                "requestKind": "command", "prompt": command,
+                "threadId": thread, "runId": run, "nodeId": node, "nativeItemRef": native,
+                "providerThreadId": null, "providerTurnId": null, "parentItemId": null,
+                "ordinal": 901, "status": "waiting", "title": null, "startedAt": at,
+                "completedAt": null, "updatedAt": at,
+            }),
+        ),
+        (
+            "seeded-request",
+            "runtime-request.updated",
+            json!({
+                "id": "seeded", "nodeId": node, "providerTurnId": null,
+                "nativeRequestRef": null, "kind": "command", "status": "pending",
+                "responseCapability": {"type": "live", "providerSessionId":
+                    projection.provider_sessions[0].id},
+                "createdAt": at, "resolvedAt": null,
+            }),
+        ),
+    ] {
+        let event: DomainEvent = serde_json::from_value(json!({
+            "id": event, "threadId": thread, "occurredAt": at, "type": kind, "payload": payload,
+        }))
+        .unwrap();
+        commit(store, event);
+    }
 }
 
 fn commit(store: &kiln_store::Store, event: kiln_protocol::orchestration::DomainEvent) {

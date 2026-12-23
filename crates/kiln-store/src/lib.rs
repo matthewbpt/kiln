@@ -42,5 +42,6 @@ pub use search::{
 pub use shell::SHELL_SCHEMA_VERSION;
 
 pub use telegram::{
-    TelegramAccount, TelegramBot, TelegramConfiguration, TelegramOffset, TelegramTopic,
+    TelegramAccount, TelegramBot, TelegramButton, TelegramChoice, TelegramConfiguration,
+    TelegramOffset, TelegramPrompt, TelegramTopic,
 };

@@ -293,6 +293,24 @@ impl Workspace {
                         })),
                 ),
             )
+            .child(
+                div().flex().child(
+                    Switch::new("telegram-remote-approvals")
+                        .label("Remote approvals")
+                        .accessibility_label("Remote approvals")
+                        .checked(status.remote_approvals)
+                        .disabled(busy || !paired || status.mode == Mode::AlertsOnly)
+                        .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                            let enabled = *enabled;
+                            this.telegram_action(Action::SetRemoteApprovals { enabled }, cx)
+                        })),
+                ),
+            )
+            .child(telegram_text("telegram-remote-approvals-info", match (status.mode, paired) {
+                (Mode::AlertsOnly, _) => "Remote approvals need full content.",
+                (Mode::FullContent, false) => "Pair an account to turn on remote approvals.",
+                (Mode::FullContent, true) => "Adds Approve and Decline buttons to approval alerts. Approve allows that request once.",
+            }))
             .when_some(status.pairing_code, |d, code| d.child(
                 telegram_text("telegram-pairing-code", format!("Send this one-time code to the bot in a private chat within 10 minutes: {code}"))
             ))

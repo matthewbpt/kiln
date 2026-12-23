@@ -79,6 +79,8 @@ impl Message {
 #[derive(Deserialize)]
 pub(super) struct Press {
     pub id: String,
+    /// The button's own data. Anything can be claimed here, so it is only looked up.
+    pub data: Option<String>,
     from: User,
     /// The message the button is on; Telegram may say no more about it than where it is.
     message: PressedMessage,
