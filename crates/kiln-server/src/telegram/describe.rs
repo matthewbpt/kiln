@@ -7,13 +7,18 @@ use kiln_protocol::telegram::Mode;
 use kiln_protocol::{
     ids::{RunId, RuntimeRequestId, ThreadId, TurnItemId},
     orchestration::{
-        ItemStatus, LinkRequestStatus, ProviderRequestKind, RuntimeRequestKind,
-        RuntimeRequestStatus, SecretRequestStatus, ThreadProjection, TurnItem, TurnItemBody,
-        UserInputQuestion,
+        ApprovalDecision, ApprovalRequestItem, ItemStatus, KnownTurnItem, LinkRequestStatus,
+        ProviderRequestKind, ResponseCapability, RuntimeRequestKind, RuntimeRequestStatus,
+        SecretRequestStatus, ThreadProjection, TurnItem, TurnItemBody, UserInputQuestion,
     },
 };
+use kiln_store::TelegramChoice;
 
 use super::content::{Block, blocks};
+
+/// What is being approved is shown whole or not offered for approval; more than this, a few
+/// messages' worth, is not something to read on a phone.
+const SHOWN_LIMIT: usize = 16_000;
 
 /// What a thread can be waiting for the user to do. Each is announced once.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,10 +98,19 @@ pub(super) fn pending_guest_message(projection: &ThreadProjection) -> Option<&se
         .rfind(|message| message["status"] == "pending")
 }
 
+/// The buttons an alert can carry: ways to answer one request of the thread it is in.
+pub(super) struct Offer {
+    pub thread: ThreadId,
+    pub request: RuntimeRequestId,
+    /// One row of buttons, as `(label, what tapping it does)`.
+    pub choices: Vec<(&'static str, TelegramChoice)>,
+}
+
 /// A reason line and, for full content, what is behind it.
 pub(super) struct Alert {
     pub reason: &'static str,
     pub details: Vec<Block>,
+    pub offer: Option<Offer>,
 }
 
 const OPEN_KILN: &str = "Open Kiln to see and answer this.";
@@ -105,6 +119,7 @@ fn open_kiln(reason: &'static str) -> Alert {
     Alert {
         reason,
         details: vec![Block::Text(OPEN_KILN.into())],
+        offer: None,
     }
 }
 
@@ -138,6 +153,7 @@ pub(super) fn describe(
             (latest(run) && state.latest_run_ok && !snoozed).then(|| Alert {
                 reason: "Completed",
                 details: Vec::new(),
+                offer: None,
             })
         }
         What::Failure(run) => {
@@ -161,6 +177,7 @@ pub(super) fn describe(
                     "Failed"
                 },
                 details,
+                offer: None,
             })
         }
         What::Guest(_) => {
@@ -168,6 +185,7 @@ pub(super) fn describe(
             Some(Alert {
                 reason: "Has a guest message",
                 details: message["text"].as_str().map(blocks).unwrap_or_default(),
+                offer: None,
             })
         }
     }
@@ -195,25 +213,11 @@ fn request(source: &ThreadProjection, id: &RuntimeRequestId) -> Alert {
                 return Alert {
                     reason: "Has a question",
                     details: asked.questions.iter().flat_map(question).collect(),
+                    offer: None,
                 };
             }
             TurnItemBody::ApprovalRequest(asked) if &asked.request_id == id => {
-                let action = match asked.request_kind {
-                    ProviderRequestKind::Command => "Run this command:",
-                    ProviderRequestKind::FileRead => "Read this file:",
-                    ProviderRequestKind::FileChange => "Change this file:",
-                    // What these would allow is not in the prompt.
-                    _ => return open_kiln("Needs approval"),
-                };
-                let Some(prompt) = asked.prompt.as_deref().filter(|p| !p.trim().is_empty()) else {
-                    return open_kiln("Needs approval");
-                };
-                let mut details = vec![Block::Text(action.into()), Block::code(prompt)];
-                details.extend(asked.reason.as_deref().into_iter().flat_map(blocks));
-                return Alert {
-                    reason: "Needs approval",
-                    details,
-                };
+                return approval(source, item, asked);
             }
             _ => {}
         }
@@ -228,6 +232,140 @@ fn request(source: &ThreadProjection, id: &RuntimeRequestId) -> Alert {
     } else {
         "Needs approval"
     })
+}
+
+fn approval(source: &ThreadProjection, item: &KnownTurnItem, asked: &ApprovalRequestItem) -> Alert {
+    let whole = shown_whole(source, item, asked);
+    // Only a request a live session is waiting on can be answered. Declining one that cannot
+    // be shown is safe; approving it is not.
+    let offer = source
+        .runtime_requests
+        .iter()
+        .any(|request| {
+            request.id == asked.request_id
+                && matches!(request.response_capability, ResponseCapability::Live { .. })
+        })
+        .then(|| {
+            let approve = whole.is_some().then_some((
+                "Approve",
+                TelegramChoice::Decision(ApprovalDecision::Accept),
+            ));
+            let decline = (
+                "Decline",
+                TelegramChoice::Decision(ApprovalDecision::Decline),
+            );
+            Offer {
+                thread: source.thread.id.clone(),
+                request: asked.request_id.clone(),
+                choices: approve.into_iter().chain([decline]).collect(),
+            }
+        });
+    let reason = asked.reason.as_deref().into_iter().flat_map(blocks);
+    let details = match whole {
+        Some(mut shown) => {
+            shown.extend(reason);
+            shown
+        }
+        None => {
+            let action = match asked.request_kind {
+                ProviderRequestKind::Command => Some("Run this command:"),
+                ProviderRequestKind::FileRead => Some("Read this file:"),
+                ProviderRequestKind::FileChange => Some("Change this file:"),
+                // What these would allow is not in the prompt.
+                _ => None,
+            };
+            let prompt = asked.prompt.as_deref().filter(|p| !p.trim().is_empty());
+            match action.zip(prompt) {
+                Some((action, prompt)) => {
+                    let mut details = vec![Block::Text(action.into()), Block::code(prompt)];
+                    details.extend(reason);
+                    details.push(Block::Text(
+                        "Open Kiln to see exactly what this does.".into(),
+                    ));
+                    details
+                }
+                None => vec![Block::Text(OPEN_KILN.into())],
+            }
+        }
+    };
+    Alert {
+        reason: "Needs approval",
+        details,
+        offer,
+    }
+}
+
+/// Everything an approval would allow, or `None` if that cannot be said for certain. The
+/// prompt is the provider's summary, so it is checked against the tool call it is about.
+fn shown_whole(
+    source: &ThreadProjection,
+    item: &KnownTurnItem,
+    asked: &ApprovalRequestItem,
+) -> Option<Vec<Block>> {
+    let native = item.native_item_ref.as_ref()?;
+    let call = source
+        .turn_items
+        .iter()
+        .filter_map(TurnItem::known)
+        .filter(|call| {
+            call.id != item.id
+                && call.run_id == item.run_id
+                && call.native_item_ref.as_ref().map(|r| &r.native_id) == Some(&native.native_id)
+                && !matches!(call.body, TurnItemBody::ApprovalRequest(_))
+        })
+        .max_by_key(|call| call.ordinal)?;
+    let driver = native.driver.as_str();
+    let text = |text: &str| Block::Text(text.into());
+    let shown = match (&asked.request_kind, &call.body) {
+        (ProviderRequestKind::Command, TurnItemBody::CommandExecution(command)) => {
+            // Codex adds where it runs and what it may reach on the lines after.
+            let prompt = asked.prompt.as_deref()?;
+            let rest = prompt.strip_prefix(command.input.as_str())?;
+            if command.input.trim().is_empty() || !(rest.is_empty() || rest.starts_with('\n')) {
+                return None;
+            }
+            vec![text("Run this command:"), Block::code(prompt)]
+        }
+        // Codex's permission requests grant more than the call they are about says.
+        (
+            ProviderRequestKind::Command | ProviderRequestKind::FileRead,
+            TurnItemBody::DynamicTool(tool),
+        ) if driver != "codex" => {
+            tool.input.as_object().filter(|input| !input.is_empty())?;
+            vec![
+                text("Use this tool:"),
+                Block::code(tool.tool_name.clone()?),
+                Block::code(serde_json::to_string_pretty(&tool.input).ok()?),
+            ]
+        }
+        // Only Claude's two simple edits keep all of what they will write.
+        (ProviderRequestKind::FileChange, TurnItemBody::FileChange(change))
+            if driver == "claudeAgent" =>
+        {
+            let new = Block::code(change.new_str.clone()?);
+            let file = Block::code(change.file_name.clone());
+            match (call.title.as_deref()?, &change.old_str) {
+                ("Edit", Some(old)) => vec![
+                    text("Change this file:"),
+                    file,
+                    text("Replace:"),
+                    Block::code(old.clone()),
+                    text("With:"),
+                    new,
+                ],
+                ("Write", None) => vec![text("Write this file:"), file, text("With:"), new],
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let length: usize = shown
+        .iter()
+        .map(|block| match block {
+            Block::Text(text) | Block::Code { text, .. } => text.encode_utf16().count(),
+        })
+        .sum();
+    (length <= SHOWN_LIMIT).then_some(shown)
 }
 
 fn question(question: &UserInputQuestion) -> Vec<Block> {

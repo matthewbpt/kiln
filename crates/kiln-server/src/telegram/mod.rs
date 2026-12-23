@@ -29,7 +29,7 @@ use std::{
     time::Duration,
 };
 
-use kiln_protocol::telegram::{Action, Status};
+use kiln_protocol::telegram::{Action, Mode, Status};
 use kiln_store::{Clock, SystemClock, TelegramBot, TelegramConfiguration};
 use tokio::sync::watch;
 
@@ -152,6 +152,7 @@ impl Service {
             paired_user_id: state.config.paired.map(|account| account.user_id),
             mode: state.config.mode,
             completion_alerts: !state.config.completions_muted,
+            remote_approvals: state.config.remote_approvals,
             problem: problem.map(str::to_owned),
             pairing_code: state
                 .challenge
@@ -215,7 +216,11 @@ impl Service {
             mode: state.config.mode,
             paired: state.config.paired.filter(|_| same_token),
             completions_muted: state.config.completions_muted,
+            remote_approvals: state.config.remote_approvals && same_token,
         };
+        if !same_token {
+            self.revoke_buttons(false)?;
+        }
         self.0.storage.replace(&config, token)?;
         state.config = config;
         state.challenge = None;
@@ -237,6 +242,7 @@ impl Service {
             Action::SetCompletionAlerts { enabled } => {
                 self.change(|state| state.config.completions_muted = !enabled)
             }
+            Action::SetRemoteApprovals { enabled } => self.set_remote_approvals(enabled),
             Action::Unpair => self.change(|state| {
                 state.config.paired = None;
                 state.challenge = None;
@@ -251,6 +257,28 @@ impl Service {
         }
     }
 
+    fn set_remote_approvals(&self, enabled: bool) -> Result<Status, &'static str> {
+        if enabled {
+            let state = self.0.state.lock().unwrap();
+            if state.config.mode == Mode::AlertsOnly {
+                return Err("Remote approvals need full content.");
+            }
+            if state.config.paired.is_none() {
+                return Err("Pair a Telegram account first.");
+            }
+        }
+        // `change` checks again, under its own lock.
+        self.change(|state| state.config.remote_approvals = enabled)
+    }
+
+    fn revoke_buttons(&self, approvals_only: bool) -> Result<(), &'static str> {
+        self.0
+            .storage
+            .store
+            .revoke_telegram_buttons(approvals_only)
+            .map_err(|_| SAVE_ERROR)
+    }
+
     /// Saves a change to the configuration and revokes what was started under the old one.
     fn change(&self, change: impl FnOnce(&mut State)) -> Result<Status, &'static str> {
         let mut state = self.0.state.lock().unwrap();
@@ -260,6 +288,14 @@ impl Service {
             ..*state
         };
         change(&mut next);
+        // Buttons die with whatever let them be tapped, and do not come back.
+        let closed = next.config.paired.is_none() || next.config.mode == Mode::AlertsOnly;
+        if closed {
+            next.config.remote_approvals = false;
+            self.revoke_buttons(false)?;
+        } else if !next.config.remote_approvals {
+            self.revoke_buttons(true)?;
+        }
         self.0
             .storage
             .store

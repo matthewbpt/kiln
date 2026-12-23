@@ -187,6 +187,7 @@ pub(super) fn split(blocks: Vec<Block>, limit: usize) -> Vec<Text> {
         .map(|(plain, html)| Text {
             plain,
             html: Some(html),
+            buttons: Vec::new(),
         })
         .collect()
 }

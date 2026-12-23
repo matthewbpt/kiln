@@ -116,8 +116,6 @@ impl Outbox {
     }
 
     /// Rewrites a sent message, with the same fallback as [`Self::send`].
-    // Nothing sent so far changes once it is out; answered buttons will.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn edit<A: Future<Output = bool>>(
         &self,
         client: &BotClient,
@@ -183,6 +181,7 @@ mod tests {
         let text = Text {
             plain: "a < b".into(),
             html: Some("a &lt; b".into()),
+            buttons: Vec::new(),
         };
 
         let edited = outbox

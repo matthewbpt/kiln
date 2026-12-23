@@ -878,7 +878,7 @@ impl ActiveTurn {
                 request_id: request_id.to_owned(),
                 request_kind: kind,
                 prompt,
-                reason: params["reason"].as_str().map(String::from),
+                reason: approval_reason(params),
                 app_name,
                 options,
             },
@@ -1253,6 +1253,19 @@ fn command_prompt(params: &Value) -> Option<String> {
     let network = &params["networkApprovalContext"];
     if let (Some(protocol), Some(host)) = (network["protocol"].as_str(), network["host"].as_str()) {
         lines.push(format!("network {protocol} {host}"));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Codex's reason, and any access approving the command would also grant.
+fn approval_reason(params: &Value) -> Option<String> {
+    let mut lines: Vec<String> = params["reason"]
+        .as_str()
+        .map(String::from)
+        .into_iter()
+        .collect();
+    if !params["additionalPermissions"].is_null() {
+        lines.push(format!("Also grants: {}", params["additionalPermissions"]));
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }

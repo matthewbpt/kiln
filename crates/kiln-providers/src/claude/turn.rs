@@ -862,7 +862,7 @@ impl ActiveTurn {
                     request_id: tool_use_id.clone(),
                     request_kind: kind,
                     prompt: Some(prompt),
-                    reason: None,
+                    reason: approval_reason(&input),
                     app_name: None,
                     options: None,
                 },
@@ -1173,6 +1173,17 @@ pub(super) fn tool_item_kind(name: &str, input: &Value) -> TurnItemKind {
             input: input.clone(),
             output: None,
         },
+    }
+}
+
+/// What a tool call's prompt and card do not say about what approving it allows.
+fn approval_reason(input: &Value) -> Option<String> {
+    if input["dangerouslyDisableSandbox"] == true {
+        Some("Runs outside the sandbox.".into())
+    } else if input["replace_all"] == true {
+        Some("Replaces every occurrence.".into())
+    } else {
+        None
     }
 }
 

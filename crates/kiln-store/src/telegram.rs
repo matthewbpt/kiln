@@ -4,7 +4,11 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{Result, Store};
-use kiln_protocol::{ids::ThreadId, telegram::Mode};
+use kiln_protocol::{
+    ids::{RuntimeRequestId, ThreadId},
+    orchestration::ApprovalDecision,
+    telegram::Mode,
+};
 
 pub(crate) const MIGRATION: &str = "
     CREATE TABLE IF NOT EXISTS telegram_connection (
@@ -36,6 +40,53 @@ pub(crate) const ALERTS_MIGRATION: &str = "
     );
 ";
 
+pub(crate) const BUTTONS_MIGRATION: &str = "
+    CREATE TABLE IF NOT EXISTS telegram_buttons (
+        id TEXT PRIMARY KEY,
+        bot_id INTEGER NOT NULL,
+        chat_id INTEGER NOT NULL,
+        thread_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        choice TEXT NOT NULL,
+        approval INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS telegram_prompts (
+        bot_id INTEGER NOT NULL,
+        chat_id INTEGER NOT NULL,
+        thread_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        message_id INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        html TEXT,
+        PRIMARY KEY (bot_id, chat_id, thread_id, request_id)
+    );
+";
+
+/// What tapping a button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TelegramChoice {
+    Decision(ApprovalDecision),
+}
+
+/// What a button stands for: a choice about one request of one thread.
+#[derive(Clone)]
+pub struct TelegramButton {
+    pub thread_id: ThreadId,
+    pub request_id: RuntimeRequestId,
+    pub choice: TelegramChoice,
+}
+
+/// A sent message that carries a request's buttons and has not been closed. `text` and `html`
+/// are what it says, so that it can be rewritten without them.
+#[derive(Clone)]
+pub struct TelegramPrompt {
+    pub request_id: RuntimeRequestId,
+    pub message_id: i64,
+    pub text: String,
+    pub html: Option<String>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct TelegramConfiguration {
     pub bot: Option<TelegramBot>,
@@ -44,6 +95,8 @@ pub struct TelegramConfiguration {
     /// Stored as the exception, so that configuration saved before it existed has them on.
     #[serde(default)]
     pub completions_muted: bool,
+    #[serde(default)]
+    pub remote_approvals: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -219,6 +272,149 @@ impl Store {
                 "INSERT OR REPLACE INTO telegram_sent (bot_id, chat_id, alert_key, message_id)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![bot_id, chat_id, key, message_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Records buttons as `(id, button)` before they are sent.
+    pub fn save_telegram_buttons(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        buttons: &[(String, TelegramButton)],
+    ) -> Result<()> {
+        self.write(|conn| {
+            let tx = conn.transaction()?;
+            for (id, button) in buttons {
+                tx.execute(
+                    "INSERT INTO telegram_buttons
+                        (id, bot_id, chat_id, thread_id, request_id, choice, approval)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        id,
+                        bot_id,
+                        chat_id,
+                        button.thread_id.as_str(),
+                        button.request_id.as_str(),
+                        serde_json::to_string(&button.choice)?,
+                        matches!(button.choice, TelegramChoice::Decision(_)),
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn telegram_button(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        id: &str,
+    ) -> Result<Option<TelegramButton>> {
+        self.read(|conn| {
+            let found = conn
+                .query_row(
+                    "SELECT thread_id, request_id, choice FROM telegram_buttons
+                     WHERE id = ?1 AND bot_id = ?2 AND chat_id = ?3",
+                    params![id, bot_id, chat_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((thread, request, choice)) = found else {
+                return Ok(None);
+            };
+            Ok(Some(TelegramButton {
+                thread_id: ThreadId::new(thread),
+                request_id: RuntimeRequestId::new(request),
+                choice: serde_json::from_str(&choice)?,
+            }))
+        })
+    }
+
+    /// Makes buttons dead: the approval ones, or every one.
+    pub fn revoke_telegram_buttons(&self, approvals_only: bool) -> Result<()> {
+        self.write(|conn| {
+            conn.execute(
+                "DELETE FROM telegram_buttons WHERE approval OR NOT ?1",
+                [approvals_only],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn save_telegram_prompt(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        thread_id: &ThreadId,
+        prompt: &TelegramPrompt,
+    ) -> Result<()> {
+        self.write(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO telegram_prompts
+                    (bot_id, chat_id, thread_id, request_id, message_id, text, html)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    bot_id,
+                    chat_id,
+                    thread_id.as_str(),
+                    prompt.request_id.as_str(),
+                    prompt.message_id,
+                    prompt.text,
+                    prompt.html
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The thread's messages that still show buttons.
+    pub fn telegram_prompts(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<TelegramPrompt>> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT request_id, message_id, text, html FROM telegram_prompts
+                 WHERE bot_id = ?1 AND chat_id = ?2 AND thread_id = ?3",
+            )?;
+            let prompts = statement
+                .query_map(params![bot_id, chat_id, thread_id.as_str()], |row| {
+                    Ok(TelegramPrompt {
+                        request_id: RuntimeRequestId::new(row.get::<_, String>(0)?),
+                        message_id: row.get(1)?,
+                        text: row.get(2)?,
+                        html: row.get(3)?,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(prompts)
+        })
+    }
+
+    /// Forgets a message whose buttons are gone.
+    pub fn close_telegram_prompt(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        thread_id: &ThreadId,
+        request_id: &RuntimeRequestId,
+    ) -> Result<()> {
+        self.write(|conn| {
+            conn.execute(
+                "DELETE FROM telegram_prompts
+                 WHERE bot_id = ?1 AND chat_id = ?2 AND thread_id = ?3 AND request_id = ?4",
+                params![bot_id, chat_id, thread_id.as_str(), request_id.as_str()],
             )?;
             Ok(())
         })
