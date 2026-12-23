@@ -655,6 +655,31 @@ async fn typed_text_answers_the_question_even_while_new_waits_in_the_same_topic(
 }
 
 #[tokio::test]
+async fn replaying_clear_does_not_clear_a_later_question_selection() {
+    let mut scene = Scene::paired().await;
+    scene.fake.script(|ctx| asks_several(ctx, "pick"));
+    scene.launch("Colours").await;
+    let first = scene.buttons("Which colours?").await;
+
+    let clear = press(2, OWNER, &first[3].1);
+    scene.bot.push(clear.clone());
+    scene.bot.handled(2).await;
+    assert_eq!(scene.tap(3, &first[0].1).await, "Selected: Red");
+    scene.bot.handled(3).await;
+    support::telegram::replay(&scene, clear).await;
+    assert_eq!(scene.tap(4, &first[2].1).await, "Answer saved.");
+    let (topic, _) = scene.alert("What should it be called?").await;
+    scene.type_in_topic(5, topic, "Swatch");
+    until(|| !scene.fake.responses().is_empty()).await;
+    assert_eq!(
+        scene.fake.responses()[0].answers,
+        json!({"colours": ["red"], "name": "Swatch"})
+            .as_object()
+            .cloned()
+    );
+}
+
+#[tokio::test]
 async fn questions_are_asked_in_order_and_submitted_together_after_confirmation() {
     let mut scene = Scene::paired().await;
     scene.fake.script(|ctx| asks_several(ctx, "pick"));

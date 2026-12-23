@@ -6,15 +6,12 @@ mod support;
 use chrono::Utc;
 use kiln_providers::events::{PrivateDetails, ProviderEvent, TurnItemKind};
 use kiln_server::telegram::pauses::SEND;
-use kiln_store::TelegramOffset;
 use serde_json::{Value, json};
 use support::{
     fake_provider::*,
     fake_telegram::{message, press},
-    telegram::{OWNER, Scene, data, keyboard, typed, until},
+    telegram::{OWNER, Scene, data, forget_handling, keyboard, replay, typed, until},
 };
-
-const BOT: i64 = 123456;
 
 /// A turn that asks "Post it?", with these further questions after it, and waits.
 fn question(ctx: &TurnCtx, more: &[&str]) -> Vec<Step> {
@@ -48,36 +45,6 @@ fn long_approval(ctx: &TurnCtx) -> Vec<Step> {
         input: json!({"command": format!("echo {}", "long ".repeat(1500))}),
     });
     steps
-}
-
-/// The offset as it was before the server stopped with `update` handled and not yet saved.
-fn forget_handling(scene: &Scene, update: i64) {
-    let offset = TelegramOffset {
-        update_id: update - 1,
-        handled_at: Utc::now().timestamp(),
-    };
-    scene
-        .harness
-        .server
-        .orchestrator()
-        .store()
-        .save_telegram(None, Some((BOT, offset)))
-        .unwrap();
-}
-
-/// Has Telegram deliver an update again, and waits for it to be handled.
-async fn replay(scene: &Scene, update: Value) {
-    let id = update["update_id"].as_i64().unwrap();
-    forget_handling(scene, id);
-    let store = scene.harness.server.orchestrator().store().clone();
-    for _ in 0..100 {
-        scene.bot.redeliver(vec![update.clone()]);
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        if store.telegram_offset(BOT).unwrap().unwrap().update_id >= id {
-            return;
-        }
-    }
-    panic!("the update was not handled again");
 }
 
 #[tokio::test]

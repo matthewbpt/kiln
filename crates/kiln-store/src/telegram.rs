@@ -783,16 +783,14 @@ impl Store {
         bot_id: i64,
         chat_id: i64,
         question: &TelegramQuestionDraft,
-        route: Option<(&str, &TelegramRoute, i64)>,
+        (command_id, route, now): (&str, &TelegramRoute, i64),
     ) -> Result<bool> {
         self.write(|conn| {
             let tx = conn.transaction()?;
             if !update_draft(&tx, bot_id, chat_id, question)? {
                 return Ok(false);
             }
-            if let Some((command_id, route, now)) = route {
-                save_route(&tx, bot_id, command_id, route, now)?;
-            }
+            save_route(&tx, bot_id, command_id, route, now)?;
             tx.commit()?;
             Ok(true)
         })

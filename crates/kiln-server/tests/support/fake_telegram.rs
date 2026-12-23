@@ -234,11 +234,20 @@ async fn request(
     Json(payload): Json<Value>,
 ) -> Json<Value> {
     let token = bot.strip_prefix("bot").unwrap_or(&bot).to_owned();
-    script.lock().unwrap().calls.push(Call {
-        token: token.clone(),
-        method: method.clone(),
-        payload: payload.clone(),
-    });
+    {
+        let mut script = script.lock().unwrap();
+        if method == "getUpdates" && token == TOKEN {
+            let offset = payload["offset"].as_i64().unwrap_or(i64::MIN);
+            script
+                .updates
+                .retain(|update| update["update_id"].as_i64().unwrap() >= offset);
+        }
+        script.calls.push(Call {
+            token: token.clone(),
+            method: method.clone(),
+            payload: payload.clone(),
+        });
+    }
     if method == "getUpdates" {
         // A short long poll: tests see many of them.
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -274,13 +283,7 @@ async fn request(
             script.user_topics = payload["allows_users_to_create_topics"] == true;
             json!(true)
         }
-        "getUpdates" if token == TOKEN => {
-            let offset = payload["offset"].as_i64().unwrap_or(i64::MIN);
-            script
-                .updates
-                .retain(|update| update["update_id"].as_i64().unwrap() >= offset);
-            json!(script.updates)
-        }
+        "getUpdates" if token == TOKEN => json!(script.updates),
         "getUpdates" => json!([]),
         "sendMessage" => {
             let topic = payload["message_thread_id"].as_i64();

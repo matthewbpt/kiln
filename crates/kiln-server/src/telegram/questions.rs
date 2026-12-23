@@ -179,7 +179,7 @@ impl Service {
         if let Some((draft, questions)) = shown {
             let input = Input::Text(text);
             let route = self
-                .take_answer(recipient, draft, questions, input, Some(command_id), grant)
+                .take_answer(recipient, draft, questions, input, command_id, grant)
                 .await?;
             return Ok(Some(match route {
                 Some(route) => Routed::To(route),
@@ -247,6 +247,25 @@ impl Service {
             return Ok(STALE.into());
         };
         let (bot, chat) = (recipient.bot_id, recipient.account.chat_id);
+        if let Some(recorded) = self
+            .0
+            .storage
+            .store
+            .telegram_route(bot, command_id)
+            .map_err(|_| UNAVAILABLE)?
+        {
+            return match recorded {
+                TelegramRoute::Answer {
+                    thread_id,
+                    request_id,
+                    answers,
+                } => {
+                    self.submit_question(&thread_id, &request_id, command_id, answers, grant, None)
+                        .await
+                }
+                _ => Ok(String::new()),
+            };
+        }
         let draft = self
             .0
             .storage
@@ -267,7 +286,7 @@ impl Service {
         let input = Input::Button(action);
         Ok(
             match self
-                .take_answer(recipient, draft, questions, input, None, grant)
+                .take_answer(recipient, draft, questions, input, command_id, grant)
                 .await?
             {
                 Some(TelegramRoute::Answer {
@@ -285,7 +304,7 @@ impl Service {
     }
 
     /// Saves what an answer does to the draft, and returns what is left to do: submit every
-    /// answer, or say something. A typed one's route is saved with it, under `command_id`.
+    /// answer, or say something. The update route is saved with it, under `command_id`.
     /// `None`: the question is no longer the chat's to answer.
     async fn take_answer(
         &self,
@@ -293,7 +312,7 @@ impl Service {
         mut draft: TelegramQuestionDraft,
         questions: &[UserInputQuestion],
         input: Input<'_>,
-        command_id: Option<&str>,
+        command_id: &str,
         grant: Grant,
     ) -> Result<Option<TelegramRoute>, &'static str> {
         let question = &questions[draft.step];
@@ -321,7 +340,7 @@ impl Service {
         };
         // Passed, so that a revoked chat cannot save an answer under its old pairing.
         let pass = self.0.gate.pass(grant).await;
-        let record = command_id.map(|id| (id, &route, self.now()));
+        let record = (command_id, &route, self.now());
         if pass.is_none()
             || !self.may_act(grant)
             || !self
