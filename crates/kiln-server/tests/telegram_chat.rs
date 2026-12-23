@@ -203,6 +203,12 @@ async fn messages_sent_during_a_run_queue_and_each_is_answered_with_completions_
     scene.bot.push(typed(3, topic, "two"));
     scene.bot.handled(3).await;
     assert_eq!(scene.messages(&thread).await.len(), 3);
+    for _ in 0..500 {
+        if scene.fake.turns().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(scene.fake.turns().len(), 2, "the second waits its turn");
 
     scene.fake.release("first");
