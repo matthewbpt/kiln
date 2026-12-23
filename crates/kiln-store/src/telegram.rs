@@ -133,6 +133,8 @@ const ROUTE_LIFETIME_SECS: i64 = 7 * 24 * 60 * 60;
     rename_all_fields = "camelCase"
 )]
 pub enum TelegramRoute {
+    /// This update lost its authority before it could finish.
+    Revoked,
     /// Nothing to do but say this, or nothing.
     Say { text: Option<String> },
     /// The message's text goes to this thread.
@@ -292,6 +294,12 @@ pub struct TelegramConfiguration {
     pub remote_approvals: bool,
 }
 
+pub enum TelegramRevocation {
+    None,
+    Approvals,
+    Chat,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TelegramBot {
     pub secret_name: String,
@@ -363,11 +371,7 @@ impl Store {
         self.write(|conn| {
             let tx = conn.transaction()?;
             if let Some(config) = config {
-                tx.execute(
-                    "INSERT INTO telegram_connection (singleton, configuration) VALUES (1, ?1)
-                     ON CONFLICT(singleton) DO UPDATE SET configuration = excluded.configuration",
-                    [serde_json::to_string(config)?],
-                )?;
+                save_configuration(&tx, config)?;
             }
             if let Some((bot_id, offset)) = offset {
                 tx.execute(
@@ -686,20 +690,33 @@ impl Store {
         })
     }
 
-    /// Makes buttons dead: the approval ones, or every one. With every one go the menu buttons
-    /// and whatever a menu was waiting for.
-    pub fn revoke_telegram_buttons(&self, approvals_only: bool) -> Result<()> {
+    /// Persists a settings change and everything it revokes in the same transaction.
+    pub fn save_telegram_settings(
+        &self,
+        config: &TelegramConfiguration,
+        revoke: TelegramRevocation,
+    ) -> Result<()> {
         self.write(|conn| {
             let tx = conn.transaction()?;
-            tx.execute(
-                "DELETE FROM telegram_buttons WHERE approval OR NOT ?1",
-                [approvals_only],
-            )?;
-            if !approvals_only {
+            if !matches!(revoke, TelegramRevocation::None) {
+                tx.execute(
+                    "DELETE FROM telegram_buttons WHERE approval OR ?1",
+                    [matches!(revoke, TelegramRevocation::Chat)],
+                )?;
+            }
+            if matches!(revoke, TelegramRevocation::Chat) {
                 tx.execute("DELETE FROM telegram_menu_buttons", [])?;
                 tx.execute("DELETE FROM telegram_new_thread", [])?;
                 tx.execute("DELETE FROM telegram_question_state", [])?;
+                // Completed commands already have receipts. Keep a tombstone for all
+                // actionable routes so a replay cannot classify one again.
+                tx.execute(
+                    "UPDATE telegram_routes SET route = ?1
+                     WHERE json_extract(route, '$.type') IN ('send', 'answer', 'newThread', 'stop')",
+                    [serde_json::to_string(&TelegramRoute::Revoked)?],
+                )?;
             }
+            save_configuration(&tx, config)?;
             tx.commit()?;
             Ok(())
         })
@@ -962,6 +979,15 @@ fn update_draft(
         ],
     )?;
     Ok(changed != 0)
+}
+
+fn save_configuration(conn: &Connection, config: &TelegramConfiguration) -> Result<()> {
+    conn.execute(
+        "INSERT INTO telegram_connection (singleton, configuration) VALUES (1, ?1)
+         ON CONFLICT(singleton) DO UPDATE SET configuration = excluded.configuration",
+        [serde_json::to_string(config)?],
+    )?;
+    Ok(())
 }
 
 fn save_route(

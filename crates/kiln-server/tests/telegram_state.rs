@@ -80,6 +80,31 @@ async fn replay(scene: &Scene, update: Value) {
     panic!("the update was not handled again");
 }
 
+#[tokio::test]
+async fn a_revoked_launch_cannot_run_on_update_redelivery() {
+    let mut scene = Scene::paired().await;
+    scene.bot.push(message(2, OWNER, "private", "/new"));
+    let buttons = scene.buttons_of("Which project?").await;
+    scene.tap(3, data(&buttons, "Demo")).await;
+
+    let mut commit = scene.pauses.hold(kiln_server::telegram::pauses::COMMIT);
+    let prompt = message(4, OWNER, "private", "start work");
+    scene.bot.push(prompt.clone());
+    commit.reached().await;
+    scene
+        .configure(json!({"action": "setMode", "mode": "alertsOnly"}))
+        .await;
+    scene
+        .configure(json!({"action": "setMode", "mode": "fullContent"}))
+        .await;
+    commit.release();
+    scene.bot.handled(4).await;
+    assert!(scene.threads().is_empty());
+
+    replay(&scene, prompt).await;
+    assert!(scene.threads().is_empty());
+}
+
 fn texts(messages: &[Value]) -> Vec<&str> {
     messages
         .iter()

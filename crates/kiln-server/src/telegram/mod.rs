@@ -48,7 +48,7 @@ use kiln_protocol::{
     orchestration::Command,
     telegram::{Action, Mode, Status},
 };
-use kiln_store::{Clock, SystemClock, TelegramBot, TelegramConfiguration};
+use kiln_store::{Clock, SystemClock, TelegramBot, TelegramConfiguration, TelegramRevocation};
 use tokio::sync::{Notify, watch};
 
 use crate::{
@@ -273,10 +273,12 @@ impl Service {
                 completions_muted: state.config.completions_muted,
                 remote_approvals: state.config.remote_approvals && same_token,
             };
-            if !same_token {
-                self.revoke_buttons(false)?;
-            }
-            self.0.storage.replace(&config, token)?;
+            let revoke = if same_token {
+                TelegramRevocation::None
+            } else {
+                TelegramRevocation::Chat
+            };
+            self.0.storage.replace(&config, token, revoke)?;
             if !same_token {
                 self.0.gate.revoke();
                 self.0.gate.narrow();
@@ -341,14 +343,6 @@ impl Service {
             .await
     }
 
-    fn revoke_buttons(&self, approvals_only: bool) -> Result<(), &'static str> {
-        self.0
-            .storage
-            .store
-            .revoke_telegram_buttons(approvals_only)
-            .map_err(|_| SAVE_ERROR)
-    }
-
     /// Saves a change to the configuration and revokes what was started under the old one.
     async fn change(&self, change: impl FnOnce(&mut State)) -> Result<Status, &'static str> {
         // Waits for any commit already in progress.
@@ -363,16 +357,18 @@ impl Service {
             change(&mut next);
             // Buttons die with whatever let them be tapped, and do not come back.
             let closed = next.config.paired.is_none() || next.config.mode == Mode::AlertsOnly;
-            if closed {
+            let revoke = if closed {
                 next.config.remote_approvals = false;
-                self.revoke_buttons(false)?;
+                TelegramRevocation::Chat
             } else if !next.config.remote_approvals {
-                self.revoke_buttons(true)?;
-            }
+                TelegramRevocation::Approvals
+            } else {
+                TelegramRevocation::None
+            };
             self.0
                 .storage
                 .store
-                .save_telegram(Some(&next.config), None)
+                .save_telegram_settings(&next.config, revoke)
                 .map_err(|_| SAVE_ERROR)?;
             let previous = std::mem::replace(&mut *state, next).config;
             let now = &state.config;

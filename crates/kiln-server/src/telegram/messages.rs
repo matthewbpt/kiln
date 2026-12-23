@@ -104,6 +104,7 @@ impl Service {
         };
         let here = |text: &str| vec![Reply::new(chat, message.message_thread_id, text.into())];
         let said = match route {
+            TelegramRoute::Revoked => None,
             TelegramRoute::Say { text } => text,
             TelegramRoute::Send { thread_id } => {
                 let text = message.text.as_deref().unwrap_or_default();
@@ -155,6 +156,10 @@ impl Service {
     ) -> Result<Routed, &'static str> {
         let (bot_id, chat_id) = (recipient.bot_id, recipient.account.chat_id);
         let record = |route: TelegramRoute| {
+            let _state = self.0.state.lock().unwrap();
+            if !self.0.gate.holds(grant) {
+                return Ok(Routed::To(TelegramRoute::Revoked));
+            }
             self.0
                 .storage
                 .store
