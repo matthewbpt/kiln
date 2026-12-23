@@ -14,6 +14,22 @@ use super::Workspace;
 use crate::model::{ConnectionState, EnvironmentId};
 use crate::theme::ActiveTokens as _;
 
+const SETUP_GUIDE: [(&str, &str); 4] = [
+    (
+        "telegram-setup-1",
+        "1. In Telegram, open @BotFather and send /newbot.",
+    ),
+    (
+        "telegram-setup-2",
+        "2. Choose a name and a username ending in \"bot\".",
+    ),
+    ("telegram-setup-3", "3. Paste the token it gives you below."),
+    (
+        "telegram-setup-note",
+        "Use a separate bot for each Kiln server. Alerts arrive only while this server is running.",
+    ),
+];
+
 pub(super) struct TelegramUi {
     environment: EnvironmentId,
     online: bool,
@@ -251,6 +267,7 @@ impl Workspace {
                         }
                     }))
             ))
+            .when(!connected, |d| d.child(setup_guide()))
             .child(div().flex().items_center().gap_2()
                 .child(Input::new(&token).small().aria_label("Telegram bot token").disabled(busy))
                 .child(Button::new("telegram-connect")
@@ -313,7 +330,7 @@ impl Workspace {
             }))
             .when_some(status.pairing_code, |d, code| d.child(
                 div().flex().flex_col().gap_1()
-                    .child(telegram_text("telegram-pairing-info", "Send this one-time code to the bot in a private chat within 10 minutes:"))
+                    .child(telegram_text("telegram-pairing-info", "Open the bot chat, press Start, then send this one-time code within 10 minutes:"))
                     .child(div().flex().items_center().gap_2()
                         .child(telegram_text("telegram-pairing-code", code.clone())
                             .font_family(crate::theme::mono_font()))
@@ -339,6 +356,24 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| this.telegram_action(Action::Remove, cx))))))
             .into_any_element()
     }
+}
+
+/// How to get a bot and its token, for a server that has none.
+fn setup_guide() -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .children(SETUP_GUIDE.map(|(id, text)| telegram_text(id, text)))
+        .child(
+            div().flex().child(
+                Button::new("telegram-open-botfather")
+                    .small()
+                    .outline()
+                    .label("Open @BotFather")
+                    .on_click(|_, _, cx| cx.open_url("https://t.me/BotFather")),
+            ),
+        )
 }
 
 fn telegram_text(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement + Styled {
@@ -411,7 +446,7 @@ mod tests {
                 ("telegram-notice", "Telegram rejected the bot token."),
                 ("telegram-privacy-warning", "Bot chat text passes through Telegram and is not end-to-end encrypted."),
                 ("telegram-mode-warning", "With full content, whoever controls your Telegram account can direct code execution on this server."),
-                ("telegram-pairing-info", "Send this one-time code to the bot in a private chat within 10 minutes:"),
+                ("telegram-pairing-info", "Open the bot chat, press Start, then send this one-time code within 10 minutes:"),
                 ("telegram-pairing-code", "example-code"),
             ] {
                 let label = window.find(id);
@@ -427,7 +462,25 @@ mod tests {
                 cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
                 Some("example-code"),
             );
+            for (id, text) in super::SETUP_GUIDE {
+                assert_eq!(window.find(id).label(), Some(text));
+            }
+            let open = window.find("telegram-open-botfather");
+            assert_eq!(open.role(), Some(Role::Button));
+            assert_eq!(open.label(), Some("Open @BotFather"));
+            window.click("telegram-open-botfather", cx);
+
+            workspace.update(cx, |workspace, cx| {
+                let status = workspace.telegram.as_mut().unwrap().status.as_mut().unwrap();
+                status.bot_name = Some("Test".into());
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("telegram-connect").is_some());
+            assert!(window.try_find("telegram-setup-1").is_none());
+            assert!(window.try_find("telegram-open-botfather").is_none());
         })
         .unwrap();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://t.me/BotFather"));
     }
 }
