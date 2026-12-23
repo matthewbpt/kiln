@@ -162,6 +162,28 @@ pub fn extend_for_trailing_space(
 
 // ---- file mentions ------------------------------------------------------------------------
 
+/// A mention appended to a draft: the new text and the byte range of the link in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppendedMention {
+    pub text: String,
+    pub mention: Range<usize>,
+}
+
+/// "Add to chat": the draft with `path`'s mention at the end, a space before it unless the draft
+/// is empty or ends in whitespace, and a space after.
+pub fn append_mention(draft: &str, path: &str) -> AppendedMention {
+    let link = serialize_file_link(path);
+    let mut text = draft.to_owned();
+    if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+        text.push(' ');
+    }
+    let start = text.len();
+    text.push_str(&link);
+    let mention = start..text.len();
+    text.push(' ');
+    AppendedMention { text, mention }
+}
+
 /// The file name a mention is drawn with.
 pub fn basename(path: &str) -> &str {
     let trimmed = path.trim_end_matches(['/', '\\']);

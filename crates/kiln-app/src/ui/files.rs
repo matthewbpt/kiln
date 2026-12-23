@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName as FileIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Position};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, IconName, Sizable as _, spinner::Spinner};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1126,6 +1126,7 @@ fn tree_row(
                 )
                 .child(div().flex_none().text_color(color).child(icon))
                 .child(div().truncate().child(row.name.clone()))
+                .context_menu(add_to_chat_menu(cx.entity(), row.path.clone()))
                 .into_any_element()
         }
         RowKind::File => {
@@ -1150,6 +1151,7 @@ fn tree_row(
                 .child(div().flex_none().w(px(12.)))
                 .child(div().flex_none().text_color(color).child(icon))
                 .child(div().truncate().child(row.name.clone()))
+                .context_menu(add_to_chat_menu(cx.entity(), row.path.clone()))
                 .into_any_element()
         }
         RowKind::Loading => base(format!("tree-loading-{path}"))
@@ -1170,6 +1172,23 @@ fn tree_row(
             .text_color(tokens.error_foreground)
             .child(message.clone())
             .into_any_element(),
+    }
+}
+
+/// A tree row's context menu: "Add to chat" appends a mention of the row's path to the composer.
+fn add_to_chat_menu(
+    entity: Entity<Workspace>,
+    path: String,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        let entity = entity.clone();
+        let path = path.clone();
+        menu.item(
+            PopupMenuItem::new("Add to chat").on_click(move |_, window, cx| {
+                let path = path.clone();
+                entity.update(cx, |this, cx| this.add_path_to_chat(&path, window, cx));
+            }),
+        )
     }
 }
 

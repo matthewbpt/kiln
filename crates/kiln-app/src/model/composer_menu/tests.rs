@@ -377,3 +377,41 @@ fn a_malformed_percent_escape_is_not_decoded_and_never_panics() {
         let _ = find_mentions(text);
     }
 }
+
+// ---- "Add to chat" from the file tree ------------------------------------------------------
+
+#[test]
+fn adding_to_an_empty_draft_is_the_link_and_a_space() {
+    let added = append_mention("", "src/main.rs");
+    assert_eq!(added.text, "[main.rs](src/main.rs) ");
+    assert_eq!(&added.text[added.mention.clone()], "[main.rs](src/main.rs)");
+}
+
+#[test]
+fn adding_after_text_separates_it_with_a_space() {
+    let added = append_mention("look at", "src");
+    assert_eq!(added.text, "look at [src](./src) ");
+    assert_eq!(&added.text[added.mention.clone()], "[src](./src)");
+}
+
+#[test]
+fn adding_after_whitespace_does_not_double_it() {
+    assert_eq!(
+        append_mention("look at ", "src").text,
+        "look at [src](./src) "
+    );
+    assert_eq!(append_mention("a\n", "src").text, "a\n[src](./src) ");
+}
+
+#[test]
+fn an_added_mention_is_found_again_and_matches_the_picker() {
+    let added = append_mention("see @x.md and", "docs/My File (draft).md");
+    let found = find_mentions(&added.text);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, "docs/My File (draft).md");
+    assert_eq!(found[0].range, added.mention);
+    assert_eq!(
+        &added.text[added.mention],
+        serialize_file_link("docs/My File (draft).md")
+    );
+}

@@ -35,6 +35,11 @@ in `model/composer_menu/tests.rs`.
 - The composer draws such a link as an atomic **chip** (the file's icon and name; one backspace removes it). gpui's
   `TextareaState` keeps the link text and a token over it; `content_with_mentions` re-derives the chips whenever
   we set the text (switching threads, edit-from-here, editing a queued message). Sent messages show the names marked.
+- **Add to chat.** A Files-tree row's context menu (files and folders) has **Add to chat**: it appends the row's
+  workspace-relative path (the tree lists the thread's worktree, so the path resolves there, remote or not) to the
+  open composer as the same `[name](path)` link (`append_mention`: a space before unless the draft is empty or ends in
+  whitespace, one after), re-derives the chips, shows the chat tab and focuses the composer. With no thread or draft
+  open, or a question waiting, it says so in the info bar.
 - Deferred: chips for a link typed by hand (we only chip what we set), thread / machine / model / `#PR` mentions.
 
 ## 3. `/` commands and skills
