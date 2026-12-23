@@ -224,8 +224,25 @@ pub fn monitor_holds_wake(tasks: &[PendingBackgroundTask], background_wake: bool
         })
 }
 
-/// Route a child's request up through unlisted parents. Missing or cyclic lineages have no
-/// listed ancestor. Approval takes precedence if several children are waiting.
+/// The listed thread that reports what an unlisted child of `parent` asks, found through any
+/// unlisted parents between them. Missing or cyclic lineages have none.
+pub fn listed_ancestor<'a, Id: Eq + Hash>(
+    parent: &'a Id,
+    target_of: impl Fn(&Id) -> Option<&'a Target<Id>>,
+) -> Option<&'a Id> {
+    let mut parent = parent;
+    let mut seen = HashSet::new();
+    while seen.insert(parent) {
+        match target_of(parent)? {
+            Target::Thread => return Some(parent),
+            Target::Parent(ancestor) => parent = ancestor,
+            Target::Hidden => break,
+        }
+    }
+    None
+}
+
+/// Route a child's request up to its [`listed_ancestor`]. Approval takes precedence if several children are waiting.
 fn child_requests<Id: Eq + Hash>(threads: &[ThreadState<Id>]) -> HashMap<&Id, RequestKind> {
     let by_id: HashMap<_, _> = threads
         .iter()
@@ -240,19 +257,10 @@ fn child_requests<Id: Eq + Hash>(threads: &[ThreadState<Id>]) -> HashMap<&Id, Re
         if thread.archived {
             continue;
         }
-        let mut parent = parent;
-        let mut seen = HashSet::new();
-        while seen.insert(parent) {
-            match by_id.get(parent) {
-                Some(Target::Thread) => {
-                    let entry = children.entry(parent).or_insert(request.kind);
-                    if request.kind == RequestKind::Approval {
-                        *entry = request.kind;
-                    }
-                    break;
-                }
-                Some(Target::Parent(ancestor)) => parent = ancestor,
-                _ => break,
+        if let Some(listed) = listed_ancestor(parent, |id| by_id.get(id).copied()) {
+            let entry = children.entry(listed).or_insert(request.kind);
+            if request.kind == RequestKind::Approval {
+                *entry = request.kind;
             }
         }
     }

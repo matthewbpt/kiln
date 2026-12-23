@@ -6,7 +6,7 @@
 //! (once) or [`FakeTelegram::fail`] (until [`FakeTelegram::recover`]).
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -22,6 +22,9 @@ use serde_json::{Value, json};
 pub const TOKEN: &str = "123456:fake-kiln-token";
 /// A second bot, for changing the token to another bot's.
 pub const OTHER_TOKEN: &str = "654321:other-kiln-token";
+
+/// The id of the first topic the fake makes; the others follow.
+pub const FIRST_TOPIC: i64 = 500;
 
 #[derive(Clone, Debug)]
 pub struct Call {
@@ -39,6 +42,10 @@ struct Script {
     topics: bool,
     topics_locked: bool,
     next_message: i64,
+    next_topic: i64,
+    deleted_topics: HashSet<i64>,
+    /// Sends to a deleted topic land here instead of failing.
+    misroute: bool,
 }
 
 pub struct FakeTelegram {
@@ -89,6 +96,41 @@ impl FakeTelegram {
     /// Delivers these updates in the next batch whatever the offset: a redelivery.
     pub fn redeliver(&self, updates: Vec<Value>) {
         self.reply("getUpdates", json!({"ok": true, "result": updates}));
+    }
+
+    /// The user deletes a topic. Telegram says nothing until something is sent to it.
+    pub fn delete_topic(&self, topic: i64) {
+        self.script().deleted_topics.insert(topic);
+    }
+
+    /// A send to a deleted topic succeeds outside it instead of failing.
+    pub fn misroute_deleted_topics(&self) {
+        self.script().misroute = true;
+    }
+
+    /// The `(name, message_thread_id)` of every topic made, in order.
+    pub fn topics(&self) -> Vec<(String, i64)> {
+        self.calls("createForumTopic")
+            .into_iter()
+            .enumerate()
+            .map(|(index, call)| {
+                let name = call.payload["name"].as_str().unwrap().to_owned();
+                (name, FIRST_TOPIC + index as i64)
+            })
+            .collect()
+    }
+
+    /// The `(topic, text)` of every `sendMessage` to a topic.
+    pub fn in_topics(&self) -> Vec<(i64, String)> {
+        self.calls("sendMessage")
+            .into_iter()
+            .filter_map(|call| {
+                Some((
+                    call.payload["message_thread_id"].as_i64()?,
+                    call.payload["text"].as_str().unwrap().to_owned(),
+                ))
+            })
+            .collect()
     }
 
     /// Topic mode is off and `setMySettings` cannot turn it on.
@@ -216,12 +258,32 @@ async fn request(
         }
         "getUpdates" => json!([]),
         "sendMessage" => {
+            let topic = payload["message_thread_id"].as_i64();
+            let gone = topic.is_some_and(|topic| script.deleted_topics.contains(&topic));
+            if gone && !script.misroute {
+                return Json(json!({"ok": false, "error_code": 400,
+                    "description": "Bad Request: message thread not found"}));
+            }
             script.next_message += 1;
             json!({
                 "message_id": script.next_message,
-                "message_thread_id": payload["message_thread_id"],
+                "message_thread_id": topic.filter(|_| !gone),
             })
         }
+        "createForumTopic" => {
+            let id = FIRST_TOPIC + script.next_topic;
+            script.next_topic += 1;
+            json!({"message_thread_id": id, "name": payload["name"]})
+        }
+        "editForumTopic" => {
+            let topic = payload["message_thread_id"].as_i64().unwrap();
+            if script.deleted_topics.contains(&topic) {
+                return Json(json!({"ok": false, "error_code": 400,
+                    "description": "Bad Request: TOPIC_ID_INVALID"}));
+            }
+            json!(true)
+        }
+        "editMessageText" | "deleteMessage" | "answerCallbackQuery" => json!(true),
         _ => return Json(json!({"ok": false, "error_code": 404})),
     };
     Json(json!({"ok": true, "result": result}))
@@ -236,6 +298,17 @@ pub fn message(update: i64, user: i64, chat_type: &str, text: &str) -> Value {
         "message": {
             "message_id": update, "from": {"id": user, "is_bot": false},
             "chat": {"id": chat, "type": chat_type}, "text": text,
+        }
+    })
+}
+
+/// A tap on an inline button, on a message in `user`'s private chat.
+pub fn press(update: i64, user: i64, data: &str) -> Value {
+    json!({
+        "update_id": update,
+        "callback_query": {
+            "id": update.to_string(), "from": {"id": user, "is_bot": false}, "data": data,
+            "message": {"message_id": 1, "date": 1, "chat": {"id": user, "type": "private"}},
         }
     })
 }

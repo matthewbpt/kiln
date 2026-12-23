@@ -1,21 +1,35 @@
-//! Everything Kiln sends to a chat goes through here: about one message a second, and
-//! Telegram's `retry_after` honoured.
+//! Everything Kiln sends to a chat goes through here, in the order asked: about one message a
+//! second, and Telegram's `retry_after` honoured.
+//!
+//! Each item says whether it still applies. That is checked when its turn comes and again
+//! before every retry, so what is stale by then is dropped instead of sent.
 
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use tokio::{
     sync::Mutex,
-    time::{Instant, sleep_until},
+    time::{Instant, sleep, sleep_until},
 };
 
-use super::client::{BotClient, Error};
+use super::client::{BotClient, Error, Sent, Text};
 
 const SPACING: Duration = Duration::from_secs(1);
-/// The longest a send waits for Telegram to allow it before it is reported as limited.
+/// The longest a [`Patience::Brief`] item waits for Telegram to allow it.
 const MAX_WAIT: Duration = Duration::from_secs(30);
 const ATTEMPTS: u8 = 3;
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
-/// One Telegram user is paired per server, so there is one chat and one slot.
+/// How long an item is worth trying for.
+#[derive(Clone, Copy)]
+pub(super) enum Patience {
+    /// Someone is waiting: report a failure or a long rate limit.
+    Brief,
+    /// Wait out rate limits and outages, retrying from this delay, while the item applies.
+    Persist(Duration),
+}
+
+/// One Telegram user is paired per server, so there is one chat and one queue. It holds when
+/// the next item may go.
 pub(super) struct Outbox(Mutex<Instant>);
 
 impl Outbox {
@@ -23,33 +37,168 @@ impl Outbox {
         Self(Mutex::new(Instant::now()))
     }
 
-    /// Cancel-safe: a dropped send leaves the next slot where it was.
-    pub(super) async fn send(
+    /// Runs one Bot API call in its turn. `None` means the item no longer applied.
+    /// Cancel-safe: a dropped item leaves the next slot where it was.
+    pub(super) async fn run<T, A, C>(
         &self,
-        client: &BotClient,
-        chat_id: i64,
-        topic: Option<i64>,
-        text: &str,
-    ) -> Result<(), Error> {
-        let mut next = self.0.lock().await;
+        patience: Patience,
+        applies: impl Fn() -> A,
+        call: impl Fn() -> C,
+    ) -> Result<Option<T>, Error>
+    where
+        A: Future<Output = bool>,
+        C: Future<Output = Result<T, Error>>,
+    {
         let mut attempts = 0;
+        let mut backoff = match patience {
+            Patience::Brief => Duration::ZERO,
+            Patience::Persist(retry) => retry,
+        };
         loop {
+            let mut next = self.0.lock().await;
+            if !applies().await {
+                return Ok(None);
+            }
             let wait = next.saturating_duration_since(Instant::now());
-            if wait > MAX_WAIT {
+            if matches!(patience, Patience::Brief) && wait > MAX_WAIT {
                 return Err(Error::RateLimited(wait));
             }
             sleep_until(*next).await;
+            // The wait may have been long.
+            if !applies().await {
+                return Ok(None);
+            }
             *next = Instant::now() + SPACING;
             attempts += 1;
-            match client.send(chat_id, topic, text).await {
-                Err(Error::RateLimited(delay)) => {
+            match (call().await, patience) {
+                (Err(Error::RateLimited(delay)), _) => {
                     *next = Instant::now() + delay;
-                    if attempts == ATTEMPTS {
+                    if matches!(patience, Patience::Brief) && attempts == ATTEMPTS {
                         return Err(Error::RateLimited(delay));
                     }
                 }
-                result => return result,
+                (Err(Error::Unavailable), Patience::Persist(_)) => {
+                    // Others may send while this one backs off.
+                    drop(next);
+                    sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                (result, _) => return result.map(Some),
             }
         }
+    }
+
+    /// Sends a message, to a topic or outside any. Formatting Telegram rejects is sent again
+    /// as plain text.
+    pub(super) async fn send<A: Future<Output = bool>>(
+        &self,
+        client: &BotClient,
+        (chat_id, topic): (i64, Option<i64>),
+        text: &Text,
+        patience: Patience,
+        applies: impl Fn() -> A,
+    ) -> Result<Option<Sent>, Error> {
+        let formatted = text.html.is_some();
+        let sent = self
+            .run(patience, &applies, || {
+                client.send(chat_id, topic, text, formatted)
+            })
+            .await;
+        match sent {
+            Err(Error::Rejected) if formatted => {
+                self.run(patience, &applies, || {
+                    client.send(chat_id, topic, text, false)
+                })
+                .await
+            }
+            sent => sent,
+        }
+    }
+
+    /// Rewrites a sent message, with the same fallback as [`Self::send`].
+    // Nothing sent so far changes once it is out; answered buttons will.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) async fn edit<A: Future<Output = bool>>(
+        &self,
+        client: &BotClient,
+        (chat_id, message_id): (i64, i64),
+        text: &Text,
+        patience: Patience,
+        applies: impl Fn() -> A,
+    ) -> Result<Option<()>, Error> {
+        let formatted = text.html.is_some();
+        let edited = self
+            .run(patience, &applies, || {
+                client.edit(chat_id, message_id, text, formatted)
+            })
+            .await;
+        match edited {
+            Err(Error::Rejected) if formatted => {
+                self.run(patience, &applies, || {
+                    client.edit(chat_id, message_id, text, false)
+                })
+                .await
+            }
+            Err(Error::NotModified) => Ok(Some(())),
+            edited => edited,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{Json, Router, extract::State, routing::post};
+    use serde_json::{Value, json};
+
+    use super::{super::client::Api, Outbox, Patience, Text};
+
+    type Payloads = Arc<Mutex<Vec<Value>>>;
+
+    #[tokio::test]
+    async fn an_edit_falls_back_to_plain_text_and_a_stale_one_is_dropped() {
+        let payloads = Payloads::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new()
+            .route(
+                "/{bot}/editMessageText",
+                post(
+                    async |State(seen): State<Payloads>, Json(payload): Json<Value>| {
+                        let formatted = !payload["parse_mode"].is_null();
+                        seen.lock().unwrap().push(payload);
+                        Json(if formatted {
+                            json!({"ok": false, "error_code": 400})
+                        } else {
+                            json!({"ok": true, "result": true})
+                        })
+                    },
+                ),
+            )
+            .with_state(payloads.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = Api::new(base).bot("1:token").map_err(|_| ()).unwrap();
+        let outbox = Outbox::new();
+        let text = Text {
+            plain: "a < b".into(),
+            html: Some("a &lt; b".into()),
+        };
+
+        let edited = outbox
+            .edit(&client, (1, 2), &text, Patience::Brief, async || true)
+            .await;
+        assert!(matches!(edited, Ok(Some(()))));
+        let stale = outbox
+            .edit(&client, (1, 2), &text, Patience::Brief, async || false)
+            .await;
+        assert!(matches!(stale, Ok(None)));
+        let texts: Vec<_> = payloads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|payload| payload["text"].clone())
+            .collect();
+        assert_eq!(texts, ["a &lt; b", "a < b"]);
     }
 }

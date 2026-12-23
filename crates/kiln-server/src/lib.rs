@@ -388,7 +388,7 @@ impl App {
             options.scheduler.clone().unwrap_or_default(),
         );
         let telegram = telegram::Service::new(
-            state.orchestrator.store().clone(),
+            state.orchestrator.clone(),
             &options.home,
             options.telegram.clone(),
         );

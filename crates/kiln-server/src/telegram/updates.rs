@@ -2,7 +2,10 @@
 //! [`Update::authenticate`], so the paired-user and private-chat check is made in one place.
 
 use kiln_store::TelegramAccount;
-use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeOwned, IgnoredAny},
+};
 use serde_json::Value;
 
 /// One `getUpdates` entry. A shape this build cannot read still has an id, so it is confirmed
@@ -12,9 +15,13 @@ pub(super) struct Update {
     pub update_id: i64,
     #[serde(default, deserialize_with = "lenient")]
     message: Option<Message>,
+    #[serde(default, deserialize_with = "lenient")]
+    callback_query: Option<Press>,
 }
 
-fn lenient<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Message>, D::Error> {
+fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
 }
 
@@ -67,6 +74,20 @@ impl Message {
     }
 }
 
+/// A tap on an inline button.
+#[derive(Deserialize)]
+pub(super) struct Press {
+    pub id: String,
+    from: User,
+    /// The message the button is on; Telegram may say no more about it than where it is.
+    message: PressedMessage,
+}
+
+#[derive(Deserialize)]
+struct PressedMessage {
+    chat: Chat,
+}
+
 #[derive(Deserialize)]
 struct Chat {
     id: i64,
@@ -85,6 +106,8 @@ struct User {
 pub(super) enum Incoming<'a> {
     /// The paired user, in their private chat with the bot.
     Paired(&'a Message),
+    /// The same user pressing a button there.
+    Pressed(&'a Press),
     /// A private chat while nobody is paired: all it can do is offer a pairing code.
     Unpaired {
         account: TelegramAccount,
@@ -94,8 +117,24 @@ pub(super) enum Incoming<'a> {
     Ignored,
 }
 
+/// Who did something, if a person did it in a private chat.
+fn account(from: &User, chat: &Chat) -> Option<TelegramAccount> {
+    (!from.is_bot && chat.kind == "private").then_some(TelegramAccount {
+        user_id: from.id,
+        chat_id: chat.id,
+    })
+}
+
 impl Update {
     pub(super) fn authenticate(&self, paired: Option<TelegramAccount>) -> Incoming<'_> {
+        if let Some(press) = &self.callback_query {
+            let from = account(&press.from, &press.message.chat);
+            return if paired.is_some() && from == paired {
+                Incoming::Pressed(press)
+            } else {
+                Incoming::Ignored
+            };
+        }
         let Some(message) = self
             .message
             .as_ref()
@@ -103,15 +142,12 @@ impl Update {
         else {
             return Incoming::Ignored;
         };
-        let Some(user) = message.from.as_ref().filter(|user| !user.is_bot) else {
+        let Some(account) = message
+            .from
+            .as_ref()
+            .and_then(|user| account(user, &message.chat))
+        else {
             return Incoming::Ignored;
-        };
-        if message.chat.kind != "private" {
-            return Incoming::Ignored;
-        }
-        let account = TelegramAccount {
-            user_id: user.id,
-            chat_id: message.chat.id,
         };
         match paired {
             None => Incoming::Unpaired { account, message },

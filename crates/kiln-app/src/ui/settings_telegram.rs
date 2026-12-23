@@ -2,6 +2,7 @@ use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputState},
+    switch::Switch,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -275,6 +276,19 @@ impl Workspace {
                 Mode::FullContent => "With full content, whoever controls your Telegram account can direct code execution on this server.",
                 Mode::AlertsOnly => "Alerts only shares thread titles and reasons. The bot takes no messages or commands.",
             }))
+            .child(
+                div().flex().child(
+                    Switch::new("telegram-completion-alerts")
+                        .label("Completion alerts")
+                        .accessibility_label("Completion alerts")
+                        .checked(status.completion_alerts)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                            let enabled = *enabled;
+                            this.telegram_action(Action::SetCompletionAlerts { enabled }, cx)
+                        })),
+                ),
+            )
             .when_some(status.pairing_code, |d, code| d.child(
                 div().text_sm().child(format!("Send this one-time code to the bot in a private chat within 10 minutes: {code}"))
             ))
