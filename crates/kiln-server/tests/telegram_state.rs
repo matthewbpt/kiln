@@ -448,6 +448,37 @@ async fn a_question_delayed_by_an_outage_is_not_sent_once_its_thread_is_snoozed(
 }
 
 #[tokio::test]
+async fn a_failed_progress_write_recovers_without_resending_the_accepted_part() {
+    let mut scene = Scene::paired().await;
+    let db = rusqlite::Connection::open(scene.harness.home.path().join("state.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_progress BEFORE INSERT ON telegram_progress
+         BEGIN SELECT RAISE(FAIL, 'test write failure'); END;",
+    )
+    .unwrap();
+    let answer = format!("{}\n\n{}", "first ".repeat(500), "second ".repeat(500));
+    scene.fake.script(move |ctx| reply(ctx, &answer));
+    scene.launch("Long").await;
+    scene.alert("first first").await;
+
+    tokio::time::timeout(support::TIMEOUT, async {
+        loop {
+            let status = scene.rpc.ok("kiln.telegram.status", json!({})).await;
+            if status["problem"].is_string() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first write failed");
+    db.execute_batch("DROP TRIGGER reject_progress").unwrap();
+
+    scene.alert("second second").await;
+    assert_eq!(scene.said("first first"), 1);
+}
+
+#[tokio::test]
 async fn a_follow_up_question_respects_a_new_snooze() {
     let mut scene = Scene::paired().await;
     let (thread, topic) = scene.thread().await;

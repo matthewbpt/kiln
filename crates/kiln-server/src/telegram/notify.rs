@@ -700,14 +700,10 @@ impl Service {
                         .reach(super::pauses::RECORD_PART)
                         .await;
                     let keyboard = !part.buttons.is_empty();
-                    if self.record_part(
-                        recipient,
-                        &key,
-                        sent + 1,
-                        &alert,
-                        message.message_id,
-                        part,
-                    )? {
+                    if self
+                        .record_part(recipient, &key, sent + 1, &alert, message.message_id, part)
+                        .await
+                    {
                         sent += 1;
                         continue;
                     }
@@ -761,7 +757,7 @@ impl Service {
         changed.then_some(now)
     }
 
-    fn record_part(
+    async fn record_part(
         &self,
         recipient: Recipient,
         key: &str,
@@ -769,11 +765,7 @@ impl Service {
         alert: &Composed,
         message_id: i64,
         part: Text,
-    ) -> Result<bool, Error> {
-        let _state = self.0.state.lock().unwrap();
-        if !self.0.gate.holds(alert.grant) {
-            return Ok(false);
-        }
+    ) -> bool {
         let complete = sent == alert.parts.len();
         let offer = alert.offer.as_ref();
         let prompt = offer.map(|offer| {
@@ -797,15 +789,31 @@ impl Service {
             prompt,
             shown,
         };
-        self.0
-            .storage
-            .store
-            .save_telegram_part(recipient.bot_id, recipient.account.chat_id, &part)
-            .map_err(|error| {
-                tracing::warn!(%error, "Could not record a Telegram alert");
-                Error::Unavailable
-            })?;
-        Ok(true)
+        let connection = self.0.revision.subscribe();
+        let mut backoff = self.0.options.retry;
+        loop {
+            let saved = {
+                let _state = self.0.state.lock().unwrap();
+                if !self.0.gate.holds(alert.grant) {
+                    return false;
+                }
+                self.0.storage.store.save_telegram_part(
+                    recipient.bot_id,
+                    recipient.account.chat_id,
+                    &part,
+                )
+            };
+            match saved {
+                Ok(()) => return true,
+                Err(error) => {
+                    tracing::warn!(%error, "Could not record a Telegram alert");
+                    self.set_send_problem(&connection, Some("Could not record a Telegram alert."));
+                }
+            }
+            // Telegram already accepted this part. Retry its record without sending it again.
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(BACKOFF_CAP);
+        }
     }
 
     async fn clear_revoked_keyboard(&self, client: &BotClient, chat_id: i64, message_id: i64) {
