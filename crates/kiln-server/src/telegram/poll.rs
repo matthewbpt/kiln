@@ -11,6 +11,7 @@ use tokio::{
 use super::{
     SAVE_ERROR, Service,
     client::{BotClient, Error, Text},
+    notify::Recipient,
     outbox::Patience,
     updates::{Incoming, Message, Update},
 };
@@ -86,16 +87,30 @@ impl Service {
                     )
                     .await
                     .map(drop),
-                None => outbox
-                    .send(
-                        client,
-                        (reply.chat_id, reply.topic),
-                        &reply.text,
-                        Patience::Brief,
-                        applies,
-                    )
-                    .await
-                    .map(drop),
+                None => {
+                    let sent = outbox
+                        .send(
+                            client,
+                            (reply.chat_id, reply.topic),
+                            &reply.text,
+                            Patience::Brief,
+                            applies,
+                        )
+                        .await;
+                    match sent {
+                        Ok(Some(sent)) if reply.topic.is_some() && sent.topic != reply.topic => {
+                            let _ = outbox
+                                .run(
+                                    Patience::Brief,
+                                    async || true,
+                                    || client.delete(reply.chat_id, sent.message_id),
+                                )
+                                .await;
+                            Err(Error::TopicGone)
+                        }
+                        result => result.map(drop),
+                    }
+                }
             };
             self.set_send_problem(connection, sent.err().map(Error::message));
         }
@@ -214,13 +229,26 @@ impl Service {
             }
             Incoming::Paired(message) => {
                 let account = paired.expect("paired");
-                self.on_message(client, bot_id, update.update_id, account, message)
-                    .await?
+                self.on_message(
+                    client,
+                    bot_id,
+                    update.update_id,
+                    account,
+                    message,
+                    connection,
+                )
+                .await?
             }
             Incoming::Pressed(press) => {
-                let chat_id = paired.expect("paired").chat_id;
-                self.on_press(client, (bot_id, chat_id, update.update_id), press)
-                    .await?
+                let account = paired.expect("paired");
+                self.on_press(
+                    client,
+                    Recipient { bot_id, account },
+                    update.update_id,
+                    press,
+                    connection,
+                )
+                .await?
             }
             Incoming::Ignored => Vec::new(),
         };

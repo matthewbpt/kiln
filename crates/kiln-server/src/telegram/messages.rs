@@ -4,6 +4,7 @@
 use kiln_protocol::{ids::ThreadId, orchestration::Command, telegram::Mode};
 use kiln_store::TelegramAccount;
 use serde_json::json;
+use tokio::sync::watch;
 
 use crate::orchestrator::DispatchError;
 
@@ -12,6 +13,7 @@ use super::{
     client::{BotClient, Text},
     commands,
     new_thread::{EXPIRED, Prompt},
+    notify::Recipient,
     poll::Reply,
     updates::Message,
 };
@@ -19,10 +21,8 @@ use super::{
 const ALERTS_ONLY: &str = "Kiln is in alerts-only mode and takes no messages or commands.";
 const TEXT_ONLY: &str =
     "Kiln takes text only. Photos, files and voice notes aren't supported, so nothing was sent.";
-const NO_TOPIC: &str = "This isn't a thread's topic, so nothing was sent. Type in a thread's \
-                        topic to message it, or send /new to start a thread.";
-const NO_THREAD: &str =
-    "This topic has no thread, so nothing was sent. Send /new to start a thread.";
+const NO_TOPIC: &str = "This isn't a thread's topic, so nothing was sent.";
+const NO_THREAD: &str = "This topic has no thread, so nothing was sent.";
 const DELETED: &str = "That thread was deleted, so nothing was sent.";
 const ARCHIVED: &str =
     "That thread is archived, so nothing was sent. Unarchive it in Kiln to message it.";
@@ -50,6 +50,7 @@ impl Service {
         update_id: i64,
         account: TelegramAccount,
         message: &Message,
+        connection: &watch::Receiver<u64>,
     ) -> Result<Vec<Reply>, &'static str> {
         let here = |text: Text| vec![Reply::new(account.chat_id, message.message_thread_id, text)];
         if self.0.state.lock().unwrap().config.mode == Mode::AlertsOnly {
@@ -58,11 +59,21 @@ impl Service {
         let Some(text) = message.text.as_deref() else {
             return Ok(here(TEXT_ONLY.into()));
         };
+        let command_id = command_id(bot_id, account.chat_id, update_id, message.message_id);
         // A command is never a message to an agent, wherever it is typed.
         if let Some(name) = commands::named(text) {
             // Whatever `/new` was waiting for, the user has moved on.
             self.forget_new_thread(bot_id, account.chat_id)?;
-            return Ok(here(self.on_command(name)?));
+            let reply = self
+                .on_command(
+                    name,
+                    Recipient { bot_id, account },
+                    message.message_thread_id,
+                    &command_id,
+                    connection,
+                )
+                .await?;
+            return Ok(here(reply));
         }
         let topic = message.message_thread_id;
         let thread = match topic {
@@ -74,7 +85,6 @@ impl Service {
                 .map_err(|_| NOT_DELIVERED)?,
             None => None,
         };
-        let command_id = command_id(bot_id, account.chat_id, update_id, message.message_id);
         let prompt = self.prompt_for(bot_id, account.chat_id, &command_id, message, &thread)?;
         match prompt {
             Prompt::For(waiting) => {
@@ -87,7 +97,7 @@ impl Service {
         }
         let Some(thread) = thread else {
             let why = if topic.is_some() { NO_THREAD } else { NO_TOPIC };
-            return Ok(here(why.into()));
+            return Ok(here(format!("{why} {}", commands::TOPIC_POINTER).into()));
         };
         let refused = self.send_to_thread(&thread, &command_id, text).await?;
         Ok(refused

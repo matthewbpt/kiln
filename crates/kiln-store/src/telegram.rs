@@ -84,12 +84,28 @@ pub(crate) const NEW_THREAD_MIGRATION: &str = "
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum TelegramMenuAction {
     /// Shows another page of the projects `/new` offers.
-    NewPage { page: usize },
+    NewPage {
+        page: usize,
+    },
     /// Waits for the prompt of a new thread in this project.
     #[serde(rename_all = "camelCase")]
-    NewProject { project_id: ProjectId },
+    NewProject {
+        project_id: ProjectId,
+    },
     /// Gives up on `/new`.
     NewCancel,
+    #[serde(rename_all = "camelCase")]
+    OpenThread {
+        thread_id: ThreadId,
+    },
+    ThreadPage {
+        page: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    SnoozeThread {
+        thread_id: ThreadId,
+        minutes: i64,
+    },
 }
 
 /// A project picked with `/new`, waiting for its prompt.
@@ -302,6 +318,17 @@ impl Store {
                     params![bot_id, chat_id, thread_id.as_str()],
                 )?,
             };
+            Ok(())
+        })
+    }
+
+    /// Forgets a deleted topic only if another sender has not already replaced it.
+    pub fn forget_telegram_topic(&self, bot_id: i64, chat_id: i64, topic_id: i64) -> Result<()> {
+        self.write(|conn| {
+            conn.execute(
+                "DELETE FROM telegram_topics WHERE bot_id = ?1 AND chat_id = ?2 AND topic_id = ?3",
+                params![bot_id, chat_id, topic_id],
+            )?;
             Ok(())
         })
     }

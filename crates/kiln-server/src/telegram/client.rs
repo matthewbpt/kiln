@@ -114,8 +114,14 @@ pub(super) struct Text {
 
 impl From<&str> for Text {
     fn from(plain: &str) -> Self {
+        plain.to_owned().into()
+    }
+}
+
+impl From<String> for Text {
+    fn from(plain: String) -> Self {
         Self {
-            plain: plain.into(),
+            plain,
             html: None,
             buttons: Vec::new(),
         }
