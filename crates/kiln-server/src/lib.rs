@@ -10,6 +10,10 @@
 //! # Ok(()) }
 //! ```
 
+// The tests' fake provider names this crate as its integration tests do.
+#[cfg(test)]
+extern crate self as kiln_server;
+
 mod access;
 pub mod attachments;
 pub mod auth;
@@ -52,6 +56,10 @@ pub mod scheduled_tasks;
 mod secrets;
 pub mod server_settings;
 mod session;
+#[cfg(test)]
+mod session_harness;
+#[cfg(test)]
+mod session_tests;
 mod sessions;
 pub mod settings_store;
 pub mod settle_scripts;

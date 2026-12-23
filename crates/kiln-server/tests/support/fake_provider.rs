@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use kiln_providers::capabilities::ProviderCapabilities;
@@ -22,6 +22,8 @@ pub struct TurnCtx {
     pub text: String,
     pub attachments: Vec<TurnAttachment>,
     pub cwd: PathBuf,
+    /// A turn the provider began on its own (`start_wake_turn`); `text` was not sent to it.
+    pub wake: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +62,34 @@ struct State {
     applied: Vec<(usize, kiln_providers::models::ModelSelection)>,
     /// Open sessions cannot change their selection.
     fixed_selection: bool,
+    /// The open sessions, in step with `opened`. Weak: a dropped session's stream ends.
+    sessions: Vec<Weak<Link>>,
+    /// Sessions told to close (indices into `opened`), in the order they were.
+    closed: Vec<usize>,
+}
+
+/// What a session and its running script report through.
+struct Link {
+    /// `None` once the stream has ended.
+    events: Mutex<Option<mpsc::UnboundedSender<ProviderEvent>>>,
+    /// The turn's script, while it plays.
+    script: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl Link {
+    fn emit(&self, event: ProviderEvent) {
+        if let Some(events) = self.events.lock().unwrap().as_ref() {
+            let _ = events.send(event);
+        }
+    }
+
+    /// The provider goes quiet: its script stops and its event stream ends.
+    fn end(&self) {
+        if let Some(script) = self.script.lock().unwrap().take() {
+            script.abort();
+        }
+        self.events.lock().unwrap().take();
+    }
 }
 
 #[derive(Default)]
@@ -138,6 +168,20 @@ impl FakeProvider {
 
     pub fn set_usage(&self, usage: kiln_providers::models::UsageProbe) {
         self.inner.state.lock().unwrap().usage = Some(usage);
+    }
+
+    /// Ends the event stream of the `session`th opened session, as a provider that exits by
+    /// itself does: nothing closed it, and its turn gets no terminal event.
+    pub fn end_session(&self, session: usize) {
+        let link = self.inner.state.lock().unwrap().sessions[session].upgrade();
+        if let Some(link) = link {
+            link.end();
+        }
+    }
+
+    /// The sessions that were closed (indices into [`Self::opened`]), in closing order.
+    pub fn closed(&self) -> Vec<usize> {
+        self.inner.state.lock().unwrap().closed.clone()
     }
 
     pub fn opened(&self) -> Vec<OpenSessionInput> {
@@ -307,16 +351,22 @@ impl ProviderAdapter for FakeAdapter {
         input: OpenSessionInput,
     ) -> Result<(Box<dyn ProviderSession>, EventStream)> {
         let (events, stream) = mpsc::unbounded_channel();
-        {
+        let link = Arc::new(Link {
+            events: Mutex::new(Some(events)),
+            script: Mutex::new(None),
+        });
+        let index = {
             let mut state = self.provider.inner.state.lock().unwrap();
             if let Some(message) = state.fail_open.pop_front() {
                 return Err(ProviderError::Spawn(message));
             }
             state.opened.push(input.clone());
             state.opened_with.push(self.config.clone());
-        }
+            state.sessions.push(Arc::downgrade(&link));
+            state.opened.len() - 1
+        };
         let native = input.native_thread.id().to_owned();
-        let _ = events.send(ProviderEvent::SessionUpdated {
+        link.emit(ProviderEvent::SessionUpdated {
             session: ProviderSessionState {
                 status: SessionStatus::Ready,
                 native_thread_id: native.clone(),
@@ -331,8 +381,8 @@ impl ProviderAdapter for FakeAdapter {
                 provider: self.provider.clone(),
                 native,
                 cwd: input.cwd.clone(),
-                events,
-                running: Mutex::new(None),
+                index,
+                link,
             }),
             stream,
         ))
@@ -343,40 +393,24 @@ struct FakeSession {
     provider: FakeProvider,
     native: String,
     cwd: PathBuf,
-    events: mpsc::UnboundedSender<ProviderEvent>,
-    running: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Which of the opened sessions this is.
+    index: usize,
+    link: Arc<Link>,
 }
 
 impl FakeSession {
-    fn terminal(&self, turn_id: &str, status: TurnStatus) -> ProviderEvent {
-        ProviderEvent::TurnTerminal(TurnTerminal {
-            provider_turn_id: turn_id.to_owned(),
-            native_thread_id: self.native.clone(),
-            status,
-            failure: None,
-            thread_disposition: ThreadDisposition::Reusable,
-            usage: None,
-            // Like Claude's last assistant message uuid: where a rollback resumes.
-            native_turn_id: (status == TurnStatus::Completed).then(|| format!("cursor:{turn_id}")),
-        })
-    }
-}
-
-#[async_trait]
-impl ProviderSession for FakeSession {
-    fn native_thread_id(&self) -> &str {
-        &self.native
-    }
-    fn models(&self) -> Vec<ProviderModel> {
-        FakeProvider::models()
-    }
-    async fn start_turn(&self, input: TurnInput) -> Result<()> {
+    /// Plays the next script for a turn, sent or (`wake`) begun by the provider.
+    fn play(&self, input: TurnInput, wake: bool) -> Result<()> {
+        if self.link.events.lock().unwrap().is_none() {
+            return Err(ProviderError::SessionClosed);
+        }
         let ctx = TurnCtx {
             provider_turn_id: input.provider_turn_id.clone(),
             native_thread_id: self.native.clone(),
             text: input.message.text.clone(),
             attachments: input.message.attachments.clone(),
             cwd: self.cwd.clone(),
+            wake,
         };
         let script = {
             let mut state = self.provider.inner.state.lock().unwrap();
@@ -388,14 +422,12 @@ impl ProviderSession for FakeSession {
             (None, Some(fallback)) => fallback(&ctx),
             (None, None) => reply(&ctx, "ok"),
         };
-        let events = self.events.clone();
+        let link = self.link.clone();
         let provider = self.provider.clone();
         let task = tokio::spawn(async move {
             for step in steps {
                 match step {
-                    Step::Emit(event) => {
-                        let _ = events.send(event);
-                    }
+                    Step::Emit(event) => link.emit(event),
                     Step::Gate(name) => loop {
                         let notified = provider.inner.wake.notified();
                         tokio::pin!(notified);
@@ -432,8 +464,37 @@ impl ProviderSession for FakeSession {
                 }
             }
         });
-        *self.running.lock().unwrap() = Some(task.abort_handle());
+        *self.link.script.lock().unwrap() = Some(task.abort_handle());
         Ok(())
+    }
+
+    fn terminal(&self, turn_id: &str, status: TurnStatus) -> ProviderEvent {
+        ProviderEvent::TurnTerminal(TurnTerminal {
+            provider_turn_id: turn_id.to_owned(),
+            native_thread_id: self.native.clone(),
+            status,
+            failure: None,
+            thread_disposition: ThreadDisposition::Reusable,
+            usage: None,
+            // Like Claude's last assistant message uuid: where a rollback resumes.
+            native_turn_id: (status == TurnStatus::Completed).then(|| format!("cursor:{turn_id}")),
+        })
+    }
+}
+
+#[async_trait]
+impl ProviderSession for FakeSession {
+    fn native_thread_id(&self) -> &str {
+        &self.native
+    }
+    fn models(&self) -> Vec<ProviderModel> {
+        FakeProvider::models()
+    }
+    async fn start_turn(&self, input: TurnInput) -> Result<()> {
+        self.play(input, false)
+    }
+    async fn start_wake_turn(&self, input: TurnInput) -> Result<()> {
+        self.play(input, true)
     }
     async fn apply_model_selection(
         &self,
@@ -480,9 +541,8 @@ impl ProviderSession for FakeSession {
                 awaited: awaited && matched.contains(id),
             })
             .collect();
-        let _ = self
-            .events
-            .send(ProviderEvent::BackgroundTasksUpdated { tasks });
+        self.link
+            .emit(ProviderEvent::BackgroundTasksUpdated { tasks });
         Ok(matched)
     }
     async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<()> {
@@ -493,12 +553,11 @@ impl ProviderSession for FakeSession {
             .unwrap()
             .interrupts
             .push(provider_turn_id.to_owned());
-        if let Some(handle) = self.running.lock().unwrap().take() {
-            handle.abort();
+        if let Some(script) = self.link.script.lock().unwrap().take() {
+            script.abort();
         }
-        let _ = self
-            .events
-            .send(self.terminal(provider_turn_id, TurnStatus::Interrupted));
+        self.link
+            .emit(self.terminal(provider_turn_id, TurnStatus::Interrupted));
         Ok(())
     }
     async fn respond_to_runtime_request(&self, response: RuntimeRequestResponse) -> Result<()> {
@@ -512,7 +571,19 @@ impl ProviderSession for FakeSession {
         self.provider.inner.wake.notify_waiters();
         Ok(())
     }
-    async fn close(self: Box<Self>) {}
+    async fn close(self: Box<Self>) {
+        self.provider
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .closed
+            .push(self.index);
+        self.link.end();
+        // As with a real process, closing takes a moment: an event pump still listening sees
+        // the stream end.
+        tokio::task::yield_now().await;
+    }
 }
 
 // ---- script building blocks -------------------------------------------------------------
