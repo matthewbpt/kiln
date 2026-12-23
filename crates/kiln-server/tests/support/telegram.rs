@@ -318,3 +318,33 @@ impl Scene {
         self.bot.wait_sent(OWNER, reply).await;
     }
 }
+
+/// The offset as it was before the server stopped with `update` handled and not yet saved.
+pub fn forget_handling(scene: &Scene, update: i64) {
+    let offset = kiln_store::TelegramOffset {
+        update_id: update - 1,
+        handled_at: Utc::now().timestamp(),
+    };
+    scene
+        .harness
+        .server
+        .orchestrator()
+        .store()
+        .save_telegram(None, Some((123456, offset)))
+        .unwrap();
+}
+
+/// Has Telegram deliver an update again, and waits for it to be handled.
+pub async fn replay(scene: &Scene, update: Value) {
+    let id = update["update_id"].as_i64().unwrap();
+    forget_handling(scene, id);
+    let store = scene.harness.server.orchestrator().store().clone();
+    for _ in 0..100 {
+        scene.bot.redeliver(vec![update.clone()]);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if store.telegram_offset(123456).unwrap().unwrap().update_id >= id {
+            return;
+        }
+    }
+    panic!("the update was not handled again");
+}

@@ -358,6 +358,24 @@ async fn a_rate_limited_alert_waits_as_long_as_telegram_says() {
 }
 
 #[tokio::test]
+async fn a_tap_is_answered_while_messages_wait_out_a_rate_limit() {
+    let mut scene = Scene::paired().await;
+    scene.fake.script(|ctx| asks_several(ctx, "pick"));
+    scene.launch("Colours").await;
+    let buttons = scene.buttons("Which colours?").await;
+    let sent = scene.bot.calls("sendMessage").len();
+    scene.bot.fail(
+        "sendMessage",
+        json!({"ok": false, "error_code": 429, "parameters": {"retry_after": 600}}),
+    );
+    scene.launch("Rate limited").await;
+    until(|| scene.bot.calls("sendMessage").len() > sent).await;
+
+    assert_eq!(scene.tap(2, &buttons[0].1).await, "Selected: Red");
+    scene.bot.handled(2).await;
+}
+
+#[tokio::test]
 async fn after_an_outage_only_what_still_applies_is_sent() {
     let mut scene = Scene::paired().await;
     scene.bot.fail("createForumTopic", down());
@@ -652,6 +670,57 @@ async fn typed_text_answers_the_question_even_while_new_waits_in_the_same_topic(
     );
     scene.rewritten("Answered.").await;
     assert_eq!(scene.fake.turns().len(), 1);
+}
+
+#[tokio::test]
+async fn revocation_cancels_callback_text_with_question_labels() {
+    let mut scene = Scene::paired().await;
+    scene.fake.script(|ctx| asks_several(ctx, "pick"));
+    scene.launch("Colours").await;
+    let buttons = scene.buttons("Which colours?").await;
+
+    let mut send = scene
+        .pauses
+        .hold(kiln_server::telegram::pauses::CALLBACK_SEND);
+    scene.bot.push(press(2, OWNER, &buttons[0].1));
+    send.reached().await;
+    scene
+        .configure(json!({"action": "setMode", "mode": "alertsOnly"}))
+        .await;
+
+    let answer = scene
+        .bot
+        .wait_for("answerCallbackQuery", |p| p["callback_query_id"] == "2")
+        .await;
+    assert_eq!(
+        answer["text"], "",
+        "the old callback response carried content"
+    );
+}
+
+#[tokio::test]
+async fn replaying_clear_does_not_clear_a_later_question_selection() {
+    let mut scene = Scene::paired().await;
+    scene.fake.script(|ctx| asks_several(ctx, "pick"));
+    scene.launch("Colours").await;
+    let first = scene.buttons("Which colours?").await;
+
+    let clear = press(2, OWNER, &first[3].1);
+    scene.bot.push(clear.clone());
+    scene.bot.handled(2).await;
+    assert_eq!(scene.tap(3, &first[0].1).await, "Selected: Red");
+    scene.bot.handled(3).await;
+    support::telegram::replay(&scene, clear).await;
+    assert_eq!(scene.tap(4, &first[2].1).await, "Answer saved.");
+    let (topic, _) = scene.alert("What should it be called?").await;
+    scene.type_in_topic(5, topic, "Swatch");
+    until(|| !scene.fake.responses().is_empty()).await;
+    assert_eq!(
+        scene.fake.responses()[0].answers,
+        json!({"colours": ["red"], "name": "Swatch"})
+            .as_object()
+            .cloned()
+    );
 }
 
 #[tokio::test]
@@ -1200,6 +1269,90 @@ async fn text_typed_while_a_secret_card_is_pending_is_neither_sent_nor_stored() 
 }
 
 #[tokio::test]
+async fn a_late_secret_refusal_survives_restart_and_redelivery() {
+    let mut scene = Scene::paired().await;
+    let (thread, topic) = scene.thread().await;
+    scene
+        .fake
+        .script(|ctx| vec![turn_running(ctx), Step::Gate("never".into())]);
+    scene.type_in_topic(2, topic, "keep running");
+    scene.bot.handled(2).await;
+    until(|| scene.fake.turns().len() == 2).await;
+
+    let mut held = scene.pauses.hold(kiln_server::telegram::pauses::COMMIT);
+    let update = support::telegram::typed(3, topic, "late secret");
+    scene.bot.push(update.clone());
+    held.reached().await;
+    let asked = request_secret(&scene.fake);
+    scene.alert("Needs a secret").await;
+    held.release();
+    scene.bot.handled(3).await;
+
+    let projection = scene
+        .rpc
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": thread}),
+        )
+        .await;
+    assert!(
+        !projection.to_string().contains("late secret"),
+        "{projection}"
+    );
+    scene
+        .bot
+        .wait_sent(OWNER, "Secrets can only be entered in Kiln")
+        .await;
+    asked.abort();
+
+    let scene = scene.restart().await;
+    support::telegram::replay(&scene, update).await;
+    assert!(
+        scene
+            .messages(&thread)
+            .await
+            .iter()
+            .all(|message| message["text"] != "late secret"),
+        "redelivery committed the refused text"
+    );
+    until(|| scene.said("Secrets can only be entered in Kiln") == 2).await;
+}
+
+#[tokio::test]
+async fn a_final_typed_answer_is_not_stored_before_its_secret_check() {
+    let mut scene = Scene::paired().await;
+    scene
+        .fake
+        .script(|ctx| question_then_reply(ctx, "pick", "Done"));
+    scene.launch("Ask").await;
+    let (topic, _) = scene.alert("Post it?").await;
+
+    let mut held = scene.pauses.hold(kiln_server::telegram::pauses::COMMIT);
+    scene.type_in_topic(2, topic, "typed before a late secret");
+    held.reached().await;
+    let store = scene.harness.server.orchestrator().store();
+    let route = store
+        .telegram_route(123456, "telegram:123456:4242:2:2")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&route)
+            .unwrap()
+            .contains("typed before a late secret")
+    );
+
+    let asked = request_secret(&scene.fake);
+    scene.alert("Needs a secret").await;
+    held.release();
+    scene
+        .bot
+        .wait_sent(OWNER, "Secrets can only be entered in Kiln")
+        .await;
+    assert!(scene.fake.responses().is_empty());
+    asked.abort();
+}
+
+#[tokio::test]
 async fn a_long_command_is_split_and_only_the_last_part_has_buttons() {
     let mut scene = Scene::approving().await;
     let long = format!("make{}\nlast-line", " target".repeat(900));
@@ -1240,6 +1393,41 @@ async fn a_request_cancelled_by_a_restart_loses_its_buttons() {
 }
 
 /// As for a request that was never sent, the one that outlives a restart is seeded.
+#[tokio::test]
+async fn renaming_a_thread_does_not_repeat_a_sent_alert_part_after_restart() {
+    use kiln_server::telegram::pauses::SEND;
+
+    let mut scene = Scene::approving().await;
+    let thread = scene.launch("Before").await;
+    scene.alert("Completed").await;
+    let command = format!(
+        "echo first-part-marker {} last-part-marker",
+        "word ".repeat(1200)
+    );
+    // The sweep finds this pending request on a finished run after both restarts.
+    seed_live_approval(&scene, &thread, &command);
+    let mut first = scene.pauses.hold(SEND);
+    let mut scene = scene.restart().await;
+    first.reached().await;
+    let mut second = scene.pauses.hold(SEND);
+    first.release();
+    second.reached().await;
+    let mut third = scene.pauses.hold(SEND);
+    second.release();
+    third.reached().await;
+    scene.alert("first-part-marker").await;
+    scene.rename(&thread, "After").await;
+    let scene = scene.restart().await;
+    third.release();
+
+    scene.alert("last-part-marker").await;
+    assert_eq!(scene.said("first-part-marker"), 1);
+    scene
+        .bot
+        .wait_for("editForumTopic", |p| p["name"] == "After")
+        .await;
+}
+
 #[tokio::test]
 async fn buttons_still_work_after_a_restart() {
     let mut scene = Scene::approving().await;

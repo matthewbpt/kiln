@@ -81,7 +81,7 @@ impl Service {
     pub(super) async fn threads_page(
         &self,
         page: usize,
-        grant: Grant,
+        menu: super::buttons::MenuUpdate<'_>,
     ) -> Result<Text, &'static str> {
         let snapshot = self
             .0
@@ -139,7 +139,8 @@ impl Service {
         self.menu_text(
             format!("Active threads ({}/{pages})", page + 1),
             rows,
-            grant,
+            menu,
+            kiln_store::TelegramMenuWait::Keep,
         )
         .await
     }

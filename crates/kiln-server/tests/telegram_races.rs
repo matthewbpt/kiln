@@ -3,12 +3,12 @@
 
 mod support;
 
-use kiln_server::telegram::pauses::{COMMIT, SEND};
+use kiln_server::telegram::pauses::{COMMIT, ROUTE, SEND, WORKSPACE};
 use serde_json::json;
 use support::{
     fake_provider::*,
-    fake_telegram::{message, press},
-    telegram::{OWNER, Scene, until},
+    fake_telegram::{OTHER_TOKEN, message, press},
+    telegram::{OWNER, Scene, replay, typed, until},
 };
 
 async fn alerts_only(scene: &mut Scene) {
@@ -104,6 +104,25 @@ async fn a_new_thread_being_prepared_is_not_launched_after_alerts_only() {
 }
 
 #[tokio::test]
+async fn revocation_does_not_wait_for_launch_workspace_preparation() {
+    let mut scene = Scene::paired().await;
+    scene.bot.push(message(2, OWNER, "private", "/new"));
+    let list = scene.buttons_of("Which project?").await;
+    let (_, project) = list.iter().find(|(label, _)| label == "Demo").unwrap();
+    scene.bot.push(press(3, OWNER, project));
+    scene.bot.handled(3).await;
+    let mut held = scene.pauses.hold(WORKSPACE);
+    scene.bot.push(message(4, OWNER, "private", "go"));
+    held.reached().await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), alerts_only(&mut scene))
+        .await
+        .expect("settings must not wait for workspace preparation");
+    held.release();
+    scene.bot.handled(4).await;
+    assert!(scene.threads().is_empty());
+}
+
+#[tokio::test]
 async fn a_final_answer_is_not_submitted_after_unpairing() {
     let mut scene = Scene::paired().await;
     scene
@@ -188,4 +207,83 @@ async fn a_settings_change_does_not_wait_for_telegram_to_answer_a_send() {
         .await
         .expect("the change waits for no send");
     drop(release);
+}
+
+#[tokio::test]
+async fn settings_cancel_an_in_flight_test_send() {
+    for replace_token in [false, true] {
+        let mut scene = Scene::paired().await;
+        let release = scene.bot.stall("sendMessage");
+        let mut sender = scene.harness.rpc().await;
+        let sending = tokio::spawn(async move {
+            sender
+                .call("kiln.telegram.configure", json!({"action": "test"}))
+                .await
+        });
+        scene.bot.wait_sent(OWNER, "Test message from Kiln.").await;
+
+        // The Test RPC independently owns its send. Poller or observer shutdown cannot
+        // cancel it on behalf of the settings RPC.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            if replace_token {
+                scene
+                    .rpc
+                    .ok("kiln.telegram.connect", json!({"token": OTHER_TOKEN}))
+                    .await;
+            } else {
+                alerts_only(&mut scene).await;
+            }
+        })
+        .await
+        .expect("settings returned while Telegram was stalled");
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(3), sending)
+            .await
+            .unwrap_or_else(|_| panic!("the send is still in flight after settings changed (replace token: {replace_token})"))
+            .unwrap().unwrap_err();
+        assert!(
+            answer.to_string().contains("Telegram settings changed"),
+            "{answer}"
+        );
+        drop(release);
+    }
+}
+
+#[tokio::test]
+async fn chat_revoked_before_its_route_is_saved_stays_revoked_on_replay() {
+    revoke_before_saving_route(false).await;
+}
+
+#[tokio::test]
+async fn an_answer_revoked_before_its_route_is_saved_stays_revoked_on_replay() {
+    revoke_before_saving_route(true).await;
+}
+
+async fn revoke_before_saving_route(answering: bool) {
+    let mut scene = Scene::paired().await;
+    let (thread, topic) = scene.thread().await;
+    if answering {
+        scene
+            .fake
+            .script(|ctx| question_then_reply(ctx, "pick", "Done"));
+        scene.type_in_topic(2, topic, "ask me");
+        scene.alert("Post it?").await;
+    }
+    let mut route = scene.pauses.hold(ROUTE);
+    let update = typed(3, topic, "routed under the old grant");
+    scene.bot.push(update.clone());
+    route.reached().await;
+    alerts_only(&mut scene).await;
+    full_content(&mut scene).await;
+    route.release();
+    scene.bot.handled(3).await;
+
+    let scene = scene.restart().await;
+    replay(&scene, update).await;
+    assert!(
+        scene
+            .messages(&thread)
+            .await
+            .iter()
+            .all(|message| message["text"] != "routed under the old grant")
+    );
 }

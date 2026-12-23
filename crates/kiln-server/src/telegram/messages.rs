@@ -9,7 +9,7 @@ use kiln_protocol::{
     orchestration::{Command, ThreadProjection},
     telegram::Mode,
 };
-use kiln_store::TelegramRoute;
+use kiln_store::{Store, TelegramRoute};
 use serde_json::json;
 
 use super::{
@@ -28,7 +28,7 @@ use super::{
 const ALERTS_ONLY: &str = "Kiln is in alerts-only mode and takes no messages or commands.";
 const TEXT_ONLY: &str =
     "Kiln takes text only. Photos, files and voice notes aren't supported, so nothing was sent.";
-const SECRETS_IN_KILN: &str =
+pub(super) const SECRETS_IN_KILN: &str =
     "Secrets can only be entered in Kiln, so nothing was sent. Answer in Kiln first.";
 const NO_TOPIC: &str = "This isn't a thread's topic, so nothing was sent.";
 const NO_THREAD: &str = "This topic has no thread, so nothing was sent.";
@@ -36,6 +36,16 @@ const DELETED: &str = "That thread was deleted, so nothing was sent.";
 const ARCHIVED: &str =
     "That thread is archived, so nothing was sent. Unarchive it in Kiln to message it.";
 pub(super) const NOT_DELIVERED: &str = "Could not deliver a Telegram message.";
+
+/// The saved update and topic whose current requests can take priority over routed text.
+pub(super) struct TextCommit {
+    pub recipient: Recipient,
+    pub command_id: String,
+    pub topic: ThreadId,
+    pub answering: bool,
+}
+
+const QUESTION_PENDING: &str = "A question is waiting. Answer it before sending more text.";
 
 /// What a message turned out to be.
 pub(super) enum Routed {
@@ -55,12 +65,6 @@ pub(super) fn command_id(
     from: impl std::fmt::Display,
 ) -> String {
     format!("telegram:{bot_id}:{chat_id}:{update_id}:{from}")
-}
-
-/// How the thread messages sent from this chat are named: `message:{command id}`, and whatever
-/// follows it. It is what marks a run as started from Telegram.
-pub(super) fn message_prefix(bot_id: i64, chat_id: i64) -> String {
-    format!("message:telegram:{bot_id}:{chat_id}:")
 }
 
 impl Service {
@@ -96,19 +100,34 @@ impl Service {
         };
         let here = |text: &str| vec![Reply::new(chat, message.message_thread_id, text.into())];
         let said = match route {
+            TelegramRoute::Revoked | TelegramRoute::Menu => None,
             TelegramRoute::Say { text } => text,
             TelegramRoute::Send { thread_id } => {
                 let text = message.text.as_deref().unwrap_or_default();
-                self.send_to_thread(&thread_id, &command_id, text, grant)
+                self.send_to_thread(recipient, &thread_id, &command_id, text, grant)
                     .await?
             }
             TelegramRoute::Answer {
                 thread_id,
                 request_id,
-                answers,
+                mut answers,
+                typed,
             } => {
+                if let Some(typed) = typed {
+                    let value = message.text.as_deref().unwrap_or_default();
+                    let value = if typed.trim { value.trim() } else { value };
+                    answers.insert(typed.question_id, json!(value));
+                }
+                let topic = self
+                    .text_topic(recipient, message)?
+                    .map(|topic| TextCommit {
+                        recipient,
+                        command_id: command_id.clone(),
+                        topic,
+                        answering: true,
+                    });
                 let said = self
-                    .submit_question(&thread_id, &request_id, &command_id, answers, grant)
+                    .submit_question(&thread_id, &request_id, &command_id, answers, grant, topic)
                     .await?;
                 (said != ANSWERED).then_some(said)
             }
@@ -126,6 +145,13 @@ impl Service {
                         &command_id,
                         prompt,
                         grant,
+                        self.text_topic(recipient, message)?
+                            .map(|topic| TextCommit {
+                                recipient,
+                                command_id: command_id.clone(),
+                                topic,
+                                answering: false,
+                            }),
                     )
                     .await;
             }
@@ -143,12 +169,9 @@ impl Service {
         grant: Grant,
     ) -> Result<Routed, &'static str> {
         let (bot_id, chat_id) = (recipient.bot_id, recipient.account.chat_id);
-        let record = |route: TelegramRoute| {
-            self.0
-                .storage
-                .store
-                .save_telegram_route(bot_id, chat_id, command_id, &route, self.now())
-                .map(|()| Routed::To(route))
+        let record = |route| {
+            self.record_route(recipient, command_id, route, grant)
+                .map(Routed::To)
                 .map_err(|_| NOT_DELIVERED)
         };
         let say = |text: &str| {
@@ -166,22 +189,26 @@ impl Service {
         // A command is never a message to an agent, wherever it is typed.
         if let Some(name) = commands::named(text) {
             // Whatever `/new` was waiting for, the user has moved on.
-            self.stop_waiting_for_prompt(bot_id, chat_id)?;
+            if name != "new" {
+                self.stop_waiting_for_prompt(bot_id, chat_id)?;
+            }
             if name == "stop" {
                 return record(self.stop_route(recipient, topic)?);
             }
-            let reply = self.on_command(name, recipient, topic, grant).await?;
+            let reply = self
+                .on_command(
+                    name,
+                    super::buttons::MenuUpdate {
+                        recipient,
+                        command_id,
+                        grant,
+                    },
+                    topic,
+                )
+                .await?;
             return Ok(Routed::Reply(reply));
         }
-        let thread = match topic {
-            Some(topic) => self
-                .0
-                .storage
-                .store
-                .telegram_topic_thread(bot_id, chat_id, topic)
-                .map_err(|_| NOT_DELIVERED)?,
-            None => None,
-        };
+        let thread = self.text_topic(recipient, message)?;
         if let Some(thread) = &thread {
             let sources = self.topic_sources(thread).await?;
             // A secret typed here must go nowhere: not to the agent, and not into anything
@@ -197,6 +224,7 @@ impl Service {
                 return Ok(routed);
             }
         }
+        self.0.options.pauses.reach(super::pauses::ROUTE).await;
         match self.prompt_for(bot_id, chat_id, message, &thread)? {
             Prompt::For(project_id) => return record(TelegramRoute::NewThread { project_id }),
             Prompt::Expired => return say(EXPIRED),
@@ -211,10 +239,51 @@ impl Service {
         }
     }
 
+    pub(super) fn record_route(
+        &self,
+        recipient: Recipient,
+        command_id: &str,
+        route: TelegramRoute,
+        grant: Grant,
+    ) -> kiln_store::Result<TelegramRoute> {
+        let _state = self.0.state.lock().unwrap();
+        let route = if self.0.gate.holds(grant) {
+            route
+        } else {
+            // A replay must find a record even when settings changed before this was routed.
+            TelegramRoute::Revoked
+        };
+        self.0.storage.store.save_telegram_route(
+            recipient.bot_id,
+            recipient.account.chat_id,
+            command_id,
+            &route,
+            self.now(),
+        )?;
+        Ok(route)
+    }
+
+    fn text_topic(
+        &self,
+        recipient: Recipient,
+        message: &Message,
+    ) -> Result<Option<ThreadId>, &'static str> {
+        match message.message_thread_id {
+            Some(topic) => self
+                .0
+                .storage
+                .store
+                .telegram_topic_thread(recipient.bot_id, recipient.account.chat_id, topic)
+                .map_err(|_| NOT_DELIVERED),
+            None => Ok(None),
+        }
+    }
+
     /// Sends the text as the user's own message: it queues behind a run, and resumes a held
     /// queue. `Some` is why the thread did not take it.
     async fn send_to_thread(
         &self,
+        recipient: Recipient,
         thread: &ThreadId,
         command_id: &str,
         text: &str,
@@ -233,10 +302,26 @@ impl Service {
             "dispatchMode": {"type": "queue_after_active"},
         }))
         .map_err(|_| NOT_DELIVERED)?;
-        Ok(match self.commit(command, grant, NOT_DELIVERED).await? {
-            Committed::Done | Committed::Revoked => None,
-            Committed::Rejected(reason) => Some(self.why_not(thread, &reason)),
-        })
+        let guard = TextCommit {
+            recipient,
+            command_id: command_id.to_owned(),
+            topic: thread.clone(),
+            answering: false,
+        };
+        Ok(
+            match self
+                .commit_if(command, grant, NOT_DELIVERED, Some(guard))
+                .await?
+            {
+                Committed::Done | Committed::Revoked => None,
+                Committed::Rejected(reason)
+                    if [SECRETS_IN_KILN, QUESTION_PENDING].contains(&reason.as_str()) =>
+                {
+                    Some(reason)
+                }
+                Committed::Rejected(reason) => Some(self.why_not(thread, &reason)),
+            },
+        )
     }
 
     /// The thread a topic belongs to and the unlisted threads that report through it, which
@@ -245,27 +330,48 @@ impl Service {
         &self,
         thread: &ThreadId,
     ) -> Result<Vec<ThreadProjection>, &'static str> {
-        let snapshot = self
-            .0
+        let thread = thread.clone();
+        self.0
             .orchestrator
-            .blocking(|store| store.shell_snapshot())
+            .blocking(move |store| topic_sources(store, &thread))
             .await
-            .map_err(|_| NOT_DELIVERED)?;
-        let targets: HashMap<_, _> = snapshot
-            .threads
-            .iter()
-            .map(|thread| (&thread.id, thread_target(thread)))
-            .collect();
-        let children = snapshot.threads.iter().filter(|child| {
-            matches!(targets.get(&child.id), Some(Target::Parent(parent))
-                if listed_ancestor(parent, |id| targets.get(id)) == Some(thread))
-        });
-        let mut sources = Vec::new();
-        for id in std::iter::once(thread).chain(children.map(|child| &child.id)) {
-            let projection = self.0.orchestrator.projection(id).await;
-            sources.extend(projection.map_err(|_| NOT_DELIVERED)?);
+            .map_err(|_| NOT_DELIVERED)
+    }
+
+    pub(super) fn check_text_commit(
+        &self,
+        store: &Store,
+        route: &TextCommit,
+        grant: Grant,
+    ) -> Result<(), crate::orchestrator::DispatchError> {
+        use crate::orchestrator::DispatchError;
+        let sources = topic_sources(store, &route.topic)?;
+        let reason = if self.secret_pending(&sources) {
+            SECRETS_IN_KILN
+        } else if !route.answering
+            && sources
+                .iter()
+                .flat_map(asks)
+                .any(|ask| matches!(ask, Ask::Question(_)))
+        {
+            QUESTION_PENDING
+        } else {
+            return Ok(());
+        };
+
+        // Preserve the refusal before releasing the commit lane.
+        let saved = self.record_route(
+            route.recipient,
+            &route.command_id,
+            TelegramRoute::Say {
+                text: Some(reason.into()),
+            },
+            grant,
+        )?;
+        if matches!(saved, TelegramRoute::Revoked) {
+            return Err(DispatchError::Rejected(super::CHANGED.into()));
         }
-        Ok(sources)
+        Err(DispatchError::Rejected(reason.into()))
     }
 
     /// Whether a secret is being asked for, by a secret card or by a question.
@@ -290,4 +396,22 @@ impl Service {
             _ => format!("Not sent: {rejection}"),
         }
     }
+}
+
+fn topic_sources(store: &Store, thread: &ThreadId) -> kiln_store::Result<Vec<ThreadProjection>> {
+    let snapshot = store.shell_snapshot()?;
+    let targets: HashMap<_, _> = snapshot
+        .threads
+        .iter()
+        .map(|thread| (&thread.id, thread_target(thread)))
+        .collect();
+    let children = snapshot.threads.iter().filter(|child| {
+        matches!(targets.get(&child.id), Some(Target::Parent(parent))
+            if listed_ancestor(parent, |id| targets.get(id)) == Some(thread))
+    });
+    let mut sources = Vec::new();
+    for id in std::iter::once(thread).chain(children.map(|child| &child.id)) {
+        sources.extend(store.thread_projection(id)?);
+    }
+    Ok(sources)
 }

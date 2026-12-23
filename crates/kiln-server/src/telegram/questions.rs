@@ -10,7 +10,7 @@ use kiln_protocol::{
 };
 use kiln_store::{
     TelegramButton, TelegramChoice, TelegramQuestionChoice as Choice, TelegramQuestionDraft,
-    TelegramRoute,
+    TelegramRoute, TelegramTypedAnswer,
 };
 use serde_json::{Map, Value, json};
 
@@ -179,12 +179,22 @@ impl Service {
         if let Some((draft, questions)) = shown {
             let input = Input::Text(text);
             let route = self
-                .take_answer(recipient, draft, questions, input, Some(command_id), grant)
+                .take_answer(recipient, draft, questions, input, command_id, grant)
                 .await?;
-            return Ok(Some(match route {
-                Some(route) => Routed::To(route),
-                None => Routed::Reply(STALE.into()),
-            }));
+            let route = match route {
+                Some(route) => route,
+                None => self
+                    .record_route(
+                        recipient,
+                        command_id,
+                        TelegramRoute::Say {
+                            text: Some(STALE.into()),
+                        },
+                        grant,
+                    )
+                    .map_err(|_| UNAVAILABLE)?,
+            };
+            return Ok(Some(Routed::To(route)));
         }
         let snoozed = self
             .active_thread(thread)?
@@ -192,16 +202,8 @@ impl Service {
         let route = TelegramRoute::Say {
             text: Some(if snoozed { SNOOZED } else { ON_ITS_WAY }.into()),
         };
-        self.0
-            .storage
-            .store
-            .save_telegram_route(
-                recipient.bot_id,
-                recipient.account.chat_id,
-                command_id,
-                &route,
-                self.now(),
-            )
+        let route = self
+            .record_route(recipient, command_id, route, grant)
             .map_err(|_| UNAVAILABLE)?;
         Ok(Some(Routed::To(route)))
     }
@@ -247,6 +249,26 @@ impl Service {
             return Ok(STALE.into());
         };
         let (bot, chat) = (recipient.bot_id, recipient.account.chat_id);
+        if let Some(recorded) = self
+            .0
+            .storage
+            .store
+            .telegram_route(bot, command_id)
+            .map_err(|_| UNAVAILABLE)?
+        {
+            return match recorded {
+                TelegramRoute::Answer {
+                    thread_id,
+                    request_id,
+                    answers,
+                    ..
+                } => {
+                    self.submit_question(&thread_id, &request_id, command_id, answers, grant, None)
+                        .await
+                }
+                _ => Ok(String::new()),
+            };
+        }
         let draft = self
             .0
             .storage
@@ -267,15 +289,16 @@ impl Service {
         let input = Input::Button(action);
         Ok(
             match self
-                .take_answer(recipient, draft, questions, input, None, grant)
+                .take_answer(recipient, draft, questions, input, command_id, grant)
                 .await?
             {
                 Some(TelegramRoute::Answer {
                     thread_id,
                     request_id,
                     answers,
+                    ..
                 }) => {
-                    self.submit_question(&thread_id, &request_id, command_id, answers, grant)
+                    self.submit_question(&thread_id, &request_id, command_id, answers, grant, None)
                         .await?
                 }
                 Some(TelegramRoute::Say { text }) => text.unwrap_or_else(|| "Answer saved.".into()),
@@ -285,7 +308,7 @@ impl Service {
     }
 
     /// Saves what an answer does to the draft, and returns what is left to do: submit every
-    /// answer, or say something. A typed one's route is saved with it, under `command_id`.
+    /// answer, or say something. The update route is saved with it, under `command_id`.
     /// `None`: the question is no longer the chat's to answer.
     async fn take_answer(
         &self,
@@ -293,20 +316,27 @@ impl Service {
         mut draft: TelegramQuestionDraft,
         questions: &[UserInputQuestion],
         input: Input<'_>,
-        command_id: Option<&str>,
+        command_id: &str,
         grant: Grant,
     ) -> Result<Option<TelegramRoute>, &'static str> {
         let question = &questions[draft.step];
         let mut advanced = false;
+        let typed = matches!(input, Input::Text(_));
         let route = match apply_input(question, &mut draft, input) {
             Next::Stay(reply) => TelegramRoute::Say { text: Some(reply) },
             Next::Advance(value) if draft.step + 1 == questions.len() => {
                 let mut answers = draft.answers.clone();
-                answers.extend(value.map(|value| (question.id.clone(), value)));
+                if !typed {
+                    answers.extend(value.map(|value| (question.id.clone(), value)));
+                }
                 TelegramRoute::Answer {
                     thread_id: draft.thread_id.clone(),
                     request_id: draft.request_id.clone(),
                     answers,
+                    typed: typed.then(|| TelegramTypedAnswer {
+                        question_id: question.id.clone(),
+                        trim: question.initial_answer.is_none(),
+                    }),
                 }
             }
             Next::Advance(value) => {
@@ -319,22 +349,27 @@ impl Service {
                 TelegramRoute::Say { text: None }
             }
         };
+        self.0.options.pauses.reach(super::pauses::ROUTE).await;
         // Passed, so that a revoked chat cannot save an answer under its old pairing.
         let pass = self.0.gate.pass(grant).await;
-        let record = command_id.map(|id| (id, &route, self.now()));
-        if pass.is_none()
-            || !self.may_act(grant)
-            || !self
-                .0
-                .storage
-                .store
-                .save_telegram_question_draft(
-                    recipient.bot_id,
-                    recipient.account.chat_id,
-                    &draft,
-                    record,
-                )
-                .map_err(|_| UNAVAILABLE)?
+        if pass.is_none() || !self.may_act(grant) {
+            return self
+                .record_route(recipient, command_id, TelegramRoute::Revoked, grant)
+                .map(Some)
+                .map_err(|_| UNAVAILABLE);
+        }
+        let record = (command_id, &route, self.now());
+        if !self
+            .0
+            .storage
+            .store
+            .save_telegram_question_draft(
+                recipient.bot_id,
+                recipient.account.chat_id,
+                &draft,
+                record,
+            )
+            .map_err(|_| UNAVAILABLE)?
         {
             return Ok(None);
         }
@@ -362,6 +397,7 @@ impl Service {
         command_id: &str,
         answers: Map<String, Value>,
         grant: Grant,
+        text: Option<super::messages::TextCommit>,
     ) -> Result<String, &'static str> {
         let command: Command = serde_json::from_value(json!({
             "type": "runtime-request.respond",
@@ -371,20 +407,22 @@ impl Service {
             "answers": answers,
         }))
         .map_err(|_| UNAVAILABLE)?;
-        Ok(match self.commit(command, grant, UNAVAILABLE).await? {
-            Committed::Done => ANSWERED.into(),
-            Committed::Rejected(reason) => {
-                let projection = self.question_source(thread).await?;
-                let pending = projection
-                    .as_ref()
-                    .and_then(|source| pending_questions(source, request));
-                if pending.is_some() {
-                    reason
-                } else {
-                    STALE.into()
+        Ok(
+            match self.commit_if(command, grant, UNAVAILABLE, text).await? {
+                Committed::Done => ANSWERED.into(),
+                Committed::Rejected(reason) => {
+                    let projection = self.question_source(thread).await?;
+                    let pending = projection
+                        .as_ref()
+                        .and_then(|source| pending_questions(source, request));
+                    if pending.is_some() {
+                        reason
+                    } else {
+                        STALE.into()
+                    }
                 }
-            }
-            Committed::Revoked => STALE.into(),
-        })
+                Committed::Revoked => STALE.into(),
+            },
+        )
     }
 }

@@ -63,6 +63,11 @@ impl From<StoreError> for DispatchError {
     }
 }
 
+/// Checked on the commit lane while the dispatch locks are held. The returned guard
+/// keeps the caller's authority stable through the store write.
+pub(crate) type CommitPrecondition =
+    Arc<dyn Fn(&Store) -> Result<Box<dyn Send>, DispatchError> + Send + Sync>;
+
 /// The result of a committed (or replayed) command.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dispatched {
@@ -94,6 +99,7 @@ pub(crate) struct Inner {
     pub session_env: Option<crate::import::sessions::SessionEnv>,
     /// The server's terminals: worktrunk runs in a thread's (see [`Orchestrator::worktree_manager_for`]).
     pub terminals: crate::terminal::TerminalManager,
+    pub launch_pauses: crate::telegram::pauses::Pauses,
     pub sessions: Sessions,
     pub mcp_tokens: McpTokens,
     /// Answers to `request_secret` cards, until the asking call takes them.
@@ -129,6 +135,7 @@ pub(crate) struct OrchestratorParts {
     pub providers: ProviderRegistry,
     pub session_env: Option<crate::import::sessions::SessionEnv>,
     pub terminals: crate::terminal::TerminalManager,
+    pub launch_pauses: crate::telegram::pauses::Pauses,
 }
 
 impl Orchestrator {
@@ -167,6 +174,7 @@ impl Orchestrator {
                 providers: parts.providers,
                 session_env: parts.session_env,
                 terminals: parts.terminals,
+                launch_pauses: parts.launch_pauses,
                 sessions: Sessions::default(),
                 mcp_tokens: McpTokens::new(),
                 secrets: crate::secrets::SecretRequests::new(&parts.home),
@@ -275,26 +283,36 @@ impl Orchestrator {
 
     /// Commits and publishes on the lane (blocking work off the async threads).
     pub(crate) async fn commit(&self, commit: Commit) -> Result<Committed, DispatchError> {
-        self.commit_with(commit, true).await
+        self.commit_with(commit, true, None).await
     }
 
     /// [`Self::commit`] without the settlement look: an imported thread's finished runs must not
     /// settle delegations a second time.
     pub(crate) async fn commit_quiet(&self, commit: Commit) -> Result<Committed, DispatchError> {
-        self.commit_with(commit, false).await
+        self.commit_with(commit, false, None).await
     }
 
-    async fn commit_with(&self, commit: Commit, settle: bool) -> Result<Committed, DispatchError> {
+    async fn commit_with(
+        &self,
+        commit: Commit,
+        settle: bool,
+        precondition: Option<CommitPrecondition>,
+    ) -> Result<Committed, DispatchError> {
         let this = self.clone();
         let committed = tokio::task::spawn_blocking(move || {
             // A panic elsewhere under the lane must not wedge every later commit.
             let _lane = this.inner.lane.lock().unwrap_or_else(|e| e.into_inner());
-            let committed = this.inner.store.commit(commit)?;
+            let committed = {
+                let _permit = precondition
+                    .map(|check| check(&this.inner.store))
+                    .transpose()?;
+                this.inner.store.commit(commit)?
+            };
             if !committed.replayed && !committed.events.is_empty() {
                 // Nobody listening is fine.
                 let _ = this.inner.bus.send(Arc::new(committed.events.clone()));
             }
-            Ok::<_, StoreError>(committed)
+            Ok::<_, DispatchError>(committed)
         })
         .await
         .map_err(|e| DispatchError::Internal(e.to_string()))??;
@@ -539,7 +557,15 @@ impl Orchestrator {
     }
 
     /// Decides and commits one public command.
-    pub async fn dispatch(&self, mut command: Command) -> Result<Dispatched, DispatchError> {
+    pub async fn dispatch(&self, command: Command) -> Result<Dispatched, DispatchError> {
+        self.dispatch_if(command, None).await
+    }
+
+    pub(crate) async fn dispatch_if(
+        &self,
+        mut command: Command,
+        precondition: Option<CommitPrecondition>,
+    ) -> Result<Dispatched, DispatchError> {
         let wire = serde_json::to_value(&command).unwrap_or(Value::Null);
         let command_id = wire["commandId"].as_str().unwrap_or_default().to_owned();
         // Delegation commands act on the parent thread.
@@ -633,7 +659,7 @@ impl Orchestrator {
         }
         let claimed = match self.claim_attachments(&mut command, &thread_id).await {
             Ok(paths) => paths,
-            Err(message) => return self.reject(&receipt, message).await,
+            Err(message) => return self.reject(&receipt, message, precondition).await,
         };
         let mut caps = self.caps(
             &thread_id,
@@ -670,7 +696,9 @@ impl Orchestrator {
             Ok(plan) => plan,
             Err(rejection) => {
                 crate::attachments::release(&claimed);
-                return self.reject(&receipt, rejection.to_string()).await;
+                return self
+                    .reject(&receipt, rejection.to_string(), precondition)
+                    .await;
             }
         };
         let plan = match (&parent_guard, &projection) {
@@ -680,9 +708,18 @@ impl Orchestrator {
             }
             _ => plan,
         };
+        let guarded = precondition.is_some();
         let committed = self
-            .commit(Self::plan_commit(plan, &thread_id, Some(receipt)))
-            .await?;
+            .commit_with(
+                Self::plan_commit(plan, &thread_id, Some(receipt)),
+                true,
+                precondition,
+            )
+            .await;
+        if guarded && committed.is_err() {
+            crate::attachments::release(&claimed);
+        }
+        let committed = committed?;
         Ok(Dispatched {
             sequence: committed.sequence,
             replayed: committed.replayed,
@@ -762,11 +799,23 @@ impl Orchestrator {
         &self,
         receipt: &CommandReceipt,
         message: String,
+        precondition: Option<CommitPrecondition>,
     ) -> Result<Dispatched, DispatchError> {
         let receipt = receipt.clone();
         let error = message.clone();
-        self.blocking(move |store| store.record_rejected(&receipt, &error))
-            .await?;
+        if let Some(check) = precondition {
+            let this = self.clone();
+            tokio::task::spawn_blocking(move || {
+                let _lane = this.inner.lane.lock().unwrap_or_else(|e| e.into_inner());
+                let _permit = check(&this.inner.store)?;
+                Ok::<_, DispatchError>(this.inner.store.record_rejected(&receipt, &error)?)
+            })
+            .await
+            .map_err(|e| DispatchError::Internal(e.to_string()))??;
+        } else {
+            self.blocking(move |store| store.record_rejected(&receipt, &error))
+                .await?;
+        }
         Err(DispatchError::Rejected(message))
     }
 

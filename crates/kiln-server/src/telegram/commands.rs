@@ -6,7 +6,7 @@ use kiln_protocol::{
     orchestration::{Command, ThreadShell},
     telegram::Mode,
 };
-use kiln_store::{TelegramMenuAction, TelegramRoute};
+use kiln_store::{TelegramMenuAction, TelegramMenuWait, TelegramRoute};
 
 use super::{CHANGED, Committed, Service, client::Text, gate::Grant, notify::Recipient};
 
@@ -72,20 +72,20 @@ impl Service {
     pub(super) async fn on_command(
         &self,
         name: &str,
-        recipient: Recipient,
+        menu: super::buttons::MenuUpdate<'_>,
         topic: Option<i64>,
-        grant: Grant,
     ) -> Result<Text, &'static str> {
+        let recipient = menu.recipient;
         let reply = match name {
-            "new" => return self.new_command(recipient, grant).await,
-            "threads" => return self.threads_page(0, grant).await,
+            "new" => return self.new_command(menu).await,
+            "threads" => return self.threads_page(0, menu).await,
             "snooze" => {
                 let Some(thread) =
                     self.command_thread(recipient.bot_id, recipient.account.chat_id, topic)?
                 else {
                     return Ok("Use /snooze in a thread's topic. Use /threads to open one.".into());
                 };
-                return self.snooze_menu(thread, grant).await;
+                return self.snooze_menu(thread, menu).await;
             }
             // Telegram's own greeting, sent when the chat is opened.
             "start" => "Kiln is connected. See /help for commands.".into(),
@@ -128,7 +128,11 @@ impl Service {
             .map_err(|_| COMMAND_FAILED)
     }
 
-    async fn snooze_menu(&self, thread_id: ThreadId, grant: Grant) -> Result<Text, &'static str> {
+    async fn snooze_menu(
+        &self,
+        thread_id: ThreadId,
+        menu: super::buttons::MenuUpdate<'_>,
+    ) -> Result<Text, &'static str> {
         if self.active_thread(&thread_id)?.is_none() {
             return Ok(THREAD_GONE.into());
         }
@@ -144,8 +148,13 @@ impl Service {
                 )
             })
             .collect();
-        self.menu_text("Snooze this thread for…".into(), vec![row], grant)
-            .await
+        self.menu_text(
+            "Snooze this thread for…".into(),
+            vec![row],
+            menu,
+            TelegramMenuWait::Keep,
+        )
+        .await
     }
 
     pub(super) async fn snooze_thread(

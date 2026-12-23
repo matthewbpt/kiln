@@ -11,7 +11,9 @@ use super::{
     updates::Press,
 };
 use kiln_protocol::orchestration::{ApprovalDecision, Command, RuntimeRequestStatus};
-use kiln_store::{TelegramButton, TelegramChoice, TelegramMenuAction};
+use kiln_store::{
+    TelegramButton, TelegramChoice, TelegramMenuAction, TelegramMenuWait, TelegramRoute,
+};
 use serde_json::json;
 
 pub(super) const GONE: &str = "That button no longer works.";
@@ -19,6 +21,13 @@ const NOT_PENDING: &str = "This request is no longer pending.";
 /// The most `answerCallbackQuery` takes.
 const ANSWER_LIMIT: usize = 200;
 const UNREADABLE: &str = "Could not act on a Telegram button.";
+
+#[derive(Clone, Copy)]
+pub(super) struct MenuUpdate<'a> {
+    pub recipient: Recipient,
+    pub command_id: &'a str,
+    pub grant: Grant,
+}
 
 impl Service {
     /// Acts on a press before its update is saved, so anything done here must be safe to do
@@ -32,10 +41,28 @@ impl Service {
         grant: Grant,
     ) -> Result<Vec<Reply>, &'static str> {
         let (bot_id, chat_id) = (recipient.bot_id, recipient.account.chat_id);
-        let command_id = || {
-            let press = format_args!("press:{}", press.id);
-            messages::command_id(bot_id, chat_id, update_id, press)
+        let command_id = messages::command_id(
+            bot_id,
+            chat_id,
+            update_id,
+            format_args!("press:{}", press.id),
+        );
+        let menu = MenuUpdate {
+            recipient,
+            command_id: &command_id,
+            grant,
         };
+        if matches!(
+            self.0
+                .storage
+                .store
+                .telegram_route(bot_id, &command_id)
+                .map_err(|_| UNREADABLE)?,
+            Some(TelegramRoute::Menu)
+        ) {
+            self.answer_press(client, press, "", grant).await;
+            return Ok(Vec::new());
+        }
         if let Some(data) = &press.data
             && let Some((action, offered_at)) = self
                 .0
@@ -49,27 +76,28 @@ impl Service {
             return Ok(match action {
                 TelegramMenuAction::SnoozeThread { thread_id, minutes } => {
                     let answer = self
-                        .snooze_thread(thread_id, minutes, command_id(), grant)
+                        .snooze_thread(thread_id, minutes, command_id, grant)
                         .await?;
-                    answer_press(client, press, &answer).await;
+                    self.answer_press(client, press, &answer, grant).await;
                     Vec::new()
                 }
                 TelegramMenuAction::ThreadPage { page } => {
-                    answer_press(client, press, "").await;
-                    vec![here(self.threads_page(page, grant).await?)]
+                    self.answer_press(client, press, "", grant).await;
+                    vec![here(self.threads_page(page, menu).await?)]
                 }
                 TelegramMenuAction::OpenThread { thread_id } => {
-                    answer_press(client, press, "").await;
-                    vec![here(
-                        self.open_thread(client, recipient, &thread_id, grant)
-                            .await?,
-                    )]
+                    let text = self
+                        .open_thread(client, recipient, &thread_id, grant)
+                        .await?;
+                    self.record_menu(menu, &[], TelegramMenuWait::Keep).await?;
+                    self.answer_press(client, press, "", grant).await;
+                    vec![here(text)]
                 }
                 action => {
                     let (answer, reply) = self
-                        .on_menu(recipient, (action, offered_at), &press.message, grant)
+                        .on_menu(menu, (action, offered_at), &press.message)
                         .await?;
-                    answer_press(client, press, &answer).await;
+                    self.answer_press(client, press, &answer, grant).await;
                     reply.into_iter().collect()
                 }
             });
@@ -83,17 +111,20 @@ impl Service {
                 .map_err(|_| UNREADABLE)?,
             None => None,
         };
-        let answer = match button {
-            Some(button) if matches!(button.choice, TelegramChoice::Decision(_)) => {
-                self.respond(command_id(), button, grant).await?
-            }
-            Some(button) => {
-                self.answer_question_press(recipient, &command_id(), button, grant)
-                    .await?
-            }
-            None => GONE.into(),
+        let (answer, response_grant) = match button {
+            Some(button) if matches!(button.choice, TelegramChoice::Decision(_)) => (
+                self.respond(command_id, button, grant).await?,
+                grant.for_approvals(),
+            ),
+            Some(button) => (
+                self.answer_question_press(recipient, &command_id, button, grant)
+                    .await?,
+                grant,
+            ),
+            None => (GONE.into(), grant),
         };
-        answer_press(client, press, &answer).await;
+        self.answer_press(client, press, &answer, response_grant)
+            .await;
         Ok(Vec::new())
     }
 
@@ -102,7 +133,8 @@ impl Service {
         &self,
         text: String,
         rows: Vec<Vec<(String, TelegramMenuAction)>>,
-        grant: Grant,
+        menu: MenuUpdate<'_>,
+        waiting: TelegramMenuWait<'_>,
     ) -> Result<Text, &'static str> {
         let mut actions = Vec::new();
         let buttons = rows
@@ -117,20 +149,35 @@ impl Service {
                     .collect()
             })
             .collect();
-        // Held over the write, so that revoking cannot leave these buttons behind.
-        let pass = self.0.gate.pass(grant).await;
-        if pass.is_none() || !self.may_act(grant) {
-            return Err(CHANGED);
-        }
-        self.0
-            .storage
-            .store
-            .save_telegram_menu_buttons(&actions, self.now())
-            .map_err(|_| UNREADABLE)?;
+        self.record_menu(menu, &actions, waiting).await?;
         Ok(Text {
             buttons,
             ..Text::from(text)
         })
+    }
+
+    pub(super) async fn record_menu(
+        &self,
+        menu: MenuUpdate<'_>,
+        buttons: &[(String, TelegramMenuAction)],
+        waiting: TelegramMenuWait<'_>,
+    ) -> Result<(), &'static str> {
+        let pass = self.0.gate.pass(menu.grant).await;
+        if pass.is_none() || !self.may_act(menu.grant) {
+            return Err(CHANGED);
+        }
+        let recipient = menu.recipient;
+        self.0
+            .storage
+            .store
+            .save_telegram_menu(
+                (recipient.bot_id, recipient.account.chat_id),
+                menu.command_id,
+                self.now(),
+                buttons,
+                waiting,
+            )
+            .map_err(|_| UNREADABLE)
     }
 
     /// Makes the choice a button stands for, if its request is still waiting for one. Returns
@@ -186,12 +233,34 @@ impl Service {
                 })
         }))
     }
-}
 
-async fn answer_press(client: &BotClient, press: &Press, answer: &str) {
-    // A late answer is refused; that is no reason to handle the press again.
-    let answer: String = answer.chars().take(ANSWER_LIMIT).collect();
-    let _ = client.answer_press(&press.id, &answer).await;
+    async fn answer_press(&self, client: &BotClient, press: &Press, answer: &str, grant: Grant) {
+        // Empty acknowledgements and the fixed revoked-button reply carry no thread content.
+        if answer.is_empty() || answer == GONE {
+            let _ = client.answer_press(&press.id, answer).await;
+            return;
+        }
+
+        let answer: String = answer.chars().take(ANSWER_LIMIT).collect();
+        // Not queued: polling waits for this, and a rate limit on messages must not stop it.
+        let send = async {
+            self.0
+                .options
+                .pauses
+                .reach(super::pauses::CALLBACK_SEND)
+                .await;
+            client.answer_press(&press.id, &answer).await
+        };
+        let sent = if self.may_act(grant) {
+            self.0.outbox.while_granted(grant, send).await
+        } else {
+            None
+        };
+        if sent.is_none() {
+            // Clear the spinner even if the chat has lost access to the answer.
+            let _ = client.answer_press(&press.id, "").await;
+        }
+    }
 }
 
 /// The row that turns the pages of a menu, if it has more than one.

@@ -8,10 +8,18 @@ use std::{
 
 use tokio::sync::oneshot;
 
+/// A text or answer is about to record its route, after reading the thread.
+pub const ROUTE: &str = "route";
 /// The next commit of something the paired chat asked for, after all that is slow about it.
 pub const COMMIT: &str = "commit";
+/// Just before the orchestrator prepares a launch workspace.
+pub const WORKSPACE: &str = "workspace";
 /// The next message to be sent, composed and not yet on its way.
 pub const SEND: &str = "send";
+/// A button answer is about to send its Bot API request.
+pub const CALLBACK_SEND: &str = "callback-send";
+/// Telegram accepted a part, but its delivery is not yet recorded.
+pub const RECORD_PART: &str = "record-part";
 
 type Armed = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
@@ -45,7 +53,7 @@ impl Pauses {
         Hold { reached, release }
     }
 
-    pub(super) async fn reach(&self, at: &'static str) {
+    pub(crate) async fn reach(&self, at: &'static str) {
         let armed = self.0.lock().unwrap().remove(at);
         if let Some((arrive, released)) = armed {
             let _ = arrive.send(());

@@ -121,8 +121,27 @@ pub(crate) const DELIVERY_MIGRATION: &str = "
     );
 ";
 
+const DELIVERY_TITLE_MIGRATION: &str = "ALTER TABLE telegram_progress ADD COLUMN title TEXT;";
+
+pub(crate) fn migrate_delivery_title(conn: &Connection) -> Result<()> {
+    let has_title = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('telegram_progress') WHERE name = 'title')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_title {
+        conn.execute_batch(DELIVERY_TITLE_MIGRATION)?;
+    }
+    Ok(())
+}
+
 /// Routes older than this are forgotten: Telegram keeps an unconfirmed update for a day.
 const ROUTE_LIFETIME_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Prefix of message IDs that identify a run whose final answer is owed to this chat.
+pub fn telegram_message_prefix(bot_id: i64, chat_id: i64) -> String {
+    format!("message:telegram:{bot_id}:{chat_id}:")
+}
 
 /// What a message from the paired chat was taken to be. It is recorded before, or together
 /// with, what it does, so that the same update delivered again does the same or nothing.
@@ -133,6 +152,10 @@ const ROUTE_LIFETIME_SECS: i64 = 7 * 24 * 60 * 60;
     rename_all_fields = "camelCase"
 )]
 pub enum TelegramRoute {
+    /// This update lost its authority before it could finish.
+    Revoked,
+    /// A menu update already recorded its effects.
+    Menu,
     /// Nothing to do but say this, or nothing.
     Say { text: Option<String> },
     /// The message's text goes to this thread.
@@ -142,11 +165,29 @@ pub enum TelegramRoute {
         thread_id: ThreadId,
         request_id: RuntimeRequestId,
         answers: serde_json::Map<String, serde_json::Value>,
+        /// The last typed value comes from the update itself, after its route is loaded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        typed: Option<TelegramTypedAnswer>,
     },
     /// It is the prompt of a new thread. Recording this ends the wait for one.
     NewThread { project_id: ProjectId },
     /// `/stop` of this run.
     Stop { thread_id: ThreadId, run_id: RunId },
+}
+
+/// The checkpoint of a multipart alert, including the title that determined its split.
+pub struct TelegramProgress {
+    pub sent: usize,
+    pub content: String,
+    /// Absent for checkpoints written before the title was stored.
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramTypedAnswer {
+    pub question_id: String,
+    pub trim: bool,
 }
 
 /// One part of an alert that Telegram has accepted.
@@ -156,6 +197,7 @@ pub struct TelegramPart<'a> {
     pub sent: usize,
     /// Names what was composed, so that progress is only resumed on the same content.
     pub content: &'a str,
+    pub title: &'a str,
     pub message_id: i64,
     /// Whether that was all of it.
     pub complete: bool,
@@ -242,6 +284,11 @@ pub struct TelegramQuestionDraft {
     pub selected: Vec<usize>,
 }
 
+pub enum TelegramMenuWait<'a> {
+    Keep,
+    Replace(Option<&'a TelegramNewThread>),
+}
+
 /// What tapping a button does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -290,6 +337,12 @@ pub struct TelegramConfiguration {
     pub completions_muted: bool,
     #[serde(default)]
     pub remote_approvals: bool,
+}
+
+pub enum TelegramRevocation {
+    None,
+    Approvals,
+    Chat,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -363,11 +416,7 @@ impl Store {
         self.write(|conn| {
             let tx = conn.transaction()?;
             if let Some(config) = config {
-                tx.execute(
-                    "INSERT INTO telegram_connection (singleton, configuration) VALUES (1, ?1)
-                     ON CONFLICT(singleton) DO UPDATE SET configuration = excluded.configuration",
-                    [serde_json::to_string(config)?],
-                )?;
+                save_configuration(&tx, config)?;
             }
             if let Some((bot_id, offset)) = offset {
                 tx.execute(
@@ -475,6 +524,16 @@ impl Store {
         })
     }
 
+    pub fn telegram_answer_suppressed(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        thread: &ThreadId,
+        run: &RunId,
+    ) -> Result<bool> {
+        self.telegram_alert_sent(bot_id, chat_id, &format!("revoked-answer:{thread}:{run}"))
+    }
+
     /// Records an alert as done with, so that it is not sent (again). `message_id` is the last
     /// message that carried it, or 0 if it was dropped.
     pub fn save_telegram_alert(
@@ -492,24 +551,27 @@ impl Store {
         })
     }
 
-    /// How many parts of an unfinished alert have been sent, if it still says `content`.
     pub fn telegram_alert_progress(
         &self,
         bot_id: i64,
         chat_id: i64,
         key: &str,
-        content: &str,
-    ) -> Result<usize> {
+    ) -> Result<Option<TelegramProgress>> {
         self.read(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT parts_sent FROM telegram_progress
-                     WHERE bot_id = ?1 AND chat_id = ?2 AND alert_key = ?3 AND content = ?4",
-                    params![bot_id, chat_id, key, content],
-                    |row| row.get::<_, i64>(0),
+                    "SELECT parts_sent, content, title FROM telegram_progress
+                     WHERE bot_id = ?1 AND chat_id = ?2 AND alert_key = ?3",
+                    params![bot_id, chat_id, key],
+                    |row| {
+                        Ok(TelegramProgress {
+                            sent: row.get::<_, i64>(0)? as usize,
+                            content: row.get(1)?,
+                            title: row.get(2)?,
+                        })
+                    },
                 )
-                .optional()?
-                .unwrap_or(0) as usize)
+                .optional()?)
         })
     }
 
@@ -527,9 +589,16 @@ impl Store {
             } else {
                 tx.execute(
                     "INSERT OR REPLACE INTO telegram_progress
-                        (bot_id, chat_id, alert_key, parts_sent, content)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![bot_id, chat_id, part.key, part.sent as i64, part.content],
+                        (bot_id, chat_id, alert_key, parts_sent, content, title)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        bot_id,
+                        chat_id,
+                        part.key,
+                        part.sent as i64,
+                        part.content,
+                        part.title
+                    ],
                 )?;
             }
             if let Some((thread_id, prompt)) = &part.prompt {
@@ -686,30 +755,47 @@ impl Store {
         })
     }
 
-    /// Makes buttons dead: the approval ones, or every one. With every one go the menu buttons
-    /// and whatever a menu was waiting for.
-    pub fn revoke_telegram_buttons(&self, approvals_only: bool) -> Result<()> {
+    /// Persists a settings change and everything it revokes in the same transaction.
+    pub fn save_telegram_settings(
+        &self,
+        config: &TelegramConfiguration,
+        revoke: TelegramRevocation,
+    ) -> Result<()> {
         self.write(|conn| {
             let tx = conn.transaction()?;
-            tx.execute(
-                "DELETE FROM telegram_buttons WHERE approval OR NOT ?1",
-                [approvals_only],
-            )?;
-            if !approvals_only {
+            if !matches!(revoke, TelegramRevocation::None) {
+                tx.execute(
+                    "DELETE FROM telegram_buttons WHERE approval OR ?1",
+                    [matches!(revoke, TelegramRevocation::Chat)],
+                )?;
+            }
+            if matches!(revoke, TelegramRevocation::Chat) {
+                suppress_completed_answers(&tx)?;
                 tx.execute("DELETE FROM telegram_menu_buttons", [])?;
                 tx.execute("DELETE FROM telegram_new_thread", [])?;
                 tx.execute("DELETE FROM telegram_question_state", [])?;
+                // Completed commands already have receipts. Keep a tombstone for all
+                // actionable routes so a replay cannot classify one again.
+                tx.execute(
+                    "UPDATE telegram_routes SET route = ?1
+                     WHERE json_extract(route, '$.type') IN ('send', 'answer', 'newThread', 'stop')",
+                    [serde_json::to_string(&TelegramRoute::Revoked)?],
+                )?;
             }
+            save_configuration(&tx, config)?;
             tx.commit()?;
             Ok(())
         })
     }
 
-    /// Records menu buttons as `(id, action)` before they are sent.
-    pub fn save_telegram_menu_buttons(
+    /// Records a menu update, its new buttons, and any change to the launch it represents.
+    pub fn save_telegram_menu(
         &self,
-        buttons: &[(String, TelegramMenuAction)],
+        (bot_id, chat_id): (i64, i64),
+        command_id: &str,
         created_at: i64,
+        buttons: &[(String, TelegramMenuAction)],
+        waiting: TelegramMenuWait<'_>,
     ) -> Result<()> {
         self.write(|conn| {
             let tx = conn.transaction()?;
@@ -720,6 +806,10 @@ impl Store {
                     params![id, serde_json::to_string(action)?, created_at],
                 )?;
             }
+            if let TelegramMenuWait::Replace(state) = waiting {
+                save_waiting(&tx, bot_id, chat_id, state)?;
+            }
+            save_route(&tx, bot_id, command_id, &TelegramRoute::Menu, created_at)?;
             tx.commit()?;
             Ok(())
         })
@@ -766,16 +856,14 @@ impl Store {
         bot_id: i64,
         chat_id: i64,
         question: &TelegramQuestionDraft,
-        route: Option<(&str, &TelegramRoute, i64)>,
+        (command_id, route, now): (&str, &TelegramRoute, i64),
     ) -> Result<bool> {
         self.write(|conn| {
             let tx = conn.transaction()?;
             if !update_draft(&tx, bot_id, chat_id, question)? {
                 return Ok(false);
             }
-            if let Some((command_id, route, now)) = route {
-                save_route(&tx, bot_id, command_id, route, now)?;
-            }
+            save_route(&tx, bot_id, command_id, route, now)?;
             tx.commit()?;
             Ok(true)
         })
@@ -844,20 +932,7 @@ impl Store {
         chat_id: i64,
         state: Option<&TelegramNewThread>,
     ) -> Result<()> {
-        self.write(|conn| {
-            match state {
-                Some(state) => conn.execute(
-                    "INSERT OR REPLACE INTO telegram_new_thread (bot_id, chat_id, state)
-                     VALUES (?1, ?2, ?3)",
-                    params![bot_id, chat_id, serde_json::to_string(state)?],
-                )?,
-                None => conn.execute(
-                    "DELETE FROM telegram_new_thread WHERE bot_id = ?1 AND chat_id = ?2",
-                    params![bot_id, chat_id],
-                )?,
-            };
-            Ok(())
-        })
+        self.write(|conn| save_waiting(conn, bot_id, chat_id, state))
     }
 
     /// The thread's messages that still show buttons.
@@ -962,6 +1037,71 @@ fn update_draft(
         ],
     )?;
     Ok(changed != 0)
+}
+
+fn save_waiting(
+    conn: &Connection,
+    bot_id: i64,
+    chat_id: i64,
+    state: Option<&TelegramNewThread>,
+) -> Result<()> {
+    match state {
+        Some(state) => conn.execute(
+            "INSERT OR REPLACE INTO telegram_new_thread (bot_id, chat_id, state)
+                     VALUES (?1, ?2, ?3)",
+            params![bot_id, chat_id, serde_json::to_string(state)?],
+        )?,
+        None => conn.execute(
+            "DELETE FROM telegram_new_thread WHERE bot_id = ?1 AND chat_id = ?2",
+            params![bot_id, chat_id],
+        )?,
+    };
+    Ok(())
+}
+
+/// Leave the title-only completion available while preventing startup from rebuilding an
+/// answer for a run that had already finished when the chat lost full content.
+fn suppress_completed_answers(conn: &Connection) -> Result<()> {
+    let previous: Option<String> = conn
+        .query_row(
+            "SELECT configuration FROM telegram_connection WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(previous) = previous else {
+        return Ok(());
+    };
+    let config: TelegramConfiguration = serde_json::from_str(&previous)?;
+    let (Some(bot), Some(paired), Mode::FullContent) = (config.bot, config.paired, config.mode)
+    else {
+        return Ok(());
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO telegram_sent (bot_id, chat_id, alert_key, message_id)
+         SELECT ?1, ?2, 'revoked-answer:' || run.thread_id || ':' || run.id, 0
+         FROM projection_runs AS run
+         WHERE run.status = 'completed' AND EXISTS (
+             SELECT 1 FROM projection_messages AS message
+             WHERE message.thread_id = run.thread_id AND message.run_id = run.id
+               AND instr(message.id, ?3) = 1
+         )",
+        params![
+            bot.id,
+            paired.chat_id,
+            telegram_message_prefix(bot.id, paired.chat_id)
+        ],
+    )?;
+    Ok(())
+}
+
+fn save_configuration(conn: &Connection, config: &TelegramConfiguration) -> Result<()> {
+    conn.execute(
+        "INSERT INTO telegram_connection (singleton, configuration) VALUES (1, ?1)
+         ON CONFLICT(singleton) DO UPDATE SET configuration = excluded.configuration",
+        [serde_json::to_string(config)?],
+    )?;
+    Ok(())
 }
 
 fn save_route(

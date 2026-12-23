@@ -343,6 +343,7 @@ impl App {
             providers: ProviderRegistry::new(&options.providers, &options.home),
             session_env: options.session_env.clone(),
             terminals: terminals.clone(),
+            launch_pauses: options.telegram.pauses.clone(),
         });
         let links = peer::LinksFlag::new(options.linked_environments);
         let mut served = environment::descriptor(&environment_id, &label, &options.version);

@@ -6,15 +6,12 @@ mod support;
 use chrono::Utc;
 use kiln_providers::events::{PrivateDetails, ProviderEvent, TurnItemKind};
 use kiln_server::telegram::pauses::SEND;
-use kiln_store::TelegramOffset;
 use serde_json::{Value, json};
 use support::{
     fake_provider::*,
     fake_telegram::{message, press},
-    telegram::{OWNER, Scene, data, keyboard, typed, until},
+    telegram::{OWNER, Scene, data, forget_handling, keyboard, replay, typed, until},
 };
-
-const BOT: i64 = 123456;
 
 /// A turn that asks "Post it?", with these further questions after it, and waits.
 fn question(ctx: &TurnCtx, more: &[&str]) -> Vec<Step> {
@@ -50,34 +47,29 @@ fn long_approval(ctx: &TurnCtx) -> Vec<Step> {
     steps
 }
 
-/// The offset as it was before the server stopped with `update` handled and not yet saved.
-fn forget_handling(scene: &Scene, update: i64) {
-    let offset = TelegramOffset {
-        update_id: update - 1,
-        handled_at: Utc::now().timestamp(),
-    };
-    scene
-        .harness
-        .server
-        .orchestrator()
-        .store()
-        .save_telegram(None, Some((BOT, offset)))
-        .unwrap();
-}
+#[tokio::test]
+async fn a_revoked_launch_cannot_run_on_update_redelivery() {
+    let mut scene = Scene::paired().await;
+    scene.bot.push(message(2, OWNER, "private", "/new"));
+    let buttons = scene.buttons_of("Which project?").await;
+    scene.tap(3, data(&buttons, "Demo")).await;
 
-/// Has Telegram deliver an update again, and waits for it to be handled.
-async fn replay(scene: &Scene, update: Value) {
-    let id = update["update_id"].as_i64().unwrap();
-    forget_handling(scene, id);
-    let store = scene.harness.server.orchestrator().store().clone();
-    for _ in 0..100 {
-        scene.bot.redeliver(vec![update.clone()]);
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        if store.telegram_offset(BOT).unwrap().unwrap().update_id >= id {
-            return;
-        }
-    }
-    panic!("the update was not handled again");
+    let mut commit = scene.pauses.hold(kiln_server::telegram::pauses::COMMIT);
+    let prompt = message(4, OWNER, "private", "start work");
+    scene.bot.push(prompt.clone());
+    commit.reached().await;
+    scene
+        .configure(json!({"action": "setMode", "mode": "alertsOnly"}))
+        .await;
+    scene
+        .configure(json!({"action": "setMode", "mode": "fullContent"}))
+        .await;
+    commit.release();
+    scene.bot.handled(4).await;
+    assert!(scene.threads().is_empty());
+
+    replay(&scene, prompt).await;
+    assert!(scene.threads().is_empty());
 }
 
 fn texts(messages: &[Value]) -> Vec<&str> {
@@ -123,6 +115,51 @@ async fn text_typed_before_its_question_arrives_is_neither_an_answer_nor_chat() 
     until(|| !scene.fake.responses().is_empty()).await;
     assert_eq!(answers(&scene), [json!({"post": "Because"})]);
     assert_eq!(texts(&scene.messages(&thread).await), ["go", "ask me"]);
+}
+
+#[tokio::test]
+async fn stale_question_receipts_cannot_seal_a_fresh_question() {
+    for old_mode in ["alertsOnly", "fullContent"] {
+        let mut scene = Scene::paired().await;
+        set_mode(&mut scene, old_mode).await;
+        scene.fake.script(|ctx| question(ctx, &[]));
+        let text = if old_mode == "alertsOnly" {
+            "Has a question"
+        } else {
+            "Post it?"
+        };
+        let mut receipt = scene
+            .pauses
+            .hold(kiln_server::telegram::pauses::RECORD_PART);
+        scene.launch("Ask").await;
+        receipt.reached().await;
+        let (topic, _) = scene.alert(text).await;
+
+        set_mode(&mut scene, "alertsOnly").await;
+        set_mode(&mut scene, "fullContent").await;
+        receipt.release();
+        scene
+            .bot
+            .wait_for("sendMessage", |p| {
+                p["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Post it?"))
+                    && !keyboard(p).is_empty()
+                    && scene.said("Post it?") == if old_mode == "alertsOnly" { 1 } else { 2 }
+            })
+            .await;
+        if old_mode == "fullContent" {
+            scene
+                .bot
+                .wait_for("editMessageText", |p| {
+                    p["reply_markup"]["inline_keyboard"] == json!([])
+                })
+                .await;
+        }
+        scene.type_in_topic(2, topic, "Because");
+        until(|| !scene.fake.responses().is_empty()).await;
+        assert_eq!(answers(&scene), [json!({"post": "Because"})]);
+    }
 }
 
 #[tokio::test]
@@ -237,6 +274,41 @@ async fn a_press_is_not_taken_for_an_earlier_one_when_update_ids_start_over() {
     scene.bot.redeliver(vec![again.clone()]);
     scene.bot.push(again);
     until(|| scene.fake.responses().len() == 2).await;
+}
+
+#[tokio::test]
+async fn replaying_new_and_its_project_press_keeps_the_original_menu() {
+    let scene = Scene::paired().await;
+    let new = message(2, OWNER, "private", "/new");
+    scene.bot.push(new.clone());
+    let list = scene.buttons_of("Which project?").await;
+    scene.bot.handled(2).await;
+
+    replay(&scene, new).await;
+    let select = press(3, OWNER, data(&list, "Demo"));
+    scene.bot.push(select.clone());
+    scene.bot.handled(3).await;
+    scene
+        .bot
+        .wait_for("editMessageText", |p| {
+            p["text"] == "Send the prompt for a new thread in Demo."
+        })
+        .await;
+
+    replay(&scene, select).await;
+    scene.bot.push(message(4, OWNER, "private", "go"));
+    scene.bot.handled(4).await;
+    assert_eq!(scene.threads().len(), 1);
+    assert_eq!(scene.said("Which project?"), 1);
+    assert_eq!(
+        scene
+            .bot
+            .calls("editMessageText")
+            .iter()
+            .filter(|call| call.payload["text"] == "Send the prompt for a new thread in Demo.")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -376,6 +448,81 @@ async fn a_question_delayed_by_an_outage_is_not_sent_once_its_thread_is_snoozed(
 }
 
 #[tokio::test]
+async fn a_revoked_final_answer_is_not_rediscovered_after_restart() {
+    let mut scene = Scene::paired().await;
+    let (_, topic) = scene.thread().await;
+    scene.fake.script(|ctx| reply(ctx, "A private answer."));
+    let mut send = scene.pauses.hold(SEND);
+    scene.type_in_topic(2, topic, "tell me");
+    send.reached().await;
+    set_mode(&mut scene, "alertsOnly").await;
+    set_mode(&mut scene, "fullContent").await;
+    let mut scene = scene.restart().await;
+    send.release();
+
+    scene.fake.script(|ctx| reply(ctx, "A fresh answer."));
+    scene.launch("Back online").await;
+    scene.alert("A fresh answer.").await;
+    scene.settled().await;
+    assert_eq!(scene.said("A private answer."), 0);
+}
+
+#[tokio::test]
+async fn a_failed_progress_write_recovers_without_resending_the_accepted_part() {
+    let mut scene = Scene::paired().await;
+    let db = rusqlite::Connection::open(scene.harness.home.path().join("state.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_progress BEFORE INSERT ON telegram_progress
+         BEGIN SELECT RAISE(FAIL, 'test write failure'); END;",
+    )
+    .unwrap();
+    let answer = format!("{}\n\n{}", "first ".repeat(500), "second ".repeat(500));
+    scene.fake.script(move |ctx| reply(ctx, &answer));
+    scene.launch("Long").await;
+    scene.alert("first first").await;
+
+    tokio::time::timeout(support::TIMEOUT, async {
+        loop {
+            let status = scene.rpc.ok("kiln.telegram.status", json!({})).await;
+            if status["problem"].is_string() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first write failed");
+    db.execute_batch("DROP TRIGGER reject_progress").unwrap();
+
+    scene.alert("second second").await;
+    assert_eq!(scene.said("first first"), 1);
+}
+
+#[tokio::test]
+async fn a_follow_up_question_respects_a_new_snooze() {
+    let mut scene = Scene::paired().await;
+    let (thread, topic) = scene.thread().await;
+    scene.fake.script(|ctx| question(ctx, &["And why?"]));
+    scene.type_in_topic(2, topic, "ask me");
+    let keys = scene.buttons("Post it?").await;
+    let mut send = scene.pauses.hold(SEND);
+    assert_eq!(scene.tap(3, data(&keys, "Post")).await, "Answer saved.");
+    send.reached().await;
+    snooze(&mut scene, &thread).await;
+    send.release();
+    scene.settled().await;
+    assert_eq!(scene.said("And why?"), 0);
+
+    scene
+        .dispatch(
+            json!({"type": "thread.unsnooze", "commandId": "wake", "threadId": thread,
+                         "reason": "user"}),
+        )
+        .await;
+    scene.alert("And why?").await;
+}
+
+#[tokio::test]
 async fn a_question_raised_after_a_snooze_still_alerts() {
     let mut scene = Scene::paired().await;
     let (thread, topic) = scene.thread().await;
@@ -389,6 +536,41 @@ async fn a_question_raised_after_a_snooze_still_alerts() {
                          "dispatchMode": {"type": "queue_after_active"}}))
         .await;
     assert_eq!(scene.alert("Post it?").await.0, topic);
+}
+
+#[tokio::test]
+async fn unpair_clears_a_command_menu_even_if_installation_lost_its_response() {
+    let mut scene = Scene::paired().await;
+    until(|| !scene.bot.calls("setMyCommands").is_empty()).await;
+    scene.configure(json!({"action": "unpair"})).await;
+    let cleared = || {
+        scene
+            .bot
+            .calls("setMyCommands")
+            .iter()
+            .filter(|call| call.payload["commands"] == json!([]))
+            .count()
+    };
+    until(|| cleared() == 1).await;
+
+    let old_count = scene.bot.calls("setMyCommands").len();
+    let release = scene.bot.stall("setMyCommands");
+    scene.pair(10).await;
+    until(|| scene.bot.calls("setMyCommands").len() > old_count).await;
+    scene.bot.reply("setMyCommands", down());
+    scene.configure(json!({"action": "unpair"})).await;
+    drop(release);
+
+    until(|| {
+        scene
+            .bot
+            .calls("setMyCommands")
+            .iter()
+            .filter(|call| call.payload["commands"] == json!([]))
+            .count()
+            == 2
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -22,7 +22,7 @@ use kiln_protocol::{
 use kiln_providers::events::PrivateDetails;
 use kiln_store::{
     LoggedEvent, NewEvent, TelegramAccount, TelegramButton, TelegramPart, TelegramPrompt,
-    TelegramQuestionDraft,
+    TelegramQuestionDraft, telegram_message_prefix,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc};
@@ -33,7 +33,6 @@ use super::{
     content::{LIMIT, split},
     describe::{self, Ask, Offer, What, asks, describe, pending_guest_message},
     gate::Grant,
-    messages::message_prefix,
     outbox::Patience,
 };
 
@@ -66,6 +65,7 @@ struct Composed {
     grant: Grant,
     /// Names the parts, so that only the same ones are ever resumed.
     content: String,
+    title: String,
 }
 
 impl Composed {
@@ -108,7 +108,7 @@ struct Known {
 
 impl Known {
     fn new(projection: &ThreadProjection, recipient: Recipient) -> Self {
-        let prefix = message_prefix(recipient.bot_id, recipient.account.chat_id);
+        let prefix = telegram_message_prefix(recipient.bot_id, recipient.account.chat_id);
         let answers = projection
             .runs
             .iter()
@@ -403,9 +403,13 @@ impl Service {
         }
         // Before the alerts, so that an answer takes the place of its completion alert. Each run
         // is owed its own, whatever has been queued behind it.
-        let (mode, muted) = {
+        let (mode, muted, grant) = {
             let state = self.0.state.lock().unwrap();
-            (state.config.mode, state.config.completions_muted)
+            (
+                state.config.mode,
+                state.config.completions_muted,
+                self.0.gate.grant(),
+            )
         };
         for (id, known) in &observer.threads {
             if known.state.archived {
@@ -414,8 +418,11 @@ impl Service {
             for run in &known.answers {
                 let what = What::Answer(run.clone());
                 match mode {
-                    Mode::FullContent => queue(id, what),
-                    Mode::AlertsOnly if muted => self.give_up(recipient, &what.key(id)),
+                    Mode::FullContent if !self.answer_suppressed(recipient, id, run) => {
+                        queue(id, what)
+                    }
+                    Mode::FullContent => {}
+                    Mode::AlertsOnly if muted => self.give_up(recipient, &what.key(id), grant),
                     // Its completion alert says all that may be said.
                     Mode::AlertsOnly => {}
                 }
@@ -462,7 +469,11 @@ impl Service {
     }
 
     /// Settles an alert that may not be sent, so that it is not sent later either.
-    fn give_up(&self, recipient: Recipient, key: &str) {
+    fn give_up(&self, recipient: Recipient, key: &str, grant: Grant) {
+        let _state = self.0.state.lock().unwrap();
+        if !self.0.gate.holds(grant) {
+            return;
+        }
         let (bot_id, chat_id) = (recipient.bot_id, recipient.account.chat_id);
         let store = &self.0.storage.store;
         if matches!(store.telegram_alert_sent(bot_id, chat_id, key), Ok(false))
@@ -497,6 +508,9 @@ impl Service {
                     // try it again; a restart does.
                     if result.is_ok() {
                         queued.drop(&key);
+                        if what.is_ask() && !self.0.gate.holds_content(under) {
+                            self.0.question_changed.notify_one();
+                        }
                     }
                     result
                 }
@@ -509,6 +523,15 @@ impl Service {
                 Err(error) => self.set_send_problem(&connection, Some(error.message())),
             }
         }
+    }
+
+    fn answer_suppressed(&self, recipient: Recipient, thread: &ThreadId, run: &RunId) -> bool {
+        // If the marker cannot be read, keep the full answer private.
+        self.0
+            .storage
+            .store
+            .telegram_answer_suppressed(recipient.bot_id, recipient.account.chat_id, thread, run)
+            .unwrap_or(true)
     }
 
     fn private_details(&self, source: &ThreadProjection, ask: &Ask) -> Option<PrivateDetails> {
@@ -525,10 +548,11 @@ impl Service {
         recipient: Recipient,
         thread: &ThreadId,
         what: &What,
+        title: Option<&str>,
     ) -> Option<Composed> {
         // Taken first: a change while this is composed leaves it stale.
         let grant = self.0.gate.grant();
-        let (mode, muted, approvals) = {
+        let (mut mode, muted, approvals) = {
             let state = self.0.state.lock().unwrap();
             let config = &state.config;
             (
@@ -540,8 +564,17 @@ impl Service {
         if self.recipient() != Some(recipient) || (muted && matches!(what, What::Completion(_))) {
             return None;
         }
+        if mode == Mode::FullContent
+            && let What::Answer(run) | What::Completion(run) = what
+            && self.answer_suppressed(recipient, thread, run)
+        {
+            if matches!(what, What::Answer(_)) {
+                return None;
+            }
+            mode = Mode::AlertsOnly;
+        }
         if muted && mode == Mode::AlertsOnly && matches!(what, What::Answer(_)) {
-            self.give_up(recipient, &what.key(thread));
+            self.give_up(recipient, &what.key(thread), grant);
             return None;
         }
         if let What::Ask { source, ask, step } = what
@@ -566,7 +599,7 @@ impl Service {
             _ => None,
         };
         let mut alert = describe(what, &projection, source, private.as_ref(), Utc::now())?;
-        let title = projection.thread.title.clone();
+        let title = title.unwrap_or(&projection.thread.title).to_owned();
         let offer = alert
             .offer
             .take()
@@ -586,6 +619,7 @@ impl Service {
         };
         Some(Composed {
             content: content_of(&parts),
+            title,
             parts,
             mode,
             offer,
@@ -612,47 +646,64 @@ impl Service {
         let key = what.key(thread);
         // A topic the user deleted is found out by sending to it, and replaced once.
         let mut replaced = false;
-        let Some(mut alert) = self.compose(recipient, thread, what).await else {
+        let Some(mut alert) = self.compose(recipient, thread, what, None).await else {
             return Ok(false);
         };
-        if self.outlawed(what, &alert, queued) {
-            self.give_up(recipient, &key);
-            return Ok(false);
-        }
-        let mut sent = self
-            .0
-            .storage
-            .store
-            .telegram_alert_progress(bot_id, chat_id, &key, &alert.content)
-            .map_err(|_| Error::Unavailable)?;
-        if sent == 0
-            && let What::Ask {
-                source,
-                ask: Ask::Question(request),
-                step,
-            } = what
-            && *step > 0
-        {
-            let prompts = self
-                .0
+        let progress = || {
+            self.0
                 .storage
                 .store
-                .telegram_prompts(bot_id, chat_id, source)
-                .map_err(|_| Error::Unavailable)?;
-            if let Some(prompt) = prompts
-                .into_iter()
-                .find(|prompt| &prompt.request_id == request)
-            {
-                // Keep tracking this message until the next part lands. If the request
-                // closes first, settlement can still say so on the last question shown.
-                self.rewrite_prompt(recipient, client, &prompt, "Answer recorded.")
-                    .await?;
-            }
+                .telegram_alert_progress(bot_id, chat_id, &key)
+                .map_err(|_| Error::Unavailable)
+        };
+        let saved = progress()?;
+        let mut resume_title = None;
+        if let Some(saved) = &saved
+            && let Some(title) = &saved.title
+            && alert.title != *title
+            && let Some(original) = self.compose(recipient, thread, what, Some(title)).await
+            && original.content == saved.content
+        {
+            // A rename alone does not change parts the chat has already seen. Split the
+            // same body with its original title so a different title length cannot move a
+            // word across the boundary between the sent and unsent parts.
+            alert = original;
+            resume_title = Some(title.clone());
         }
+        if self.outlawed(what, &alert, queued) {
+            self.give_up(recipient, &key, alert.grant);
+            return Ok(false);
+        }
+        let mut sent = saved
+            .filter(|saved| saved.content == alert.content)
+            .map_or(0, |saved| saved.sent);
         while sent < alert.parts.len() {
+            if sent == 0
+                && let What::Ask {
+                    source,
+                    ask: Ask::Question(request),
+                    step,
+                } = what
+                && let Some(prompt) = self
+                    .0
+                    .storage
+                    .store
+                    .telegram_prompts(bot_id, chat_id, source)
+                    .map_err(|_| Error::Unavailable)?
+                    .into_iter()
+                    .find(|prompt| &prompt.request_id == request)
+            {
+                if *step > 0 {
+                    self.rewrite_prompt(recipient, client, &prompt, "Answer recorded.")
+                        .await?;
+                } else {
+                    self.clear_revoked_keyboard(client, chat_id, prompt.message_id)
+                        .await;
+                }
+            }
             // Still wanted, and still to be said this way.
             let applies = async || {
-                self.compose(recipient, thread, what)
+                self.compose(recipient, thread, what, resume_title.as_deref())
                     .await
                     .is_some_and(|now| now.says_the_same(&alert))
             };
@@ -682,28 +733,43 @@ impl Service {
             };
             match outcome {
                 Ok(Some(message)) => {
-                    sent += 1;
-                    self.record_part(recipient, &key, sent, &alert, message.message_id, part)?;
+                    self.0
+                        .options
+                        .pauses
+                        .reach(super::pauses::RECORD_PART)
+                        .await;
+                    let keyboard = !part.buttons.is_empty();
+                    if self
+                        .record_part(recipient, &key, sent + 1, &alert, message.message_id, part)
+                        .await
+                    {
+                        sent += 1;
+                        continue;
+                    }
+                    if keyboard {
+                        self.clear_revoked_keyboard(client, chat_id, message.message_id)
+                            .await;
+                    }
                 }
                 Err(Error::TopicGone) if !replaced => {
                     replaced = true;
                     if let Some(topic) = topic {
                         self.forget_topic(recipient, topic)?;
                     }
+                    continue;
                 }
                 Err(error) => return Err(error),
-                // What may be said changed before this part went.
-                Ok(None) => match self.again(recipient, thread, what, &alert, queued).await {
-                    Some(now) => {
-                        // Parts already sent stand only if the whole still reads the same.
-                        if now.content != alert.content {
-                            sent = 0;
-                        }
-                        alert = now;
-                    }
-                    None => return Ok(sent > 0),
-                },
+                Ok(None) => {}
             }
+            // The grant may have changed before the request went out or before recording it.
+            let Some(now) = self.again(recipient, thread, what, &alert, queued).await else {
+                return Ok(sent > 0);
+            };
+            sent = progress()?
+                .filter(|saved| saved.content == now.content)
+                .map_or(0, |saved| saved.sent);
+            resume_title = None;
+            alert = now;
         }
         Ok(true)
     }
@@ -724,16 +790,16 @@ impl Service {
         was: &Composed,
         queued: Grant,
     ) -> Option<Composed> {
-        let now = self.compose(recipient, thread, what).await?;
+        let now = self.compose(recipient, thread, what, None).await?;
         if self.outlawed(what, &now, queued) {
-            self.give_up(recipient, &what.key(thread));
+            self.give_up(recipient, &what.key(thread), now.grant);
             return None;
         }
         let changed = !now.says_the_same(was) || now.grant != was.grant;
         changed.then_some(now)
     }
 
-    fn record_part(
+    async fn record_part(
         &self,
         recipient: Recipient,
         key: &str,
@@ -741,7 +807,7 @@ impl Service {
         alert: &Composed,
         message_id: i64,
         part: Text,
-    ) -> Result<(), Error> {
+    ) -> bool {
         let complete = sent == alert.parts.len();
         let offer = alert.offer.as_ref();
         let prompt = offer.map(|offer| {
@@ -760,19 +826,51 @@ impl Service {
             key,
             sent,
             content: &alert.content,
+            title: &alert.title,
             message_id,
             complete,
             prompt,
             shown,
         };
-        self.0
-            .storage
-            .store
-            .save_telegram_part(recipient.bot_id, recipient.account.chat_id, &part)
-            .map_err(|error| {
-                tracing::warn!(%error, "Could not record a Telegram alert");
-                Error::Unavailable
-            })
+        let connection = self.0.revision.subscribe();
+        let mut backoff = self.0.options.retry;
+        loop {
+            let saved = {
+                let _state = self.0.state.lock().unwrap();
+                if !self.0.gate.holds(alert.grant) {
+                    return false;
+                }
+                self.0.storage.store.save_telegram_part(
+                    recipient.bot_id,
+                    recipient.account.chat_id,
+                    &part,
+                )
+            };
+            match saved {
+                Ok(()) => return true,
+                Err(error) => {
+                    tracing::warn!(%error, "Could not record a Telegram alert");
+                    self.set_send_problem(&connection, Some("Could not record a Telegram alert."));
+                }
+            }
+            // Telegram already accepted this part. Retry its record without sending it again.
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(BACKOFF_CAP);
+        }
+    }
+
+    async fn clear_revoked_keyboard(&self, client: &BotClient, chat_id: i64, message_id: i64) {
+        let text = Text::from("Telegram settings changed. Open Kiln to view this request.");
+        let _ = self
+            .0
+            .outbox
+            .run(
+                Patience::Brief,
+                None,
+                async || true,
+                || client.edit(chat_id, message_id, &text, false),
+            )
+            .await;
     }
 
     /// Record the offer before sending it so the chat can answer as soon as it lands.
