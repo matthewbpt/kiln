@@ -1573,4 +1573,17 @@ mod tests {
             RequestAction::Wait
         ));
     }
+
+    #[test]
+    fn a_command_approval_says_what_else_it_grants() {
+        assert_eq!(approval_reason(&json!({})), None);
+        assert_eq!(
+            approval_reason(&json!({
+                "reason": "needs the network",
+                "additionalPermissions": {"network": true},
+            }))
+            .as_deref(),
+            Some("needs the network\nAlso grants: {\"network\":true}")
+        );
+    }
 }

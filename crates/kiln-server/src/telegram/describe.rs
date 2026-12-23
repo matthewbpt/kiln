@@ -302,19 +302,22 @@ fn shown_whole(
     item: &KnownTurnItem,
     asked: &ApprovalRequestItem,
 ) -> Option<Vec<Block>> {
-    let native = item.native_item_ref.as_ref()?;
-    let call = source
+    // The card's own native ref is the request's, which for Claude is not the call's. Every
+    // provider names a request after the call it is about; where one does not, nothing is
+    // certain.
+    let (call, driver) = source
         .turn_items
         .iter()
         .filter_map(TurnItem::known)
         .filter(|call| {
-            call.id != item.id
-                && call.run_id == item.run_id
-                && call.native_item_ref.as_ref().map(|r| &r.native_id) == Some(&native.native_id)
-                && !matches!(call.body, TurnItemBody::ApprovalRequest(_))
+            call.run_id == item.run_id && !matches!(call.body, TurnItemBody::ApprovalRequest(_))
         })
-        .max_by_key(|call| call.ordinal)?;
-    let driver = native.driver.as_str();
+        .filter_map(|call| {
+            let native = call.native_item_ref.as_ref()?;
+            (native.native_id.as_deref() == Some(asked.request_id.as_str()))
+                .then(|| (call, native.driver.as_str()))
+        })
+        .max_by_key(|(call, _)| call.ordinal)?;
     let text = |text: &str| Block::Text(text.into());
     let shown = match (&asked.request_kind, &call.body) {
         (ProviderRequestKind::Command, TurnItemBody::CommandExecution(command)) => {

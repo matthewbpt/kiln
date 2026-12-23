@@ -6,7 +6,7 @@ mod support;
 use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
-use kiln_protocol::orchestration::ApprovalDecision;
+use kiln_providers::events::ApprovalDecision;
 use kiln_providers::events::{ItemStatus, ProviderEvent, RequestKind, TurnItemKind};
 use kiln_store::ManualClock;
 use serde_json::{Value, json};
@@ -383,11 +383,12 @@ async fn a_message_that_lands_outside_its_deleted_topic_is_removed_and_resent() 
     scene.bot.misroute_deleted_topics();
     scene.bot.delete_topic(FIRST_TOPIC);
     scene.launch("Astray").await;
+    scene.bot.wait_for("deleteMessage", |_| true).await;
+    // Sends are a second apart, so the whole exchange outlasts one wait.
     scene
         .bot
         .wait_for("sendMessage", |p| p["message_thread_id"] == FIRST_TOPIC + 1)
         .await;
-    scene.bot.wait_for("deleteMessage", |_| true).await;
 }
 
 #[tokio::test]
@@ -485,8 +486,13 @@ async fn a_request_is_announced_once_and_completions_from_before_startup_stay_si
     scene.launch("Old news").await;
     scene.alert("Completed").await;
     scene.configure(json!({"action": "unpair"})).await;
-    scene.launch("Finished while unpaired").await;
-    until(|| scene.fake.turns().len() == 2).await;
+    let finished = scene.launch("Finished while unpaired").await;
+    // Finished, not only started: a run that ends after pairing is news.
+    scene
+        .shell(&finished, |shell| {
+            shell.latest_run_completed_at.flatten().is_some()
+        })
+        .await;
     scene.fake.script(|ctx| {
         let mut steps = asks(ctx, "q1", "Once?");
         steps.push(Step::Gate("never".into()));
@@ -574,7 +580,6 @@ fn wants(ctx: &TurnCtx, request: &str, kind: TurnItemKind, prompt: &str) -> Vec<
     let Step::Emit(ProviderEvent::TurnItemUpdated { turn_item }) = &mut steps[2] else {
         panic!("the approval item");
     };
-    turn_item.native_item_ref = Some(format!("call-{request}"));
     let TurnItemKind::ApprovalRequest {
         request_kind: kind_of_item,
         prompt: shown,
@@ -587,6 +592,7 @@ fn wants(ctx: &TurnCtx, request: &str, kind: TurnItemKind, prompt: &str) -> Vec<
     *shown = Some(prompt.into());
     let mut tool = turn_item.clone();
     tool.id = format!("call-{request}");
+    tool.native_item_ref = Some(request.into());
     tool.status = ItemStatus::Running;
     tool.title = Some(
         match &kind {
@@ -644,6 +650,20 @@ impl Scene {
             })
             .await;
         answer["text"].as_str().unwrap().to_owned()
+    }
+
+    /// Waits for the server to note which message has the buttons: it does that only once
+    /// Telegram has answered the send, and a restart in between would forget it.
+    async fn recorded(&self, thread: &str) {
+        let id = kiln_protocol::ids::ThreadId::new(thread);
+        let store = self.harness.server.orchestrator().store();
+        until(|| {
+            !store
+                .telegram_prompts(123456, OWNER, &id)
+                .unwrap()
+                .is_empty()
+        })
+        .await;
     }
 
     /// The text a message is rewritten to, which must leave it without buttons.
@@ -916,6 +936,46 @@ async fn a_command_that_differs_from_its_call_cannot_be_approved() {
     assert_eq!(labels(&scene.buttons("example.com").await), ["Decline"]);
 }
 
+#[tokio::test]
+async fn a_long_command_is_split_and_only_the_last_part_has_buttons() {
+    let mut scene = Scene::approving().await;
+    let long = format!("make{}\nlast-line", " target".repeat(900));
+    scene.fake.script(move |ctx| command(ctx, "req-1", &long));
+    let thread = scene.launch("Long").await;
+    let buttons = scene.buttons("last-line").await;
+    assert_eq!(labels(&buttons), ["Approve", "Decline"]);
+    let keyed: Vec<bool> = scene
+        .bot
+        .calls("sendMessage")
+        .into_iter()
+        .filter(|call| call.payload["message_thread_id"].is_i64())
+        .map(|call| !keyboard(&call.payload).is_empty())
+        .collect();
+    let (last, earlier) = keyed.split_last().unwrap();
+    assert!(
+        *last && !earlier.is_empty() && !earlier.contains(&true),
+        "{keyed:?}"
+    );
+    scene.answer(&thread, "req-1").await;
+    let text = scene.rewritten("Answered").await;
+    assert!(text.contains("last-line"), "{text}");
+}
+
+#[tokio::test]
+async fn a_request_cancelled_by_a_restart_loses_its_buttons() {
+    let mut scene = Scene::approving().await;
+    scene.fake.script(|ctx| command(ctx, "req-1", "make"));
+    let thread = scene.launch("Interrupted").await;
+    let buttons = scene.buttons("make").await;
+    scene.recorded(&thread).await;
+    let scene = scene.restart().await;
+    scene.rewritten("No longer pending").await;
+    assert_eq!(
+        scene.tap(2, &buttons[0].1).await,
+        "This request is no longer pending."
+    );
+}
+
 /// As for a request that was never sent, the one that outlives a restart is seeded.
 #[tokio::test]
 async fn buttons_still_work_after_a_restart() {
@@ -925,6 +985,7 @@ async fn buttons_still_work_after_a_restart() {
     seed_live_approval(&scene, &thread, "make deploy");
     let scene = scene.restart().await;
     let buttons = scene.buttons("make deploy").await;
+    scene.recorded(&thread).await;
     let scene = scene.restart().await;
     assert_eq!(scene.tap(2, &buttons[0].1).await, "Approved.");
     scene
@@ -1001,7 +1062,7 @@ fn seed_live_approval(scene: &Scene, thread: &str, command: &str) {
     let at = projection.updated_at;
     let node = &projection.nodes[0].id;
     let run = &projection.runs[0].id;
-    let native = json!({"driver": "claudeAgent", "nativeId": "seeded-call", "strength": "strong"});
+    let native = json!({"driver": "claudeAgent", "nativeId": "seeded", "strength": "strong"});
     for (event, kind, payload) in [
         (
             "seeded-call",

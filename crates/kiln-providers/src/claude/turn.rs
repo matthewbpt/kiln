@@ -1499,4 +1499,35 @@ mod tests {
             FailureClass::ProviderError
         );
     }
+
+    /// Someone approving from a short view must be told what the prompt leaves out.
+    #[test]
+    fn an_approval_says_what_its_prompt_does_not() {
+        let asked = |input: Value| {
+            let mut out = Vec::new();
+            turn().on_permission_request(
+                "cli-1",
+                &json!({"tool_name": "Bash", "tool_use_id": "t1", "input": input}),
+                &mut out,
+            );
+            out.iter()
+                .find_map(|event| match event {
+                    ProviderEvent::TurnItemUpdated { turn_item } => match &turn_item.kind {
+                        TurnItemKind::ApprovalRequest { reason, .. } => Some(reason.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("an approval")
+        };
+        assert_eq!(asked(json!({"command": "ls"})), None);
+        assert_eq!(
+            asked(json!({"command": "ls", "dangerouslyDisableSandbox": true})).as_deref(),
+            Some("Runs outside the sandbox.")
+        );
+        assert_eq!(
+            asked(json!({"replace_all": true})).as_deref(),
+            Some("Replaces every occurrence.")
+        );
+    }
 }

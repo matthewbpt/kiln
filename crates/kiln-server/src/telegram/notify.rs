@@ -51,7 +51,6 @@ enum Job {
 
 /// One alert as it should be sent now.
 struct Composed {
-    title: String,
     parts: Vec<Text>,
     mode: Mode,
     /// The buttons under the last part, when they are allowed.
@@ -480,12 +479,7 @@ impl Service {
             .filter(|_| approvals && mode == Mode::FullContent);
         let limit = LIMIT - if offer.is_some() { CLOSING_ROOM } else { 0 };
         let parts = split(describe::message(&title, alert, mode), limit);
-        Some(Composed {
-            title,
-            parts,
-            mode,
-            offer,
-        })
+        Some(Composed { parts, mode, offer })
     }
 
     /// Sends one alert into its thread's topic. `Ok(false)` is one dropped as stale.
@@ -580,8 +574,8 @@ impl Service {
         Ok(true)
     }
 
-    /// A row of buttons for an offer, recorded before they are sent. It fails if they were
-    /// revoked since the alert was written.
+    /// A row of buttons for an offer, recorded before they are sent. If approvals were turned
+    /// off since the alert was written they are not recorded, so tapping them does nothing.
     fn buttons(&self, recipient: Recipient, offer: &Offer) -> Result<Vec<Button>, Error> {
         // Held so that revoking cannot fall between the check and the record.
         let state = self.0.state.lock().unwrap();
