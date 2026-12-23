@@ -15,6 +15,7 @@ use super::{
     new_thread::{EXPIRED, Prompt},
     notify::Recipient,
     poll::Reply,
+    questions::TextAnswer,
     updates::Message,
 };
 
@@ -85,6 +86,22 @@ impl Service {
                 .map_err(|_| NOT_DELIVERED)?,
             None => None,
         };
+        if let Some(thread) = &thread
+            && let TextAnswer::Handled(reply) = self
+                .answer_question_text(
+                    Recipient { bot_id, account },
+                    thread,
+                    &command_id,
+                    text,
+                    connection,
+                )
+                .await?
+        {
+            self.forget_new_thread(bot_id, account.chat_id)?;
+            return Ok(reply
+                .map(|text| here(text.as_str().into()))
+                .unwrap_or_default());
+        }
         let prompt = self.prompt_for(bot_id, account.chat_id, &command_id, message, &thread)?;
         match prompt {
             Prompt::For(waiting) => {

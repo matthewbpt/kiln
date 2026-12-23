@@ -13,9 +13,10 @@ use kiln_protocol::{
         UserInputQuestion,
     },
 };
-use kiln_store::TelegramChoice;
+use kiln_store::{TelegramChoice, TelegramQuestionChoice as Choice};
 
 use super::content::{Block, blocks};
+use super::questions::pending_questions;
 
 /// What is being approved is shown whole or not offered for approval; more than this, a few
 /// messages' worth, is not something to read on a phone.
@@ -24,8 +25,9 @@ const SHOWN_LIMIT: usize = 16_000;
 /// What a thread can be waiting for the user to do. Each is announced once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Ask {
-    /// An approval or a question.
+    /// An approval.
     Request(RuntimeRequestId),
+    Question(RuntimeRequestId),
     /// A secret or link card.
     Card(TurnItemId),
 }
@@ -36,6 +38,7 @@ pub(super) enum What {
     Ask {
         source: ThreadId,
         ask: Ask,
+        step: usize,
     },
     Completion(RunId),
     /// The final answer owed to a run started from Telegram.
@@ -50,11 +53,18 @@ impl What {
         match self {
             Self::Ask {
                 source,
-                ask: Ask::Request(id),
+                ask: Ask::Question(id),
+                step,
+            } if *step > 0 => format!("question:{source}:{id}:{step}"),
+            Self::Ask {
+                source,
+                ask: Ask::Request(id) | Ask::Question(id),
+                ..
             } => format!("request:{source}:{id}"),
             Self::Ask {
                 source,
                 ask: Ask::Card(id),
+                ..
             } => format!("card:{source}:{id}"),
             // One key: an answer is its run's completion alert.
             Self::Completion(run) | Self::Answer(run) => format!("completion:{thread}:{run}"),
@@ -70,7 +80,10 @@ pub(super) fn asks(projection: &ThreadProjection) -> Vec<Ask> {
         .runtime_requests
         .iter()
         .filter(|request| request.status == RuntimeRequestStatus::Pending)
-        .map(|request| Ask::Request(request.id.clone()));
+        .map(|request| match request.kind {
+            RuntimeRequestKind::UserInput => Ask::Question(request.id.clone()),
+            _ => Ask::Request(request.id.clone()),
+        });
     let cards = projection
         .turn_items
         .iter()
@@ -106,8 +119,15 @@ pub(super) fn pending_guest_message(projection: &ThreadProjection) -> Option<&se
 pub(super) struct Offer {
     pub thread: ThreadId,
     pub request: RuntimeRequestId,
+    pub question_step: Option<usize>,
     /// One row of buttons, as `(label, what tapping it does)`.
-    pub choices: Vec<(&'static str, TelegramChoice)>,
+    pub choices: Vec<(String, TelegramChoice)>,
+}
+
+impl Offer {
+    pub fn needs_approvals(&self) -> bool {
+        self.question_step.is_none()
+    }
 }
 
 /// A reason line and, for full content, what is behind it.
@@ -142,15 +162,16 @@ pub(super) fn describe(
     let latest =
         |run: &RunId| state.latest_run_id.as_deref() == Some(run.as_str()) && !state.working;
     match what {
-        What::Ask { ask, .. } => {
+        What::Ask { ask, step, .. } => {
             let source = source?;
             if source.thread.archived_at.is_some() || !asks(source).contains(ask) {
                 return None;
             }
-            Some(match ask {
-                Ask::Request(id) => request(source, id),
-                Ask::Card(id) => card(source, id),
-            })
+            match ask {
+                Ask::Request(id) => Some(approval_request(source, id)),
+                Ask::Question(id) => question_request(source, id, *step),
+                Ask::Card(id) => Some(card(source, id)),
+            }
         }
         What::Completion(run) => {
             let snoozed = state.snoozed_until.is_some_and(|until| now < until);
@@ -222,33 +243,76 @@ fn card(source: &ThreadProjection, id: &TurnItemId) -> Alert {
     })
 }
 
-fn request(source: &ThreadProjection, id: &RuntimeRequestId) -> Alert {
-    let items = || source.turn_items.iter().filter_map(TurnItem::known);
-    for item in items() {
-        match &item.body {
-            TurnItemBody::UserInputRequest(asked) if &asked.request_id == id => {
-                return Alert {
-                    reason: "Has a question",
-                    details: asked.questions.iter().flat_map(question).collect(),
-                    offer: None,
-                };
-            }
-            TurnItemBody::ApprovalRequest(asked) if &asked.request_id == id => {
-                return approval(source, item, asked);
-            }
-            _ => {}
-        }
-    }
-    // No card says what it is: all that is known is its kind.
-    let question = source
+fn question_request(
+    source: &ThreadProjection,
+    id: &RuntimeRequestId,
+    step: usize,
+) -> Option<Alert> {
+    let runtime = source
         .runtime_requests
         .iter()
-        .any(|request| &request.id == id && request.kind == RuntimeRequestKind::UserInput);
-    open_kiln(if question {
-        "Has a question"
+        .find(|request| &request.id == id)?;
+    if !matches!(runtime.response_capability, ResponseCapability::Live { .. }) {
+        return Some(open_kiln("Has a question"));
+    }
+    // Providers can publish the pending request before the card with its details.
+    let questions = pending_questions(source, id)?;
+    let Some(asked) = questions.get(step) else {
+        return questions.is_empty().then(|| open_kiln("Has a question"));
+    };
+    let choice = |action| TelegramChoice::Question { step, action };
+    let mut choices: Vec<_> = asked
+        .options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| (option.label.clone(), choice(Choice::Option(index))))
+        .collect();
+    let mut details = question(asked);
+    if questions.len() > 1 {
+        details.insert(
+            0,
+            Block::Text(format!("Question {} of {}", step + 1, questions.len())),
+        );
+    }
+    if asked.multi_select == Some(true) && !asked.options.is_empty() {
+        choices.push(("Confirm".into(), choice(Choice::Confirm)));
+        choices.push(("Clear selection".into(), choice(Choice::Clear)));
+        details.push(Block::Text(
+            "Tap each option you want, then tap Confirm.".into(),
+        ));
+    } else if asked.required == Some(false) {
+        choices.push(("Skip".into(), choice(Choice::Skip)));
+    }
+    if asked.options.is_empty() && asked.allow_custom_answer != Some(false) {
+        details.push(Block::Text("Type your answer in this topic.".into()));
+    }
+    let offer = if choices.is_empty() && asked.allow_custom_answer == Some(false) {
+        details.push(Block::Text(OPEN_KILN.into()));
+        None
     } else {
-        "Needs approval"
+        Some(Offer {
+            thread: source.thread.id.clone(),
+            request: id.clone(),
+            question_step: Some(step),
+            choices,
+        })
+    };
+    Some(Alert {
+        reason: "Has a question",
+        details,
+        offer,
     })
+}
+
+fn approval_request(source: &ThreadProjection, id: &RuntimeRequestId) -> Alert {
+    for item in source.turn_items.iter().filter_map(TurnItem::known) {
+        if let TurnItemBody::ApprovalRequest(asked) = &item.body
+            && &asked.request_id == id
+        {
+            return approval(source, item, asked);
+        }
+    }
+    open_kiln("Needs approval")
 }
 
 fn approval(source: &ThreadProjection, item: &KnownTurnItem, asked: &ApprovalRequestItem) -> Alert {
@@ -264,16 +328,17 @@ fn approval(source: &ThreadProjection, item: &KnownTurnItem, asked: &ApprovalReq
         })
         .then(|| {
             let approve = whole.is_some().then_some((
-                "Approve",
+                "Approve".into(),
                 TelegramChoice::Decision(ApprovalDecision::Accept),
             ));
             let decline = (
-                "Decline",
+                "Decline".into(),
                 TelegramChoice::Decision(ApprovalDecision::Decline),
             );
             Offer {
                 thread: source.thread.id.clone(),
                 request: asked.request_id.clone(),
+                question_step: None,
                 choices: approve.into_iter().chain([decline]).collect(),
             }
         });

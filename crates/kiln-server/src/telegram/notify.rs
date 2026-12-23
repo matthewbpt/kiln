@@ -14,12 +14,14 @@ use kiln_domain::alerts::{Reason, Target, ThreadState, Watcher, listed_ancestor}
 use kiln_protocol::{
     ids::{RunId, ThreadId},
     orchestration::{
-        EventBody, MessageRole, RunStatus, RuntimeRequestStatus, ThreadProjection, TurnItemBody,
+        ApprovalDecision, EventBody, MessageRole, RunStatus, RuntimeRequestStatus,
+        ThreadProjection, TurnItemBody,
     },
     telegram::Mode,
 };
 use kiln_store::{
-    LoggedEvent, NewEvent, TelegramAccount, TelegramButton, TelegramPrompt, TelegramTopic,
+    LoggedEvent, NewEvent, TelegramAccount, TelegramButton, TelegramPrompt, TelegramQuestionDraft,
+    TelegramTopic,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -248,6 +250,7 @@ impl Service {
                     }
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
+                () = self.0.question_changed.notified() => {}
                 () = tokio::time::sleep(wake.unwrap_or(Duration::MAX)), if wake.is_some() => {}
             }
         }
@@ -357,11 +360,13 @@ impl Service {
                 continue;
             }
             for ask in &known.asks {
+                let step = self.question_step(recipient, id, ask).unwrap_or_default();
                 queue(
                     listed,
                     What::Ask {
                         source: id.clone(),
                         ask: ask.clone(),
+                        step,
                     },
                 );
             }
@@ -411,6 +416,19 @@ impl Service {
                 _ => {}
             }
         }
+    }
+
+    fn question_step(&self, recipient: Recipient, source: &ThreadId, ask: &Ask) -> Option<usize> {
+        let Ask::Question(request) = ask else {
+            return None;
+        };
+        self.0
+            .storage
+            .store
+            .telegram_question_draft(recipient.bot_id, recipient.account.chat_id, source, request)
+            .ok()
+            .flatten()
+            .map(|draft| draft.step)
     }
 
     /// Settles an answer that may not be sent, so that it is not sent later either.
@@ -535,6 +553,14 @@ impl Service {
             self.drop_answer(recipient, &what.key(thread));
             return None;
         }
+        if let What::Ask { source, ask, step } = what
+            && self
+                .question_step(recipient, source, ask)
+                .unwrap_or_default()
+                != *step
+        {
+            return None;
+        }
         let projection = self.load(thread).await?;
         let source = match what {
             What::Ask { source, .. } if source != thread => Some(self.load(source).await?),
@@ -546,12 +572,11 @@ impl Service {
         };
         let alert = describe(what, &projection, source, Utc::now())?;
         let title = projection.thread.title.clone();
-        // Every button offered so far decides an approval.
         let mut alert = alert;
         let offer = alert
             .offer
             .take()
-            .filter(|_| approvals && mode == Mode::FullContent);
+            .filter(|offer| mode == Mode::FullContent && (approvals || !offer.needs_approvals()));
         let limit = LIMIT - if offer.is_some() { CLOSING_ROOM } else { 0 };
         // In a chat the answer speaks for itself.
         let answered = matches!(what, What::Answer(_)) && !alert.details.is_empty();
@@ -574,12 +599,36 @@ impl Service {
     ) -> Result<bool, Error> {
         let patience = Patience::Persist(self.0.options.retry);
         let chat = recipient.account.chat_id;
+        let key = what.key(thread);
         let mut sent = 0;
         // A topic the user deleted is found out by sending to it, and replaced once.
         let mut replaced = false;
         let Some(mut alert) = self.compose(recipient, thread, what).await else {
             return Ok(false);
         };
+        if let What::Ask {
+            source,
+            ask: Ask::Question(request),
+            step,
+        } = what
+            && *step > 0
+        {
+            let prompts = self
+                .0
+                .storage
+                .store
+                .telegram_prompts(recipient.bot_id, chat, source)
+                .map_err(|_| Error::Unavailable)?;
+            if let Some(prompt) = prompts
+                .into_iter()
+                .find(|prompt| &prompt.request_id == request)
+            {
+                // Keep tracking this message until the next part lands. If the request
+                // closes first, settlement can still say so on the last question shown.
+                self.rewrite_prompt(recipient, client, &prompt, "Answer recorded.")
+                    .await?;
+            }
+        }
         while sent < alert.parts.len() {
             // Still wanted, and still to be said this way.
             let applies = async || {
@@ -593,7 +642,7 @@ impl Service {
             if sent + 1 == alert.parts.len()
                 && let Some(offer) = &alert.offer
             {
-                part.buttons = vec![self.buttons(recipient, offer)?];
+                part.buttons = self.buttons(recipient, thread, offer)?;
             }
             let topic = self
                 .ensure_topic(recipient, client, thread, patience, &applies)
@@ -610,20 +659,21 @@ impl Service {
             match outcome {
                 Ok(Some((topic, message))) if message.topic == Some(topic) => {
                     if sent == 0
+                        && alert.offer.as_ref().is_none_or(Offer::needs_approvals)
                         && let Err(error) = self.0.storage.store.save_telegram_alert(
                             recipient.bot_id,
                             chat,
-                            &what.key(thread),
+                            &key,
                             message.message_id,
                         )
                     {
                         tracing::warn!(%thread, %error, "Could not record a Telegram alert");
                     }
                     sent += 1;
-                    if !part.buttons.is_empty()
+                    if sent == alert.parts.len()
                         && let Some(offer) = &alert.offer
                     {
-                        self.save_prompt(recipient, offer, message.message_id, part);
+                        self.save_prompt(recipient, offer, message.message_id, part, &key)?;
                     }
                 }
                 Ok(Some((topic, stray))) => {
@@ -660,54 +710,95 @@ impl Service {
         Ok(true)
     }
 
-    /// A row of buttons for an offer, recorded before they are sent. If approvals were turned
-    /// off since the alert was written they are not recorded, so tapping them does nothing.
-    fn buttons(&self, recipient: Recipient, offer: &Offer) -> Result<Vec<Button>, Error> {
+    /// Record the offer before sending it so the chat can answer as soon as it lands.
+    fn buttons(
+        &self,
+        recipient: Recipient,
+        topic_thread: &ThreadId,
+        offer: &Offer,
+    ) -> Result<Vec<Vec<Button>>, Error> {
         // Held so that revoking cannot fall between the check and the record.
         let state = self.0.state.lock().unwrap();
+        let approval = offer.needs_approvals();
+        if state.config.mode != Mode::FullContent
+            || state.config.paired != Some(recipient.account)
+            || state.config.bot.as_ref().map(|bot| bot.id) != Some(recipient.bot_id)
+            || (approval && !state.config.remote_approvals)
+        {
+            return Ok(Vec::new());
+        }
         let mut row = Vec::new();
         let mut records = Vec::new();
-        for &(label, choice) in &offer.choices {
+        for (label, choice) in &offer.choices {
             let id = uuid::Uuid::new_v4().simple().to_string();
             row.push(Button {
-                label: label.into(),
+                label: label.clone(),
                 data: id.clone(),
             });
             let button = TelegramButton {
                 thread_id: offer.thread.clone(),
                 request_id: offer.request.clone(),
-                choice,
+                choice: *choice,
             };
             records.push((id, button));
         }
-        if state.config.remote_approvals
-            && let Err(error) = self.0.storage.store.save_telegram_buttons(
-                recipient.bot_id,
-                recipient.account.chat_id,
-                &records,
-            )
-        {
+        let (bot, chat) = (recipient.bot_id, recipient.account.chat_id);
+        let store = &self.0.storage.store;
+        if offer.question_step == Some(0) {
+            store
+                .open_telegram_question(
+                    bot,
+                    chat,
+                    &TelegramQuestionDraft {
+                        thread_id: offer.thread.clone(),
+                        request_id: offer.request.clone(),
+                        topic_thread_id: topic_thread.clone(),
+                        last_input: None,
+                        step: 0,
+                        answers: Default::default(),
+                        selected: Vec::new(),
+                    },
+                )
+                .map_err(|error| {
+                    tracing::warn!(%error, "Could not record a Telegram question");
+                    Error::Unavailable
+                })?;
+        }
+        if let Err(error) = store.save_telegram_buttons(bot, chat, &records) {
             tracing::warn!(%error, "Could not record Telegram buttons");
             return Err(Error::Unavailable);
         }
-        Ok(row)
+        Ok(if approval {
+            vec![row]
+        } else {
+            row.into_iter().map(|button| vec![button]).collect()
+        })
     }
 
-    fn save_prompt(&self, recipient: Recipient, offer: &Offer, message_id: i64, part: Text) {
+    fn save_prompt(
+        &self,
+        recipient: Recipient,
+        offer: &Offer,
+        message_id: i64,
+        part: Text,
+        key: &str,
+    ) -> Result<(), Error> {
         let prompt = TelegramPrompt {
             request_id: offer.request.clone(),
             message_id,
             text: part.plain,
             html: part.html,
         };
-        if let Err(error) = self.0.storage.store.save_telegram_prompt(
+        self.0.storage.store.save_telegram_prompt(
             recipient.bot_id,
             recipient.account.chat_id,
             &offer.thread,
             &prompt,
-        ) {
+            (!offer.needs_approvals()).then_some(key),
+        ).map_err(|error| {
             tracing::warn!(thread = %offer.thread, %error, "Could not record a Telegram prompt");
-        }
+            Error::Unavailable
+        })
     }
 
     /// Rewrites the thread's messages whose request has stopped waiting, without buttons and
@@ -720,6 +811,9 @@ impl Service {
     ) -> Result<bool, Error> {
         let store = &self.0.storage.store;
         let chat = recipient.account.chat_id;
+        store
+            .close_settled_telegram_question_drafts(recipient.bot_id, chat, thread)
+            .map_err(|_| Error::Unavailable)?;
         let prompts = store
             .telegram_prompts(recipient.bot_id, chat, thread)
             .unwrap_or_default();
@@ -729,41 +823,25 @@ impl Service {
         let projection = self.load(thread).await;
         let mut settled = false;
         for prompt in prompts {
-            let status = projection
+            let request = projection
                 .iter()
                 .flat_map(|projection| &projection.runtime_requests)
-                .find(|request| request.id == prompt.request_id)
-                .map(|request| request.status);
-            let note = match status {
-                Some(RuntimeRequestStatus::Pending) => continue,
-                Some(RuntimeRequestStatus::Resolved) => "Answered.",
+                .find(|request| request.id == prompt.request_id);
+            let note = match request.map(|request| (request.status, request.decision)) {
+                Some((RuntimeRequestStatus::Pending, _)) => continue,
+                Some((RuntimeRequestStatus::Resolved, Some(ApprovalDecision::Cancel))) => {
+                    "Dismissed."
+                }
+                Some((RuntimeRequestStatus::Resolved, _)) => "Answered.",
                 _ => "No longer pending.",
             };
-            let text = if self.0.state.lock().unwrap().config.mode == Mode::AlertsOnly {
-                // Nothing of the request is said again.
-                Text::from(note)
-            } else {
-                Text {
-                    plain: format!("{}\n\n{note}", prompt.text),
-                    html: prompt.html.map(|html| format!("{html}\n\n{note}")),
-                    buttons: Vec::new(),
-                }
+            let Some(edited) = self
+                .rewrite_prompt(recipient, client, &prompt, note)
+                .await?
+            else {
+                break;
             };
-            let patience = Patience::Persist(self.0.options.retry);
-            let applies = async || self.recipient() == Some(recipient);
-            let edit = (chat, prompt.message_id);
-            match self
-                .0
-                .outbox
-                .edit(client, edit, &text, patience, applies)
-                .await
-            {
-                Ok(Some(())) => settled = true,
-                Ok(None) => break,
-                // The message is gone or too old to change: there is nothing left to do.
-                Err(Error::Rejected) => {}
-                Err(error) => return Err(error),
-            }
+            settled |= edited;
             if let Err(error) =
                 store.close_telegram_prompt(recipient.bot_id, chat, thread, &prompt.request_id)
             {
@@ -771,6 +849,41 @@ impl Service {
             }
         }
         Ok(settled)
+    }
+
+    async fn rewrite_prompt(
+        &self,
+        recipient: Recipient,
+        client: &BotClient,
+        prompt: &TelegramPrompt,
+        note: &str,
+    ) -> Result<Option<bool>, Error> {
+        let chat = recipient.account.chat_id;
+        let mode = self.0.state.lock().unwrap().config.mode;
+        let text = if mode == Mode::AlertsOnly {
+            Text::from(note)
+        } else {
+            Text {
+                plain: format!("{}\n\n{note}", prompt.text),
+                html: prompt.html.as_ref().map(|html| format!("{html}\n\n{note}")),
+                buttons: Vec::new(),
+            }
+        };
+        let patience = Patience::Persist(self.0.options.retry);
+        let applies = async || {
+            self.recipient() == Some(recipient) && self.0.state.lock().unwrap().config.mode == mode
+        };
+        match self
+            .0
+            .outbox
+            .edit(client, (chat, prompt.message_id), &text, patience, applies)
+            .await
+        {
+            Ok(edited) => Ok(edited.map(|()| true)),
+            // The message is gone or too old to change.
+            Err(Error::Rejected) => Ok(Some(false)),
+            Err(error) => Err(error),
+        }
     }
 
     /// The thread's topic, made if it has none.

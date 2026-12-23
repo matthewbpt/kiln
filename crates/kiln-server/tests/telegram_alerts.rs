@@ -174,6 +174,12 @@ impl Scene {
             sent["text"].as_str().unwrap().to_owned(),
         )
     }
+
+    fn type_in_topic(&self, update: i64, topic: i64, text: &str) {
+        let mut incoming = message(update, OWNER, "private", text);
+        incoming["message"]["message_thread_id"] = json!(topic);
+        self.bot.push(incoming);
+    }
 }
 
 async fn until(mut ready: impl FnMut() -> bool) {
@@ -198,6 +204,32 @@ fn asks(ctx: &TurnCtx, request: &str, text: &str) -> Vec<Step> {
     };
     questions[0].question = text.into();
     steps.extend(asked);
+    steps
+}
+
+fn asks_several(ctx: &TurnCtx, request: &str) -> Vec<Step> {
+    let mut steps = asks(ctx, request, "Which colours?");
+    let Step::Emit(ProviderEvent::TurnItemUpdated { turn_item }) = &mut steps[2] else {
+        panic!("the question item");
+    };
+    let TurnItemKind::UserInputRequest { questions, .. } = &mut turn_item.kind else {
+        panic!("a question");
+    };
+    let mut second = questions[0].clone();
+    second.id = "name".into();
+    second.question = "What should it be called?".into();
+    second.options.clear();
+    questions[0].id = "colours".into();
+    questions[0].multi_select = true;
+    questions[0].options[0].label = "Red".into();
+    questions[0].options[0].value = Some("red".into());
+    questions[0].options[0].description = "Warm".into();
+    let mut blue = questions[0].options[0].clone();
+    blue.label = "Blue".into();
+    blue.value = Some("blue".into());
+    blue.description = "Cool".into();
+    questions[0].options.push(blue);
+    questions.push(second);
     steps
 }
 
@@ -231,22 +263,34 @@ async fn a_question_shows_what_is_asked_and_alerts_only_shows_the_reason() {
     let mut scene = Scene::paired().await;
     scene.fake.script(|ctx| asks(ctx, "q1", "Ship <it>?"));
     scene.launch("Full").await;
-    let (_, text) = scene.alert("Has a question").await;
+    let (topic, text) = scene.alert("Has a question").await;
     assert_eq!(
         text,
         "Full\nHas a question\n\nReview: Ship &lt;it&gt;?\n\n• Post: Publish the draft\n\n\
          <pre>Full proposed text</pre>"
     );
+    let buttons = scene.buttons("Ship &lt;it&gt;?").await;
 
     scene
         .configure(json!({"action": "setMode", "mode": "alertsOnly"}))
         .await;
+    assert_eq!(
+        scene.tap(2, &buttons[0].1).await,
+        "That button no longer works."
+    );
+    scene.type_in_topic(3, topic, "Post");
+    scene
+        .bot
+        .wait_sent(OWNER, "Kiln is in alerts-only mode")
+        .await;
+    assert!(scene.fake.responses().is_empty());
     scene
         .fake
         .script(|ctx| asks(ctx, "q2", "A private question"));
     scene.launch("Quiet").await;
     let (_, text) = scene.alert("Quiet").await;
     assert_eq!(text, "Quiet\nHas a question");
+    assert!(scene.buttons("Quiet\nHas a question").await.is_empty());
 }
 
 #[tokio::test]
@@ -707,6 +751,219 @@ fn labels(buttons: &[(String, String)]) -> Vec<&str> {
 }
 
 #[tokio::test]
+async fn an_option_answers_a_question_with_remote_approvals_off() {
+    let mut scene = Scene::paired().await;
+    scene
+        .fake
+        .script(|ctx| asks(ctx, "pick", "Publish the draft?"));
+    scene.launch("Review").await;
+
+    let buttons = scene.buttons("Publish the draft?").await;
+    assert_eq!(labels(&buttons), ["Post"]);
+    assert!(buttons[0].1.len() <= 64);
+    assert_eq!(scene.tap(2, &buttons[0].1).await, "Answered.");
+    until(|| !scene.fake.responses().is_empty()).await;
+    assert_eq!(
+        scene.fake.responses()[0].answers,
+        json!({"post": "Post"}).as_object().cloned()
+    );
+    scene.rewritten("Answered.").await;
+    assert_eq!(
+        scene.tap(3, &buttons[0].1).await,
+        "This question is no longer pending."
+    );
+    assert_eq!(scene.fake.responses().len(), 1);
+}
+
+#[tokio::test]
+async fn typed_text_answers_the_question_even_while_new_waits_in_the_same_topic() {
+    let mut scene = Scene::paired().await;
+    scene
+        .fake
+        .script(|ctx| asks(ctx, "pick", "Publish the draft?"));
+    scene.launch("Review").await;
+
+    let (topic, _) = scene.alert("Publish the draft?").await;
+    scene.type_in_topic(2, topic, "/help");
+    scene
+        .bot
+        .wait_sent(OWNER, "/stop — Stop the current run")
+        .await;
+    assert!(scene.fake.responses().is_empty());
+
+    scene.type_in_topic(3, topic, "/new");
+    let projects = scene.buttons("Which project?").await;
+    let (_, project) = projects.iter().find(|(label, _)| label == "Demo").unwrap();
+    let mut picked = press(4, OWNER, project);
+    picked["callback_query"]["message"]["message_thread_id"] = json!(topic);
+    scene.bot.push(picked);
+    scene
+        .bot
+        .wait_for("editMessageText", |p| {
+            p["text"] == "Send the prompt for a new thread in Demo."
+        })
+        .await;
+
+    scene.type_in_topic(5, topic, "Wait until Friday");
+    scene.bot.handled(5).await;
+    until(|| !scene.fake.responses().is_empty()).await;
+    assert_eq!(
+        scene.fake.responses()[0].answers,
+        json!({"post": "Wait until Friday"}).as_object().cloned()
+    );
+    scene.rewritten("Answered.").await;
+    assert_eq!(scene.fake.turns().len(), 1);
+}
+
+#[tokio::test]
+async fn questions_are_asked_in_order_and_submitted_together_after_confirmation() {
+    let mut scene = Scene::paired().await;
+    scene.fake.script(|ctx| asks_several(ctx, "pick"));
+    scene.launch("Colours").await;
+
+    let first = scene.buttons("Which colours?").await;
+    assert_eq!(
+        labels(&first),
+        ["Red", "Blue", "Confirm", "Clear selection"]
+    );
+    assert!(
+        scene
+            .bot
+            .in_topics()
+            .iter()
+            .all(|(_, text)| !text.contains("What should it be called?"))
+    );
+    assert_eq!(scene.tap(2, &first[0].1).await, "Selected: Red");
+    assert_eq!(scene.tap(3, &first[1].1).await, "Selected: Red, Blue");
+    assert_eq!(scene.tap(4, &first[1].1).await, "Already selected.");
+    assert!(scene.fake.responses().is_empty());
+    assert_eq!(scene.tap(5, &first[2].1).await, "Answer saved.");
+
+    scene.rewritten("Answer recorded.").await;
+    let (topic, _) = scene.alert("What should it be called?").await;
+    assert_eq!(
+        scene.tap(6, &first[2].1).await,
+        "This question is no longer pending."
+    );
+    assert!(scene.fake.responses().is_empty());
+    scene.type_in_topic(7, topic, "Sunset");
+    scene.bot.handled(7).await;
+    until(|| !scene.fake.responses().is_empty()).await;
+    assert_eq!(
+        scene.fake.responses()[0].answers,
+        json!({"colours": ["red", "blue"], "name": "Sunset"})
+            .as_object()
+            .cloned()
+    );
+    scene.rewritten("Answered.").await;
+    assert_eq!(scene.fake.turns().len(), 1);
+}
+
+#[tokio::test]
+async fn answers_and_selections_resume_after_a_restart_if_the_request_survives() {
+    let mut scene = Scene::paired().await;
+    let thread = scene.launch("Resume").await;
+    scene.alert("Completed").await;
+    seed_live_questions(&scene, &thread);
+    let scene = scene.restart().await;
+
+    let first = scene.buttons("Where?").await;
+    assert_eq!(scene.tap(2, &first[0].1).await, "Answer saved.");
+    let second = scene.buttons("Which days?").await;
+    assert_eq!(scene.tap(3, &second[0].1).await, "Selected: Monday");
+    scene.bot.handled(3).await;
+    let mut scene = scene.restart().await;
+
+    assert_eq!(scene.tap(4, &second[1].1).await, "Selected: Monday, Friday");
+    assert_eq!(scene.tap(5, &second[2].1).await, "Answered.");
+    let projection = scene
+        .rpc
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": thread}),
+        )
+        .await;
+    assert_eq!(
+        projection["runtimeRequests"][0]["answers"],
+        json!({
+            "place": "office", "days": ["Monday", "Friday"]
+        })
+    );
+    scene.rewritten("Answered.").await;
+    let questions: Vec<_> = scene
+        .settled()
+        .await
+        .into_iter()
+        .filter(|text| text.contains("Has a question"))
+        .collect();
+    assert_eq!(questions.len(), 2);
+}
+
+#[tokio::test]
+async fn when_a_question_is_answered_elsewhere_later_text_is_chat() {
+    let mut scene = Scene::paired().await;
+    scene
+        .fake
+        .script(|ctx| question_then_reply(ctx, "pick", "Done"));
+    let thread = scene.launch("Elsewhere").await;
+    let (topic, _) = scene.alert("Post it?").await;
+    let buttons = scene.buttons("Post it?").await;
+
+    scene
+        .dispatch(json!({
+            "type": "runtime-request.respond", "commandId": "elsewhere", "threadId": thread,
+            "requestId": "pick", "answers": {"post": "No"}
+        }))
+        .await;
+    scene.rewritten("Answered.").await;
+    assert_eq!(
+        scene.tap(2, &buttons[0].1).await,
+        "This question is no longer pending."
+    );
+    scene.type_in_topic(3, topic, "Draft a shorter version");
+    scene.bot.handled(3).await;
+    until(|| scene.fake.turns().len() == 2).await;
+    let projection = scene
+        .rpc
+        .ok(
+            "orchestration.getThreadProjection",
+            json!({"threadId": thread}),
+        )
+        .await;
+    assert!(
+        projection["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "user" && message["text"] == "Draft a shorter version"
+            })
+    );
+    assert_eq!(scene.fake.responses().len(), 1);
+}
+
+#[tokio::test]
+async fn stopping_the_run_removes_the_questions_buttons() {
+    let mut scene = Scene::paired().await;
+    scene
+        .fake
+        .script(|ctx| asks(ctx, "pick", "Publish the draft?"));
+    let thread = scene.launch("Stop").await;
+    let buttons = scene.buttons("Publish the draft?").await;
+    scene
+        .dispatch(json!({
+            "type": "thread.stop", "commandId": "stop", "threadId": thread,
+        }))
+        .await;
+    scene.rewritten("No longer pending.").await;
+    assert_eq!(
+        scene.tap(2, &buttons[0].1).await,
+        "This question is no longer pending."
+    );
+    assert!(scene.fake.responses().is_empty());
+}
+
+#[tokio::test]
 async fn one_tap_approves_and_the_message_says_it_was_answered() {
     let mut scene = Scene::approving().await;
     scene
@@ -1096,6 +1353,60 @@ fn seed_live_approval(scene: &Scene, thread: &str, command: &str) {
                 "responseCapability": {"type": "live", "providerSessionId":
                     projection.provider_sessions[0].id},
                 "createdAt": at, "resolvedAt": null,
+            }),
+        ),
+    ] {
+        let event: DomainEvent = serde_json::from_value(json!({
+            "id": event, "threadId": thread, "occurredAt": at, "type": kind, "payload": payload,
+        }))
+        .unwrap();
+        commit(store, event);
+    }
+}
+
+/// Recovery cancels live runs. Put the pending card on a finished run to exercise the sweep
+/// and the persisted draft for a request that stays pending across recovery.
+fn seed_live_questions(scene: &Scene, thread: &str) {
+    use kiln_protocol::{ids::ThreadId, orchestration::DomainEvent};
+    let store = scene.harness.server.orchestrator().store();
+    let projection = store
+        .thread_projection(&ThreadId::new(thread))
+        .unwrap()
+        .unwrap();
+    let at = projection.updated_at;
+    let node = &projection.nodes[0].id;
+    let run = &projection.runs[0].id;
+    for (event, kind, payload) in [
+        (
+            "seeded-questions",
+            "turn-item.updated",
+            json!({
+                "id": "seeded-questions", "type": "user_input_request", "requestId": "seeded",
+                "threadId": thread, "runId": run, "nodeId": node,
+                "providerThreadId": null, "providerTurnId": null, "parentItemId": null,
+                "ordinal": 900, "status": "waiting", "title": null, "startedAt": at,
+                "completedAt": null, "updatedAt": at,
+                "questions": [
+                    {"id": "place", "header": "Place", "question": "Where?", "options": [
+                        {"label": "Office", "value": "office", "description": "On site"}
+                    ]},
+                    {"id": "days", "header": "Days", "question": "Which days?",
+                     "multiSelect": true, "required": true, "allowCustomAnswer": false, "options": [
+                        {"label": "Monday", "description": "Start of the week"},
+                        {"label": "Friday", "description": "End of the week"}
+                    ]}
+                ],
+            }),
+        ),
+        (
+            "seeded-request",
+            "runtime-request.updated",
+            json!({
+                "id": "seeded", "nodeId": node, "providerTurnId": null, "nativeRequestRef": null,
+                "kind": "user_input", "status": "pending", "createdAt": at, "resolvedAt": null,
+                "responseCapability": {
+                    "type": "live", "providerSessionId": projection.provider_sessions[0].id,
+                },
             }),
         ),
     ] {
