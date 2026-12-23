@@ -5,6 +5,13 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
+use super::{
+    CHANGED, Service,
+    client::{BotClient, Text},
+    commands::COMMAND_FAILED,
+    gate::Grant,
+    notify::Recipient,
+};
 use chrono::{DateTime, Utc};
 use kiln_domain::alerts::{Target, listed_ancestor, thread_target};
 use kiln_protocol::{
@@ -12,14 +19,6 @@ use kiln_protocol::{
     orchestration::{ProviderFailureClass, RuntimeRequestKind, ShellThreadStatus, ThreadShell},
 };
 use kiln_store::TelegramMenuAction;
-use tokio::sync::watch;
-
-use super::{
-    CHANGED, Service,
-    client::{BotClient, Text},
-    commands::COMMAND_FAILED,
-    notify::Recipient,
-};
 
 const PAGE_SIZE: usize = 8;
 const TITLE_LIMIT: usize = 36;
@@ -85,7 +84,7 @@ impl Service {
     pub(super) async fn threads_page(
         &self,
         page: usize,
-        connection: &watch::Receiver<u64>,
+        grant: Grant,
     ) -> Result<Text, &'static str> {
         let snapshot = self
             .0
@@ -158,7 +157,7 @@ impl Service {
         self.menu_text(
             format!("Active threads ({}/{pages})", page + 1),
             rows,
-            connection,
+            grant,
         )
     }
 
@@ -167,19 +166,19 @@ impl Service {
         client: &BotClient,
         recipient: Recipient,
         thread: &ThreadId,
-        connection: &watch::Receiver<u64>,
+        grant: Grant,
     ) -> Result<Text, &'static str> {
         if self.active_thread(thread)?.is_none() {
             return Ok("That thread is archived or deleted.".into());
         }
         let applies = async || {
-            self.full_content(connection)
+            self.may_act(grant)
                 && self
                     .active_thread(thread)
                     .is_ok_and(|thread| thread.is_some())
         };
         let topic = match self
-            .open_thread_topic(recipient, client, thread, applies)
+            .open_thread_topic(recipient, client, thread, grant, applies)
             .await
         {
             Ok(Some(topic)) => topic,

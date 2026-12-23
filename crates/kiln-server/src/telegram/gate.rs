@@ -1,0 +1,77 @@
+//! What makes a settings change final. Work the paired chat asked for, and content composed for
+//! it, carries a [`Grant`] from when it started. A commit or a send passes the gate only while
+//! the grant holds, and a settings change waits for those already past it. So once a change
+//! reports success, nothing older can still commit or begin sending.
+//!
+//! Only the last step goes through the gate. Slow work is done outside it, and it is never held
+//! while waiting for Telegram.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+#[derive(Default)]
+pub(super) struct Gate {
+    lock: RwLock<()>,
+    content: AtomicU64,
+    approvals: AtomicU64,
+}
+
+/// The authority something was started or composed under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Grant {
+    content: u64,
+    approvals: u64,
+    /// Whether it also stands on remote approvals being on.
+    for_approvals: bool,
+}
+
+impl Grant {
+    pub fn for_approvals(self) -> Self {
+        Self {
+            for_approvals: true,
+            ..self
+        }
+    }
+}
+
+impl Gate {
+    pub fn grant(&self) -> Grant {
+        Grant {
+            content: self.content.load(Ordering::SeqCst),
+            approvals: self.approvals.load(Ordering::SeqCst),
+            for_approvals: false,
+        }
+    }
+
+    pub fn holds(&self, grant: Grant) -> bool {
+        self.holds_content(grant)
+            && (!grant.for_approvals || grant.approvals == self.approvals.load(Ordering::SeqCst))
+    }
+
+    /// Whether the chat still has what it had then: the same bot, account and mode.
+    pub fn holds_content(&self, grant: Grant) -> bool {
+        grant.content == self.content.load(Ordering::SeqCst)
+    }
+
+    /// Held over a commit or the start of a request. `None`: the grant no longer holds.
+    pub async fn pass(&self, grant: Grant) -> Option<RwLockReadGuard<'_, ()>> {
+        let pass = self.lock.read().await;
+        self.holds(grant).then_some(pass)
+    }
+
+    /// Held by a settings change while it takes effect.
+    pub async fn change(&self) -> RwLockWriteGuard<'_, ()> {
+        self.lock.write().await
+    }
+
+    /// Ends every grant. Call only while holding [`Self::change`].
+    pub fn revoke(&self) {
+        self.content.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Ends the grants that stand on remote approvals. Call only while holding [`Self::change`].
+    pub fn revoke_approvals(&self) {
+        self.approvals.fetch_add(1, Ordering::SeqCst);
+    }
+}

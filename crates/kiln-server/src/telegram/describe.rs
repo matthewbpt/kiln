@@ -7,9 +7,10 @@ use kiln_protocol::telegram::Mode;
 use kiln_protocol::{
     ids::{RunId, RuntimeRequestId, ThreadId, TurnItemId},
     orchestration::{
-        ApprovalDecision, ApprovalRequestItem, ItemStatus, LinkRequestStatus, ProviderRequestKind,
-        ResponseCapability, RunStatus, RuntimeRequestKind, RuntimeRequestStatus,
-        SecretRequestStatus, ThreadProjection, TurnItem, TurnItemBody, UserInputQuestion,
+        ApprovalDecision, ApprovalRequestItem, ItemStatus, LinkRequestStatus,
+        PendingRuntimeRequestSummary, ProviderRequestKind, ResponseCapability, RunStatus,
+        RuntimeRequestKind, RuntimeRequestStatus, SecretRequestStatus, ThreadProjection, TurnItem,
+        TurnItemBody, UserInputQuestion,
     },
 };
 use kiln_providers::events::PrivateDetails;
@@ -45,6 +46,10 @@ pub(super) enum What {
 }
 
 impl What {
+    pub(super) fn is_ask(&self) -> bool {
+        matches!(self, Self::Ask { .. })
+    }
+
     /// Names the alert for as long as its record is kept.
     pub(super) fn key(&self, thread: &ThreadId) -> String {
         match self {
@@ -165,6 +170,10 @@ pub(super) fn describe(
             if source.thread.archived_at.is_some() || !asks(source).contains(ask) {
                 return None;
             }
+            // A follow-up to an answer is part of a conversation already under way.
+            if *step == 0 && held_by_snooze(thread, source, ask, now) {
+                return None;
+            }
             match ask {
                 Ask::Request(id) => Some(approval_request(source, id, private)),
                 Ask::Question(id) if asks_for_a_secret(source, id, private) => {
@@ -189,6 +198,9 @@ pub(super) fn describe(
                 return None;
             }
             let shell = kiln_domain::thread_shell(thread);
+            if kiln_domain::is_snoozed(&shell, now) {
+                return None;
+            }
             let mut details: Vec<Block> = shell
                 .last_error
                 .flatten()
@@ -217,6 +229,42 @@ pub(super) fn describe(
             })
         }
     }
+}
+
+/// Whether the thread's snooze covers this ask. As on the desktop, an approval always wakes a
+/// thread, and a question or card does when it is raised after the snooze began.
+fn held_by_snooze(
+    thread: &ThreadProjection,
+    source: &ThreadProjection,
+    ask: &Ask,
+    now: DateTime<Utc>,
+) -> bool {
+    let mut shell = kiln_domain::thread_shell(thread);
+    // The one asking, which may be a child of this thread.
+    shell.pending_runtime_request = match ask {
+        Ask::Request(id) | Ask::Question(id) => source
+            .runtime_requests
+            .iter()
+            .find(|request| &request.id == id)
+            .map(|request| PendingRuntimeRequestSummary {
+                id: request.id.clone(),
+                kind: request.kind,
+                created_at: request.created_at,
+                blocking: None,
+                user_only: None,
+            }),
+        Ask::Card(_) => None,
+    }
+    .into();
+    let raised_since = match (ask, shell.snoozed_at.flatten()) {
+        (Ask::Card(id), Some(snoozed_at)) => source
+            .turn_items
+            .iter()
+            .filter_map(TurnItem::known)
+            .any(|item| &item.id == id && item.started_at.is_some_and(|at| at > snoozed_at)),
+        _ => false,
+    };
+    !raised_since && kiln_domain::is_snoozed(&shell, now)
 }
 
 fn completed(thread: &ThreadProjection, run: &RunId) -> Alert {

@@ -1,29 +1,29 @@
 //! Answers to provider questions from the paired chat.
 
+use super::{Service, gate::Grant, messages::Routed, notify::Recipient};
+use crate::orchestrator::DispatchError;
 use kiln_protocol::{
     ids::{RuntimeRequestId, ThreadId},
     orchestration::{
         Command, ResponseCapability, RuntimeRequestKind, RuntimeRequestStatus, ThreadProjection,
         TurnItem, TurnItemBody, UserInputQuestion,
     },
-    telegram::Mode,
 };
 use kiln_store::{
     TelegramButton, TelegramChoice, TelegramQuestionChoice as Choice, TelegramQuestionDraft,
+    TelegramRoute,
 };
 use serde_json::{Map, Value, json};
-use tokio::sync::watch;
-
-use super::{Service, notify::Recipient};
-use crate::orchestrator::DispatchError;
 
 const STALE: &str = "This question is no longer pending.";
 const UNAVAILABLE: &str = "Could not answer a Telegram question.";
-
-pub(super) enum TextAnswer {
-    PassThrough,
-    Handled(Option<String>),
-}
+pub(super) const ANSWERED: &str = "Answered.";
+const ON_ITS_WAY: &str =
+    "The question here is still on its way, so nothing was sent. Answer it when it arrives.";
+const SNOOZED: &str = "This thread is snoozed and has a question waiting, so nothing was sent. Unsnooze it, or \
+     answer in Kiln.";
+/// How long typed text waits for a question that is being sent right now.
+const SHOWING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub(super) fn pending_questions<'a>(
     source: &'a ThreadProjection,
@@ -50,6 +50,31 @@ pub(super) fn pending_questions<'a>(
             }
             _ => None,
         })
+}
+
+/// The questions of a thread that a live session is waiting on. One whose details have not
+/// arrived yet counts, with none; one that neither text nor a button can answer does not.
+fn answerable(
+    source: &ThreadProjection,
+) -> impl Iterator<Item = (&ThreadId, &RuntimeRequestId, &[UserInputQuestion])> {
+    source.runtime_requests.iter().filter_map(|request| {
+        let live = source.thread.deleted_at.is_none()
+            && source.thread.archived_at.is_none()
+            && request.kind == RuntimeRequestKind::UserInput
+            && request.status == RuntimeRequestStatus::Pending
+            && matches!(request.response_capability, ResponseCapability::Live { .. });
+        if !live {
+            return None;
+        }
+        let questions = pending_questions(source, &request.id).unwrap_or_default();
+        let closed =
+            |q: &UserInputQuestion| q.options.is_empty() && q.allow_custom_answer == Some(false);
+        (!questions.first().is_some_and(closed)).then_some((
+            &source.thread.id,
+            &request.id,
+            questions,
+        ))
+    })
 }
 
 enum Input<'a> {
@@ -129,73 +154,87 @@ fn apply_input(
 }
 
 impl Service {
-    pub(super) async fn answer_question_text(
+    /// Takes typed text as the answer to the question waiting in this topic, going by the
+    /// requests themselves rather than by what has been delivered. `None`: nothing is asked.
+    pub(super) async fn route_answer(
         &self,
         recipient: Recipient,
-        topic_thread: &ThreadId,
+        thread: &ThreadId,
+        sources: &[ThreadProjection],
         command_id: &str,
         text: &str,
-        connection: &watch::Receiver<u64>,
-    ) -> Result<TextAnswer, &'static str> {
-        let store = &self.0.storage.store;
-        let drafts = store
-            .telegram_question_drafts(
+        grant: Grant,
+    ) -> Result<Option<Routed>, &'static str> {
+        let waiting: Vec<_> = sources.iter().flat_map(answerable).collect();
+        if waiting.is_empty() {
+            return Ok(None);
+        }
+        let shown = match self.shown_question(recipient, thread, &waiting)? {
+            Some(shown) => Some(shown),
+            None => {
+                // It may have just landed and not yet be recorded.
+                let _ = tokio::time::timeout(SHOWING_WAIT, self.0.showing.lock()).await;
+                self.shown_question(recipient, thread, &waiting)?
+            }
+        };
+        if let Some((draft, questions)) = shown {
+            let input = Input::Text(text);
+            let route = self
+                .take_answer(recipient, draft, questions, input, Some(command_id), grant)
+                .await?;
+            return Ok(Some(match route {
+                Some(route) => Routed::To(route),
+                None => Routed::Reply(STALE.into()),
+            }));
+        }
+        let snoozed = self
+            .active_thread(thread)?
+            .is_some_and(|shell| kiln_domain::is_snoozed(&shell, self.0.options.clock.now()));
+        let route = TelegramRoute::Say {
+            text: Some(if snoozed { SNOOZED } else { ON_ITS_WAY }.into()),
+        };
+        self.0
+            .storage
+            .store
+            .save_telegram_route(
                 recipient.bot_id,
                 recipient.account.chat_id,
-                topic_thread,
                 command_id,
+                &route,
+                self.now(),
             )
             .map_err(|_| UNAVAILABLE)?;
-        if drafts.iter().any(Option::is_none) {
-            return Ok(TextAnswer::Handled(None));
-        }
-        let drafts = || drafts.iter().flatten();
-        let replay = drafts().find(|draft| {
-            draft
-                .last_input
-                .as_ref()
-                .is_some_and(|(id, _)| id == command_id)
-        });
-        // A replay belongs to the same request, even if another question is now waiting here.
-        for draft in replay
-            .into_iter()
-            .chain(drafts().filter(|_| replay.is_none()))
-        {
-            if replay.is_some()
-                && draft
-                    .last_input
-                    .as_ref()
-                    .is_some_and(|(_, step)| *step != draft.step)
-            {
-                break;
-            }
-            let projection = self.question_source(&draft.thread_id).await?;
-            let Some(questions) = projection
-                .as_ref()
-                .and_then(|source| pending_questions(source, &draft.request_id))
-                .filter(|questions| draft.step < questions.len())
-            else {
-                continue;
-            };
-            let answer = self
-                .apply_answer(
-                    recipient,
-                    draft.clone(),
-                    questions,
-                    command_id,
-                    Input::Text(text),
-                    connection,
+        Ok(Some(Routed::To(route)))
+    }
+
+    /// The first of these questions whose current step the chat has been shown in full.
+    fn shown_question<'a>(
+        &self,
+        recipient: Recipient,
+        thread: &ThreadId,
+        waiting: &[(&'a ThreadId, &'a RuntimeRequestId, &'a [UserInputQuestion])],
+    ) -> Result<Option<(TelegramQuestionDraft, &'a [UserInputQuestion])>, &'static str> {
+        for &(source, request, questions) in waiting {
+            let draft = self
+                .0
+                .storage
+                .store
+                .telegram_question_draft(
+                    recipient.bot_id,
+                    recipient.account.chat_id,
+                    source,
+                    request,
                 )
-                .await?;
-            return Ok(TextAnswer::Handled(
-                (!matches!(answer.as_str(), "Answered." | "Answer saved.")).then_some(answer),
-            ));
+                .map_err(|_| UNAVAILABLE)?;
+            if let Some(draft) = draft.filter(|draft| {
+                &draft.topic_thread_id == thread
+                    && draft.shown == Some(draft.step)
+                    && draft.step < questions.len()
+            }) {
+                return Ok(Some((draft, questions)));
+            }
         }
-        Ok(if replay.is_some() {
-            TextAnswer::Handled(None)
-        } else {
-            TextAnswer::PassThrough
-        })
+        Ok(None)
     }
 
     pub(super) async fn answer_question_press(
@@ -203,7 +242,7 @@ impl Service {
         recipient: Recipient,
         command_id: &str,
         button: TelegramButton,
-        connection: &watch::Receiver<u64>,
+        grant: Grant,
     ) -> Result<String, &'static str> {
         let TelegramChoice::Question { step, action } = button.choice else {
             return Ok(STALE.into());
@@ -226,40 +265,50 @@ impl Service {
         else {
             return Ok(STALE.into());
         };
-        self.apply_answer(
-            recipient,
-            draft,
-            questions,
-            command_id,
-            Input::Button(action),
-            connection,
+        let input = Input::Button(action);
+        Ok(
+            match self
+                .take_answer(recipient, draft, questions, input, None, grant)
+                .await?
+            {
+                Some(TelegramRoute::Answer {
+                    thread_id,
+                    request_id,
+                    answers,
+                }) => {
+                    self.submit_question(&thread_id, &request_id, command_id, answers, grant)
+                        .await?
+                }
+                Some(TelegramRoute::Say { text }) => text.unwrap_or_else(|| "Answer saved.".into()),
+                _ => STALE.into(),
+            },
         )
-        .await
     }
 
-    async fn apply_answer(
+    /// Saves what an answer does to the draft, and returns what is left to do: submit every
+    /// answer, or say something. A typed one's route is saved with it, under `command_id`.
+    /// `None`: the question is no longer the chat's to answer.
+    async fn take_answer(
         &self,
         recipient: Recipient,
         mut draft: TelegramQuestionDraft,
         questions: &[UserInputQuestion],
-        command_id: &str,
         input: Input<'_>,
-        connection: &watch::Receiver<u64>,
-    ) -> Result<String, &'static str> {
+        command_id: Option<&str>,
+        grant: Grant,
+    ) -> Result<Option<TelegramRoute>, &'static str> {
         let question = &questions[draft.step];
-        if matches!(input, Input::Text(_)) {
-            draft.last_input = Some((command_id.into(), draft.step));
-        }
-        let next = apply_input(question, &mut draft, input);
-        let advanced = matches!(next, Next::Advance(_));
-        let mut final_answer = None;
-        let reply = match next {
-            Next::Stay(reply) => reply,
+        let mut advanced = false;
+        let route = match apply_input(question, &mut draft, input) {
+            Next::Stay(reply) => TelegramRoute::Say { text: Some(reply) },
             Next::Advance(value) if draft.step + 1 == questions.len() => {
                 let mut answers = draft.answers.clone();
                 answers.extend(value.map(|value| (question.id.clone(), value)));
-                final_answer = Some(answers);
-                "Answered.".into()
+                TelegramRoute::Answer {
+                    thread_id: draft.thread_id.clone(),
+                    request_id: draft.request_id.clone(),
+                    answers,
+                }
             }
             Next::Advance(value) => {
                 draft
@@ -267,39 +316,33 @@ impl Service {
                     .extend(value.map(|value| (question.id.clone(), value)));
                 draft.selected.clear();
                 draft.step += 1;
-                "Answer saved.".into()
+                advanced = true;
+                TelegramRoute::Say { text: None }
             }
         };
+        // Passed, so that a revoked chat cannot save an answer under its old pairing.
+        let pass = self.0.gate.pass(grant).await;
+        let record = command_id.map(|id| (id, &route, self.now()));
+        if pass.is_none()
+            || !self.may_act(grant)
+            || !self
+                .0
+                .storage
+                .store
+                .save_telegram_question_draft(
+                    recipient.bot_id,
+                    recipient.account.chat_id,
+                    &draft,
+                    record,
+                )
+                .map_err(|_| UNAVAILABLE)?
         {
-            // Held so a revoked chat cannot save an answer under its old pairing.
-            let state = self.0.state.lock().unwrap();
-            if state.config.mode != Mode::FullContent
-                || connection.has_changed().unwrap_or(true)
-                || state.config.paired != Some(recipient.account)
-                || state.config.bot.as_ref().map(|bot| bot.id) != Some(recipient.bot_id)
-                || !self
-                    .0
-                    .storage
-                    .store
-                    .save_telegram_question_draft(
-                        recipient.bot_id,
-                        recipient.account.chat_id,
-                        &draft,
-                    )
-                    .map_err(|_| UNAVAILABLE)?
-            {
-                return Ok(STALE.into());
-            }
-        }
-        if let Some(answers) = final_answer {
-            return self
-                .submit_question(&draft.thread_id, &draft.request_id, command_id, answers)
-                .await;
+            return Ok(None);
         }
         if advanced {
             self.0.question_changed.notify_one();
         }
-        Ok(reply)
+        Ok(Some(route))
     }
 
     async fn question_source(
@@ -313,12 +356,13 @@ impl Service {
             .map_err(|_| UNAVAILABLE)
     }
 
-    async fn submit_question(
+    pub(super) async fn submit_question(
         &self,
         thread: &ThreadId,
         request: &RuntimeRequestId,
         command_id: &str,
         answers: Map<String, Value>,
+        grant: Grant,
     ) -> Result<String, &'static str> {
         let command: Command = serde_json::from_value(json!({
             "type": "runtime-request.respond",
@@ -328,9 +372,11 @@ impl Service {
             "answers": answers,
         }))
         .map_err(|_| UNAVAILABLE)?;
-        self.0.options.pauses.reach(super::pauses::COMMIT).await;
+        let Some(_pass) = self.authorize(grant).await else {
+            return Ok(STALE.into());
+        };
         match self.0.orchestrator.dispatch(command).await {
-            Ok(_) => Ok("Answered.".into()),
+            Ok(_) => Ok(ANSWERED.into()),
             Err(DispatchError::Rejected(reason)) => {
                 let projection = self.question_source(thread).await?;
                 Ok(

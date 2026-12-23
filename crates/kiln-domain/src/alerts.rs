@@ -172,6 +172,24 @@ impl ThreadState {
     }
 }
 
+impl<Id> ThreadState<Id> {
+    /// The thread before anything happened in it: what a watcher that did not see it made is
+    /// shown first, so that what it has already done counts as a change.
+    pub fn as_begun(self) -> Self {
+        Self {
+            working: false,
+            failed: false,
+            latest_run_ok: false,
+            latest_run_id: None,
+            completed_at: None,
+            pending_request: None,
+            pending_guest_messages: 0,
+            stop_requested: false,
+            ..self
+        }
+    }
+}
+
 impl From<&ThreadProjection> for ThreadState {
     /// The server's view of a thread. Guest messages and the triggering message of a
     /// background wake are only in the projection. Leave deleted threads out of the snapshot.

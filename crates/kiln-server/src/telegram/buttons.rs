@@ -1,24 +1,21 @@
 //! What a button press from the paired account does. A button's data is an opaque id; what it
 //! stands for is looked up, so it survives a restart and can be revoked.
 
-use kiln_protocol::{
-    orchestration::{ApprovalDecision, Command, RuntimeRequestStatus},
-    telegram::Mode,
-};
-use kiln_store::{TelegramButton, TelegramChoice, TelegramMenuAction};
-use serde_json::json;
-use tokio::sync::watch;
-
 use super::{
     CHANGED, Service,
     client::{BotClient, Button, Text},
+    gate::Grant,
+    messages,
     notify::Recipient,
     poll::Reply,
     updates::Press,
 };
 use crate::orchestrator::DispatchError;
+use kiln_protocol::orchestration::{ApprovalDecision, Command, RuntimeRequestStatus};
+use kiln_store::{TelegramButton, TelegramChoice, TelegramMenuAction};
+use serde_json::json;
 
-const GONE: &str = "That button no longer works.";
+pub(super) const GONE: &str = "That button no longer works.";
 const NOT_PENDING: &str = "This request is no longer pending.";
 /// The most `answerCallbackQuery` takes.
 const ANSWER_LIMIT: usize = 200;
@@ -33,9 +30,13 @@ impl Service {
         recipient: Recipient,
         update_id: i64,
         press: &Press,
-        connection: &watch::Receiver<u64>,
+        grant: Grant,
     ) -> Result<Vec<Reply>, &'static str> {
         let (bot_id, chat_id) = (recipient.bot_id, recipient.account.chat_id);
+        let command_id = || {
+            let press = format_args!("press:{}", press.id);
+            messages::command_id(bot_id, chat_id, update_id, press)
+        };
         if let Some(data) = &press.data
             && let Some((action, offered_at)) = self
                 .0
@@ -43,27 +44,25 @@ impl Service {
                 .store
                 .telegram_menu_button(data)
                 .map_err(|_| UNREADABLE)?
-            && self.full_content(connection)
+            && self.may_act(grant)
         {
             let here = |text| Reply::new(chat_id, press.message.message_thread_id, text);
             return Ok(match action {
                 TelegramMenuAction::SnoozeThread { thread_id, minutes } => {
-                    let command_id = format!(
-                        "telegram:{bot_id}:{chat_id}:{update_id}:snooze:{}",
-                        press.id
-                    );
-                    let answer = self.snooze_thread(thread_id, minutes, command_id).await?;
+                    let answer = self
+                        .snooze_thread(thread_id, minutes, command_id(), grant)
+                        .await?;
                     answer_press(client, press, &answer).await;
                     Vec::new()
                 }
                 TelegramMenuAction::ThreadPage { page } => {
                     answer_press(client, press, "").await;
-                    vec![here(self.threads_page(page, connection).await?)]
+                    vec![here(self.threads_page(page, grant).await?)]
                 }
                 TelegramMenuAction::OpenThread { thread_id } => {
                     answer_press(client, press, "").await;
                     vec![here(
-                        self.open_thread(client, recipient, &thread_id, connection)
+                        self.open_thread(client, recipient, &thread_id, grant)
                             .await?,
                     )]
                 }
@@ -72,7 +71,7 @@ impl Service {
                         (bot_id, chat_id),
                         (action, offered_at),
                         &press.message,
-                        connection,
+                        grant,
                     )?;
                     answer_press(client, press, &answer).await;
                     reply.into_iter().collect()
@@ -90,13 +89,10 @@ impl Service {
         };
         let answer = match button {
             Some(button) if matches!(button.choice, TelegramChoice::Decision(_)) => {
-                let command_id = format!("telegram:{bot_id}:{update_id}");
-                self.respond(command_id, button).await?
+                self.respond(command_id(), button, grant).await?
             }
             Some(button) => {
-                let command_id =
-                    format!("telegram:{bot_id}:{chat_id}:{update_id}:press:{}", press.id);
-                self.answer_question_press(recipient, &command_id, button, connection)
+                self.answer_question_press(recipient, &command_id(), button, grant)
                     .await?
             }
             None => GONE.into(),
@@ -105,17 +101,12 @@ impl Service {
         Ok(Vec::new())
     }
 
-    pub(super) fn full_content(&self, connection: &watch::Receiver<u64>) -> bool {
-        let state = self.0.state.lock().unwrap();
-        state.config.mode == Mode::FullContent && !connection.has_changed().unwrap_or(true)
-    }
-
     /// Builds a keyboard of opaque actions before it can be delivered to the paired account.
     pub(super) fn menu_text(
         &self,
         text: String,
         rows: Vec<Vec<(String, TelegramMenuAction)>>,
-        connection: &watch::Receiver<u64>,
+        grant: Grant,
     ) -> Result<Text, &'static str> {
         let mut actions = Vec::new();
         let buttons = rows
@@ -130,8 +121,7 @@ impl Service {
                     .collect()
             })
             .collect();
-        let state = self.0.state.lock().unwrap();
-        if state.config.mode != Mode::FullContent || connection.has_changed().unwrap_or(true) {
+        if !self.may_act(grant) {
             return Err(CHANGED);
         }
         self.0
@@ -151,15 +141,14 @@ impl Service {
         &self,
         command_id: String,
         button: TelegramButton,
+        grant: Grant,
     ) -> Result<String, &'static str> {
         let TelegramChoice::Decision(decision) = button.choice else {
             return Ok(GONE.into());
         };
-        {
-            let state = self.0.state.lock().unwrap();
-            if !(state.config.remote_approvals && state.config.mode == Mode::FullContent) {
-                return Ok(GONE.into());
-            }
+        let grant = grant.for_approvals();
+        if !(self.may_act(grant) && self.0.state.lock().unwrap().config.remote_approvals) {
+            return Ok(GONE.into());
         }
         if !self.is_pending(&button).await? {
             return Ok(NOT_PENDING.into());
@@ -172,7 +161,9 @@ impl Service {
             "decision": decision,
         }))
         .map_err(|_| UNREADABLE)?;
-        self.0.options.pauses.reach(super::pauses::COMMIT).await;
+        let Some(_pass) = self.authorize(grant).await else {
+            return Ok(GONE.into());
+        };
         match self.0.orchestrator.dispatch(command).await {
             Ok(_) => Ok(match decision {
                 ApprovalDecision::Accept => "Approved.",
@@ -212,4 +203,16 @@ async fn answer_press(client: &BotClient, press: &Press, answer: &str) {
     // A late answer is refused; that is no reason to handle the press again.
     let answer: String = answer.chars().take(ANSWER_LIMIT).collect();
     let _ = client.answer_press(&press.id, &answer).await;
+}
+
+/// The row that turns the pages of a menu, if it has more than one.
+pub(super) fn page_turns(
+    page: usize,
+    pages: usize,
+    action: impl Fn(usize) -> TelegramMenuAction,
+) -> Option<Vec<(String, TelegramMenuAction)>> {
+    let previous = (page > 0).then(|| ("‹ Previous".to_owned(), action(page - 1)));
+    let next = (page + 1 < pages).then(|| ("Next ›".to_owned(), action(page + 1)));
+    let row: Vec<_> = previous.into_iter().chain(next).collect();
+    (!row.is_empty()).then_some(row)
 }

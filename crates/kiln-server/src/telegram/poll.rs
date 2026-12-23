@@ -9,8 +9,9 @@ use tokio::{
 };
 
 use super::{
-    SAVE_ERROR, Service,
+    BACKOFF_CAP, SAVE_ERROR, Service,
     client::{BotClient, Error, Text},
+    gate::Grant,
     notify::Recipient,
     outbox::Patience,
     updates::{Incoming, Message, Update},
@@ -19,7 +20,6 @@ use super::{
 /// After a week without updates Telegram may restart `update_id` anywhere, so an offset saved
 /// longer ago than this is not sent. Nothing that old is still queued (Telegram keeps a day).
 const OFFSET_LIFETIME_SECS: i64 = 6 * 24 * 60 * 60;
-const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// A message to send once its update is saved.
 pub(super) struct Reply {
@@ -71,9 +71,9 @@ impl Service {
         &self,
         client: &BotClient,
         connection: &watch::Receiver<u64>,
-        mut queue: mpsc::UnboundedReceiver<Reply>,
+        mut queue: mpsc::UnboundedReceiver<(Grant, Reply)>,
     ) {
-        while let Some(reply) = queue.recv().await {
+        while let Some((grant, reply)) = queue.recv().await {
             let applies = async || !connection.has_changed().unwrap_or(true);
             let outbox = &self.0.outbox;
             let sent = match reply.edit {
@@ -83,33 +83,17 @@ impl Service {
                         (reply.chat_id, message),
                         &reply.text,
                         Patience::Brief,
+                        grant,
                         applies,
                     )
                     .await
                     .map(drop),
                 None => {
-                    let sent = outbox
-                        .send(
-                            client,
-                            (reply.chat_id, reply.topic),
-                            &reply.text,
-                            Patience::Brief,
-                            applies,
-                        )
-                        .await;
-                    match sent {
-                        Ok(Some(sent)) if reply.topic.is_some() && sent.topic != reply.topic => {
-                            let _ = outbox
-                                .run(
-                                    Patience::Brief,
-                                    async || true,
-                                    || client.delete(reply.chat_id, sent.message_id),
-                                )
-                                .await;
-                            Err(Error::TopicGone)
-                        }
-                        result => result.map(drop),
-                    }
+                    let to = (reply.chat_id, reply.topic);
+                    outbox
+                        .send(client, to, &reply.text, Patience::Brief, grant, applies)
+                        .await
+                        .map(drop)
                 }
             };
             self.set_send_problem(connection, sent.err().map(Error::message));
@@ -122,7 +106,7 @@ impl Service {
         bot: &TelegramBot,
         client: &BotClient,
         connection: &watch::Receiver<u64>,
-        replies: mpsc::UnboundedSender<Reply>,
+        replies: mpsc::UnboundedSender<(Grant, Reply)>,
     ) {
         // Only the waits are cut short by a change: an update being handled is finished.
         let mut changed = connection.clone();
@@ -152,7 +136,7 @@ impl Service {
                         _ = changed.changed() => return,
                         () = sleep(delay.unwrap_or(backoff)) => {}
                     }
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    backoff = (backoff * 2).min(BACKOFF_CAP);
                 }
             }
         }
@@ -192,15 +176,15 @@ impl Service {
         client: &BotClient,
         connection: &watch::Receiver<u64>,
         updates: Vec<Update>,
-        replies: &mpsc::UnboundedSender<Reply>,
+        replies: &mpsc::UnboundedSender<(Grant, Reply)>,
     ) -> Result<(), (&'static str, Option<Duration>)> {
         for update in updates {
-            let said = self
+            let (grant, said) = self
                 .handle(bot.id, client, &update, connection)
                 .await
                 .map_err(|problem| (problem, None))?;
             for reply in said {
-                let _ = replies.send(reply);
+                let _ = replies.send((grant, reply));
             }
         }
         Ok(())
@@ -214,30 +198,24 @@ impl Service {
         client: &BotClient,
         update: &Update,
         connection: &watch::Receiver<u64>,
-    ) -> Result<Vec<Reply>, &'static str> {
-        let paired = {
+    ) -> Result<(Grant, Vec<Reply>), &'static str> {
+        let (paired, grant) = {
             let state = self.0.state.lock().unwrap();
             // Nothing is done for an account that has just been revoked.
             if connection.has_changed().unwrap_or(true) {
-                return Ok(Vec::new());
+                return Ok((self.0.gate.grant(), Vec::new()));
             }
-            state.config.paired
+            (state.config.paired, self.0.gate.grant())
         };
         let reply = match update.authenticate(paired) {
             Incoming::Unpaired { account, message } => {
-                return self.pair(bot_id, update.update_id, account, message, connection);
+                let said = self.pair(bot_id, update.update_id, account, message, connection)?;
+                return Ok((grant, said));
             }
             Incoming::Paired(message) => {
                 let account = paired.expect("paired");
-                self.on_message(
-                    client,
-                    bot_id,
-                    update.update_id,
-                    account,
-                    message,
-                    connection,
-                )
-                .await?
+                self.on_message(client, bot_id, update.update_id, account, message, grant)
+                    .await?
             }
             Incoming::Pressed(press) => {
                 let account = paired.expect("paired");
@@ -246,14 +224,14 @@ impl Service {
                     Recipient { bot_id, account },
                     update.update_id,
                     press,
-                    connection,
+                    grant,
                 )
                 .await?
             }
             Incoming::Ignored => Vec::new(),
         };
         self.checkpoint(bot_id, update.update_id, None)?;
-        Ok(reply)
+        Ok((grant, reply))
     }
 
     fn checkpoint(
@@ -299,6 +277,10 @@ impl Service {
             config.paired = Some(account);
             config
         });
+        if pairs.is_some() {
+            // Before the pairing is saved: doing this without it changes nothing that matters.
+            self.ask_again();
+        }
         // Pairing and offset advance in one transaction. The reply is sent afterwards and is
         // best-effort: a replay after a restart must not send one twice.
         self.checkpoint(bot_id, update_id, pairs.as_ref())?;

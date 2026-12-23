@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use crate::orchestrator::{InitialMessage, LaunchInput};
 use kiln_domain::new_thread;
 use kiln_git::repo::{self, ListRefs};
 use kiln_protocol::{
@@ -15,16 +16,15 @@ use kiln_protocol::{
         WorkspaceStrategy,
     },
 };
-use kiln_store::{TelegramAccount, TelegramMenuAction, TelegramNewThread};
+use kiln_store::{TelegramMenuAction, TelegramNewThread};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::watch;
-
-use crate::orchestrator::{InitialMessage, LaunchInput};
 
 use super::{
     Service,
+    buttons::{GONE, page_turns},
     client::{BotClient, Text},
+    gate::Grant,
     messages::NOT_DELIVERED,
     notify::Recipient,
     outbox::Patience,
@@ -45,13 +45,25 @@ const PROJECT_GONE: &str = "That project is gone. Send /new again.";
 
 /// What a message is to a waiting `/new`.
 pub(super) enum Prompt {
-    For(TelegramNewThread),
+    For(ProjectId),
     /// It would have been the prompt, but came too late.
     Expired,
     No,
 }
 
 impl Service {
+    fn waiting(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+    ) -> Result<Option<TelegramNewThread>, &'static str> {
+        self.0
+            .storage
+            .store
+            .telegram_new_thread(bot_id, chat_id)
+            .map_err(|_| NOT_DELIVERED)
+    }
+
     fn save_waiting(
         &self,
         bot_id: i64,
@@ -65,16 +77,38 @@ impl Service {
             .map_err(|_| NOT_DELIVERED)
     }
 
-    pub(super) fn forget_new_thread(&self, bot_id: i64, chat_id: i64) -> Result<(), &'static str> {
-        self.save_waiting(bot_id, chat_id, None)
+    /// Ends the wait for a prompt. A list of projects not yet picked from stays good.
+    pub(super) fn stop_waiting_for_prompt(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+    ) -> Result<(), &'static str> {
+        match self.waiting(bot_id, chat_id)? {
+            Some(waiting) if waiting.project_id.is_some() => {
+                self.save_waiting(bot_id, chat_id, None)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// `/new`: replaces any earlier one, whose buttons then do nothing.
+    pub(super) fn new_command(
+        &self,
+        recipient: Recipient,
+        grant: Grant,
+    ) -> Result<Text, &'static str> {
+        let waiting = TelegramNewThread {
+            launch: uuid::Uuid::new_v4().simple().to_string(),
+            project_id: None,
+            picked_at: self.now(),
+            topic: None,
+        };
+        self.save_waiting(recipient.bot_id, recipient.account.chat_id, Some(&waiting))?;
+        self.project_list(&waiting.launch, 0, grant)
     }
 
     /// The projects, one button each, with more pages if they do not fit.
-    pub(super) fn project_list(
-        &self,
-        page: usize,
-        connection: &watch::Receiver<u64>,
-    ) -> Result<Text, &'static str> {
+    fn project_list(&self, launch: &str, page: usize, grant: Grant) -> Result<Text, &'static str> {
         let store = &self.0.storage.store;
         let mut projects = store.projects().map_err(|_| NOT_DELIVERED)?;
         if projects.is_empty() {
@@ -83,28 +117,27 @@ impl Service {
         projects.sort_by_cached_key(|project| project.title.to_lowercase());
         let pages = projects.len().div_ceil(PAGE);
         let page = page.min(pages - 1);
+        let launch = || launch.to_owned();
         let mut rows: Vec<Vec<(String, TelegramMenuAction)>> = projects
             .iter()
             .skip(page * PAGE)
             .take(PAGE)
             .map(|project| {
                 let action = TelegramMenuAction::NewProject {
+                    launch: launch(),
                     project_id: project.id.clone(),
                 };
                 vec![(label(project, &projects), action)]
             })
             .collect();
-        let mut turn = Vec::new();
-        if page > 0 {
-            let action = TelegramMenuAction::NewPage { page: page - 1 };
-            turn.push(("‹ Previous".to_owned(), action));
-        }
-        if page + 1 < pages {
-            let action = TelegramMenuAction::NewPage { page: page + 1 };
-            turn.push(("Next ›".to_owned(), action));
-        }
-        rows.extend((!turn.is_empty()).then_some(turn));
-        rows.push(vec![("Cancel".to_owned(), TelegramMenuAction::NewCancel)]);
+        rows.extend(page_turns(page, pages, |page| {
+            TelegramMenuAction::NewPage {
+                launch: launch(),
+                page,
+            }
+        }));
+        let cancel = TelegramMenuAction::NewCancel { launch: launch() };
+        rows.push(vec![("Cancel".to_owned(), cancel)]);
         self.menu_text(
             if pages > 1 {
                 format!("Which project? (page {} of {pages})", page + 1)
@@ -112,7 +145,7 @@ impl Service {
                 "Which project?".into()
             },
             rows,
-            connection,
+            grant,
         )
     }
 
@@ -122,114 +155,117 @@ impl Service {
         (bot_id, chat_id): (i64, i64),
         (action, offered_at): (TelegramMenuAction, i64),
         message: &PressedMessage,
-        connection: &watch::Receiver<u64>,
+        grant: Grant,
     ) -> Result<(String, Option<Reply>), &'static str> {
-        if action != TelegramMenuAction::NewCancel
-            && self.now().saturating_sub(offered_at) > LIFETIME_SECS
+        let launch = match &action {
+            TelegramMenuAction::NewPage { launch, .. }
+            | TelegramMenuAction::NewProject { launch, .. } => {
+                if self.now().saturating_sub(offered_at) > LIFETIME_SECS {
+                    return Ok((LIST_EXPIRED.into(), None));
+                }
+                launch.clone()
+            }
+            TelegramMenuAction::NewCancel { launch } => launch.clone(),
+            _ => return Err(NOT_DELIVERED),
+        };
+        // Only the buttons of the `/new` now waiting do anything.
+        if self
+            .waiting(bot_id, chat_id)?
+            .is_none_or(|waiting| waiting.launch != launch)
         {
-            return Ok((LIST_EXPIRED.into(), None));
+            return Ok((GONE.into(), None));
         }
         let rewrite = |text| Some(Reply::rewrite(chat_id, message.message_id, text));
         Ok(match action {
-            TelegramMenuAction::NewPage { page } => {
-                (String::new(), rewrite(self.project_list(page, connection)?))
-            }
-            TelegramMenuAction::NewCancel => {
-                self.forget_new_thread(bot_id, chat_id)?;
+            TelegramMenuAction::NewPage { page, .. } => (
+                String::new(),
+                rewrite(self.project_list(&launch, page, grant)?),
+            ),
+            TelegramMenuAction::NewCancel { .. } => {
+                self.save_waiting(bot_id, chat_id, None)?;
                 let text = "Cancelled. No thread was started.";
                 (text.into(), rewrite(text.into()))
             }
-            TelegramMenuAction::NewProject { project_id } => {
+            TelegramMenuAction::NewProject { project_id, .. } => {
                 let projects = self.0.storage.store.projects().map_err(|_| NOT_DELIVERED)?;
                 let Some(project) = projects.iter().find(|p| p.id == project_id) else {
                     return Ok((PROJECT_GONE.into(), None));
                 };
+                let cancel = TelegramMenuAction::NewCancel {
+                    launch: launch.clone(),
+                };
                 let waiting = TelegramNewThread {
-                    project_id,
+                    launch,
+                    project_id: Some(project_id),
                     picked_at: self.now(),
                     topic: message.message_thread_id,
-                    command_id: None,
                 };
                 self.save_waiting(bot_id, chat_id, Some(&waiting))?;
                 let prompt = format!(
                     "Send the prompt for a new thread in {}.",
                     label(project, &projects)
                 );
-                let cancel = ("Cancel".to_owned(), TelegramMenuAction::NewCancel);
-                let text = self.menu_text(prompt, vec![vec![cancel]], connection)?;
-                (String::new(), rewrite(text))
+                let rows = vec![vec![("Cancel".to_owned(), cancel)]];
+                (String::new(), rewrite(self.menu_text(prompt, rows, grant)?))
             }
             _ => return Err(NOT_DELIVERED),
         })
     }
 
-    /// Whether this message is the prompt `/new` waits for. A message to another thread's
-    /// topic is not, and ends the wait.
+    /// Whether this message is the prompt `/new` waits for: it must come from where the
+    /// project was picked. A message to another thread's topic also ends the wait.
     pub(super) fn prompt_for(
         &self,
         bot_id: i64,
         chat_id: i64,
-        command_id: &str,
         message: &Message,
         thread: &Option<ThreadId>,
     ) -> Result<Prompt, &'static str> {
-        let waiting = self
-            .0
-            .storage
-            .store
-            .telegram_new_thread(bot_id, chat_id)
-            .map_err(|_| NOT_DELIVERED)?;
-        let Some(mut waiting) = waiting else {
+        let Some(waiting) = self.waiting(bot_id, chat_id)? else {
             return Ok(Prompt::No);
         };
-        match &waiting.command_id {
-            // A replay of the prompt: launching again finds what the first attempt made.
-            Some(used) if used == command_id => return Ok(Prompt::For(waiting)),
-            Some(_) => return Ok(Prompt::No),
-            None => {}
-        }
-        if thread.is_some() && message.message_thread_id != waiting.topic {
-            self.forget_new_thread(bot_id, chat_id)?;
+        let Some(project_id) = waiting.project_id else {
+            return Ok(Prompt::No);
+        };
+        if message.message_thread_id != waiting.topic {
+            if thread.is_some() {
+                self.save_waiting(bot_id, chat_id, None)?;
+            }
             return Ok(Prompt::No);
         }
         // Judged by when it was sent, so that one waiting while the server was off still counts.
         let sent = message.date.unwrap_or_else(|| self.now());
         if sent.saturating_sub(waiting.picked_at) > LIFETIME_SECS {
-            self.forget_new_thread(bot_id, chat_id)?;
+            self.save_waiting(bot_id, chat_id, None)?;
             return Ok(Prompt::Expired);
         }
-        // Claimed before anything is made.
-        waiting.command_id = Some(command_id.to_owned());
-        self.save_waiting(bot_id, chat_id, Some(&waiting))?;
-        Ok(Prompt::For(waiting))
+        Ok(Prompt::For(project_id))
     }
 
     /// Launches the thread and points the user to its topic.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn start_thread(
         &self,
         client: &BotClient,
-        (bot_id, account): (i64, TelegramAccount),
-        waiting: TelegramNewThread,
-        message: &Message,
+        recipient: Recipient,
+        project_id: &ProjectId,
+        topic: Option<i64>,
+        command_id: &str,
         prompt: &str,
+        grant: Grant,
     ) -> Result<Vec<Reply>, &'static str> {
-        let chat = account.chat_id;
-        let here = |text: &str| Reply::new(chat, message.message_thread_id, text.into());
-        let command_id = waiting.command_id.ok_or(NOT_DELIVERED)?;
-        let thread = match self
-            .launch(&command_id, &waiting.project_id, prompt)
-            .await?
-        {
+        let chat = recipient.account.chat_id;
+        let here = |text: &str| Reply::new(chat, topic, text.into());
+        let thread = match self.launch(command_id, project_id, prompt, grant).await? {
             Ok(thread) => thread,
             Err(why) => {
                 let said = format!("Could not start the thread: {why}\nSend /new to try again.");
                 return Ok(vec![here(&said)]);
             }
         };
-        let recipient = Recipient { bot_id, account };
         let applies = async || self.recipient() == Some(recipient);
         let topic = self
-            .ensure_topic(recipient, client, &thread, Patience::Brief, applies)
+            .ensure_topic(recipient, client, &thread, Patience::Brief, grant, applies)
             .await;
         let bot = self.0.state.lock().unwrap().config.bot.clone();
         Ok(match (topic, bot) {
@@ -250,6 +286,7 @@ impl Service {
         command_id: &str,
         project_id: &ProjectId,
         prompt: &str,
+        grant: Grant,
     ) -> Result<Result<ThreadId, String>, &'static str> {
         let store = &self.0.storage.store;
         let made = store
@@ -304,7 +341,10 @@ impl Service {
             link_origin: None,
             delegated_from: None,
         };
-        self.0.options.pauses.reach(super::pauses::COMMIT).await;
+        // Everything slow is done; the launch itself is what a settings change may forbid.
+        let Some(_pass) = self.authorize(grant).await else {
+            return Ok(Err("Telegram settings changed.".into()));
+        };
         Ok(match self.0.orchestrator.launch(input, Actor::User).await {
             Ok(launched) => Ok(launched.thread_id),
             Err(error) => Err(error.message),
