@@ -690,12 +690,11 @@ fn thread_activity(shell: &wire::ThreadShell) -> ThreadActivity {
             && shell.status == wire::ShellThreadStatus::Completed,
         stop_requested: shell.latest_run_stop_requested == Some(true),
         background_wake: shell.latest_run_background_wake == Some(true),
-        background_hold: background_work_holds_completion(tasks),
-        monitor_holds_wake: shell.latest_run_background_wake == Some(true)
-            && tasks.iter().any(|task| {
-                task.kind == wire::PendingBackgroundTaskKind::Monitor
-                    && !task.task_id.starts_with("pull-request-watch:")
-            }),
+        background_hold: kiln_domain::background_work_holds(tasks),
+        monitor_holds_wake: kiln_domain::alerts::monitor_holds_wake(
+            tasks,
+            shell.latest_run_background_wake == Some(true),
+        ),
         usage_limited: shell.last_error_class == Some(Some(wire::ProviderFailureClass::UsageLimit)),
         usage_limit_reset_at: shell
             .usage_limit_reset_at
@@ -730,15 +729,6 @@ fn resumes_at(shell: &wire::ThreadShell) -> Option<DateTime<Utc>> {
         .as_datetime();
     let snoozed = shell.snoozed_until.flatten().map(|at| at.as_datetime());
     Some(snoozed.filter(|until| *until > reset).unwrap_or(reset))
-}
-
-/// T3's `backgroundWorkHoldsCompletion`: an awaited task, a subagent or a background task keeps
-/// a thread from being done (commands and monitors only when the agent awaits them).
-fn background_work_holds_completion(tasks: &[wire::PendingBackgroundTask]) -> bool {
-    use wire::PendingBackgroundTaskKind as K;
-    tasks.iter().any(|task| {
-        task.awaited == Some(true) || matches!(task.kind, K::Subagent | K::BackgroundTask)
-    })
 }
 
 // ---- background work ---------------------------------------------------------------------

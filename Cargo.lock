@@ -4447,6 +4447,7 @@ dependencies = [
  "image",
  "jsonschema",
  "kiln-client",
+ "kiln-domain",
  "kiln-html",
  "kiln-protocol",
  "kiln-search",
