@@ -283,7 +283,9 @@ async fn request(
             }
             json!(true)
         }
-        "editMessageText" | "deleteMessage" | "answerCallbackQuery" => json!(true),
+        "editMessageText" | "deleteMessage" | "answerCallbackQuery" | "setMyCommands" => {
+            json!(true)
+        }
         _ => return Json(json!({"ok": false, "error_code": 404})),
     };
     Json(json!({"ok": true, "result": result}))

@@ -23,8 +23,8 @@ mod remote;
 mod request;
 mod wake;
 
-pub use completion::child_settled;
 pub(crate) use completion::node_status;
+pub use completion::{child_settled, final_answer};
 pub(crate) use delivery::{acknowledge, dispose, wake_policy};
 pub use follow_up::{follow_up_owner_run, subagent_follow_up};
 pub use notice::completion_notification;

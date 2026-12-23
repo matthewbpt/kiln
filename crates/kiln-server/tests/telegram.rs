@@ -229,7 +229,7 @@ async fn pairs_one_private_user_and_ignores_everyone_else() {
 
     // The owner is answered, whatever they send.
     scene.deliver(message(10, OWNER, "private", "hello")).await;
-    scene.bot.wait_sent(OWNER, "Kiln is connected").await;
+    scene.bot.wait_sent(OWNER, "This isn't a thread's topic").await;
     let mut photo = message(11, OWNER, "private", "x");
     photo["message"].as_object_mut().unwrap().remove("text");
     photo["message"]["photo"] = json!([]);
@@ -239,7 +239,7 @@ async fn pairs_one_private_user_and_ignores_everyone_else() {
             .bot
             .sent()
             .iter()
-            .filter(|(_, text)| text.contains("Kiln is connected"))
+            .filter(|(_, text)| text.contains("This isn't a thread's topic"))
             .count()
     };
     for _ in 0..300 {
@@ -381,7 +381,7 @@ async fn pairing_and_the_offset_survive_a_restart() {
     let scene = Scene::paired().await;
     let hello = message(2, OWNER, "private", "hello");
     scene.deliver(hello.clone()).await;
-    scene.bot.wait_sent(OWNER, "Kiln is connected").await;
+    scene.bot.wait_sent(OWNER, "This isn't a thread's topic").await;
 
     let before = scene.bot.calls("getUpdates").len();
     let mut scene = scene.restart().await;

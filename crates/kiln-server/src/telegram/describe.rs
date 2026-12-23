@@ -2,12 +2,12 @@
 //! longer applies says nothing.
 
 use chrono::{DateTime, Utc};
-use kiln_domain::alerts::ThreadState;
+use kiln_domain::{alerts::ThreadState, final_answer};
 use kiln_protocol::telegram::Mode;
 use kiln_protocol::{
     ids::{RunId, RuntimeRequestId, ThreadId, TurnItemId},
     orchestration::{
-        ItemStatus, LinkRequestStatus, ProviderRequestKind, RuntimeRequestKind,
+        ItemStatus, LinkRequestStatus, ProviderRequestKind, RunStatus, RuntimeRequestKind,
         RuntimeRequestStatus, SecretRequestStatus, ThreadProjection, TurnItem, TurnItemBody,
         UserInputQuestion,
     },
@@ -32,6 +32,8 @@ pub(super) enum What {
         ask: Ask,
     },
     Completion(RunId),
+    /// The final answer owed to a run started from Telegram.
+    Answer(RunId),
     Failure(RunId),
     Guest(String),
 }
@@ -48,7 +50,8 @@ impl What {
                 source,
                 ask: Ask::Card(id),
             } => format!("card:{source}:{id}"),
-            Self::Completion(run) => format!("completion:{thread}:{run}"),
+            // One key: an answer is its run's completion alert.
+            Self::Completion(run) | Self::Answer(run) => format!("completion:{thread}:{run}"),
             Self::Failure(run) => format!("failure:{thread}:{run}"),
             Self::Guest(message) => format!("guest:{thread}:{message}"),
         }
@@ -135,11 +138,14 @@ pub(super) fn describe(
         }
         What::Completion(run) => {
             let snoozed = state.snoozed_until.is_some_and(|until| now < until);
-            (latest(run) && state.latest_run_ok && !snoozed).then(|| Alert {
-                reason: "Completed",
-                details: Vec::new(),
-            })
+            (latest(run) && state.latest_run_ok && !snoozed).then(|| completed(thread, run))
         }
+        // Asked for from Telegram, so later runs and a snooze do not hold it back.
+        What::Answer(run) => thread
+            .runs
+            .iter()
+            .any(|other| &other.id == run && other.status == RunStatus::Completed)
+            .then(|| completed(thread, run)),
         What::Failure(run) => {
             if !(latest(run) && state.failed) {
                 return None;
@@ -170,6 +176,16 @@ pub(super) fn describe(
                 details: message["text"].as_str().map(blocks).unwrap_or_default(),
             })
         }
+    }
+}
+
+fn completed(thread: &ThreadProjection, run: &RunId) -> Alert {
+    Alert {
+        reason: "Completed",
+        details: final_answer(thread, run)
+            .iter()
+            .flat_map(|answer| blocks(answer))
+            .collect(),
     }
 }
 

@@ -27,6 +27,7 @@ fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(
 
 #[derive(Deserialize)]
 pub(super) struct Message {
+    pub message_id: i64,
     chat: Chat,
     from: Option<User>,
     pub text: Option<String>,
