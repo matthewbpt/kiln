@@ -98,11 +98,9 @@ fn init_logging() {
         ),
         None => (BoxMakeWriter::new(std::io::stderr), true),
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(ansi)
-        .with_writer(writer)
-        .init();
+    tracing_subscriber::util::SubscriberInitExt::init(kiln_server::log_subscriber_with(
+        filter, writer, ansi,
+    ));
 }
 
 /// Stops the server and exits on SIGINT, SIGTERM or SIGHUP. Send it the server once it has started; a

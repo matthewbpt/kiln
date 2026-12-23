@@ -27,6 +27,8 @@ pub(super) struct BotInfo {
     pub username: String,
     #[serde(default)]
     pub has_topics_enabled: bool,
+    #[serde(default)]
+    pub allows_users_to_create_topics: bool,
 }
 
 #[derive(Deserialize)]
@@ -61,11 +63,11 @@ impl Error {
     pub(super) fn message(self) -> &'static str {
         match self {
             Self::InvalidToken => "Telegram rejected the bot token. Check it in @BotFather.",
-            Self::Unavailable => "Could not reach the Telegram Bot API. Kiln will retry polling.",
+            Self::Unavailable => "Could not reach the Telegram Bot API.",
             Self::Conflict => {
                 "Another process is polling this bot token, or the bot has a webhook. Stop the other connection to resume."
             }
-            Self::RateLimited(_) => "Telegram is limiting requests. Kiln will retry polling.",
+            Self::RateLimited(_) => "Telegram is limiting requests.",
             Self::Rejected | Self::TopicGone | Self::NotModified => {
                 "Telegram rejected the request. Check the bot and its chat."
             }
@@ -264,6 +266,8 @@ impl BotClient {
         Ok(info)
     }
 
+    /// Turns topic mode on and keeps users from making topics of their own, which would have
+    /// no thread. A failure is left to show in what `getMe` says next.
     pub(super) async fn enable_topics(&self) {
         let _ = self
             .call::<bool>(

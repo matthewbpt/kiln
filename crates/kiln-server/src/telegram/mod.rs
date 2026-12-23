@@ -5,9 +5,14 @@
 //! - `updates`: parsing and the paired-user, private-chat check.
 //! - `pairing`: the one-time code.
 //! - `poll`: the long poll; `messages` and `buttons` are what the paired account's updates do.
+//! - `gate`: what makes a settings change final for work already under way.
 //! - `commands`: slash commands, and the menu that lists them.
+//! - `thread_menu`: `/threads`, and opening a thread's topic from it.
+//! - `questions`: answering a provider's questions by button or typed text.
 //! - `new_thread`: `/new`, from the list of projects to the thread its next message starts.
 //! - `notify`: watching threads and sending alerts into their topics; `describe` words them.
+//! - `topics`: the forum topic each thread has in the chat.
+//! - `native`: an approval's own input, as far as it can be shown whole.
 //! - `content`: splitting and formatting.
 //! - `outbox`: the rate-limited queue everything is sent through.
 //! - `storage`: the token (an owner-only secret file) and the SQLite state.
@@ -18,16 +23,20 @@ mod client;
 mod commands;
 mod content;
 mod describe;
+mod gate;
 mod messages;
+mod native;
 mod new_thread;
 mod notify;
 mod outbox;
 mod pairing;
+pub mod pauses;
 mod poll;
 mod questions;
 mod rpc;
 mod storage;
 mod thread_menu;
+mod topics;
 mod updates;
 
 use std::{
@@ -35,14 +44,21 @@ use std::{
     time::Duration,
 };
 
-use kiln_protocol::telegram::{Action, Mode, Status};
+use kiln_protocol::{
+    orchestration::Command,
+    telegram::{Action, Mode, Status},
+};
 use kiln_store::{Clock, SystemClock, TelegramBot, TelegramConfiguration};
 use tokio::sync::{Notify, watch};
 
-use crate::{ServerState, orchestrator::Orchestrator};
+use crate::{
+    ServerState,
+    orchestrator::{DispatchError, Orchestrator},
+};
 
 use self::{
-    client::{Api, BotClient, Error},
+    client::{Api, BotClient, BotInfo, Error},
+    gate::{Gate, Grant},
     outbox::{Outbox, Patience},
     pairing::Challenge,
     storage::Storage,
@@ -59,6 +75,8 @@ pub struct Options {
     pub retry: Duration,
     /// The wait after finding another consumer of the token.
     pub conflict_retry: Duration,
+    /// Holds a step open for a test.
+    pub pauses: pauses::Pauses,
 }
 
 impl std::fmt::Debug for Options {
@@ -77,6 +95,7 @@ impl Default for Options {
             clock: Arc::new(SystemClock),
             retry: Duration::from_secs(1),
             conflict_retry: Duration::from_secs(60),
+            pauses: Default::default(),
         }
     }
 }
@@ -85,6 +104,27 @@ const TOPICS_HELP: &str = "Topic mode is off. Open the @BotFather Mini App, choo
 const SAVE_ERROR: &str = "Could not save Telegram settings.";
 const CHANGED: &str = "Telegram settings changed. Try again.";
 const NOT_CONNECTED: &str = "Connect a Telegram bot first.";
+const UNTITLED: &str = "Untitled thread";
+/// The longest wait between retries of anything.
+const BACKOFF_CAP: Duration = Duration::from_secs(60);
+
+/// How a command from the chat ended.
+enum Committed {
+    Done,
+    Rejected(String),
+    /// The settings changed first, so it was not made.
+    Revoked,
+}
+
+/// Asks for the topic settings Kiln needs, if the bot lacks either, and returns what
+/// Telegram says of the bot afterwards.
+async fn settle_topics(client: &BotClient, info: BotInfo) -> BotInfo {
+    if info.has_topics_enabled && !info.allows_users_to_create_topics {
+        return info;
+    }
+    client.enable_topics().await;
+    client.identity().await.unwrap_or(info)
+}
 
 #[derive(Clone)]
 pub(crate) struct Service(Arc<Inner>);
@@ -98,11 +138,14 @@ struct Inner {
     server: Arc<ServerState>,
     /// Held while a topic is looked up and made, so that a thread gets only one.
     topics: tokio::sync::Mutex<()>,
+    /// Held while the last part of a question is sent and recorded as shown.
+    showing: tokio::sync::Mutex<()>,
     state: Mutex<State>,
     /// Bumped by every change to the configuration. Work started for the old one is dropped.
     revision: watch::Sender<u64>,
     status: watch::Sender<Status>,
     outbox: Outbox,
+    gate: Arc<Gate>,
     question_changed: Notify,
 }
 
@@ -124,6 +167,8 @@ impl Service {
                 Some("Could not read Telegram settings."),
             ),
         };
+        let gate = Arc::new(Gate::default());
+        let outbox = Outbox::new(gate.clone(), options.pauses.clone());
         let service = Self(Arc::new(Inner {
             api: Api::new(options.api_base.clone()),
             options,
@@ -131,6 +176,7 @@ impl Service {
             orchestrator,
             server,
             topics: Default::default(),
+            showing: Default::default(),
             state: Mutex::new(State {
                 config,
                 challenge: None,
@@ -139,7 +185,8 @@ impl Service {
             }),
             revision: watch::channel(0).0,
             status: watch::channel(Status::default()).0,
-            outbox: Outbox::new(),
+            outbox,
+            gate,
             question_changed: Notify::new(),
         }));
         service.publish(&service.0.state.lock().unwrap());
@@ -199,13 +246,9 @@ impl Service {
         let client = self.0.api.bot(token).map_err(Error::message)?;
         // A token removed or replaced while Telegram answers must not be undone by the answer.
         let revision = self.0.revision.subscribe();
-        let mut info = client.identity().await.map_err(Error::message)?;
-        if !info.has_topics_enabled {
-            client.enable_topics().await;
-            if let Ok(verified) = client.identity().await {
-                info = verified;
-            }
-        }
+        let info = client.identity().await.map_err(Error::message)?;
+        let info = settle_topics(&client, info).await;
+        let _change = self.0.gate.change().await;
         let mut state = self.0.state.lock().unwrap();
         if revision.has_changed().unwrap_or(true) {
             return Err(CHANGED);
@@ -231,6 +274,8 @@ impl Service {
         };
         if !same_token {
             self.revoke_buttons(false)?;
+            self.0.gate.revoke();
+            self.0.gate.narrow();
         }
         self.0.storage.replace(&config, token)?;
         state.config = config;
@@ -249,26 +294,33 @@ impl Service {
         match action {
             Action::BeginPairing => self.begin_pairing().await,
             Action::Test => self.test_message().await,
-            Action::SetMode { mode } => self.change(|state| state.config.mode = mode),
+            Action::SetMode { mode } => self.change(|state| state.config.mode = mode).await,
             Action::SetCompletionAlerts { enabled } => {
                 self.change(|state| state.config.completions_muted = !enabled)
+                    .await
             }
-            Action::SetRemoteApprovals { enabled } => self.set_remote_approvals(enabled),
-            Action::Unpair => self.change(|state| {
-                state.config.paired = None;
-                state.challenge = None;
-            }),
-            Action::Remove => self.change(|state| {
-                state.config.paired = None;
-                state.config.bot = None;
-                state.challenge = None;
-                state.poll_problem = None;
-                state.send_problem = None;
-            }),
+            Action::SetRemoteApprovals { enabled } => self.set_remote_approvals(enabled).await,
+            Action::Unpair => {
+                self.change(|state| {
+                    state.config.paired = None;
+                    state.challenge = None;
+                })
+                .await
+            }
+            Action::Remove => {
+                self.change(|state| {
+                    state.config.paired = None;
+                    state.config.bot = None;
+                    state.challenge = None;
+                    state.poll_problem = None;
+                    state.send_problem = None;
+                })
+                .await
+            }
         }
     }
 
-    fn set_remote_approvals(&self, enabled: bool) -> Result<Status, &'static str> {
+    async fn set_remote_approvals(&self, enabled: bool) -> Result<Status, &'static str> {
         if enabled {
             let state = self.0.state.lock().unwrap();
             if state.config.mode == Mode::AlertsOnly {
@@ -280,6 +332,7 @@ impl Service {
         }
         // `change` checks again, under its own lock.
         self.change(|state| state.config.remote_approvals = enabled)
+            .await
     }
 
     fn revoke_buttons(&self, approvals_only: bool) -> Result<(), &'static str> {
@@ -291,7 +344,9 @@ impl Service {
     }
 
     /// Saves a change to the configuration and revokes what was started under the old one.
-    fn change(&self, change: impl FnOnce(&mut State)) -> Result<Status, &'static str> {
+    async fn change(&self, change: impl FnOnce(&mut State)) -> Result<Status, &'static str> {
+        // Waits for what is already committing or starting to send.
+        let _change = self.0.gate.change().await;
         let mut state = self.0.state.lock().unwrap();
         let mut next = State {
             config: state.config.clone(),
@@ -312,7 +367,28 @@ impl Service {
             .store
             .save_telegram(Some(&next.config), None)
             .map_err(|_| SAVE_ERROR)?;
-        let old = std::mem::replace(&mut *state, next).config.bot;
+        let previous = std::mem::replace(&mut *state, next).config;
+        let now = &state.config;
+        if previous.paired != now.paired
+            || previous.mode != now.mode
+            || previous.bot.as_ref().map(|bot| bot.id) != now.bot.as_ref().map(|bot| bot.id)
+        {
+            self.0.gate.revoke();
+            // Only widening the mode takes nothing away.
+            if !(previous.mode == Mode::AlertsOnly
+                && now.mode == Mode::FullContent
+                && previous.paired == now.paired)
+            {
+                self.0.gate.narrow();
+            }
+        } else if previous.remote_approvals && !now.remote_approvals {
+            self.0.gate.revoke_approvals();
+        }
+        // A question the chat could not answer until now is put to it again.
+        if previous.mode == Mode::AlertsOnly && now.mode == Mode::FullContent {
+            self.ask_again();
+        }
+        let old = previous.bot;
         self.invalidate();
         self.publish(&state);
         if state.config.bot.is_none()
@@ -321,6 +397,15 @@ impl Service {
             self.0.storage.forget(&old);
         }
         Ok(self.status(&state))
+    }
+
+    /// Forgets that the waiting questions were ever sent, so that each is presented afresh,
+    /// with buttons that work.
+    fn ask_again(&self) {
+        if let Err(error) = self.0.storage.store.forget_pending_telegram_questions() {
+            tracing::warn!(%error, "Could not present Telegram questions again");
+        }
+        self.0.question_changed.notify_one();
     }
 
     /// The bot as configured now, and a receiver that fires when that changes.
@@ -339,11 +424,8 @@ impl Service {
     async fn begin_pairing(&self) -> Result<Status, &'static str> {
         let (_, client, revision) = self.connection()?;
         // Ask again: the owner may have changed topic mode in @BotFather since connecting.
-        let mut info = client.identity().await.map_err(Error::message)?;
-        if !info.has_topics_enabled {
-            client.enable_topics().await;
-            info = client.identity().await.map_err(Error::message)?;
-        }
+        let info = client.identity().await.map_err(Error::message)?;
+        let info = settle_topics(&client, info).await;
         let mut state = self.0.state.lock().unwrap();
         if revision.has_changed().unwrap_or(true) {
             return Err(CHANGED);
@@ -378,12 +460,13 @@ impl Service {
             .config
             .paired
             .ok_or("Pair a Telegram account first.")?;
+        let grant = self.0.gate.grant();
         let applies = async || !revision.has_changed().unwrap_or(true);
         let text = "Test message from Kiln.".into();
         let chat = (account.chat_id, None);
         self.0
             .outbox
-            .send(&client, chat, &text, Patience::Brief, applies)
+            .send(&client, chat, &text, Patience::Brief, grant, applies)
             .await
             .map_err(Error::message)?
             .ok_or(CHANGED)?;
@@ -420,10 +503,12 @@ impl Service {
     async fn keep_menu(&self) {
         let mut status = self.watch_status();
         let mut shown = None;
+        let mut backoff = self.0.options.retry;
         loop {
             status.borrow_and_update();
             let mode = self.0.state.lock().unwrap().config.mode;
             let wanted = self.recipient().map(|recipient| (recipient, mode));
+            let mut failed = false;
             if wanted != shown
                 && let Ok((bot, client, _)) = self.connection()
             {
@@ -438,13 +523,56 @@ impl Service {
                     let menu = commands::menu(mode);
                     set &= client.set_menu(new.account.chat_id, menu).await.is_ok();
                 }
-                // A failure is tried again at the next change.
                 if set {
                     shown = wanted;
                 }
+                failed = !set;
             }
-            if status.changed().await.is_err() {
-                return;
+            // A change is acted on at once; a failure is also tried again, ever less often.
+            tokio::select! {
+                changed = status.changed() => if changed.is_err() {
+                    return;
+                },
+                () = tokio::time::sleep(backoff), if failed => {
+                    backoff = (backoff * 2).min(BACKOFF_CAP);
+                    continue;
+                }
+            }
+            backoff = self.0.options.retry;
+        }
+    }
+
+    /// Whether what was started under `grant` may still be done for the paired chat.
+    fn may_act(&self, grant: Grant) -> bool {
+        let state = self.0.state.lock().unwrap();
+        state.config.mode == Mode::FullContent && self.0.gate.holds(grant)
+    }
+
+    /// The pass to commit something the chat asked for, held until it is committed. `None`:
+    /// the settings changed since it asked.
+    async fn authorize(&self, grant: Grant) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        self.0.options.pauses.reach(pauses::COMMIT).await;
+        let pass = self.0.gate.pass(grant).await?;
+        self.may_act(grant).then_some(pass)
+    }
+
+    /// Dispatches what the chat asked for, if it may still be done. `failed` is what to
+    /// report when the server could not, which leaves the update to be handled again.
+    async fn commit(
+        &self,
+        command: Command,
+        grant: Grant,
+        failed: &'static str,
+    ) -> Result<Committed, &'static str> {
+        let Some(_pass) = self.authorize(grant).await else {
+            return Ok(Committed::Revoked);
+        };
+        match self.0.orchestrator.dispatch(command).await {
+            Ok(_) => Ok(Committed::Done),
+            Err(DispatchError::Rejected(reason)) => Ok(Committed::Rejected(reason)),
+            Err(DispatchError::Internal(error)) => {
+                tracing::warn!(%error, "A Telegram action failed");
+                Err(failed)
             }
         }
     }
@@ -464,7 +592,15 @@ impl Service {
                     let mut changed = self.0.revision.subscribe();
                     match self.connection() {
                         Ok((bot, client, connection)) => {
-                            self.poll(bot, client, connection).await;
+                            // Alongside, so that polling does not wait for it.
+                            let settle = async {
+                                if let Ok(info) = client.identity().await
+                                    && info.allows_users_to_create_topics
+                                {
+                                    client.enable_topics().await;
+                                }
+                            };
+                            tokio::join!(settle, self.poll(bot, client.clone(), connection));
                         }
                         Err(problem) => {
                             if problem != NOT_CONNECTED {

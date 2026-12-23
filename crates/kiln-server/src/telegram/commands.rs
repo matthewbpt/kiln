@@ -2,17 +2,15 @@
 //! is routed. A new command needs an entry in [`MENU`] and an arm in `on_command`.
 
 use kiln_protocol::{
-    ids::ThreadId,
+    ids::{RunId, ThreadId},
     orchestration::{Command, ThreadShell},
     telegram::Mode,
 };
-use kiln_store::TelegramMenuAction;
-use tokio::sync::watch;
+use kiln_store::{TelegramMenuAction, TelegramRoute};
 
-use crate::orchestrator::DispatchError;
+use super::{CHANGED, Committed, Service, client::Text, gate::Grant, notify::Recipient};
 
-use super::{Service, client::Text, notify::Recipient};
-
+pub(super) const THREAD_GONE: &str = "That thread is archived or deleted.";
 pub(super) const COMMAND_FAILED: &str = "Could not act on a Telegram command.";
 const SNOOZE_DURATIONS: &[(i64, &str)] = &[(60, "1 hour"), (180, "3 hours"), (1440, "1 day")];
 
@@ -76,25 +74,18 @@ impl Service {
         name: &str,
         recipient: Recipient,
         topic: Option<i64>,
-        command_id: &str,
-        connection: &watch::Receiver<u64>,
+        grant: Grant,
     ) -> Result<Text, &'static str> {
         let reply = match name {
-            "new" => return self.project_list(0, connection),
-            "threads" => return self.threads_page(0, connection).await,
-            "stop" => {
-                match self.command_thread(recipient.bot_id, recipient.account.chat_id, topic)? {
-                    Some(thread) => self.stop(thread, command_id).await?,
-                    None => "Use /stop in a thread's topic. Use /threads to open one.".into(),
-                }
-            }
+            "new" => return self.new_command(recipient, grant).await,
+            "threads" => return self.threads_page(0, grant).await,
             "snooze" => {
                 let Some(thread) =
                     self.command_thread(recipient.bot_id, recipient.account.chat_id, topic)?
                 else {
                     return Ok("Use /snooze in a thread's topic. Use /threads to open one.".into());
                 };
-                return self.snooze_menu(thread, connection);
+                return self.snooze_menu(thread, grant).await;
             }
             // Telegram's own greeting, sent when the chat is opened.
             "start" => "Kiln is connected. See /help for commands.".into(),
@@ -137,13 +128,9 @@ impl Service {
             .map_err(|_| COMMAND_FAILED)
     }
 
-    fn snooze_menu(
-        &self,
-        thread_id: ThreadId,
-        connection: &watch::Receiver<u64>,
-    ) -> Result<Text, &'static str> {
+    async fn snooze_menu(&self, thread_id: ThreadId, grant: Grant) -> Result<Text, &'static str> {
         if self.active_thread(&thread_id)?.is_none() {
-            return Ok("That thread is archived or deleted.".into());
+            return Ok(THREAD_GONE.into());
         }
         let row = SNOOZE_DURATIONS
             .iter()
@@ -157,7 +144,8 @@ impl Service {
                 )
             })
             .collect();
-        self.menu_text("Snooze this thread for…".into(), vec![row], connection)
+        self.menu_text("Snooze this thread for…".into(), vec![row], grant)
+            .await
     }
 
     pub(super) async fn snooze_thread(
@@ -165,6 +153,7 @@ impl Service {
         thread_id: ThreadId,
         minutes: i64,
         command_id: String,
+        grant: Grant,
     ) -> Result<String, &'static str> {
         let Some(&(_, label)) = SNOOZE_DURATIONS
             .iter()
@@ -180,22 +169,48 @@ impl Service {
                 snoozed_until: until.to_rfc3339(),
             },
             &format!("Snoozed for {label}."),
+            grant,
         )
         .await
     }
 
-    async fn stop(&self, thread_id: ThreadId, command_id: &str) -> Result<String, &'static str> {
+    /// What `/stop` here is to do. The run it stops is settled now, so that a replay cannot
+    /// stop a later one.
+    pub(super) fn stop_route(
+        &self,
+        recipient: Recipient,
+        topic: Option<i64>,
+    ) -> Result<TelegramRoute, &'static str> {
+        let say = |text: &str| {
+            Ok(TelegramRoute::Say {
+                text: Some(text.to_owned()),
+            })
+        };
+        let thread = self.command_thread(recipient.bot_id, recipient.account.chat_id, topic)?;
+        let Some(thread_id) = thread else {
+            return say("Use /stop in a thread's topic. Use /threads to open one.");
+        };
         let Some(thread) = self.active_thread(&thread_id)? else {
-            return Ok("That thread is archived or deleted.".into());
+            return say(THREAD_GONE);
         };
         let Some(run_id) = thread.active_run_id else {
-            return Ok("Nothing is running in this topic.".into());
+            return say("Nothing is running in this topic.");
         };
         if thread.latest_run_id.as_ref() == Some(&run_id)
             && thread.latest_run_stop_requested == Some(true)
         {
-            return Ok("The current run is already stopping.".into());
+            return say("The current run is already stopping.");
         }
+        Ok(TelegramRoute::Stop { thread_id, run_id })
+    }
+
+    pub(super) async fn stop(
+        &self,
+        thread_id: ThreadId,
+        run_id: RunId,
+        command_id: &str,
+        grant: Grant,
+    ) -> Result<String, &'static str> {
         self.dispatch_management(
             Command::RunInterrupt {
                 command_id: command_id.into(),
@@ -205,6 +220,7 @@ impl Service {
                 hold_queue: None,
             },
             "Stopping the current run.",
+            grant,
         )
         .await
     }
@@ -213,14 +229,12 @@ impl Service {
         &self,
         command: Command,
         success: &str,
+        grant: Grant,
     ) -> Result<String, &'static str> {
-        match self.0.orchestrator.dispatch(command).await {
-            Ok(_) => Ok(success.into()),
-            Err(DispatchError::Rejected(reason)) => Ok(reason),
-            Err(DispatchError::Internal(error)) => {
-                tracing::warn!(%error, "A Telegram thread command failed");
-                Err(COMMAND_FAILED)
-            }
-        }
+        Ok(match self.commit(command, grant, COMMAND_FAILED).await? {
+            Committed::Done => success.into(),
+            Committed::Rejected(reason) => reason,
+            Committed::Revoked => CHANGED.into(),
+        })
     }
 }

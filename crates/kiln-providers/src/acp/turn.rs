@@ -10,7 +10,7 @@ use super::elicitation::ElicitationForm;
 use crate::error::{ProviderError, Result};
 use crate::events::{
     ApprovalDecision, FailureClass, InputIntent, ItemStatus, PlanStep, PlanStepStatus,
-    ProviderEvent, ProviderFailure, ProviderTurn, RequestKind, RuntimeRequest,
+    PrivateDetails, ProviderEvent, ProviderFailure, ProviderTurn, RequestKind, RuntimeRequest,
     RuntimeRequestStatus, ThreadDisposition, TokenUsage, TurnItem, TurnItemKind, TurnStatus,
     TurnTerminal, UserInputQuestion,
 };
@@ -429,6 +429,9 @@ impl ActiveTurn {
                 app_name: None,
                 options: None,
             },
+            Some(PrivateDetails::AcpPermission {
+                tool_call: tool_call.clone(),
+            }),
             out,
         );
         Permission::Waiting
@@ -465,6 +468,7 @@ impl ActiveTurn {
                 request_id: String::new(),
                 questions: vec![question],
             },
+            None,
             out,
         );
     }
@@ -488,6 +492,7 @@ impl ActiveTurn {
                 request_id: String::new(),
                 questions,
             },
+            None,
             out,
         );
     }
@@ -497,6 +502,7 @@ impl ActiveTurn {
         request_id: String,
         entry: PendingRequest,
         mut item_kind: TurnItemKind,
+        private: Option<PrivateDetails>,
         out: &mut Events,
     ) {
         match &mut item_kind {
@@ -504,13 +510,17 @@ impl ActiveTurn {
             | TurnItemKind::UserInputRequest { request_id: id, .. } => *id = request_id.clone(),
             _ => {}
         }
-        out.push(self.request_event(
+        let opened = self.request_event(
             &request_id,
             &entry,
             RuntimeRequestStatus::Pending,
             None,
             None,
-        ));
+        );
+        out.push(match private {
+            Some(private) => opened.telling(private),
+            None => opened,
+        });
         let item = self.item(
             entry.item_id.clone(),
             Some(&entry.native_ref),
@@ -548,6 +558,7 @@ impl ActiveTurn {
                 status,
                 decision,
                 answers,
+                private: None,
             },
         }
     }

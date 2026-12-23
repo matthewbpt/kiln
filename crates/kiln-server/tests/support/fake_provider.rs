@@ -638,6 +638,10 @@ pub fn approval_then_reply(ctx: &TurnCtx, request_id: &str, text: &str) -> Vec<S
                 status: RuntimeRequestStatus::Pending,
                 decision: None,
                 answers: None,
+                private: Some(PrivateDetails::ClaudeTool {
+                    tool: "Bash".into(),
+                    input: serde_json::json!({"command": "rm -rf build"}),
+                }),
             },
         }),
         Step::Emit(ProviderEvent::TurnItemUpdated {
@@ -691,6 +695,7 @@ pub fn ask_question(ctx: &TurnCtx, request_id: &str) -> Vec<Step> {
                 status: RuntimeRequestStatus::Pending,
                 decision: None,
                 answers: None,
+                private: None,
             },
         }),
         Step::Emit(ProviderEvent::TurnItemUpdated {

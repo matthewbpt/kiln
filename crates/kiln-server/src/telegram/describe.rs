@@ -2,25 +2,26 @@
 //! longer applies says nothing.
 
 use chrono::{DateTime, Utc};
-use kiln_domain::{alerts::ThreadState, final_answer};
+use kiln_domain::{
+    alerts::{ThreadState, pending_guest_messages},
+    final_answer,
+};
 use kiln_protocol::telegram::Mode;
 use kiln_protocol::{
     ids::{RunId, RuntimeRequestId, ThreadId, TurnItemId},
     orchestration::{
-        ApprovalDecision, ApprovalRequestItem, ItemStatus, KnownTurnItem, LinkRequestStatus,
-        ProviderRequestKind, ResponseCapability, RunStatus, RuntimeRequestKind,
-        RuntimeRequestStatus, SecretRequestStatus, ThreadProjection, TurnItem, TurnItemBody,
-        UserInputQuestion,
+        ApprovalDecision, ApprovalRequestItem, ItemStatus, LinkRequestStatus,
+        PendingRuntimeRequestSummary, ProviderRequestKind, ResponseCapability, RunStatus,
+        RuntimeRequestKind, RuntimeRequestStatus, SecretRequestStatus, ThreadProjection, TurnItem,
+        TurnItemBody, UserInputQuestion,
     },
 };
+use kiln_providers::events::PrivateDetails;
 use kiln_store::{TelegramChoice, TelegramQuestionChoice as Choice};
 
 use super::content::{Block, blocks};
+use super::native::shown_whole;
 use super::questions::pending_questions;
-
-/// What is being approved is shown whole or not offered for approval; more than this, a few
-/// messages' worth, is not something to read on a phone.
-const SHOWN_LIMIT: usize = 16_000;
 
 /// What a thread can be waiting for the user to do. Each is announced once.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +49,10 @@ pub(super) enum What {
 }
 
 impl What {
+    pub(super) fn is_ask(&self) -> bool {
+        matches!(self, Self::Ask { .. })
+    }
+
     /// Names the alert for as long as its record is kept.
     pub(super) fn key(&self, thread: &ThreadId) -> String {
         match self {
@@ -105,14 +110,7 @@ pub(super) fn asks(projection: &ThreadProjection) -> Vec<Ask> {
 
 /// The newest guest message still waiting, if any.
 pub(super) fn pending_guest_message(projection: &ThreadProjection) -> Option<&serde_json::Value> {
-    projection
-        .thread
-        .guest_share
-        .as_ref()
-        .and_then(Option::as_ref)
-        .and_then(|share| share["messages"].as_array())?
-        .iter()
-        .rfind(|message| message["status"] == "pending")
+    pending_guest_messages(projection).next_back()
 }
 
 /// The buttons an alert can carry: ways to answer one request of the thread it is in.
@@ -153,6 +151,7 @@ pub(super) fn describe(
     what: &What,
     thread: &ThreadProjection,
     source: Option<&ThreadProjection>,
+    private: Option<&PrivateDetails>,
     now: DateTime<Utc>,
 ) -> Option<Alert> {
     let state = ThreadState::from(thread);
@@ -167,14 +166,21 @@ pub(super) fn describe(
             if source.thread.archived_at.is_some() || !asks(source).contains(ask) {
                 return None;
             }
+            // A follow-up to an answer is part of a conversation already under way.
+            if *step == 0 && held_by_snooze(thread, source, ask, now) {
+                return None;
+            }
             match ask {
-                Ask::Request(id) => Some(approval_request(source, id)),
+                Ask::Request(id) => Some(approval_request(source, id, private)),
+                Ask::Question(id) if asks_for_a_secret(source, id, private) => {
+                    Some(open_kiln("Has a question"))
+                }
                 Ask::Question(id) => question_request(source, id, *step),
                 Ask::Card(id) => Some(card(source, id)),
             }
         }
         What::Completion(run) => {
-            let snoozed = state.snoozed_until.is_some_and(|until| now < until);
+            let snoozed = kiln_domain::is_snoozed(&kiln_domain::thread_shell(thread), now);
             (latest(run) && state.latest_run_ok && !snoozed).then(|| completed(thread, run))
         }
         // Asked for from Telegram, so later runs and a snooze do not hold it back.
@@ -188,6 +194,9 @@ pub(super) fn describe(
                 return None;
             }
             let shell = kiln_domain::thread_shell(thread);
+            if kiln_domain::is_snoozed(&shell, now) {
+                return None;
+            }
             let mut details: Vec<Block> = shell
                 .last_error
                 .flatten()
@@ -218,6 +227,41 @@ pub(super) fn describe(
     }
 }
 
+/// Whether the thread's snooze covers this ask. As on the desktop, an approval always wakes a
+/// thread, and a question or card does when it is raised after the snooze began.
+fn held_by_snooze(
+    thread: &ThreadProjection,
+    source: &ThreadProjection,
+    ask: &Ask,
+    now: DateTime<Utc>,
+) -> bool {
+    let mut shell = kiln_domain::thread_shell(thread);
+    // The one asking, which may be a child of this thread.
+    shell.pending_runtime_request = match ask {
+        Ask::Request(id) | Ask::Question(id) => source
+            .runtime_requests
+            .iter()
+            .find(|request| &request.id == id)
+            .map(|request| PendingRuntimeRequestSummary {
+                id: request.id.clone(),
+                kind: request.kind,
+                created_at: request.created_at,
+                blocking: None,
+                user_only: None,
+            }),
+        Ask::Card(_) => None,
+    };
+    let raised_since = match (ask, shell.snoozed_at.flatten()) {
+        (Ask::Card(id), Some(snoozed_at)) => source
+            .turn_items
+            .iter()
+            .filter_map(TurnItem::known)
+            .any(|item| &item.id == id && item.started_at.is_some_and(|at| at > snoozed_at)),
+        _ => false,
+    };
+    !raised_since && kiln_domain::is_snoozed(&shell, now)
+}
+
 fn completed(thread: &ThreadProjection, run: &RunId) -> Alert {
     Alert {
         reason: "Completed",
@@ -229,14 +273,17 @@ fn completed(thread: &ThreadProjection, run: &RunId) -> Alert {
     }
 }
 
-/// A secret or link card. Nothing of it is sent: Telegram is no place to answer one.
-fn card(source: &ThreadProjection, id: &TurnItemId) -> Alert {
-    let secret = source
+pub(super) fn is_secret_card(source: &ThreadProjection, id: &TurnItemId) -> bool {
+    source
         .turn_items
         .iter()
         .filter_map(TurnItem::known)
-        .any(|item| &item.id == id && matches!(item.body, TurnItemBody::SecretRequest(_)));
-    open_kiln(if secret {
+        .any(|item| &item.id == id && matches!(item.body, TurnItemBody::SecretRequest(_)))
+}
+
+/// A secret or link card. Nothing of it is sent: Telegram is no place to answer one.
+fn card(source: &ThreadProjection, id: &TurnItemId) -> Alert {
+    open_kiln(if is_secret_card(source, id) {
         "Needs a secret"
     } else {
         "Needs a link approved"
@@ -304,19 +351,45 @@ fn question_request(
     })
 }
 
-fn approval_request(source: &ThreadProjection, id: &RuntimeRequestId) -> Alert {
+/// Whether a question asks for a secret. Codex can mark one as secret; without its word on a
+/// request of its own, it is taken to be.
+pub(super) fn asks_for_a_secret(
+    source: &ThreadProjection,
+    id: &RuntimeRequestId,
+    private: Option<&PrivateDetails>,
+) -> bool {
+    match private {
+        Some(PrivateDetails::CodexQuestions { secret }) => *secret,
+        _ => source
+            .runtime_requests
+            .iter()
+            .find(|request| &request.id == id)
+            .and_then(|request| request.native_request_ref.as_ref())
+            .is_some_and(|native| native.driver.as_str() == "codex"),
+    }
+}
+
+fn approval_request(
+    source: &ThreadProjection,
+    id: &RuntimeRequestId,
+    private: Option<&PrivateDetails>,
+) -> Alert {
     for item in source.turn_items.iter().filter_map(TurnItem::known) {
         if let TurnItemBody::ApprovalRequest(asked) = &item.body
             && &asked.request_id == id
         {
-            return approval(source, item, asked);
+            return approval(source, asked, private);
         }
     }
     open_kiln("Needs approval")
 }
 
-fn approval(source: &ThreadProjection, item: &KnownTurnItem, asked: &ApprovalRequestItem) -> Alert {
-    let whole = shown_whole(source, item, asked);
+fn approval(
+    source: &ThreadProjection,
+    asked: &ApprovalRequestItem,
+    private: Option<&PrivateDetails>,
+) -> Alert {
+    let whole = private.and_then(|details| shown_whole(details, asked.request_kind));
     // Only a request a live session is waiting on can be answered. Declining one that cannot
     // be shown is safe; approving it is not.
     let offer = source
@@ -375,82 +448,6 @@ fn approval(source: &ThreadProjection, item: &KnownTurnItem, asked: &ApprovalReq
         details,
         offer,
     }
-}
-
-/// Everything an approval would allow, or `None` if that cannot be said for certain. The
-/// prompt is the provider's summary, so it is checked against the tool call it is about.
-fn shown_whole(
-    source: &ThreadProjection,
-    item: &KnownTurnItem,
-    asked: &ApprovalRequestItem,
-) -> Option<Vec<Block>> {
-    // The card's own native ref is the request's, which for Claude is not the call's. Every
-    // provider names a request after the call it is about; where one does not, nothing is
-    // certain.
-    let (call, driver) = source
-        .turn_items
-        .iter()
-        .filter_map(TurnItem::known)
-        .filter(|call| {
-            call.run_id == item.run_id && !matches!(call.body, TurnItemBody::ApprovalRequest(_))
-        })
-        .filter_map(|call| {
-            let native = call.native_item_ref.as_ref()?;
-            (native.native_id.as_deref() == Some(asked.request_id.as_str()))
-                .then(|| (call, native.driver.as_str()))
-        })
-        .max_by_key(|(call, _)| call.ordinal)?;
-    let text = |text: &str| Block::Text(text.into());
-    let shown = match (&asked.request_kind, &call.body) {
-        (ProviderRequestKind::Command, TurnItemBody::CommandExecution(command)) => {
-            // Codex adds where it runs and what it may reach on the lines after.
-            let prompt = asked.prompt.as_deref()?;
-            let rest = prompt.strip_prefix(command.input.as_str())?;
-            if command.input.trim().is_empty() || !(rest.is_empty() || rest.starts_with('\n')) {
-                return None;
-            }
-            vec![text("Run this command:"), Block::code(prompt)]
-        }
-        // Codex's permission requests grant more than the call they are about says.
-        (
-            ProviderRequestKind::Command | ProviderRequestKind::FileRead,
-            TurnItemBody::DynamicTool(tool),
-        ) if driver != "codex" => {
-            tool.input.as_object().filter(|input| !input.is_empty())?;
-            vec![
-                text("Use this tool:"),
-                Block::code(tool.tool_name.clone()?),
-                Block::code(serde_json::to_string_pretty(&tool.input).ok()?),
-            ]
-        }
-        // Only Claude's two simple edits keep all of what they will write.
-        (ProviderRequestKind::FileChange, TurnItemBody::FileChange(change))
-            if driver == "claudeAgent" =>
-        {
-            let new = Block::code(change.new_str.clone()?);
-            let file = Block::code(change.file_name.clone());
-            match (call.title.as_deref()?, &change.old_str) {
-                ("Edit", Some(old)) => vec![
-                    text("Change this file:"),
-                    file,
-                    text("Replace:"),
-                    Block::code(old.clone()),
-                    text("With:"),
-                    new,
-                ],
-                ("Write", None) => vec![text("Write this file:"), file, text("With:"), new],
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    let length: usize = shown
-        .iter()
-        .map(|block| match block {
-            Block::Text(text) | Block::Code { text, .. } => text.encode_utf16().count(),
-        })
-        .sum();
-    (length <= SHOWN_LIMIT).then_some(shown)
 }
 
 fn question(question: &UserInputQuestion) -> Vec<Block> {

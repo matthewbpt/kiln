@@ -172,22 +172,46 @@ impl ThreadState {
     }
 }
 
+impl<Id> ThreadState<Id> {
+    /// The thread before anything happened in it: what a watcher that did not see it made is
+    /// shown first, so that what it has already done counts as a change.
+    pub fn as_begun(self) -> Self {
+        Self {
+            working: false,
+            failed: false,
+            latest_run_ok: false,
+            latest_run_id: None,
+            completed_at: None,
+            pending_request: None,
+            pending_guest_messages: 0,
+            stop_requested: false,
+            ..self
+        }
+    }
+}
+
+/// The guest messages still waiting, oldest first.
+pub fn pending_guest_messages(
+    projection: &ThreadProjection,
+) -> impl DoubleEndedIterator<Item = &serde_json::Value> {
+    projection
+        .thread
+        .guest_share
+        .as_ref()
+        .and_then(Option::as_ref)
+        .and_then(|share| share["messages"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|message| message["status"] == "pending")
+}
+
 impl From<&ThreadProjection> for ThreadState {
     /// The server's view of a thread. Guest messages and the triggering message of a
     /// background wake are only in the projection. Leave deleted threads out of the snapshot.
     fn from(projection: &ThreadProjection) -> Self {
         let shell = crate::thread_shell(projection);
         let mut state = Self::from_shell(&shell);
-        state.pending_guest_messages = projection
-            .thread
-            .guest_share
-            .as_ref()
-            .and_then(Option::as_ref)
-            .and_then(|share| share["messages"].as_array())
-            .into_iter()
-            .flatten()
-            .filter(|message| message["status"] == "pending")
-            .count() as u64;
+        state.pending_guest_messages = pending_guest_messages(projection).count() as u64;
         let latest_run = shell
             .latest_run_id
             .as_ref()
@@ -246,25 +270,25 @@ pub fn listed_ancestor<'a, Id: Eq + Hash>(
     None
 }
 
-/// Route a child's request up to its [`listed_ancestor`]. Approval takes precedence if several children are waiting.
-fn child_requests<Id: Eq + Hash>(threads: &[ThreadState<Id>]) -> HashMap<&Id, RequestKind> {
+/// Routes each child's request, given as `(id, target, waiting)`, up to its
+/// [`listed_ancestor`]. Approval takes precedence if several children are waiting.
+pub fn child_requests<'a, Id: Eq + Hash>(
+    threads: impl Iterator<Item = (&'a Id, &'a Target<Id>, Option<RequestKind>)>,
+) -> HashMap<&'a Id, RequestKind> {
+    let threads: Vec<_> = threads.collect();
     let by_id: HashMap<_, _> = threads
         .iter()
-        .map(|thread| (&thread.id, &thread.target))
+        .map(|&(id, target, _)| (id, target))
         .collect();
     let mut children = HashMap::new();
-    for thread in threads {
-        let (Target::Parent(parent), Some(request)) = (&thread.target, &thread.pending_request)
-        else {
+    for &(_, target, waiting) in &threads {
+        let (Target::Parent(parent), Some(kind)) = (target, waiting) else {
             continue;
         };
-        if thread.archived {
-            continue;
-        }
         if let Some(listed) = listed_ancestor(parent, |id| by_id.get(id).copied()) {
-            let entry = children.entry(listed).or_insert(request.kind);
-            if request.kind == RequestKind::Approval {
-                *entry = request.kind;
+            let entry = children.entry(listed).or_insert(kind);
+            if kind == RequestKind::Approval {
+                *entry = kind;
             }
         }
     }
@@ -410,7 +434,11 @@ impl<Id: Clone + Eq + Hash> Watcher<Id> {
     /// Takes a full snapshot and returns the alerts its changes earn. Threads omitted from
     /// the snapshot are forgotten. First sightings establish a silent baseline.
     pub fn observe(&mut self, threads: &[ThreadState<Id>], now: DateTime<Utc>) -> Vec<Alert<Id>> {
-        let children = child_requests(threads);
+        let children = child_requests(threads.iter().map(|thread| {
+            let waiting = thread.pending_request.as_ref();
+            let kind = waiting.filter(|_| !thread.archived).map(|r| r.kind);
+            (&thread.id, &thread.target, kind)
+        }));
         let mut alerts = Vec::new();
         let mut present = HashSet::new();
         for shell in threads

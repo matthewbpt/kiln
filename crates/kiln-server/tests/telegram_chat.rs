@@ -2,117 +2,18 @@
 
 mod support;
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use chrono::Utc;
-use kiln_store::{Clock, ManualClock};
-use serde_json::{Value, json};
+use kiln_store::Clock;
+use serde_json::json;
 use support::{
-    Harness,
     fake_provider::*,
-    fake_telegram::{FIRST_TOPIC, FakeTelegram, TOKEN, message, press},
-    init_repo,
-    rpc::Rpc,
+    fake_telegram::{FIRST_TOPIC, message, press},
+    telegram::{OWNER, Scene, data, keyboard, start, typed},
 };
 
-const OWNER: i64 = 4242;
-
-struct Scene {
-    bot: FakeTelegram,
-    fake: FakeProvider,
-    clock: Arc<ManualClock>,
-    harness: Harness,
-    rpc: Rpc,
-    _repo: tempfile::TempDir,
-}
-
-async fn start(
-    bot: &FakeTelegram,
-    fake: &FakeProvider,
-    clock: &Arc<ManualClock>,
-    home: tempfile::TempDir,
-) -> Harness {
-    Harness::start_fake_in_with(home, fake, |options| {
-        options.telegram.api_base = bot.base.clone();
-        options.telegram.clock = clock.clone();
-        options.telegram.retry = Duration::from_millis(20);
-    })
-    .await
-}
-
-/// What the owner types in a topic.
-fn typed(update: i64, topic: i64, text: &str) -> Value {
-    let mut update = message(update, OWNER, "private", text);
-    update["message"]["message_thread_id"] = json!(topic);
-    update
-}
-
-fn keyboard(payload: &Value) -> Vec<&Value> {
-    payload["reply_markup"]["inline_keyboard"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|row| row.as_array().unwrap())
-        .collect()
-}
-
-fn button_data<'a>(buttons: &[&'a Value], label: &str) -> &'a str {
-    buttons
-        .iter()
-        .find(|button| button["text"].as_str().unwrap().starts_with(label))
-        .unwrap_or_else(|| panic!("Missing {label} in {buttons:?}"))["callback_data"]
-        .as_str()
-        .unwrap()
-}
-
 impl Scene {
-    /// A server with one project, and a bot paired with [`OWNER`].
-    async fn paired() -> Self {
-        let bot = FakeTelegram::start().await;
-        let fake = FakeProvider::new();
-        let clock = Arc::new(ManualClock::new(Utc::now()));
-        let harness = start(&bot, &fake, &clock, tempfile::tempdir().unwrap()).await;
-        let mut rpc = harness.rpc().await;
-        let repo = init_repo();
-        rpc.ok(
-            "projects.mutate",
-            json!({"type": "project.create", "commandId": "p", "projectId": "p",
-                   "title": "Demo", "workspaceRoot": repo.path()}),
-        )
-        .await;
-        rpc.ok("kiln.telegram.connect", json!({"token": TOKEN}))
-            .await;
-        let status = rpc
-            .ok("kiln.telegram.configure", json!({"action": "beginPairing"}))
-            .await;
-        bot.push(message(
-            1,
-            OWNER,
-            "private",
-            status["pairingCode"].as_str().unwrap(),
-        ));
-        bot.wait_sent(OWNER, "paired").await;
-        Self {
-            bot,
-            fake,
-            clock,
-            harness,
-            rpc,
-            _repo: repo,
-        }
-    }
-
-    async fn restart(mut self) -> Self {
-        let home = self.harness.stop().await;
-        self.harness = start(&self.bot, &self.fake, &self.clock, home).await;
-        self.rpc = self.harness.rpc().await;
-        self
-    }
-
-    async fn configure(&mut self, action: Value) {
-        self.rpc.ok("kiln.telegram.configure", action).await;
-    }
-
     async fn create_thread(&mut self, thread: &str) {
         self.rpc
             .ok(
@@ -127,71 +28,6 @@ impl Scene {
                 }),
             )
             .await;
-    }
-
-    /// A thread with one finished run, and the topic its completion opened.
-    async fn thread(&mut self) -> (String, i64) {
-        let launched = self
-            .rpc
-            .ok(
-                "orchestration.launchThread",
-                json!({"commandId": "launch", "projectId": "p", "title": "Chat",
-                       "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
-                       "runtimeMode": "full-access", "interactionMode": "default",
-                       "workspaceStrategy": {"type": "root"},
-                       "initialMessage": {"text": "go", "attachments": []}}),
-            )
-            .await;
-        self.answered("Chat\nCompleted\n\nok").await;
-        (
-            launched["threadId"].as_str().unwrap().to_owned(),
-            FIRST_TOPIC,
-        )
-    }
-
-    /// Waits for exactly this message in a topic.
-    async fn answered(&self, text: &str) {
-        self.bot
-            .wait_for("sendMessage", |p| {
-                p["message_thread_id"].is_i64() && p["text"] == text
-            })
-            .await;
-    }
-
-    /// The user messages of a thread, as clients see them.
-    async fn messages(&self, thread: &str) -> Vec<Value> {
-        let projection = self
-            .harness
-            .server
-            .orchestrator()
-            .store()
-            .thread_projection(&thread.into())
-            .unwrap()
-            .unwrap();
-        projection
-            .messages
-            .iter()
-            .map(|message| serde_json::to_value(message).unwrap())
-            .filter(|message| message["role"] == "user")
-            .collect()
-    }
-
-    /// Texts sent to topics so far, once nothing has been sent for a while.
-    async fn settled(&self) -> Vec<String> {
-        loop {
-            let before = self.bot.in_topics().len();
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            let sent = self.bot.in_topics();
-            if sent.len() == before {
-                return sent.into_iter().map(|(_, text)| text).collect();
-            }
-        }
-    }
-
-    /// Types this and waits for the bot to say something containing `reply` back.
-    async fn refused(&self, update: Value, reply: &str) {
-        self.bot.push(update);
-        self.bot.wait_sent(OWNER, reply).await;
     }
 }
 
@@ -307,7 +143,7 @@ async fn an_answer_that_could_not_be_sent_arrives_after_a_restart() {
     let attempts = scene.bot.in_topics().len();
     let home = scene.harness.stop().await;
     scene.bot.recover("sendMessage");
-    scene.harness = start(&scene.bot, &scene.fake, &scene.clock, home).await;
+    scene.harness = start(&scene.bot, &scene.fake, &scene.clock, &scene.pauses, home).await;
 
     let sent = scene.settled().await;
     assert_eq!(sent[attempts..], ["Held back."]);
@@ -479,20 +315,22 @@ async fn threads_puts_requests_first_and_opens_a_thread_from_the_next_page() {
         })
         .await;
     let first = keyboard(&first);
-    assert_eq!(first[0]["text"], "Needs review — Needs an answer");
-    let next = button_data(&first, "Next");
+    assert_eq!(first[0].0, "Needs review — Needs an answer");
+    let next = data(&first, "Next ›");
     scene.bot.push(press(3, OWNER, next));
     let second = scene
         .bot
         .wait_for("sendMessage", |p| {
-            keyboard(p).iter().any(|b| b["text"] == "Idle 00 — Idle")
+            keyboard(p)
+                .iter()
+                .any(|(label, _)| label == "Idle 00 — Idle")
         })
         .await;
     let second = keyboard(&second);
     let labels: Vec<_> = first
         .iter()
         .chain(&second)
-        .map(|button| button["text"].as_str().unwrap())
+        .map(|(label, _)| label.as_str())
         .collect();
     assert_eq!(
         labels
@@ -506,7 +344,7 @@ async fn threads_puts_requests_first_and_opens_a_thread_from_the_next_page() {
             .iter()
             .all(|label| !label.starts_with("Archived") && !label.starts_with("Deleted"))
     );
-    let open = button_data(&second, "Idle 00");
+    let open = data(&second, "Idle 00");
     let mut scene = scene.restart().await;
     scene.bot.push(press(4, OWNER + 1, open));
     scene.bot.handled(4).await;
@@ -571,7 +409,7 @@ async fn snoozing_a_topic_updates_the_thread_for_other_clients() {
         .await;
     let choices = keyboard(&offer);
     assert!(choices.len() >= 3);
-    let one_hour = button_data(&choices, "1 hour");
+    let one_hour = data(&choices, "1 hour");
     scene.bot.push(press(4, OWNER, one_hour));
     scene
         .bot

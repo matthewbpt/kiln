@@ -38,9 +38,12 @@ struct Script {
     calls: Vec<Call>,
     once: HashMap<String, VecDeque<Value>>,
     failing: HashMap<String, Value>,
+    stalled: HashMap<String, tokio::sync::watch::Receiver<()>>,
     updates: Vec<Value>,
     topics: bool,
     topics_locked: bool,
+    /// Whether the chat's user can make topics of their own.
+    user_topics: bool,
     next_message: i64,
     next_topic: i64,
     deleted_topics: HashSet<i64>,
@@ -86,6 +89,13 @@ impl FakeTelegram {
 
     pub fn recover(&self, method: &str) {
         self.script().failing.remove(method);
+    }
+
+    /// Leaves calls of `method` unanswered until the returned guard is dropped.
+    pub fn stall(&self, method: &str) -> tokio::sync::watch::Sender<()> {
+        let (release, stalled) = tokio::sync::watch::channel(());
+        self.script().stalled.insert(method.into(), stalled);
+        release
     }
 
     /// Queues an update as Telegram would.
@@ -138,6 +148,15 @@ impl FakeTelegram {
         let mut script = self.script();
         script.topics = false;
         script.topics_locked = true;
+    }
+
+    /// The owner lets users make their own topics in @BotFather.
+    pub fn allow_user_topics(&self) {
+        self.script().user_topics = true;
+    }
+
+    pub fn users_can_create_topics(&self) -> bool {
+        self.script().user_topics
     }
 
     /// The owner turns topic mode on in @BotFather.
@@ -224,6 +243,10 @@ async fn request(
         // A short long poll: tests see many of them.
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    let stalled = script.lock().unwrap().stalled.get(&method).cloned();
+    if let Some(mut stalled) = stalled {
+        while stalled.changed().await.is_ok() {}
+    }
     let mut script = script.lock().unwrap();
     if let Some(reply) = script.once.get_mut(&method).and_then(VecDeque::pop_front) {
         return Json(reply);
@@ -241,12 +264,14 @@ async fn request(
         "getMe" => json!({
             "id": id, "first_name": name, "username": username,
             "is_bot": true, "has_topics_enabled": script.topics,
+            "allows_users_to_create_topics": script.user_topics,
         }),
         "setMySettings" => {
             if script.topics_locked {
                 return Json(json!({"ok": false, "error_code": 400}));
             }
             script.topics = payload["has_topics_enabled"] == true;
+            script.user_topics = payload["allows_users_to_create_topics"] == true;
             json!(true)
         }
         "getUpdates" if token == TOKEN => {

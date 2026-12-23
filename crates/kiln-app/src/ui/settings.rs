@@ -212,7 +212,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.settings_nav.select(section);
-        self.telegram = None;
         self.settings_rename = None;
         self.settings_focus.focus(window, cx);
         self.usage_shown(cx);
@@ -224,6 +223,10 @@ impl Workspace {
         self.settings_nav.key(key);
         if self.settings_nav.selected() == SettingsSection::Telegram && !self.has_telegram() {
             self.settings_nav.key(key);
+            // There was nothing past it.
+            if self.settings_nav.selected() == SettingsSection::Telegram {
+                self.settings_nav.select(before);
+            }
         }
         self.settings_rename = None;
         if self.settings_nav.selected() != before {

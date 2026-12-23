@@ -4,20 +4,30 @@
 //! Each item says whether it still applies. That is checked when its turn comes and again
 //! before every retry, so what is stale by then is dropped instead of sent.
 
-use std::{future::Future, time::Duration};
+use std::{
+    future::{Future, poll_fn},
+    pin::pin,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
 
 use tokio::{
     sync::Mutex,
     time::{Instant, sleep, sleep_until},
 };
 
-use super::client::{BotClient, Error, Sent, Text};
+use super::{
+    BACKOFF_CAP,
+    client::{BotClient, Error, Sent, Text},
+    gate::{Gate, Grant},
+    pauses::{self, Pauses},
+};
 
 const SPACING: Duration = Duration::from_secs(1);
 /// The longest a [`Patience::Brief`] item waits for Telegram to allow it.
 const MAX_WAIT: Duration = Duration::from_secs(30);
 const ATTEMPTS: u8 = 3;
-const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// How long an item is worth trying for.
 #[derive(Clone, Copy)]
@@ -30,18 +40,28 @@ pub(super) enum Patience {
 
 /// One Telegram user is paired per server, so there is one chat and one queue. It holds when
 /// the next item may go.
-pub(super) struct Outbox(Mutex<Instant>);
+pub(super) struct Outbox {
+    next: Mutex<Instant>,
+    gate: Arc<Gate>,
+    pauses: Pauses,
+}
 
 impl Outbox {
-    pub(super) fn new() -> Self {
-        Self(Mutex::new(Instant::now()))
+    pub(super) fn new(gate: Arc<Gate>, pauses: Pauses) -> Self {
+        Self {
+            next: Mutex::new(Instant::now()),
+            gate,
+            pauses,
+        }
     }
 
-    /// Runs one Bot API call in its turn. `None` means the item no longer applied.
+    /// Runs one Bot API call in its turn. `None` means the item no longer applied, or its
+    /// grant no longer held; without a grant it carries nothing a settings change revokes.
     /// Cancel-safe: a dropped item leaves the next slot where it was.
     pub(super) async fn run<T, A, C>(
         &self,
         patience: Patience,
+        grant: Option<Grant>,
         applies: impl Fn() -> A,
         call: impl Fn() -> C,
     ) -> Result<Option<T>, Error>
@@ -55,7 +75,7 @@ impl Outbox {
             Patience::Persist(retry) => retry,
         };
         loop {
-            let mut next = self.0.lock().await;
+            let mut next = self.next.lock().await;
             if !applies().await {
                 return Ok(None);
             }
@@ -70,7 +90,22 @@ impl Outbox {
             }
             *next = Instant::now() + SPACING;
             attempts += 1;
-            match (call().await, patience) {
+            let pass = match grant {
+                Some(grant) => match self.gate.pass(grant).await {
+                    Some(pass) => Some(pass),
+                    None => return Ok(None),
+                },
+                None => None,
+            };
+            // The gate is held until the request has started, never while it is answered.
+            let mut request = pin!(call());
+            let started = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+            drop(pass);
+            let result = match started {
+                Poll::Ready(result) => result,
+                Poll::Pending => request.await,
+            };
+            match (result, patience) {
                 (Err(Error::RateLimited(delay)), _) => {
                     *next = Instant::now() + delay;
                     if matches!(patience, Patience::Brief) && attempts == ATTEMPTS {
@@ -81,7 +116,7 @@ impl Outbox {
                     // Others may send while this one backs off.
                     drop(next);
                     sleep(backoff).await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    backoff = (backoff * 2).min(BACKOFF_CAP);
                 }
                 (result, _) => return result.map(Some),
             }
@@ -89,29 +124,40 @@ impl Outbox {
     }
 
     /// Sends a message, to a topic or outside any. Formatting Telegram rejects is sent again
-    /// as plain text.
+    /// as plain text. A message that lands outside the topic asked for is deleted, and the
+    /// topic is taken to be gone.
     pub(super) async fn send<A: Future<Output = bool>>(
         &self,
         client: &BotClient,
         (chat_id, topic): (i64, Option<i64>),
         text: &Text,
         patience: Patience,
+        grant: Grant,
         applies: impl Fn() -> A,
     ) -> Result<Option<Sent>, Error> {
         let formatted = text.html.is_some();
+        self.pauses.reach(pauses::SEND).await;
         let sent = self
-            .run(patience, &applies, || {
+            .run(patience, Some(grant), &applies, || {
                 client.send(chat_id, topic, text, formatted)
             })
             .await;
-        match sent {
+        let sent = match sent {
             Err(Error::Rejected) if formatted => {
-                self.run(patience, &applies, || {
+                self.run(patience, Some(grant), &applies, || {
                     client.send(chat_id, topic, text, false)
                 })
                 .await
             }
             sent => sent,
+        };
+        match sent? {
+            Some(stray) if topic.is_some() && stray.topic != topic => {
+                let delete = || client.delete(chat_id, stray.message_id);
+                let _ = self.run(patience, None, async || true, delete).await;
+                Err(Error::TopicGone)
+            }
+            sent => Ok(sent),
         }
     }
 
@@ -122,17 +168,18 @@ impl Outbox {
         (chat_id, message_id): (i64, i64),
         text: &Text,
         patience: Patience,
+        grant: Grant,
         applies: impl Fn() -> A,
     ) -> Result<Option<()>, Error> {
         let formatted = text.html.is_some();
         let edited = self
-            .run(patience, &applies, || {
+            .run(patience, Some(grant), &applies, || {
                 client.edit(chat_id, message_id, text, formatted)
             })
             .await;
         match edited {
             Err(Error::Rejected) if formatted => {
-                self.run(patience, &applies, || {
+                self.run(patience, Some(grant), &applies, || {
                     client.edit(chat_id, message_id, text, false)
                 })
                 .await
@@ -177,7 +224,9 @@ mod tests {
             .with_state(payloads.clone());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let client = Api::new(base).bot("1:token").map_err(|_| ()).unwrap();
-        let outbox = Outbox::new();
+        let gate = Arc::new(super::Gate::default());
+        let grant = gate.grant();
+        let outbox = Outbox::new(gate, Default::default());
         let text = Text {
             plain: "a < b".into(),
             html: Some("a &lt; b".into()),
@@ -185,11 +234,15 @@ mod tests {
         };
 
         let edited = outbox
-            .edit(&client, (1, 2), &text, Patience::Brief, async || true)
+            .edit(&client, (1, 2), &text, Patience::Brief, grant, async || {
+                true
+            })
             .await;
         assert!(matches!(edited, Ok(Some(()))));
         let stale = outbox
-            .edit(&client, (1, 2), &text, Patience::Brief, async || false)
+            .edit(&client, (1, 2), &text, Patience::Brief, grant, async || {
+                false
+            })
             .await;
         assert!(matches!(stale, Ok(None)));
         let texts: Vec<_> = payloads

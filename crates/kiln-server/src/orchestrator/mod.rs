@@ -481,6 +481,24 @@ impl Orchestrator {
         }
     }
 
+    /// What the provider told only this server about a request a live session waits on.
+    pub(crate) fn private_details(
+        &self,
+        request: &kiln_protocol::orchestration::RuntimeRequest,
+    ) -> Option<kiln_providers::events::PrivateDetails> {
+        use kiln_protocol::orchestration::ResponseCapability;
+        let ResponseCapability::Live {
+            provider_session_id,
+            ..
+        } = &request.response_capability
+        else {
+            return None;
+        };
+        self.inner
+            .sessions
+            .private_details(provider_session_id, &request.id)
+    }
+
     /// Runs a blocking store call off the async threads.
     pub(crate) async fn blocking<T: Send + 'static>(
         &self,

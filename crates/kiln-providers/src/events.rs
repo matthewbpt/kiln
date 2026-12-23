@@ -476,6 +476,33 @@ pub struct RuntimeRequest {
     pub decision: Option<ApprovalDecision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answers: Option<Map<String, Value>>,
+    /// What only this process may know about a pending request. It is never serialized, so it
+    /// reaches neither the event log nor a client.
+    #[serde(skip)]
+    pub private: Option<PrivateDetails>,
+}
+
+/// Kiln-only: what a surface outside the clients needs before it can offer to answer a request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PrivateDetails {
+    /// Claude's `can_use_tool` input: exactly what runs if it is allowed.
+    ClaudeTool { tool: String, input: Value },
+    /// The params of a Codex approval request.
+    CodexApproval { method: &'static str, params: Value },
+    /// The `toolCall` of an ACP `session/request_permission`.
+    AcpPermission { tool_call: Value },
+    /// Whether any question of a Codex request asks for a secret (`isSecret`).
+    CodexQuestions { secret: bool },
+}
+
+impl ProviderEvent {
+    /// Attaches `details` to a request this event opens.
+    pub(crate) fn telling(mut self, details: PrivateDetails) -> Self {
+        if let Self::RuntimeRequestUpdated { runtime_request } = &mut self {
+            runtime_request.private = Some(details);
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
