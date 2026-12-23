@@ -16,7 +16,7 @@ use support::{
     fake_provider::FakeProvider,
     fake_telegram::{FakeTelegram, TOKEN},
 };
-use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::{EnvFilter, fmt::MakeWriter, util::SubscriberInitExt};
 
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
@@ -41,11 +41,10 @@ impl<'a> MakeWriter<'a> for Log {
 #[tokio::test]
 async fn the_token_is_never_logged() {
     let log = Log::default();
-    tracing_subscriber::fmt()
-        // Everything, through the filter the binaries use.
-        .with_env_filter(kiln_server::log_filter("trace"))
-        .with_writer(log.clone())
-        .init();
+    // Everything, and by name the target that logs whole WebSocket frames, through the
+    // subscriber the binaries use: what `RUST_LOG` could ask for at most.
+    let filter = EnvFilter::new("trace,tungstenite::protocol=trace,tokio_tungstenite=trace");
+    kiln_server::log_subscriber(filter, log.clone()).init();
 
     let bot = FakeTelegram::start().await;
     let harness = Harness::start_fake_in_with(

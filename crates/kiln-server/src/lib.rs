@@ -92,13 +92,47 @@ pub const DEFAULT_PORT: u16 = 3774;
 pub use home::{HOME_ENV, default_home, env_var};
 pub use tailnet::TailscaleOptions;
 
-/// The log filter for Kiln's binaries: `RUST_LOG`, else `default`. `tungstenite` is capped at
-/// `info` whatever `RUST_LOG` says, because below that it logs whole WebSocket frames, and RPC
-/// frames carry secrets such as a Telegram bot token.
+/// The log filter for Kiln's binaries: `RUST_LOG`, else `default`.
 pub fn log_filter(default: &str) -> tracing_subscriber::EnvFilter {
-    tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| default.into())
-        .add_directive("tungstenite=info".parse().expect("a static log directive"))
+    tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| default.into())
+}
+
+/// The subscriber for Kiln's binaries. `filter` chooses what is logged, except that
+/// `tungstenite` is capped at `info` whatever it says: below that the library logs whole
+/// WebSocket frames, and RPC frames carry secrets such as a Telegram bot token. The cap is a
+/// filter of its own because a directive in `RUST_LOG` for a longer target would override one
+/// in `filter`.
+pub fn log_subscriber<W>(
+    filter: tracing_subscriber::EnvFilter,
+    writer: W,
+) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    log_subscriber_with(filter, writer, true)
+}
+
+/// [`log_subscriber`], saying whether to colour.
+pub fn log_subscriber_with<W>(
+    filter: tracing_subscriber::EnvFilter,
+    writer: W,
+    ansi: bool,
+) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
+
+    let cap = tracing_subscriber::filter::filter_fn(|metadata| {
+        let target = metadata.target();
+        let frames = target.starts_with("tungstenite") || target.starts_with("tokio_tungstenite");
+        !frames || *metadata.level() <= tracing::Level::INFO
+    });
+    let output = tracing_subscriber::fmt::layer()
+        .with_ansi(ansi)
+        .with_writer(writer)
+        .with_filter(cap);
+    tracing_subscriber::registry().with(filter).with(output)
 }
 
 #[derive(Debug, Clone)]
