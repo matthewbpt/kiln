@@ -206,15 +206,21 @@ impl Workspace {
             } else {
                 cx.tokens().foreground
             };
-            content = content.child(div().text_sm().text_color(color).child(notice.clone()));
+            content =
+                content.child(telegram_text("telegram-notice", notice.clone()).text_color(color));
         }
         if !online {
-            return content.child("The server is offline.").into_any_element();
+            return content
+                .child(telegram_text("telegram-offline", "The server is offline."))
+                .into_any_element();
         }
         let Some(status) = status else {
             return content
                 .when(ui.notice.is_none(), |d| {
-                    d.child("Loading Telegram settings…")
+                    d.child(telegram_text(
+                        "telegram-loading",
+                        "Loading Telegram settings…",
+                    ))
                 })
                 .into_any_element();
         };
@@ -228,14 +234,12 @@ impl Workspace {
             _ => "No bot connected",
         };
         content
-            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(state_label))
-            .when_some(status.problem, |d, problem| d.child(div().text_sm().child(problem)))
-            .when_some(status.bot_name, |d, name| d.child(div().text_sm().child(name)))
+            .child(telegram_text("telegram-status", state_label).font_weight(FontWeight::MEDIUM))
+            .when_some(status.problem, |d, problem| d.child(telegram_text("telegram-problem", problem)))
+            .when_some(status.bot_name, |d, name| d.child(telegram_text("telegram-bot-name", name)))
             .when_some(status.paired_user_id, |d, id| {
                 d.child(
-                    div()
-                        .text_sm()
-                        .child(format!("Paired with Telegram user ID {id}")),
+                    telegram_text("telegram-paired-user", format!("Paired with Telegram user ID {id}")),
                 )
             })
             .when_some(status.chat_url, |d, url| d.child(
@@ -257,7 +261,7 @@ impl Workspace {
                         token.update(cx, |input, cx| input.set_value("", window, cx));
                         this.telegram_request(telegram::CONNECT, json!({"token": value}), None, cx);
                     }))))
-            .child(div().text_sm().child("Bot chat text passes through Telegram and is not end-to-end encrypted."))
+            .child(telegram_text("telegram-privacy-warning", "Bot chat text passes through Telegram and is not end-to-end encrypted."))
             .child(div().flex().gap_2().children(
                 [("full", "Full content", Mode::FullContent), ("alerts", "Alerts only", Mode::AlertsOnly)]
                     .into_iter().map(|(id, label, mode)| {
@@ -272,7 +276,7 @@ impl Workspace {
                             button.outline()
                         }
                     })))
-            .child(div().text_sm().child(match status.mode {
+            .child(telegram_text("telegram-mode-warning", match status.mode {
                 Mode::FullContent => "With full content, whoever controls your Telegram account can direct code execution on this server.",
                 Mode::AlertsOnly => "Alerts only shares thread titles and reasons. The bot takes no messages or commands.",
             }))
@@ -290,7 +294,7 @@ impl Workspace {
                 ),
             )
             .when_some(status.pairing_code, |d, code| d.child(
-                div().text_sm().child(format!("Send this one-time code to the bot in a private chat within 10 minutes: {code}"))
+                telegram_text("telegram-pairing-code", format!("Send this one-time code to the bot in a private chat within 10 minutes: {code}"))
             ))
             .when(connected, |d| d.child(div().flex().flex_wrap().gap_2()
                 .when(!paired, |d| d.child(
@@ -310,6 +314,17 @@ impl Workspace {
     }
 }
 
+fn telegram_text(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement + Styled {
+    let text = text.into();
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Label)
+        .aria_label(text.clone())
+        .text_sm()
+        .child(text)
+}
+
 fn decode_status(value: Value) -> Result<Status, String> {
     serde_json::from_value(value).map_err(|_| "Could not read the Telegram settings.".into())
 }
@@ -321,4 +336,62 @@ fn error_message(error: RpcError) -> String {
         return message.into();
     }
     "Could not complete the Telegram request.".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use gpui_kit::test::TestWindowExt as _;
+
+    use gpui_kit::{AppContext as _, Role, TestAppContext, WindowOptions};
+    use kiln_protocol::telegram::Status;
+
+    use super::{ConnectionState, Workspace};
+    use crate::{demo::DemoBackend, model::Update, model::settings_nav::SettingsSection};
+
+    #[gpui_kit::test]
+    fn pairing_instructions_warnings_and_feedback_have_accessible_labels(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        cx.update(crate::init);
+        let (window, workspace) = cx.update(|cx| {
+            let backend = Rc::new(DemoBackend::new(runtime.handle().clone()));
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace::new(backend, window, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let mut environment = workspace.state.environments()[0].clone();
+                environment.telegram = true;
+                environment.connection = ConnectionState::Connected;
+                workspace.state.apply(Update::EnvironmentUpserted(environment.clone()));
+                workspace.open_settings_at(SettingsSection::Telegram, window, cx);
+                let mut ui = workspace.telegram_ui(environment.id, true, window, cx);
+                ui.status = Some(Status {
+                    pairing_code: Some("example-code".into()),
+                    ..Default::default()
+                });
+                ui.notice = Some(("Telegram rejected the bot token.".into(), true));
+                workspace.telegram = Some(ui);
+            });
+            window.render_frame(cx);
+            for (id, text) in [
+                ("telegram-notice", "Telegram rejected the bot token."),
+                ("telegram-privacy-warning", "Bot chat text passes through Telegram and is not end-to-end encrypted."),
+                ("telegram-mode-warning", "With full content, whoever controls your Telegram account can direct code execution on this server."),
+                ("telegram-pairing-code", "Send this one-time code to the bot in a private chat within 10 minutes: example-code"),
+            ] {
+                let label = window.find(id);
+                assert_eq!(label.role(), Some(Role::Label));
+                assert_eq!(label.label(), Some(text));
+            }
+            assert_eq!(window.find("settings-close").label(), Some("Close Settings"));
+        })
+        .unwrap();
+    }
 }

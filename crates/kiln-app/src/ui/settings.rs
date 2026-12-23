@@ -548,6 +548,9 @@ impl Workspace {
             .child(
                 div()
                     .id("settings-close")
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label("Close Settings")
                     .cursor_pointer()
                     .p_1()
                     .rounded_md()
