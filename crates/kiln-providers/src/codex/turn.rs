@@ -1581,6 +1581,16 @@ mod tests {
         ));
     }
 
+    fn turn() -> ActiveTurn {
+        ActiveTurn::new(
+            "turn-1",
+            "native-turn-1",
+            "native-1",
+            RuntimeMode::FullAccess,
+            None,
+        )
+    }
+
     /// What T3 clients receive is Codex's own reason; the rest stays in the server.
     #[test]
     fn a_request_tells_the_server_its_params_and_whether_it_asks_for_a_secret() {
