@@ -448,6 +448,30 @@ async fn a_question_delayed_by_an_outage_is_not_sent_once_its_thread_is_snoozed(
 }
 
 #[tokio::test]
+async fn a_follow_up_question_respects_a_new_snooze() {
+    let mut scene = Scene::paired().await;
+    let (thread, topic) = scene.thread().await;
+    scene.fake.script(|ctx| question(ctx, &["And why?"]));
+    scene.type_in_topic(2, topic, "ask me");
+    let keys = scene.buttons("Post it?").await;
+    let mut send = scene.pauses.hold(SEND);
+    assert_eq!(scene.tap(3, data(&keys, "Post")).await, "Answer saved.");
+    send.reached().await;
+    snooze(&mut scene, &thread).await;
+    send.release();
+    scene.settled().await;
+    assert_eq!(scene.said("And why?"), 0);
+
+    scene
+        .dispatch(
+            json!({"type": "thread.unsnooze", "commandId": "wake", "threadId": thread,
+                         "reason": "user"}),
+        )
+        .await;
+    scene.alert("And why?").await;
+}
+
+#[tokio::test]
 async fn a_question_raised_after_a_snooze_still_alerts() {
     let mut scene = Scene::paired().await;
     let (thread, topic) = scene.thread().await;

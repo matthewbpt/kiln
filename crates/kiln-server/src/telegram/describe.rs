@@ -166,8 +166,7 @@ pub(super) fn describe(
             if source.thread.archived_at.is_some() || !asks(source).contains(ask) {
                 return None;
             }
-            // A follow-up to an answer is part of a conversation already under way.
-            if *step == 0 && held_by_snooze(thread, source, ask, now) {
+            if held_by_snooze(thread, source, ask, now) {
                 return None;
             }
             match ask {
