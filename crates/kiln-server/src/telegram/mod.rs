@@ -4,12 +4,19 @@
 //!   leaves that module.
 //! - `updates`: parsing and the paired-user, private-chat check.
 //! - `pairing`: the one-time code.
-//! - `poll`: the long poll and what each update does.
-//! - `outbox`: rate-limited sending.
+//! - `poll`: the long poll; `messages` and `buttons` are what the paired account's updates do.
+//! - `notify`: watching threads and sending alerts into their topics; `describe` words them.
+//! - `content`: splitting and formatting.
+//! - `outbox`: the rate-limited queue everything is sent through.
 //! - `storage`: the token (an owner-only secret file) and the SQLite state.
 //! - `rpc`: the `kiln.telegram.*` methods.
 
+mod buttons;
 mod client;
+mod content;
+mod describe;
+mod messages;
+mod notify;
 mod outbox;
 mod pairing;
 mod poll;
@@ -23,12 +30,14 @@ use std::{
 };
 
 use kiln_protocol::telegram::{Action, Status};
-use kiln_store::{Clock, Store, SystemClock, TelegramBot, TelegramConfiguration};
+use kiln_store::{Clock, SystemClock, TelegramBot, TelegramConfiguration};
 use tokio::sync::watch;
+
+use crate::orchestrator::Orchestrator;
 
 use self::{
     client::{Api, BotClient, Error},
-    outbox::Outbox,
+    outbox::{Outbox, Patience},
     pairing::Challenge,
     storage::Storage,
 };
@@ -78,6 +87,7 @@ struct Inner {
     options: Options,
     api: Api,
     storage: Storage,
+    orchestrator: Orchestrator,
     state: Mutex<State>,
     /// Bumped by every change to the configuration. Work started for the old one is dropped.
     revision: watch::Sender<u64>,
@@ -93,7 +103,12 @@ struct State {
 }
 
 impl Service {
-    pub(crate) fn new(store: Store, home: &std::path::Path, options: Options) -> Self {
+    pub(crate) fn new(
+        orchestrator: Orchestrator,
+        home: &std::path::Path,
+        options: Options,
+    ) -> Self {
+        let store = orchestrator.store().clone();
         let (config, problem) = match store.telegram_configuration() {
             Ok(config) => (config, None),
             Err(_) => (
@@ -105,6 +120,7 @@ impl Service {
             api: Api::new(options.api_base.clone()),
             options,
             storage: Storage::new(store, home),
+            orchestrator,
             state: Mutex::new(State {
                 config,
                 challenge: None,
@@ -135,6 +151,7 @@ impl Service {
             topics_enabled: bot.is_some_and(|bot| bot.topics_enabled),
             paired_user_id: state.config.paired.map(|account| account.user_id),
             mode: state.config.mode,
+            completion_alerts: !state.config.completions_muted,
             problem: problem.map(str::to_owned),
             pairing_code: state
                 .challenge
@@ -197,6 +214,7 @@ impl Service {
             }),
             mode: state.config.mode,
             paired: state.config.paired.filter(|_| same_token),
+            completions_muted: state.config.completions_muted,
         };
         self.0.storage.replace(&config, token)?;
         state.config = config;
@@ -216,6 +234,9 @@ impl Service {
             Action::BeginPairing => self.begin_pairing().await,
             Action::Test => self.test_message().await,
             Action::SetMode { mode } => self.change(|state| state.config.mode = mode),
+            Action::SetCompletionAlerts { enabled } => {
+                self.change(|state| state.config.completions_muted = !enabled)
+            }
             Action::Unpair => self.change(|state| {
                 state.config.paired = None;
                 state.challenge = None;
@@ -301,7 +322,7 @@ impl Service {
     }
 
     async fn test_message(&self) -> Result<Status, &'static str> {
-        let (_, client, mut revision) = self.connection()?;
+        let (_, client, revision) = self.connection()?;
         let account = self
             .0
             .state
@@ -310,17 +331,19 @@ impl Service {
             .config
             .paired
             .ok_or("Pair a Telegram account first.")?;
-        tokio::select! {
-            biased;
-            _ = revision.changed() => Err(CHANGED),
-            sent = self.0.outbox.send(&client, account.chat_id, None, "Test message from Kiln.") => {
-                sent.map_err(Error::message)?;
-                let mut state = self.0.state.lock().unwrap();
-                state.send_problem = None;
-                self.publish(&state);
-                Ok(self.status(&state))
-            }
-        }
+        let applies = async || !revision.has_changed().unwrap_or(true);
+        let text = "Test message from Kiln.".into();
+        let chat = (account.chat_id, None);
+        self.0
+            .outbox
+            .send(&client, chat, &text, Patience::Brief, applies)
+            .await
+            .map_err(Error::message)?
+            .ok_or(CHANGED)?;
+        let mut state = self.0.state.lock().unwrap();
+        state.send_problem = None;
+        self.publish(&state);
+        Ok(self.status(&state))
     }
 
     fn set_poll_problem(&self, connection: &watch::Receiver<u64>, problem: Option<&'static str>) {
@@ -361,11 +384,7 @@ impl Service {
                     let mut changed = self.0.revision.subscribe();
                     match self.connection() {
                         Ok((bot, client, connection)) => {
-                            tokio::select! {
-                                biased;
-                                _ = changed.changed() => {}
-                                () = self.poll(bot, client, connection) => {}
-                            }
+                            self.poll(bot, client, connection).await;
                         }
                         Err(problem) => {
                             if problem != NOT_CONNECTED {
@@ -383,6 +402,7 @@ impl Service {
                 _ = shutdown.wait_for(|stop| *stop) => {}
                 () = expire => {}
                 () = run => {}
+                () = self.notify() => {}
             }
         })
     }

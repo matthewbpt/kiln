@@ -180,6 +180,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         // Version 5 backfills projected shell JSON in Rust.
         String::new(),
         crate::telegram::MIGRATION.to_owned(),
+        crate::telegram::ALERTS_MIGRATION.to_owned(),
     ];
     let applied = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? as usize;
     if applied > migrations.len() {

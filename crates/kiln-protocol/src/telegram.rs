@@ -21,6 +21,7 @@ pub enum Mode {
 pub enum Action {
     BeginPairing,
     SetMode { mode: Mode },
+    SetCompletionAlerts { enabled: bool },
     Unpair,
     Remove,
     Test,
@@ -34,6 +35,7 @@ pub struct Status {
     pub topics_enabled: bool,
     pub paired_user_id: Option<i64>,
     pub mode: Mode,
+    pub completion_alerts: bool,
     pub problem: Option<String>,
     pub pairing_code: Option<String>,
 }

@@ -34,6 +34,8 @@ struct Envelope<T> {
     ok: bool,
     result: Option<T>,
     error_code: Option<u16>,
+    /// Only ever matched against, never passed on: it can echo the request.
+    description: Option<String>,
     parameters: Option<ResponseParameters>,
 }
 
@@ -49,6 +51,10 @@ pub(super) enum Error {
     Conflict,
     RateLimited(Duration),
     Rejected,
+    /// The forum topic no longer exists.
+    TopicGone,
+    /// An edit that would change nothing.
+    NotModified,
 }
 
 impl Error {
@@ -60,9 +66,75 @@ impl Error {
                 "Another process is polling this bot token, or the bot has a webhook. Stop the other connection to resume."
             }
             Self::RateLimited(_) => "Telegram is limiting requests. Kiln will retry polling.",
-            Self::Rejected => "Telegram rejected the request. Check the bot and its chat.",
+            Self::Rejected | Self::TopicGone | Self::NotModified => {
+                "Telegram rejected the request. Check the bot and its chat."
+            }
         }
     }
+}
+
+/// Telegram documents no error codes for these, so its wording is matched here and nowhere else.
+fn refusal(description: &str) -> Error {
+    let description = description.to_ascii_lowercase();
+    if [
+        "thread not found",
+        "topic_deleted",
+        "topic deleted",
+        "topic_id_invalid",
+    ]
+    .iter()
+    .any(|gone| description.contains(gone))
+    {
+        Error::TopicGone
+    } else if ["not_modified", "not modified"]
+        .iter()
+        .any(|same| description.contains(same))
+    {
+        Error::NotModified
+    } else {
+        Error::Rejected
+    }
+}
+
+/// A message's text, and its HTML form when it has formatting worth sending.
+#[derive(Clone)]
+pub(super) struct Text {
+    pub plain: String,
+    pub html: Option<String>,
+}
+
+impl From<&str> for Text {
+    fn from(plain: &str) -> Self {
+        Self {
+            plain: plain.into(),
+            html: None,
+        }
+    }
+}
+
+impl Text {
+    fn write(&self, payload: &mut Value, formatted: bool) {
+        match self.html.as_ref().filter(|_| formatted) {
+            Some(html) => {
+                payload["text"] = json!(html);
+                payload["parse_mode"] = json!("HTML");
+            }
+            None => payload["text"] = json!(self.plain),
+        }
+    }
+}
+
+/// Where a message landed. Telegram may put it outside the topic asked for.
+#[derive(Clone, Copy, Deserialize)]
+pub(super) struct Sent {
+    pub message_id: i64,
+    #[serde(rename = "message_thread_id")]
+    pub topic: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct Topic {
+    message_thread_id: i64,
 }
 
 impl Api {
@@ -127,6 +199,10 @@ impl BotClient {
                 ..
             }) => Ok(result),
             body => {
+                let refused = body
+                    .as_ref()
+                    .and_then(|b| b.description.as_deref())
+                    .map_or(Error::Rejected, refusal);
                 let code = body.as_ref().and_then(|b| b.error_code).unwrap_or(status);
                 Err(match code {
                     401 | 404 => Error::InvalidToken,
@@ -138,7 +214,7 @@ impl BotClient {
                             .max(1),
                     ))),
                     500..=599 | 200 => Error::Unavailable,
-                    _ => Error::Rejected,
+                    _ => refused,
                 })
             }
         }
@@ -188,13 +264,64 @@ impl BotClient {
         &self,
         chat_id: i64,
         topic: Option<i64>,
-        text: &str,
-    ) -> Result<(), Error> {
-        let mut payload = json!({"chat_id": chat_id, "text": text});
+        text: &Text,
+        formatted: bool,
+    ) -> Result<Sent, Error> {
+        let mut payload = json!({"chat_id": chat_id});
         if let Some(topic) = topic {
             payload["message_thread_id"] = json!(topic);
         }
-        self.call::<Value>("sendMessage", payload, Duration::from_secs(8))
+        text.write(&mut payload, formatted);
+        self.call("sendMessage", payload, Duration::from_secs(8))
+            .await
+    }
+
+    /// Rewrites a sent message. Buttons it had are removed.
+    pub(super) async fn edit(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &Text,
+        formatted: bool,
+    ) -> Result<(), Error> {
+        let mut payload = json!({"chat_id": chat_id, "message_id": message_id});
+        text.write(&mut payload, formatted);
+        self.call::<Value>("editMessageText", payload, Duration::from_secs(8))
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn delete(&self, chat_id: i64, message_id: i64) -> Result<(), Error> {
+        let payload = json!({"chat_id": chat_id, "message_id": message_id});
+        self.call::<bool>("deleteMessage", payload, Duration::from_secs(8))
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn create_topic(&self, chat_id: i64, name: &str) -> Result<i64, Error> {
+        let payload = json!({"chat_id": chat_id, "name": name});
+        let topic: Topic = self
+            .call("createForumTopic", payload, Duration::from_secs(8))
+            .await?;
+        Ok(topic.message_thread_id)
+    }
+
+    pub(super) async fn rename_topic(
+        &self,
+        chat_id: i64,
+        topic: i64,
+        name: &str,
+    ) -> Result<(), Error> {
+        let payload = json!({"chat_id": chat_id, "message_thread_id": topic, "name": name});
+        self.call::<bool>("editForumTopic", payload, Duration::from_secs(8))
+            .await?;
+        Ok(())
+    }
+
+    /// Ends the progress spinner on a pressed button.
+    pub(super) async fn answer_press(&self, id: &str, text: &str) -> Result<(), Error> {
+        let payload = json!({"callback_query_id": id, "text": text});
+        self.call::<bool>("answerCallbackQuery", payload, Duration::from_secs(8))
             .await?;
         Ok(())
     }
