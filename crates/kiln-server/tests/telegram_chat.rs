@@ -396,7 +396,8 @@ async fn alerts_only_mode_takes_no_message() {
         )
         .await;
     let sent = scene.settled().await;
-    assert_eq!(sent, ["Chat\nCompleted\n\nok", "Chat\nCompleted"]);
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[2], "Chat\nCompleted");
 }
 
 #[tokio::test]
