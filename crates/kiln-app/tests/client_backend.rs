@@ -146,6 +146,44 @@ async fn the_embedded_server_pairs_automatically_and_appears_as_local_then_remot
     launched.shutdown().await;
 }
 
+/// Both are read once, soon after connecting: a window that subscribes later must still get them.
+#[tokio::test]
+async fn a_late_subscriber_receives_scheduled_tasks_and_access_requests() {
+    async fn both(rx: &async_channel::Receiver<Update>, who: &str) {
+        let (mut tasks_loaded, mut access_requests) = (false, false);
+        let wait = async {
+            while !(tasks_loaded && access_requests) {
+                match rx.recv().await.expect("backend closed") {
+                    Update::ScheduledTasksChanged { tasks, .. } => tasks_loaded |= tasks.loaded,
+                    Update::AccessRequestsChanged(_) => access_requests = true,
+                    _ => {}
+                }
+            }
+        };
+        let finished = tokio::time::timeout(Duration::from_secs(20), wait).await;
+        assert!(
+            finished.is_ok(),
+            "{who} subscriber: scheduled tasks loaded: {tasks_loaded}, \
+             access requests: {access_requests}"
+        );
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        local_options(home.path()),
+    )
+    .await
+    .unwrap();
+    both(&launched.backend.subscribe(), "first").await;
+
+    let late = launched.backend.subscribe();
+    assert!(matches!(late.recv().await.unwrap(), Update::Snapshot(_)));
+    both(&late, "late").await;
+
+    launched.shutdown().await;
+}
+
 /// The backend the app actually runs is a wrapper around `ClientBackend`: Settings must get a
 /// session through it, with the scope the Telegram methods need.
 #[tokio::test]
