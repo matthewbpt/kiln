@@ -28,6 +28,7 @@ fn launch(program: &str, args: &[&str], cwd: &Path) -> AgentLaunch {
             cwd: cwd.into(),
             env: Vec::new(),
             env_remove: Vec::new(),
+            socket: None,
         },
     }
 }

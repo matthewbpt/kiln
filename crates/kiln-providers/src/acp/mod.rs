@@ -210,6 +210,7 @@ impl AcpAdapter {
             cwd: input.cwd.clone(),
             env,
             env_remove: Vec::new(),
+            socket: None,
         }
     }
 }

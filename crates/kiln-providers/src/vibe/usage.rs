@@ -28,6 +28,7 @@ pub(super) async fn probe(
                 cwd: cwd.clone(),
                 env: env.to_vec(),
                 env_remove: Vec::new(),
+                socket: None,
             })
             .await
             .ok()?;

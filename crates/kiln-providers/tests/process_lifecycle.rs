@@ -30,6 +30,7 @@ async fn launch(supervisor: &Supervisor, dir: &Path) -> (Transport, Vec<i32>) {
         cwd: dir.into(),
         env: Vec::new(),
         env_remove: Vec::new(),
+        socket: None,
     };
     let mut transport = ProcessLauncher::new(supervisor.clone())
         .launch(spec)

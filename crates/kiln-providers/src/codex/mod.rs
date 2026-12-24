@@ -1,5 +1,6 @@
 //! Codex driver: one `codex app-server` per provider instance, serving many threads over
-//! newline-delimited JSON-RPC. See providers.md §3.
+//! JSON-RPC on a private Unix socket, or on standard input and output without one. See
+//! providers.md §3.
 
 mod elicitation;
 mod mcp_sign_in;
@@ -9,6 +10,7 @@ pub mod replay;
 mod reset;
 mod server;
 mod session;
+pub mod socket;
 mod subagents;
 mod turn;
 pub mod usage;
@@ -31,6 +33,7 @@ use crate::provider::{
 use crate::skills;
 use crate::transport::{LaunchSpec, Launcher, ProcessLauncher};
 use server::AppServer;
+use socket::SocketLauncher;
 
 #[derive(Debug, Clone)]
 pub struct CodexAdapterConfig {
@@ -59,7 +62,7 @@ pub struct CodexAdapter {
 }
 
 impl CodexAdapter {
-    /// `launcher` is [`ProcessLauncher`] in production and a replay script in tests.
+    /// `launcher` is [`SocketLauncher`] in production and a replay script in tests.
     pub fn new(config: CodexAdapterConfig, launcher: Arc<dyn Launcher>) -> Self {
         Self {
             config,
@@ -91,6 +94,7 @@ impl CodexAdapter {
             cwd: cwd.to_path_buf(),
             env,
             env_remove: Vec::new(),
+            socket: None,
         }
     }
 
@@ -249,7 +253,9 @@ impl ProviderDriver for CodexDriver {
             id: config.instance_id,
             adapter: Arc::new(CodexAdapter::new(
                 adapter_config,
-                Arc::new(ProcessLauncher::new(config.processes.clone())),
+                Arc::new(SocketLauncher::new(Arc::new(ProcessLauncher::new(
+                    config.processes.clone(),
+                )))),
             )),
         }))
     }

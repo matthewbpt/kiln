@@ -89,6 +89,7 @@ pub(super) async fn generate(
                 "T3_ACP_MCP_ENDPOINT".into(),
                 "T3_ACP_MCP_AUTHORIZATION".into(),
             ],
+            socket: None,
         })
         .await
         .map_err(|error| error.to_string())?;

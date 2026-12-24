@@ -25,6 +25,9 @@ pub struct LaunchSpec {
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
     pub env_remove: Vec<String>,
+    /// A Unix socket the process will listen on, alone in a folder made for it. Both are removed
+    /// once the process has ended.
+    pub socket: Option<PathBuf>,
 }
 
 /// A live NDJSON connection. Dropping it stops the process behind it.
@@ -54,6 +57,11 @@ impl Transport {
     /// Whatever the process said on stderr lately, for error reports.
     pub fn diagnostics(&self) -> Option<String> {
         (self.diagnostics)()
+    }
+
+    /// The diagnostics source, for a wrapper to pass on.
+    pub fn diagnostics_source(&self) -> Arc<dyn Fn() -> Option<String> + Send + Sync> {
+        self.diagnostics.clone()
     }
 
     /// Replaces the diagnostics source (for wrappers that proxy another transport).
@@ -143,7 +151,7 @@ impl Launcher for ProcessLauncher {
         command.envs(spec.env.iter().map(|(k, v)| (k, v)));
         let mut process = self
             .processes
-            .spawn(&mut command)
+            .spawn_listening(&mut command, spec.socket)
             .map_err(|e| ProviderError::Spawn(format!("{}: {e}", spec.program.display())))?;
         let refresh = process.refresher();
         let child = process.child();
