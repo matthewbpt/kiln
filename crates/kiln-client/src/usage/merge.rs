@@ -57,13 +57,13 @@ impl ModelTotals {
     pub fn cache_hit_rate(&self) -> Option<f64> {
         let t = &self.tokens;
         let input = t.uncached_input_tokens + t.cached_input_tokens + t.cache_creation_tokens;
-        (input > 0).then(|| t.cached_input_tokens as f64 / input as f64)
+        (input > 0).then_some(t.cached_input_tokens as f64 / input as f64)
     }
 
     /// Dollars per million priced tokens.
     pub fn cost_per_million(&self) -> Option<f64> {
         let priced = self.total_tokens as f64 - self.unpriced_tokens;
-        (priced > 0.0 && !self.cost_unknown()).then(|| self.cost_usd / priced * 1e6)
+        (priced > 0.0 && !self.cost_unknown()).then_some(self.cost_usd / priced * 1e6)
     }
 }
 
