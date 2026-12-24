@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use support::claude_cli::{ClaudeCli, Launch, launch_input};
+use support::fake_provider::{FakeProvider, hold_at};
 use support::mcp::Mcp;
 use support::{Harness, Rpc};
 
@@ -293,6 +294,7 @@ async fn agents_only_ever_start_chat_threads() {
     let cli = ClaudeCli::start().await;
     let mut rpc = cli.harness.rpc().await;
     let thread = id(&cli.create(&mut rpc, "c", json!({})).await);
+    cli.launch(1).await;
     let mut mcp = agent(&cli.harness, &thread).await;
     let launched = mcp
         .tool("t3_thread_launch", json!({"title": "Child"}))
@@ -494,4 +496,165 @@ async fn a_cli_that_cannot_start_leaves_a_terminal_thread_that_says_why() {
         "{why}"
     );
     assert_eq!(surface(&mut rpc, &id(&launched)).await, "terminal");
+}
+
+/// The MCP server a launch was given: its URL and `Authorization` header.
+fn mcp_server(launch: &Launch) -> (String, String) {
+    let (config, modes) = launch.private_file("--mcp-config");
+    assert_eq!(modes, ["drwx------", "-rw-------"]);
+    let config: Value = serde_json::from_str(&config).unwrap();
+    let server = &config["mcpServers"]["t3-code"];
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    (
+        text(&server["url"]),
+        text(&server["headers"]["Authorization"]),
+    )
+}
+
+/// The status `/mcp` answers a client with this header with.
+async fn mcp_status(cli: &ClaudeCli, authorization: &str) -> u16 {
+    cli.harness
+        .http
+        .post(cli.harness.url("/mcp"))
+        .header("authorization", authorization)
+        .header("accept", "application/json, text/event-stream")
+        .json(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "agent", "version": "1"}}}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn the_cli_is_given_kilns_tools_with_a_token_of_its_own() {
+    let cli = ClaudeCli::start().await;
+    let mut rpc = cli.harness.rpc().await;
+    let thread = id(&cli.create(&mut rpc, "a", json!({})).await);
+    cli.create(&mut rpc, "b", json!({})).await;
+    let (first, second) = (cli.launch(1).await, cli.launch(2).await);
+    let (url, token) = mcp_server(&first);
+    let (_, other) = mcp_server(&second);
+    assert_ne!(token, other);
+    let secret = token.strip_prefix("Bearer ").unwrap();
+    assert!(secret.len() > 20);
+    for text in first.args.iter().chain(first.env.iter().map(|(_, v)| v)) {
+        assert!(!text.contains(secret), "{text}");
+    }
+    assert_eq!(first.option("--allowedTools"), Some("mcp__t3-code__*"));
+
+    let mut mcp = Mcp::connect(&url, &token).await;
+    let tools: Vec<String> = mcp
+        .tools()
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+    let offered = |name: &str| tools.iter().any(|tool| tool == name);
+    for name in ["delegate_task", "task_status", "t3_thread_wait"] {
+        assert!(offered(name), "{name}");
+    }
+    // These need a session Kiln holds: to mark its work, move it or wake it.
+    for name in [
+        "t3_background_wait",
+        "t3_worktree_handoff",
+        "watch_pull_request",
+    ] {
+        assert!(!offered(name), "{name}");
+    }
+
+    // The token ends with the launch, and only that one.
+    first.tell("exit 0");
+    ended(&cli, &mut rpc, &thread).await;
+    for _ in 0..200 {
+        if mcp_status(&cli, &token).await == 401 {
+            assert_eq!(mcp_status(&cli, &other).await, 200);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the token outlived its launch");
+}
+
+#[tokio::test]
+async fn an_agent_in_the_cli_collects_the_result_of_a_task_it_delegated() {
+    let codex = FakeProvider::new();
+    let cli = ClaudeCli::start_with(|options| {
+        if let kiln_server::providers::ProviderSetup::Drivers(drivers) = &mut options.providers {
+            drivers.pop();
+            drivers.push(codex.driver_spec("codex"));
+        }
+    })
+    .await;
+    let mut rpc = cli.harness.rpc().await;
+    let thread = id(&cli.create(&mut rpc, "c", json!({})).await);
+    let launch = cli.launch(1).await;
+    let (prompt, _) = launch.private_file("--append-system-prompt-file");
+    for tool in ["delegate_task", "t3_thread_wait", "task_status"] {
+        assert!(prompt.contains(tool), "{prompt}");
+    }
+
+    codex.script(|ctx| hold_at(ctx, "child", "the bug is in parse()"));
+    // Delegating needs a turn, which the prompt starts.
+    let prompt = json!({"hook_event_name": "UserPromptSubmit", "session_id": "session-1",
+                        "prompt_id": "p1", "prompt": "delegate it"});
+    assert_eq!(launch.hook(&prompt).await, [204]);
+
+    let (url, token) = mcp_server(&launch);
+    let mut mcp = Mcp::connect(&url, &token).await;
+    let task = mcp
+        .tool(
+            "delegate_task",
+            json!({"task": "find the bug",
+                   "target": {"providerInstanceId": "codex", "model": "fake-model"}}),
+        )
+        .await
+        .unwrap();
+    let child = task["childThreadId"].as_str().unwrap().to_owned();
+    let next = task["next"].as_str().unwrap();
+    assert!(
+        next.contains("Nothing wakes this thread") && next.contains(&child),
+        "{next}"
+    );
+    let wait = json!({"threadId": child, "timeoutMs": 200});
+    let waited = mcp.tool("t3_thread_wait", wait).await.unwrap();
+    assert_eq!(waited["timedOut"], true);
+    codex.release("child");
+    let wait = json!({"threadId": child, "timeoutMs": 20_000});
+    let waited = mcp.tool("t3_thread_wait", wait).await.unwrap();
+    assert_eq!(waited["status"], "completed", "{waited}");
+
+    // Settled by itself, before the agent reads it.
+    let mut parent = Value::Null;
+    for _ in 0..500 {
+        parent = projection(&mut rpc, &thread).await;
+        if parent["subagents"][0]["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let recorded = &parent["subagents"][0];
+    assert_eq!(recorded["result"], "the bug is in parse()");
+    assert_eq!(recorded["completionDelivery"]["state"], "disposed");
+
+    let read = mcp
+        .tool("task_status", json!({"taskId": task["taskId"]}))
+        .await
+        .unwrap();
+    assert_eq!(read["summary"], "the bug is in parse()");
+    assert_eq!(read["workState"], "result_available");
+
+    // Nothing was sent or queued, and a restart retries nothing.
+    let cli = cli.restart().await;
+    let mut rpc = cli.harness.rpc().await;
+    let parent = projection(&mut rpc, &thread).await;
+    assert_eq!(parent["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(parent["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(cli.sessions(), 0);
 }

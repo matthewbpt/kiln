@@ -66,8 +66,11 @@ pub enum Visibility {
     WhileLinksOn,
     /// `hiddenFromOutsideClients`: tools that act as the calling thread.
     ThreadsOnly,
-    /// `hiddenWithoutBackgroundWait`: a thread whose provider can hold for background work.
-    ThreadsWithBackgroundWait,
+    /// Threads whose credential has the capability (`hiddenWithoutBackgroundWait`: a thread
+    /// whose provider can hold for background work).
+    ThreadsWith(Capability),
+    /// Everyone but threads whose credential lacks the capability.
+    OutsideOrThreadsWith(Capability),
 }
 
 impl Visibility {
@@ -76,11 +79,11 @@ impl Visibility {
             Visibility::Everyone => true,
             Visibility::WhileLinksOn => caller.links_enabled,
             Visibility::ThreadsOnly => caller.thread.is_some(),
-            Visibility::ThreadsWithBackgroundWait => {
-                caller.thread.is_some()
-                    && caller
-                        .capabilities
-                        .contains(&crate::caller::Capability::BackgroundWait)
+            Visibility::ThreadsWith(capability) => {
+                caller.thread.is_some() && caller.capabilities.contains(&capability)
+            }
+            Visibility::OutsideOrThreadsWith(capability) => {
+                caller.thread.is_none() || caller.capabilities.contains(&capability)
             }
         }
     }

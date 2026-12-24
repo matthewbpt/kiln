@@ -201,11 +201,13 @@ pub(crate) fn wake_policy(ctx: &mut Ctx, command: &Command) -> Result<(), Reject
         return Ok(());
     }
     let parent = ctx.projection.clone();
+    let caps = ctx.caps;
     let plan = plan_delivery(
         &parent,
         parent_run.as_ref(),
         &updated,
         updated.clone(),
+        caps,
         ctx.ids_mut(),
     );
     emit_delivery(ctx, plan)

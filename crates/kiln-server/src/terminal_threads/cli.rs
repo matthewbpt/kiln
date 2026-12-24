@@ -8,17 +8,69 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use kiln_protocol::ids::ThreadId;
-use kiln_providers::provider::{NativeThread, RuntimePolicy, TerminalLaunch};
+use kiln_protocol::orchestration::AppThread;
+use kiln_providers::provider::{McpServerConfig, NativeThread, RuntimePolicy, TerminalLaunch};
 use tokio::task::JoinSet;
 
 use crate::orchestrator::Orchestrator;
-use crate::sessions::{interaction_mode, provider_model_selection, runtime_mode};
+use crate::sessions::{interaction_mode, mcp_grant, provider_model_selection, runtime_mode};
 use crate::terminal::AgentLaunch;
 
 use super::recording;
 
 /// What clients call the terminal.
 const LABEL: &str = "Claude Code";
+
+/// Appended to the CLI's system prompt. Tools describe results as arriving by message, which a
+/// Terminal thread refuses.
+const COLLECT_RESULTS: &str = "\
+This session runs in a terminal, and Kiln (the `t3-code` MCP server) cannot send messages to it. \
+When a task you started with `delegate_task`, or a thread you launched, finishes, nothing wakes \
+you, even where a tool's description or result says that completion will.
+
+Collect results yourself:
+1. Call `t3_thread_wait` with the task's `childThreadId` as `threadId`. For a task in another \
+environment, also pass its `environmentId`. If it times out, call it again.
+2. Read the result with `task_status` and the `taskId`, or, for a thread you \
+launched, with `t3_thread_read`.
+
+Do other work first if you have any, but do not end your turn while you still need a result. If \
+you must end it with a task still running, tell the user, and check `task_status` when they next \
+write.";
+
+/// One launch's MCP token, which stops working when this is dropped.
+struct LaunchToken {
+    tokens: kiln_mcp::McpTokens,
+    token: String,
+}
+
+impl Drop for LaunchToken {
+    fn drop(&mut self) {
+        self.tokens.revoke(&self.token);
+    }
+}
+
+/// Kiln's MCP server for one launch of the thread's CLI. The token lasts as long as the CLI, which
+/// may sit unused for days.
+fn mcp_server(
+    orchestrator: &Orchestrator,
+    thread: &AppThread,
+) -> Option<(McpServerConfig, LaunchToken)> {
+    let endpoint = orchestrator.inner.mcp_endpoint.get()?.clone();
+    let session =
+        Orchestrator::provider_session_id(&thread.id, thread.provider_instance_id.as_str());
+    let grant = mcp_grant(orchestrator, thread, session.as_str())
+        .without_capability(kiln_mcp::Capability::LiveSession)
+        .until_revoked();
+    let tokens = orchestrator.mcp_tokens().clone();
+    let issued = tokens.issue(grant);
+    let config = McpServerConfig {
+        endpoint,
+        authorization_header: issued.authorization_header,
+    };
+    let token = issued.token;
+    Some((config, LaunchToken { tokens, token }))
+}
 
 /// Starts the thread's CLI in its reserved terminal. An error is for the user to read; one from
 /// the program itself is in the terminal too.
@@ -59,6 +111,7 @@ pub(super) async fn start(
         provider.instance.clone(),
         cwd.clone().into(),
     )?;
+    let (mcp, token) = mcp_server(orchestrator, &thread).unzip();
     let spec = provider
         .instance
         .terminal_launch(&TerminalLaunch {
@@ -70,6 +123,8 @@ pub(super) async fn start(
             },
             native_thread,
             first_prompt,
+            append_system_prompt: mcp.is_some().then(|| COLLECT_RESULTS.to_owned()),
+            mcp,
             private_dir: files.path().to_owned(),
             hooks,
         })
@@ -90,8 +145,8 @@ pub(super) async fn start(
     running.spawn(async move {
         let exit = run.exited().await;
         tracing::info!(%thread_id, ?exit, "a Terminal thread's CLI ended");
+        drop((files, token));
         recording.finish(exit).await;
-        drop(files);
     });
     Ok(())
 }

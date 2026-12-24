@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::args::{effort, permission_mode, thinking_enabled};
+use super::args::{T3_MCP_TOOL_WILDCARD, effort, mcp_config, permission_mode, thinking_enabled};
 use super::{ClaudeAdapterConfig, hooks};
 use crate::error::{ProviderError, Result};
 use crate::provider::{NativeThread, TerminalLaunch};
@@ -40,7 +40,26 @@ pub(super) fn launch_spec(
         &Value::Object(settings(input, theirs)).to_string(),
     )?;
     push(&["--settings", &file.to_string_lossy()]);
+    if let Some(text) = &input.append_system_prompt {
+        // Claude appends an instance's own `--append-system-prompt` as well.
+        let file = private_file(&input.private_dir, "system-prompt.txt", text)?;
+        push(&["--append-system-prompt-file", &file.to_string_lossy()]);
+    }
     args.extend(launch_args);
+    // After the instance's own arguments: Claude loads the servers of every `--mcp-config`, and
+    // of two with the same name the last. The token is in the file, not in the arguments.
+    if let Some(mcp) = &input.mcp {
+        let file = private_file(&input.private_dir, "mcp.json", &mcp_config(mcp).to_string())?;
+        args.extend(
+            [
+                "--allowedTools",
+                T3_MCP_TOOL_WILDCARD,
+                "--mcp-config",
+                &file.to_string_lossy(),
+            ]
+            .map(str::to_owned),
+        );
+    }
     // After `--`: a prompt may begin with a dash, be the name of a subcommand, or follow an
     // option that takes any number of values.
     if let Some(prompt) = &input.first_prompt {

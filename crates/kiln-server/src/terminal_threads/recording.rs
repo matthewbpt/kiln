@@ -303,14 +303,14 @@ impl Recorder {
                 self.typed(&text, Some(run)).await.map(drop)
             }
             Step::Event(event) => {
-                let ended = match &event {
+                let ended = match &*event {
                     ProviderEvent::TurnTerminal(end) => self
                         .mapper
                         .run_of(&end.provider_turn_id)
                         .map(|run| (end.provider_turn_id.clone(), run)),
                     _ => None,
                 };
-                for input in self.mapper.map(event, self.orchestrator.now()) {
+                for input in self.mapper.map(*event, self.orchestrator.now()) {
                     self.ingest(input).await?;
                 }
                 if let Some((turn, run)) = ended {

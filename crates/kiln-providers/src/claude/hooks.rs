@@ -66,7 +66,7 @@ pub enum Step {
         provider_turn_id: String,
         text: String,
     },
-    Event(ProviderEvent),
+    Event(Box<ProviderEvent>),
 }
 
 struct Turn {
@@ -311,15 +311,17 @@ impl HookReader {
         let Some(turn) = self.turn.take() else {
             return;
         };
-        out.push(Step::Event(ProviderEvent::TurnTerminal(TurnTerminal {
-            provider_turn_id: turn.id.clone(),
-            native_thread_id: turn.native_thread_id.clone(),
-            status,
-            failure,
-            thread_disposition: ThreadDisposition::Reusable,
-            usage: None,
-            native_turn_id: None,
-        })));
+        out.push(Step::Event(Box::new(ProviderEvent::TurnTerminal(
+            TurnTerminal {
+                provider_turn_id: turn.id.clone(),
+                native_thread_id: turn.native_thread_id.clone(),
+                status,
+                failure,
+                thread_disposition: ThreadDisposition::Reusable,
+                usage: None,
+                native_turn_id: None,
+            },
+        ))));
         self.last = Some(turn);
     }
 }
@@ -339,7 +341,7 @@ impl Turn {
 }
 
 fn event(turn_item: TurnItem) -> Step {
-    Step::Event(ProviderEvent::TurnItemUpdated { turn_item })
+    Step::Event(Box::new(ProviderEvent::TurnItemUpdated { turn_item }))
 }
 
 fn compaction() -> TurnItemKind {
