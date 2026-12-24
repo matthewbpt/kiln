@@ -10,7 +10,7 @@ use super::Workspace;
 use super::thread_view::CONTENT_MAX_WIDTH;
 use crate::model::question::{Question, is_option_selected};
 use crate::model::{ItemKind, QuestionState, RequestId};
-use crate::theme::ActiveTokens as _;
+use crate::theme::{ActiveTokens as _, Tokens};
 
 impl Workspace {
     fn question_input(
@@ -46,6 +46,97 @@ impl Workspace {
         self.question_inputs
             .insert(key, (input.clone(), subscription));
         input
+    }
+
+    /// A question nothing waits on, in the timeline: its choices as buttons. The composer
+    /// stays free for a typed reply.
+    pub(super) fn render_message_question(
+        &mut self,
+        request: &RequestId,
+        questions: &[Question],
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lone = questions.len() == 1 && !questions[0].multi_select;
+        let mut body = div().flex().flex_col().gap_2();
+        for question in questions {
+            let draft = self.state.question_draft(request, &question.id).cloned();
+            let mut options = div().flex().flex_wrap().gap_2();
+            for (ix, option) in question.options.iter().enumerate() {
+                let value = option.answer_value().to_owned();
+                let selected = is_option_selected(question, draft.as_ref(), &value);
+                let (rid, qid) = (request.clone(), question.id.clone());
+                let id = format!("message-question-{}-{}-{ix}", request.as_str(), question.id);
+                options = options.child(
+                    Button::new(SharedString::from(id))
+                        .small()
+                        .map(|b| if selected { b.primary() } else { b.outline() })
+                        .label(option.label.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let command = this.state.pick_question_option(&rid, &qid, &value);
+                            if command.is_some() {
+                                this.after_local_transcript_edit();
+                                this.execute(command);
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(div().text_sm().child(question.question.clone()))
+                    .child(options),
+            );
+        }
+        let (submit, dismiss) = (request.clone(), request.clone());
+        let ready = self.state.question_ready(request);
+        body.child(
+            div()
+                .flex()
+                .gap_2()
+                .when(!lone, |d| {
+                    d.child(
+                        Button::new(SharedString::from(format!(
+                            "message-question-submit-{}",
+                            request.as_str()
+                        )))
+                        .primary()
+                        .xsmall()
+                        .label("Submit answers")
+                        .disabled(!ready)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let command = this.state.submit_question(&submit);
+                            this.after_local_transcript_edit();
+                            this.execute(command);
+                            cx.notify();
+                        })),
+                    )
+                })
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "message-question-dismiss-{}",
+                        request.as_str()
+                    )))
+                    .ghost()
+                    .xsmall()
+                    .label("Dismiss question")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let command = this.state.dismiss_question(&dismiss);
+                        this.after_local_transcript_edit();
+                        this.execute(command);
+                        cx.notify();
+                    })),
+                ),
+        )
+        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(tokens.border)
+        .bg(tokens.card)
+        .into_any_element()
     }
 
     pub(super) fn render_question_card(

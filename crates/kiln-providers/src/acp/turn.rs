@@ -467,6 +467,7 @@ impl ActiveTurn {
             TurnItemKind::UserInputRequest {
                 request_id: String::new(),
                 questions: vec![question],
+                response_mode: None,
             },
             None,
             out,
@@ -491,6 +492,7 @@ impl ActiveTurn {
             TurnItemKind::UserInputRequest {
                 request_id: String::new(),
                 questions,
+                response_mode: None,
             },
             None,
             out,

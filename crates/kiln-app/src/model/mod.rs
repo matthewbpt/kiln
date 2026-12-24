@@ -3115,6 +3115,7 @@ impl AppState {
                     i.kind,
                     ItemKind::Question {
                         state: QuestionState::Pending,
+                        by_message: false,
                         ..
                     }
                 )
@@ -3149,6 +3150,29 @@ impl AppState {
         let drafts = self.question_drafts.entry(request.clone()).or_default();
         let next = question::toggle_option(&q, drafts.get(question_id), value);
         drafts.insert(question_id.to_owned(), next);
+    }
+
+    /// An option picked in the timeline. A lone single-choice question is answered at once;
+    /// anything else waits for Submit.
+    pub fn pick_question_option(
+        &mut self,
+        request: &RequestId,
+        question_id: &str,
+        value: &str,
+    ) -> Option<Command> {
+        let lone = self
+            .pending_question_questions(request)
+            .is_some_and(|questions| questions.len() == 1 && !questions[0].multi_select);
+        if lone {
+            // A second click on the same option must send it, not clear it.
+            self.question_drafts.remove(request);
+        }
+        self.toggle_question_option(request, question_id, value);
+        if lone {
+            self.submit_question(request)
+        } else {
+            None
+        }
     }
 
     pub fn set_question_custom(&mut self, request: &RequestId, question_id: &str, text: &str) {

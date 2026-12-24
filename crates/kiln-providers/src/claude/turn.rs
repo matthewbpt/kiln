@@ -844,6 +844,7 @@ impl ActiveTurn {
                 TurnItemKind::UserInputRequest {
                     request_id: tool_use_id.clone(),
                     questions: user_input_questions(&input),
+                    response_mode: None,
                 },
             )
         } else {

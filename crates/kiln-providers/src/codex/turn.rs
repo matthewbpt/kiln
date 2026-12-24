@@ -2,7 +2,7 @@
 //! events (providers.md §3.3) and holds the turn's pending approvals and questions. Pure:
 //! callers feed frames and get events back, like `claude::turn`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
@@ -68,6 +68,9 @@ pub(crate) struct ActiveTurn {
     /// Items in the order they first appeared, so settling is deterministic.
     order: Vec<String>,
     pending: PendingRequests<PendingCodexRequest>,
+    /// Agent messages with `delivery: "async"`: shown when complete, not streamed, as their
+    /// completion may turn out to be a question.
+    async_messages: HashSet<String>,
     /// Running command processes by item id, to terminate on interrupt.
     processes: HashMap<String, String>,
     interrupted: bool,
@@ -118,6 +121,7 @@ impl ActiveTurn {
             items: HashMap::new(),
             order: Vec::new(),
             pending: PendingRequests::default(),
+            async_messages: HashSet::new(),
             processes: HashMap::new(),
             interrupted: false,
             failure: None,
@@ -265,7 +269,11 @@ impl ActiveTurn {
         match method {
             "item/started" => self.on_item(&params["item"], false, out),
             "item/completed" => self.on_item(&params["item"], true, out),
-            "item/agentMessage/delta" => {
+            "item/agentMessage/delta"
+                if !params["itemId"]
+                    .as_str()
+                    .is_some_and(|id| self.async_messages.contains(id)) =>
+            {
                 self.append_text(params, TextKind::Assistant, "", out);
             }
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
@@ -317,6 +325,17 @@ impl ActiveTurn {
         let status = item_status(item, completed);
         match item["type"].as_str().unwrap_or_default() {
             "agentMessage" => {
+                if item["delivery"] == "async" {
+                    self.async_messages.insert(id.to_owned());
+                    if !completed {
+                        return;
+                    }
+                    if let Some(questions) = item["questions"].as_array().filter(|q| !q.is_empty())
+                    {
+                        self.ask_by_message(id, questions, out);
+                        return;
+                    }
+                }
                 let text = item["text"].as_str().unwrap_or_default();
                 self.upsert_text(id, TextKind::Assistant, text, completed, out);
             }
@@ -993,11 +1012,72 @@ impl ActiveTurn {
             TurnItemKind::UserInputRequest {
                 request_id: native_ref.to_string(),
                 questions,
+                response_mode: None,
             },
         );
         self.publish(item, out);
         self.pending.insert(native_ref.to_string(), entry);
         RequestAction::Wait
+    }
+
+    /// A question Codex asked without waiting for the answer: the turn carries on, and the
+    /// answer arrives as the user's next message (`responseMode: "message"`).
+    fn ask_by_message(&mut self, id: &str, questions: &[Value], out: &mut Events) {
+        let request_id = format!("async:{id}");
+        let questions = questions
+            .iter()
+            .enumerate()
+            .map(|(index, question)| UserInputQuestion {
+                id: index.to_string(),
+                header: "Question".into(),
+                question: non_empty(
+                    question["title"].as_str().unwrap_or_default(),
+                    "Choose an answer.",
+                ),
+                options: question["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(i, label)| UserInputOption {
+                        label: non_empty(
+                            label.as_str().unwrap_or_default(),
+                            &format!("Option {}", i + 1),
+                        ),
+                        description: String::new(),
+                        value: None,
+                        preview: None,
+                    })
+                    .collect(),
+                multi_select: false,
+                allow_custom_answer: None,
+                required: None,
+            })
+            .collect();
+        out.push(ProviderEvent::RuntimeRequestUpdated {
+            runtime_request: RuntimeRequest {
+                id: request_id.clone(),
+                provider_turn_id: self.turn_id.clone(),
+                native_request_ref: Some(request_id.clone()),
+                kind: RequestKind::UserInput,
+                status: RuntimeRequestStatus::Pending,
+                decision: None,
+                answers: None,
+                private: None,
+            },
+        });
+        let turn_item = self.item(
+            format!("{id}:request"),
+            Some(id),
+            ItemStatus::Waiting,
+            TurnItemKind::UserInputRequest {
+                request_id,
+                questions,
+                response_mode: Some("message".into()),
+            },
+        );
+        // Not tracked in `items`: the question outlives the turn, so the turn's end leaves it.
+        out.push(ProviderEvent::TurnItemUpdated { turn_item });
     }
 
     /// Codex can ask twice about one item; the second request must not replace the first.

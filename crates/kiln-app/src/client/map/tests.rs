@@ -1081,12 +1081,15 @@ fn a_pending_user_input_request_is_a_question_with_its_options() {
         questions,
         state,
         answers,
+        by_message,
     } = &item.kind
     else {
         panic!("{item:?}")
     };
     assert_eq!(request_id, &RequestId::new("req-1"));
     assert_eq!(*state, QuestionState::Pending);
+    // The projection's request is answered by message.
+    assert!(*by_message);
     assert!(answers.is_empty());
     assert_eq!(questions.len(), 2);
     assert_eq!(questions[0].options[0].value.as_deref(), Some("pg"));

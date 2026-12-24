@@ -709,11 +709,31 @@ pub fn ask_question(ctx: &TurnCtx, request_id: &str) -> Vec<Step> {
                 kind: TurnItemKind::UserInputRequest {
                     request_id: request_id.to_owned(),
                     questions,
+                    response_mode: None,
                 },
             },
         }),
         Step::AwaitResponse(request_id.to_owned()),
     ]
+}
+
+/// A turn that asks a question by message (Codex's `delivery: "async"`) and ends without
+/// waiting for the answer.
+pub fn ask_by_message(ctx: &TurnCtx, request_id: &str) -> Vec<Step> {
+    let mut steps = ask_question(ctx, request_id);
+    let Some(Step::Emit(ProviderEvent::TurnItemUpdated { turn_item })) = steps
+        .iter_mut()
+        .find(|step| matches!(step, Step::Emit(ProviderEvent::TurnItemUpdated { .. })))
+    else {
+        unreachable!("a question has an item");
+    };
+    let TurnItemKind::UserInputRequest { response_mode, .. } = &mut turn_item.kind else {
+        unreachable!("a question item");
+    };
+    *response_mode = Some("message".into());
+    steps.retain(|step| !matches!(step, Step::AwaitResponse(_)));
+    steps.push(terminal(ctx, TurnStatus::Completed));
+    steps
 }
 
 /// A turn that asks one question and, once answered, replies.

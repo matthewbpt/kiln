@@ -17,7 +17,7 @@ use kiln_protocol::ids::{
 use kiln_protocol::orchestration::{
     ConversationMessage, ItemStatus, NativeRefStrength, ProviderFailure, ProviderFailureClass,
     ProviderRef, ProviderSession, ProviderSessionStatus, ProviderTurn, ProviderTurnStatus,
-    ProviderTurnTokenUsage, RuntimeRequest, TurnItem, TurnItemBody,
+    ProviderTurnTokenUsage, ResponseCapability, RuntimeRequest, TurnItem, TurnItemBody,
 };
 use kiln_protocol::time::Timestamp;
 use kiln_providers::events::{
@@ -659,12 +659,19 @@ impl EventMapper {
             entry.body = body;
         }
         if entry.request.is_some() && entry.body.is_some() {
-            let entry = self.requests.remove(request_id).expect("just inserted");
+            let mut entry = self.requests.remove(request_id).expect("just inserted");
             self.opened.insert(request_id.to_owned());
+            let mut request = entry.request.take().expect("checked");
+            // Nothing waits for this answer: it travels as a message, not to the session.
+            if let Some(TurnItemBody::UserInputRequest(asked)) = &entry.body
+                && asked.response_mode.as_deref() == Some("message")
+            {
+                request.response_capability = ResponseCapability::Message;
+            }
             return vec![ProviderInput::RuntimeRequestOpened {
                 run_id: run_id.clone(),
                 parent_node_id: None,
-                request: entry.request.expect("checked"),
+                request,
                 body: entry.body.expect("checked"),
             }];
         }
@@ -1221,6 +1228,7 @@ mod tests {
                     allow_custom_answer: Some(true),
                     required: None,
                 }],
+                response_mode: None,
             },
             TurnItemKind::Error {
                 failure: ProviderFailure {
@@ -1259,6 +1267,40 @@ mod tests {
                 assert!(wire.is_some(), "{kind:?} / {status:?} did not decode");
             }
         }
+    }
+
+    #[test]
+    fn a_question_asked_by_message_opens_without_a_live_session() {
+        let mut mapper = mapper();
+        let request = ProviderEvent::RuntimeRequestUpdated {
+            runtime_request: ProviderRequest {
+                id: "async:q".into(),
+                provider_turn_id: "turn-1".into(),
+                native_request_ref: Some("async:q".into()),
+                kind: RequestKind::UserInput,
+                status: RuntimeRequestStatus::Pending,
+                decision: None,
+                answers: None,
+                private: None,
+            },
+        };
+        assert!(mapper.map(request, now()).is_empty());
+        let asked = item(
+            TurnItemKind::UserInputRequest {
+                request_id: "async:q".into(),
+                questions: vec![],
+                response_mode: Some("message".into()),
+            },
+            ItemStatus::Waiting,
+        );
+        let inputs = mapper.map(asked, now());
+        let [ProviderInput::RuntimeRequestOpened { request, .. }] = &inputs[..] else {
+            panic!("{inputs:?}");
+        };
+        assert!(matches!(
+            request.response_capability,
+            kiln_protocol::orchestration::ResponseCapability::Message
+        ));
     }
 
     #[test]
@@ -1303,6 +1345,7 @@ mod tests {
                         allow_custom_answer: None,
                         required: None,
                     }],
+                    response_mode: None,
                 }
             } else {
                 TurnItemKind::ApprovalRequest {

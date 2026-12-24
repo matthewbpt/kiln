@@ -1456,6 +1456,10 @@ fn transcript_item(
                     questions,
                     state,
                     answers,
+                    by_message: r.response_mode.as_deref() == Some("message")
+                        || request.is_some_and(|req| {
+                            matches!(req.response_capability, wire::ResponseCapability::Message)
+                        }),
                 },
             )
         }
