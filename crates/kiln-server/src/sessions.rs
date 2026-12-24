@@ -6,7 +6,8 @@
 //! or reuses the session, and runs the pump that carries the session's events into the thread.
 //! [`steer_turn`], [`interrupt_turn`], [`respond_to_request`], [`await_background_tasks`] and
 //! the MCP sign-ins reach the open session, and say why they could not ([`SessionError`]).
-//! Rollback and shutdown still end sessions by hand.
+//! [`end_session`] (rollback) and [`end_all_sessions`] (shutdown) end them; every ending, a
+//! replaced session's and a provider's own included, goes through one routine.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -27,10 +28,14 @@ use kiln_providers::provider::{
 };
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
+use tokio::task::JoinSet;
 
 use crate::orchestrator::{EventMapper, Orchestrator, failure};
 
-pub(crate) struct LiveSession {
+/// What the runs of a provider that ended by itself fail with.
+const ENDED_MID_TURN: &str = "The provider session ended before the turn finished.";
+
+struct LiveSession {
     instance_id: String,
     provider_session_id: ProviderSessionId,
     cwd: PathBuf,
@@ -147,8 +152,8 @@ impl LiveSession {
             .await
     }
 
-    /// Stops the provider process and the event pump.
-    pub async fn close(&self) {
+    /// Stops the event pump, then the provider process.
+    async fn close(&self) {
         if let Some(pump) = self.pump.lock().unwrap().take() {
             pump.abort();
         }
@@ -158,6 +163,7 @@ impl LiveSession {
     }
 }
 
+/// The server's live sessions. The orchestrator holds it; only this module reaches into it.
 #[derive(Default)]
 pub(crate) struct Sessions {
     live: Mutex<HashMap<String, Arc<LiveSession>>>,
@@ -167,7 +173,7 @@ pub(crate) struct Sessions {
 }
 
 impl Sessions {
-    pub fn get(&self, thread_id: &str) -> Option<Arc<LiveSession>> {
+    fn get(&self, thread_id: &str) -> Option<Arc<LiveSession>> {
         self.live.lock().unwrap().get(thread_id).cloned()
     }
 
@@ -179,7 +185,7 @@ impl Sessions {
     }
 
     /// Removes the thread's session only if it is still `session`.
-    pub fn remove_if(&self, thread_id: &str, session: &Arc<LiveSession>) -> bool {
+    fn remove_if(&self, thread_id: &str, session: &Arc<LiveSession>) -> bool {
         let mut live = self.live.lock().unwrap();
         if live.get(thread_id).is_some_and(|s| Arc::ptr_eq(s, session)) {
             live.remove(thread_id);
@@ -221,7 +227,7 @@ impl Sessions {
         self.private.lock().unwrap().get(&key).cloned()
     }
 
-    pub fn drain(&self) -> Vec<(String, Arc<LiveSession>)> {
+    fn drain(&self) -> Vec<(String, Arc<LiveSession>)> {
         self.live.lock().unwrap().drain().collect()
     }
 }
@@ -497,8 +503,87 @@ pub(crate) async fn run_turn(
     Ok(())
 }
 
+/// Why a session ends.
+#[derive(Clone, Copy)]
+enum Ending {
+    /// Another session takes its place.
+    Replaced,
+    /// The conversation it holds is being rewound.
+    Rollback,
+    /// The server is stopping.
+    Shutdown,
+    /// Its event stream ended: the provider is gone.
+    ProviderEnded,
+}
+
+/// Ends a session, the one way there is: takes it from the map if it is still the thread's,
+/// records its end, then stops it.
+///
+/// Only a provider that ended by itself took its turns with it, so only then are the open runs
+/// failed. Otherwise they are left alone (after a shutdown, the next startup interrupts them).
+async fn end(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    live: &Arc<LiveSession>,
+    why: Ending,
+) {
+    orchestrator
+        .inner
+        .sessions
+        .remove_if(thread_id.as_str(), live);
+    let open = match why {
+        Ending::ProviderEnded => live.mapper.lock().unwrap().open_runs(),
+        Ending::Replaced | Ending::Rollback | Ending::Shutdown => Vec::new(),
+    };
+    let (status, last_error) = if open.is_empty() {
+        (ProviderSessionStatus::Stopped, None)
+    } else {
+        (
+            ProviderSessionStatus::Error,
+            Some(ENDED_MID_TURN.to_owned()),
+        )
+    };
+    record_session_end(orchestrator, thread_id, live, status, last_error).await;
+    match why {
+        // The pump first: left running, it would see the stream end and fail the open runs.
+        Ending::Replaced | Ending::Rollback | Ending::Shutdown => live.close().await,
+        // Already over, and this is the pump's own task: aborting it would stop it here, with
+        // the open runs never failed.
+        Ending::ProviderEnded => {}
+    }
+    for run_id in open {
+        let input = ProviderInput::TurnCompleted {
+            run_id,
+            outcome: TurnOutcome::Failed(failure(ENDED_MID_TURN)),
+        };
+        let _ = orchestrator.ingest(thread_id, input).await;
+    }
+}
+
+/// Ends the thread's session, if it has one, for a rollback: the next turn opens another.
+pub(crate) async fn end_session(orchestrator: &Orchestrator, thread_id: &ThreadId) {
+    if let Some(live) = orchestrator.inner.sessions.get(thread_id.as_str()) {
+        end(orchestrator, thread_id, &live, Ending::Rollback).await;
+    }
+}
+
+/// Ends every session for a shutdown, each on a task of its own so that a slow one does not
+/// keep the others from being closed. The caller bounds the wait; dropping the set abandons
+/// those still ending.
+pub(crate) fn end_all_sessions(orchestrator: &Orchestrator) -> JoinSet<()> {
+    let mut ending = JoinSet::new();
+    for (thread_id, live) in orchestrator.inner.sessions.drain() {
+        let orchestrator = orchestrator.clone();
+        ending.spawn(async move {
+            let thread_id = ThreadId::new(thread_id);
+            end(&orchestrator, &thread_id, &live, Ending::Shutdown).await;
+        });
+    }
+    ending
+}
+
 /// Records that a provider session is over (or failed), so clients stop showing it running.
-pub(crate) async fn record_session_end(
+async fn record_session_end(
     orchestrator: &Orchestrator,
     thread_id: &ThreadId,
     live: &LiveSession,
@@ -588,19 +673,7 @@ async fn session_for(
         {
             return Ok(live);
         }
-        orchestrator
-            .inner
-            .sessions
-            .remove_if(thread.id.as_str(), &live);
-        record_session_end(
-            orchestrator,
-            &thread.id,
-            &live,
-            ProviderSessionStatus::Stopped,
-            None,
-        )
-        .await;
-        live.close().await;
+        end(orchestrator, &thread.id, &live, Ending::Replaced).await;
     }
     let spec = orchestrator
         .inner
@@ -771,29 +844,7 @@ async fn session_for(
                 }
             }
             // The session ended: whatever turn it was running ended with it.
-            orchestrator
-                .inner
-                .sessions
-                .remove_if(thread_id.as_str(), &live);
-            let open = live.mapper.lock().unwrap().open_runs();
-            let (status, last_error) = if open.is_empty() {
-                (ProviderSessionStatus::Stopped, None)
-            } else {
-                (
-                    ProviderSessionStatus::Error,
-                    Some("The provider session ended before the turn finished.".to_owned()),
-                )
-            };
-            record_session_end(&orchestrator, &thread_id, &live, status, last_error).await;
-            for run_id in open {
-                let input = ProviderInput::TurnCompleted {
-                    run_id,
-                    outcome: TurnOutcome::Failed(failure(
-                        "The provider session ended before the turn finished.",
-                    )),
-                };
-                let _ = orchestrator.ingest(&thread_id, input).await;
-            }
+            end(&orchestrator, &thread_id, &live, Ending::ProviderEnded).await;
         })
     };
     live.set_pump(pump.abort_handle());

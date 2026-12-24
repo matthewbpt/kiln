@@ -71,6 +71,11 @@ struct State {
     sessions: Vec<Weak<Link>>,
     /// Sessions told to close (indices into `opened`), in the order they were.
     closed: Vec<usize>,
+    /// The gate the next open waits at, and whether an open has reached it.
+    hold_open: Option<String>,
+    open_held: bool,
+    /// The gate closing sessions wait at.
+    hold_closes: Option<String>,
 }
 
 /// What a session and its running script report through.
@@ -140,6 +145,34 @@ impl FakeProvider {
             .released
             .insert(gate.to_owned(), true);
         self.inner.wake.notify_waiters();
+    }
+
+    /// The next open waits for [`Self::release`] of `gate` before the session exists.
+    pub fn hold_open(&self, gate: &str) {
+        self.inner.state.lock().unwrap().hold_open = Some(gate.to_owned());
+    }
+
+    /// Whether an open is, or was, waiting at [`Self::hold_open`]'s gate.
+    pub fn open_held(&self) -> bool {
+        self.inner.state.lock().unwrap().open_held
+    }
+
+    /// Sessions told to close from now on finish only once `gate` is released. They are listed
+    /// in [`Self::closed`], and their streams end, at once.
+    pub fn hold_closes(&self, gate: &str) {
+        self.inner.state.lock().unwrap().hold_closes = Some(gate.to_owned());
+    }
+
+    async fn released(&self, gate: &str) {
+        loop {
+            let notified = self.inner.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inner.state.lock().unwrap().released.contains_key(gate) {
+                break;
+            }
+            notified.await;
+        }
     }
 
     pub fn fail_open_with(&self, message: &str) {
@@ -372,6 +405,15 @@ impl ProviderAdapter for FakeAdapter {
         &self,
         input: OpenSessionInput,
     ) -> Result<(Box<dyn ProviderSession>, EventStream)> {
+        let held = {
+            let mut state = self.provider.inner.state.lock().unwrap();
+            let held = state.hold_open.take();
+            state.open_held |= held.is_some();
+            held
+        };
+        if let Some(gate) = held {
+            self.provider.released(&gate).await;
+        }
         let (events, stream) = mpsc::unbounded_channel();
         let link = Arc::new(Link {
             events: Mutex::new(Some(events)),
@@ -461,22 +503,7 @@ impl FakeSession {
             for step in steps {
                 match step {
                     Step::Emit(event) => link.emit(event),
-                    Step::Gate(name) => loop {
-                        let notified = provider.inner.wake.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-                        if provider
-                            .inner
-                            .state
-                            .lock()
-                            .unwrap()
-                            .released
-                            .contains_key(&name)
-                        {
-                            break;
-                        }
-                        notified.await;
-                    },
+                    Step::Gate(name) => provider.released(&name).await,
                     Step::AwaitResponse(request_id) => loop {
                         let notified = provider.inner.wake.notified();
                         tokio::pin!(notified);
@@ -621,6 +648,17 @@ impl ProviderSession for FakeSession {
             .closed
             .push(self.index);
         self.link.end();
+        let held = self
+            .provider
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .hold_closes
+            .clone();
+        if let Some(gate) = held {
+            self.provider.released(&gate).await;
+        }
         // As with a real process, closing takes a moment: an event pump still listening sees
         // the stream end.
         tokio::task::yield_now().await;

@@ -1504,7 +1504,10 @@ What runs today, and where it differs from upstream.
   after a restart. The T3 MCP token is minted per session and passed as `McpServerConfig`. A turn
   starts through `sessions::run_turn`, which also runs the session's event pump. Everything else
   asked of a live session (steer, interrupt, answer, awaited background work, MCP sign-in) goes
-  through the module by thread; rollback and shutdown still end sessions themselves (#98).
+  through the module by thread. Rollback and shutdown ask it to end one session or all of them.
+  Every ending (those two, replacement, and the provider ending by itself) is one routine: drop the
+  session if it is still the thread's, record its end, stop the pump and then close the provider.
+  A provider that ended by itself is not closed; its open runs fail and the record says `error`.
 - **Ingestion mapping** (`orchestrator/ingest_map.rs`): provider item ids become
   `turn-item:provider:<driver>:native-item:<id>`; assistant items also write the
   `ConversationMessage`; a runtime request opens once both its record and its approval item have

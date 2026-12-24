@@ -837,21 +837,7 @@ impl RunningServer {
         }
         self.terminals.shutdown();
         // Together, so that one slow session does not keep the others from being closed.
-        let mut sessions = tokio::task::JoinSet::new();
-        for (thread_id, session) in self.orchestrator.inner.sessions.drain() {
-            let orchestrator = self.orchestrator.clone();
-            sessions.spawn(async move {
-                sessions::record_session_end(
-                    &orchestrator,
-                    &kiln_protocol::ids::ThreadId::new(thread_id),
-                    &session,
-                    kiln_protocol::orchestration::ProviderSessionStatus::Stopped,
-                    None,
-                )
-                .await;
-                session.close().await;
-            });
-        }
+        let mut sessions = sessions::end_all_sessions(&self.orchestrator);
         let closed = async { while sessions.join_next().await.is_some() {} };
         if tokio::time::timeout(SHUTDOWN_WAIT, closed).await.is_err() {
             tracing::warn!("a provider session did not close");

@@ -13,8 +13,7 @@ use async_trait::async_trait;
 use kiln_domain::{Effect, ProviderInput, TitleKind, TurnOutcome};
 use kiln_protocol::ids::{self, ProviderTurnId, RunId, ThreadId};
 use kiln_protocol::orchestration::{
-    Checkpoint, CheckpointFileSummary, CheckpointStatus, CreationSource, ProviderSessionStatus,
-    RunStatus,
+    Checkpoint, CheckpointFileSummary, CheckpointStatus, CreationSource, RunStatus,
 };
 use kiln_providers::provider::{RuntimeRequestResponse, TurnMessage};
 use kiln_store::{EffectClaim, EffectLane, EffectRecord, REPLAY_SAFE_EFFECT_TYPES, Store};
@@ -1181,21 +1180,8 @@ impl OrchestratorEffects {
 
         // The live session still holds the discarded conversation: the next turn reopens it
         // resuming at the kept message.
-        let orchestrator = &self.orchestrator;
-        if rolling_back && let Some(live) = orchestrator.inner.sessions.get(thread.id.as_str()) {
-            orchestrator
-                .inner
-                .sessions
-                .remove_if(thread.id.as_str(), &live);
-            sessions::record_session_end(
-                orchestrator,
-                &thread.id,
-                &live,
-                ProviderSessionStatus::Stopped,
-                None,
-            )
-            .await;
-            live.close().await;
+        if rolling_back {
+            sessions::end_session(&self.orchestrator, &thread.id).await;
         }
         Ok(kiln_domain::RollbackApplied {
             request_id: request_id.clone(),
