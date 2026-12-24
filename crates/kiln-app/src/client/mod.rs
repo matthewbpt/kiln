@@ -3083,7 +3083,7 @@ async fn run_terminal(
                 item = stream.next() => match item {
                     Some(Ok(event)) => {
                         missing = false;
-                        if events.send(RemoteEvent::Stream(event)).await.is_err() {
+                        if events.send(RemoteEvent::Stream(Box::new(event))).await.is_err() {
                             return;
                         }
                     }
@@ -3098,7 +3098,7 @@ async fn run_terminal(
                         break;
                     }
                     Some(Err(TerminalClientError::Terminal(error))) => {
-                        let failure = RemoteEvent::Stream(failure(error.to_string()));
+                        let failure = RemoteEvent::Stream(Box::new(failure(error.to_string())));
                         let _ = events.send(failure).await;
                         return;
                     }

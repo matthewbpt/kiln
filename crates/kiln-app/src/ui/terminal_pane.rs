@@ -545,7 +545,7 @@ fn status_after(event: &RemoteEvent) -> Option<CliStatus> {
     let RemoteEvent::Stream(event) = event else {
         return Some(CliStatus::Missing);
     };
-    match event {
+    match &**event {
         Event::Snapshot { snapshot } | Event::Restarted { snapshot } => {
             Some(match snapshot.status {
                 Status::Starting | Status::Running => CliStatus::Running,

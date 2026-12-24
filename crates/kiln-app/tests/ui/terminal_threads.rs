@@ -182,22 +182,22 @@ fn server(cx: &mut TestAppContext, event: RemoteEvent) {
 fn running(cx: &mut TestAppContext, history: &str) {
     server(
         cx,
-        RemoteEvent::Stream(Event::Snapshot {
+        RemoteEvent::Stream(Box::new(Event::Snapshot {
             snapshot: snapshot(TerminalSessionStatus::Running, history),
-        }),
+        })),
     );
 }
 
 fn exited(cx: &mut TestAppContext, code: i32) {
     server(
         cx,
-        RemoteEvent::Stream(Event::Exited {
+        RemoteEvent::Stream(Box::new(Event::Exited {
             thread_id: "t-cli".into(),
             terminal_id: "agent".into(),
             sequence: Some(9),
             exit_code: Some(code),
             exit_signal: None,
-        }),
+        })),
     );
 }
 

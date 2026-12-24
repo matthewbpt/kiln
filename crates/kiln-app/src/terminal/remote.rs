@@ -25,7 +25,7 @@ pub enum RemoteCommand {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RemoteEvent {
     /// The attach stream says so.
-    Stream(Event),
+    Stream(Box<Event>),
     /// The server has no such terminal now. It is asked again until it has. Only for a thread's
     /// agent terminal, which a client cannot start.
     Missing,

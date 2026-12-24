@@ -1738,10 +1738,11 @@ async fn attached_pid(link: &kiln_app::terminal::remote::RemoteLink) -> (i64, bo
     loop {
         match within("the terminal", link.events.recv()).await.unwrap() {
             RemoteEvent::Missing => missing = true,
-            RemoteEvent::Stream(Event::Snapshot { snapshot }) => {
-                return (snapshot.pid.expect("it runs").into(), missing);
+            RemoteEvent::Stream(event) => {
+                if let Event::Snapshot { snapshot } = *event {
+                    return (snapshot.pid.expect("it runs").into(), missing);
+                }
             }
-            RemoteEvent::Stream(_) => {}
         }
     }
 }
