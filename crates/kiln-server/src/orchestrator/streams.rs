@@ -315,7 +315,7 @@ pub(crate) fn thread_stream(
                 {
                     state.queue.push_back(Ok(ThreadStreamItem::Event {
                         sequence: logged.sequence,
-                        event,
+                        event: crate::wire::event(event),
                     }));
                 }
             }
@@ -355,7 +355,7 @@ async fn thread_init(state: &mut ThreadState) -> Result<(), RpcError> {
             state.queue.extend(events.into_iter().map(|stored| {
                 Ok(ThreadStreamItem::Event {
                     sequence: stored.sequence,
-                    event: stored.event,
+                    event: crate::wire::event(stored.event),
                 })
             }));
         }
@@ -371,7 +371,7 @@ async fn thread_init(state: &mut ThreadState) -> Result<(), RpcError> {
                 .queue
                 .push_back(Ok(ThreadStreamItem::Snapshot(Box::new(ThreadSnapshot {
                     snapshot_sequence: head,
-                    projection,
+                    projection: crate::wire::projection(projection),
                     history_cursor: None,
                     has_more_history: None,
                     latest_local_turn_ordinal: None,

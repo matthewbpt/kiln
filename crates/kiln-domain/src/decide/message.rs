@@ -14,11 +14,14 @@ use crate::build::{
 };
 use crate::ctx::{Ctx, Meta, minus_millis};
 use crate::effect::{Effect, TitleKind};
+use crate::handoff::context_boundary;
 use crate::query::{
     SteerTarget, blocking_run, is_native_maintenance, is_slash_command, next_run_ordinal,
-    next_turn_item_ordinal, running_turn, steer_target, stop_reached,
+    next_turn_item_ordinal, queue_tail_selection, running_turn, steer_target, stop_reached,
 };
 use crate::{Caps, Rejection};
+
+use super::switch;
 
 /// How a message joins the thread's work, after policy.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,11 +41,6 @@ pub(crate) fn dispatch(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), R
     reject_unsupported(message)?;
     if thread.archived_at.is_some() {
         return Err(Rejection::ThreadArchived(thread.id.clone()));
-    }
-    if message.model_selection.as_ref().is_some_and(|selection| {
-        selection.instance_id != ctx.projection.thread.provider_instance_id
-    }) {
-        return Err(Rejection::Unsupported("provider switching".into()));
     }
     if let Some(run_id) = &message.usage_limit_continuation_of_run_id
         && !owes_usage_limit_continuation(&ctx.projection, run_id, message)
@@ -157,6 +155,10 @@ fn resolve_mode(
             // A result is asked of one whole turn, and a fresh session starts a new one.
             || message.fresh_context == Some(true)
             || message.output_schema.is_some()
+            // Another provider cannot join this one's turn.
+            || message.model_selection.as_ref().is_some_and(|selection| {
+                target.is_some_and(|run| run.provider_instance_id != selection.instance_id)
+            })
             // Stop leaves the run reading as running until its provider stops; a plain send in
             // that window queues behind it instead of steering text the agent never reads.
             || (message.delivery_intent == Some(DeliveryIntent::Auto)
@@ -332,23 +334,45 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
     let Some(behind) = queue_behind else {
         // Nothing in the way: the run starts now.
         let model = message.model_selection.clone().unwrap_or(thread_selection);
+        switch::check_background_work(ctx, &model.instance_id)?;
+        switch::follow_run(ctx, &model);
+        let switching = switch::leaves_active_provider(ctx, &model.instance_id);
         let reusable = if fresh {
             None
+        } else if switching {
+            switch::conversation_on(&ctx.projection, &model.instance_id)
         } else {
-            active_provider_thread(&ctx.projection)
+            switch::active_provider_thread(&ctx.projection).cloned()
         };
-        let provider_thread = match reusable {
+        let mut provider_thread = match reusable {
             Some(existing) => ProviderThread {
                 provider_session_id: existing
                     .provider_session_id
                     .clone()
-                    .or_else(|| Some(ctx.caps.provider_session_id.clone())),
+                    .or_else(|| Some(ctx.caps.session_of(&model.instance_id).clone())),
+                first_run_ordinal: existing.first_run_ordinal.or(Some(ordinal)),
                 last_run_ordinal: Some(ordinal),
                 updated_at: now,
-                ..existing.clone()
+                ..existing
             },
-            None => placeholder_provider_thread(ctx, &ids.run, true, Some(ordinal), &model),
+            None => placeholder_provider_thread(ctx, ids.run.as_str(), true, Some(ordinal), &model),
         };
+        let handoff = if switching && !fresh {
+            let boundary = context_boundary(&ctx.projection);
+            switch::prepare_handoff(
+                ctx,
+                &ids.run,
+                &provider_thread,
+                &model,
+                boundary,
+                message.created_by,
+            )?
+        } else {
+            None
+        };
+        provider_thread
+            .handoff_ids
+            .extend(handoff.iter().map(|handoff| handoff.id().clone()));
         // A deferred run waits for its workspace: `prepared-run.release` starts it.
         let deferred = match &message.dispatch_mode {
             DispatchMode::DeferStart { workspace_strategy } => Some(workspace_strategy.clone()),
@@ -369,6 +393,7 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
             now,
         );
         run.workspace_preparation = deferred.clone().flatten();
+        run.context_handoff_id = handoff.as_ref().map(|handoff| handoff.id().clone());
         let (run_meta, instance) = (Meta::run(&run), run.provider_instance_id.clone());
         let attempt = new_attempt(&run, &ids);
         let scope_id = (deferred.is_none()).then(|| root_scope_id(&ctx.projection));
@@ -387,12 +412,15 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
 
         ctx.emit(
             Meta {
-                provider_instance_id: Some(instance),
-                driver: Some(ctx.caps.driver.clone()),
+                provider_instance_id: Some(instance.clone()),
+                driver: Some(provider_thread.driver.clone()),
                 ..Meta::default()
             },
             EventBody::ProviderThreadUpdated(Box::new(provider_thread)),
         );
+        if let Some(handoff) = &handoff {
+            handoff.emit(ctx, &run);
+        }
         ctx.emit(
             run_meta.clone(),
             EventBody::RunCreated(Box::new(run.clone())),
@@ -402,8 +430,12 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
         if deferred.is_none() {
             ensure_root_scope(ctx, &run, &run_meta);
         }
+        if let Some(handoff) = &handoff {
+            handoff.emit_item(ctx, &run);
+        }
         ctx.emit(run_meta.clone(), EventBody::MessageUpdated(Box::new(chat)));
         ctx.emit(run_meta.clone(), EventBody::TurnItemUpdated(item));
+        switch::detach_others(ctx, &instance, &message.command_id);
         if deferred.is_some() {
             let preparing = preparation_item(&run, item_ordinal + 1, now, ctx);
             ctx.emit(run_meta, EventBody::TurnItemUpdated(preparing.into()));
@@ -430,23 +462,22 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
         .iter()
         .any(|run| run.status == RunStatus::Queued && run.queue_held == Some(true));
     let model = message.model_selection.clone().unwrap_or_else(|| {
-        // Queued behind queued: continue on the tail's pick.
-        ctx.projection
-            .runs
-            .iter()
-            .filter(|run| run.status == RunStatus::Queued)
-            .max_by_key(|run| run.ordinal)
-            .map_or(thread_selection, |tail| tail.model_selection.clone())
+        if message.creation_source == CreationSource::Provider {
+            // A turn the running provider began is that provider's to finish.
+            thread_selection
+        } else {
+            queue_tail_selection(&ctx.projection).clone()
+        }
     });
     // A message that names no model runs on the thread's pick when it starts.
     let follows_thread_selection = message.model_selection.is_none()
         && (message.scheduled_task_id.is_some() || message.created_by == Actor::User);
 
     let (provider_thread_id, new_thread) = if fresh {
-        let placeholder = placeholder_provider_thread(ctx, &ids.run, false, None, &model);
+        let placeholder = placeholder_provider_thread(ctx, ids.run.as_str(), false, None, &model);
         (placeholder.id.clone(), Some(placeholder))
     } else {
-        let existing = active_provider_thread(&ctx.projection)
+        let existing = switch::active_provider_thread(&ctx.projection)
             .map(|thread| thread.id.clone())
             .or_else(|| behind.provider_thread_id.clone())
             .filter(|id| {
@@ -502,7 +533,7 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
         ctx.emit(
             Meta {
                 provider_instance_id: Some(run.provider_instance_id.clone()),
-                driver: Some(ctx.caps.driver.clone()),
+                driver: Some(placeholder.driver.clone()),
                 ..Meta::default()
             },
             EventBody::ProviderThreadUpdated(Box::new(placeholder)),
@@ -648,15 +679,6 @@ pub(crate) fn prepared_release(ctx: &mut Ctx, run_id: &RunId) -> Result<(), Reje
 
 pub(crate) fn provider_turn_start_id(command_id: &CommandId, run_id: &RunId) -> String {
     format!("effect:{command_id}:provider-turn.start:{run_id}")
-}
-
-/// The thread's provider thread, once a real conversation owns it.
-fn active_provider_thread(projection: &ThreadProjection) -> Option<&ProviderThread> {
-    let id = projection.thread.active_provider_thread_id.as_ref()?;
-    projection
-        .provider_threads
-        .iter()
-        .find(|thread| &thread.id == id)
 }
 
 /// Every run of a thread shares one root checkpoint scope; the first run creates it.

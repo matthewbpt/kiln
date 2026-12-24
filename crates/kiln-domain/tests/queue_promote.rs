@@ -277,7 +277,13 @@ fn a_message_queued_for_another_provider_is_not_steered() {
     });
     assert!(!steers(&h, 2, 1));
     let error = h.dispatch(promote(2, 1)).unwrap_err();
-    assert_eq!(error, Rejection::Unsupported("provider switching".into()));
+    assert_eq!(
+        error,
+        Rejection::Invalid(
+            "A message for another provider can't join this turn. It runs when the turn ends."
+                .into()
+        )
+    );
 }
 
 fn run_positions(h: &Harness) -> Vec<u64> {

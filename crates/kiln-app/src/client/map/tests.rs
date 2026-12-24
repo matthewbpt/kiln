@@ -208,6 +208,7 @@ fn kinds(items: &[TranscriptItem]) -> Vec<&'static str> {
             ItemKind::Task(_) => "task",
             ItemKind::Interrupted => "interrupted",
             ItemKind::HtmlRender(_) => "html render",
+            ItemKind::Handoff { .. } => "handoff",
         })
         .collect()
 }
@@ -373,6 +374,51 @@ fn a_usage_limit_failure_is_a_usage_limit_row_with_its_reset() {
         })
     );
     assert_eq!(error("provider_error"), None);
+}
+
+#[test]
+fn a_handoff_names_the_models_it_went_between() {
+    let handoff = |extra: Value| {
+        let mut body = json!({
+            "type": "handoff", "status": "completed", "contextHandoffId": "h",
+            "fromProviderThreadIds": [], "toProviderThreadId": "pt",
+            "fromProviderInstanceIds": ["codex"], "toProviderInstanceId": "claudeAgent",
+            "strategy": "full_thread_summary"
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        match &transcript(&projection_with_row(body))[..] {
+            [
+                TranscriptItem {
+                    kind: ItemKind::Handoff { endpoints, failed },
+                    ..
+                },
+            ] => (endpoints.clone(), *failed),
+            other => panic!("{other:?}"),
+        }
+    };
+    let end = |instance: &str, model: Option<&str>| HandoffEndpoint {
+        instance_id: instance.into(),
+        model: model.map(str::to_owned),
+    };
+    assert_eq!(
+        handoff(json!({
+            "fromModelSelections": [{"instanceId": "codex", "model": "gpt-5.4"}],
+            "toModel": "claude-opus-5-5"
+        })),
+        (
+            Handoff {
+                from: vec![end("codex", Some("gpt-5.4"))],
+                to: end("claudeAgent", Some("claude-opus-5-5")),
+            },
+            false
+        )
+    );
+    // Without recorded models, one no run of this thread used stays unnamed.
+    let (endpoints, failed) = handoff(json!({"status": "failed"}));
+    assert_eq!(endpoints.from, [end("codex", None)]);
+    assert!(failed);
 }
 
 #[test]

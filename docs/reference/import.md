@@ -132,8 +132,9 @@ all three adapters honour it). The transcript is built by `import/transcript.rs`
 - oldest first;
 - at most 8 000 characters per message and 48 000 in total, dropping the oldest messages first.
 
-This is T3's `needsFullContext` rule with a simpler delivery. T3 uses a context-handoff record;
-handoffs are not built here. The rule is general: it also covers a thread rewound on a provider
+This is T3's `needsFullContext` rule with a simpler delivery: T3 uses a context-handoff record for
+it, Kiln only for a change of provider (orchestration.md, "Changing provider"). When such a handoff is
+due with the whole history (`full_thread_summary`), the preamble is left out. The rule is general: it also covers a thread rewound on a provider
 that cannot truncate its history.
 
 ## 6. Settings
@@ -213,8 +214,8 @@ The wizard is reachable from three places:
 - Project scripts, default models, icons and other project metadata are not copied. Only the
   title and folder are. Scheduled tasks, issue-tracker bindings and pull request "files viewed"
   are not imported either.
-- T3's context-handoff records are not used for continuity; the transcript goes through the system
-  prompt instead (§5).
+- T3's context-handoff records are not used to continue an imported thread on its own provider; the
+  transcript goes through the system prompt instead (§5). Changing provider does use one.
 - Paths inside the transcript (tool inputs and file-change items) are kept as they were at the
   source.
 - A very large thread is one commit. The reducer refreshes the visible timeline on each turn-item

@@ -14,6 +14,12 @@ use crate::ctx::{Ctx, Meta};
 use crate::effect::Effect;
 use crate::query::is_active;
 
+/// The thread moved to another provider and has not run there yet.
+pub const PROVIDER_CHANGED_MESSAGE: &str = "This thread's provider changed. Send a message on the new provider, or switch back, before reverting checkpoints.";
+/// The turn to rewind to ran in another provider's conversation.
+pub const OTHER_CONVERSATION_MESSAGE: &str =
+    "That turn ran on a different provider conversation, so the thread cannot be reverted to it.";
+
 pub(super) fn rollback(
     ctx: &mut Ctx,
     scope_id: &CheckpointScopeId,
@@ -30,6 +36,10 @@ pub(super) fn rollback(
     else {
         return invalid("No active provider thread exists for rollback.".into());
     };
+    // The conversation to rewind must be the one the next message would continue.
+    if provider_thread.provider_instance_id != thread.model_selection.instance_id {
+        return invalid(PROVIDER_CHANGED_MESSAGE.into());
+    }
     if provider_thread.provider_session_id.is_none() {
         return invalid(format!(
             "Provider thread {} has no provider session.",
@@ -111,6 +121,10 @@ pub(super) fn rollback(
                 "Cannot roll back to checkpoint {}: its provider turn is unavailable.",
                 target.id
             ));
+        }
+        // Another provider's conversation holds that turn; this one cannot rewind to it.
+        if run.is_some_and(|run| run.provider_thread_id.as_ref() != Some(&provider_thread.id)) {
+            return invalid(OTHER_CONVERSATION_MESSAGE.into());
         }
     }
 

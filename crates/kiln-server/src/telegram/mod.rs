@@ -603,7 +603,9 @@ impl Service {
         {
             Ok(_) => Ok(Committed::Done),
             Err(DispatchError::Rejected(reason)) if reason == CHANGED => Ok(Committed::Revoked),
-            Err(DispatchError::Rejected(reason)) => Ok(Committed::Rejected(reason)),
+            Err(DispatchError::Rejected(reason) | DispatchError::ProviderBusy(reason)) => {
+                Ok(Committed::Rejected(reason))
+            }
             Err(DispatchError::Internal(error)) => {
                 tracing::warn!(%error, "A Telegram action failed");
                 Err(failed)

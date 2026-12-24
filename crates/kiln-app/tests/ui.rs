@@ -5628,6 +5628,79 @@ mod composer_f2 {
         });
     }
 
+    #[gpui_kit::test]
+    fn a_change_of_provider_and_a_refused_message_show_by_the_composer(cx: &mut TestAppContext) {
+        use kiln_app::model::{Handoff, HandoffEndpoint, ItemKind, TranscriptItem, TurnRef};
+        let (window, workspace, commands, tx) = open_composer(cx);
+        let thread = ThreadId::new("t-relay");
+        let current = cx.read(|cx| workspace.read(cx).state().composer_model().unwrap());
+        let other = if current.instance_id == "codex" {
+            "claudeAgent"
+        } else {
+            "codex"
+        };
+        let end = |instance: &str, model: &str| HandoffEndpoint {
+            instance_id: instance.into(),
+            model: Some(model.into()),
+        };
+        tx.try_send(Update::QueueLoaded {
+            thread_id: thread.clone(),
+            queue: ThreadQueue {
+                last_ran: Some(end(other, "m1")),
+                ..ThreadQueue::default()
+            },
+        })
+        .unwrap();
+        tx.try_send(Update::ItemUpserted {
+            thread_id: thread.clone(),
+            item: Arc::new(TranscriptItem {
+                turn: TurnRef::default(),
+                id: ItemId::new("h1"),
+                created_at: Utc::now(),
+                kind: ItemKind::Handoff {
+                    endpoints: Handoff {
+                        from: vec![end(other, "m1")],
+                        to: end("codex", "m2"),
+                    },
+                    failed: false,
+                },
+            }),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("pending-handoff").is_some());
+            assert!(window.try_find("handoff-h1").is_some());
+            assert!(window.try_find("send-refusal").is_none());
+            window.input("Continue", cx);
+        });
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        let sent = commands.borrow().clone();
+        let Some(Command::SendMessage { message_id, .. }) = sent.last() else {
+            panic!("{sent:?}")
+        };
+        tx.try_send(Update::SendRefused {
+            thread_id: thread,
+            message_id: message_id.clone(),
+            text: "Continue".into(),
+            message: "The previous provider is still running background agents.".into(),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("send-refusal").is_some());
+            assert_eq!(workspace.read(cx).composer_value(cx), "Continue");
+            window.click("dismiss-send-refusal", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("send-refusal").is_none());
+            assert_eq!(workspace.read(cx).composer_value(cx), "Continue");
+        });
+    }
+
     fn queued(run: &str, text: &str) -> QueuedMessage {
         QueuedMessage {
             run_id: run.into(),
