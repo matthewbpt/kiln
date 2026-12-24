@@ -12,7 +12,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::access::{self, AccessState};
-use crate::connection::Connector;
+use crate::connection::{self, Connector};
 use crate::credentials::EnvironmentRecord;
 use crate::linked::{HistoryPage, LinkedThreadState};
 use crate::observable::Observable;
@@ -258,6 +258,15 @@ impl EnvironmentClient {
     /// The server's config; survives reconnects.
     pub fn config(&self) -> &Observable<Option<ServerConfig>> {
         self.supervisor.config()
+    }
+
+    /// Makes the providers a `server.refreshProviders` call answered with part of the config,
+    /// so everyone who reads it sees them: the config stream is silent when nothing changed.
+    pub fn apply_refreshed_providers(&self, answered: &[serde_json::Value]) {
+        self.config().update(|config| {
+            let changed = connection::apply_refreshed_providers(config.as_mut(), answered);
+            (changed, ())
+        });
     }
 
     /// The sidebar projection: projects and thread summaries.

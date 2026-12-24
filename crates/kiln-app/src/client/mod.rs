@@ -12,6 +12,7 @@ mod import;
 pub mod map;
 pub mod network;
 mod provider_updates;
+mod retained;
 mod usage;
 
 use std::collections::HashMap;
@@ -31,10 +32,11 @@ use tokio::task::JoinHandle;
 use crate::backend::{Backend, TerminalRequest};
 use crate::model::{
     Catalog, Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, LaunchTarget,
-    LinkAccess, Project, ProjectId, Snapshot, Task, TaskAction, ThreadCheckpoints, ThreadId,
-    ThreadShell, TranscriptItem, Update,
+    LinkAccess, Project, ProjectId, Task, TaskAction, ThreadCheckpoints, ThreadId, ThreadShell,
+    TranscriptItem, Update,
 };
 use crate::terminal::remote::{RemoteCommand, RemoteLink};
+use retained::Retained;
 
 /// Label of the embedded server's environment.
 pub const LOCAL_LABEL: &str = "Local";
@@ -162,145 +164,78 @@ enum Failed<'a> {
     Project(&'a ProjectId),
 }
 
+/// Sends updates to every subscriber, and knows which environment a thread or project is in.
 #[derive(Default)]
 struct Hub {
     subscribers: Vec<async_channel::Sender<Update>>,
     /// What a late subscriber needs to see the same world.
-    snapshot: Snapshot,
-    /// Where each known thread lives.
+    retained: Retained,
+    /// Where each known thread lives. An archived thread leaves the live stream but can still be
+    /// unarchived or deleted, and those commands go to its environment, so it stays here.
     thread_env: HashMap<ThreadId, EnvironmentId>,
-    project_env: HashMap<ProjectId, EnvironmentId>,
-    /// Threads the live stream dropped because they were archived (T3 lists those separately),
-    /// as archived shells: what to show again when un-archiving one fails.
-    dropped: HashMap<ThreadId, ThreadShell>,
-    /// The last network-access view, for late subscribers.
-    network: Option<crate::model::NetworkAccess>,
-    /// The local server's `linkedEnvironmentsEnabled`, for late subscribers.
-    linked_environments: Option<bool>,
-    /// The local server's usage-limit settings, for late subscribers.
-    limit_recovery: Option<crate::model::LimitRecoverySettings>,
-    /// Whether the local server makes worktrees with worktrunk, for late subscribers.
-    worktrunk: Option<bool>,
-    text_generation: Option<crate::model::TextGenerationSettings>,
-    editors: HashMap<EnvironmentId, crate::model::editor::EditorConfig>,
-    providers: HashMap<EnvironmentId, crate::model::providers::ProviderSettings>,
-    access: HashMap<EnvironmentId, crate::model::EnvironmentAccess>,
 }
 
 impl Hub {
+    /// Publishes `update`: a retained value equal to the one held is dropped.
     fn broadcast(&mut self, update: Update) {
-        self.record(&update);
+        // Locates only threads of held projects, so none of an environment not admitted.
+        self.locate_threads(&update);
+        if self.retained.publish(&update) {
+            self.send(update);
+        }
+    }
+
+    /// Publishes what a watcher says of `environment`, unless that has been removed.
+    fn broadcast_from(&mut self, environment: &EnvironmentId, update: Update) {
+        self.locate_threads(&update);
+        if self.retained.publish_from(environment, &update) {
+            self.send(update);
+        }
+    }
+
+    /// Sends a retained value even if it is the one held, to undo what the window shows.
+    fn reassert(&mut self, update: Update) {
+        if self.retained.reassert(&update) {
+            self.send(update);
+        }
+    }
+
+    fn send(&mut self, update: Update) {
         self.subscribers
             .retain(|tx| tx.try_send(update.clone()).is_ok());
     }
 
-    fn record_projects(&mut self, projects: &[Project]) {
-        for project in projects {
-            self.project_env
-                .insert(project.id.clone(), project.environment_id.clone());
-            upsert(&mut self.snapshot.projects, project.clone(), |project| {
-                &project.id
-            });
+    /// A subscriber that is sent the retained state, then everything broadcast from now on.
+    fn subscribe(&mut self) -> async_channel::Receiver<Update> {
+        let (tx, rx) = async_channel::unbounded();
+        for update in self.retained.replay() {
+            let _ = tx.try_send(update);
         }
+        self.subscribers.push(tx);
+        rx
     }
 
-    fn record(&mut self, update: &Update) {
-        let s = &mut self.snapshot;
+    fn project_env(&self, id: &ProjectId) -> Option<&EnvironmentId> {
+        Some(&self.retained.project(id)?.environment_id)
+    }
+
+    /// Keeps `thread_env` up to date. Runs before `update` is retained: a removed project's
+    /// threads are still held.
+    fn locate_threads(&mut self, update: &Update) {
         match update {
-            Update::EnvironmentUpserted(env) => {
-                upsert(&mut s.environments, env.clone(), |e| &e.id);
-            }
-            Update::EditorConfig {
-                environment_id,
-                config,
-            } => {
-                self.editors.insert(environment_id.clone(), config.clone());
-            }
-            Update::ProviderSettings {
-                environment_id,
-                settings,
-            } => {
-                self.providers
-                    .insert(environment_id.clone(), settings.clone());
-            }
-            Update::MachineAccess {
-                environment_id,
-                access,
-            } => {
-                self.access.insert(environment_id.clone(), access.clone());
-            }
-            Update::EnvironmentRemoved(id) => {
-                self.editors.remove(id);
-                self.providers.remove(id);
-                self.access.remove(id);
-                s.environments.retain(|e| &e.id != id);
-                s.catalogs.retain(|(env, _)| env != id);
-                let gone: Vec<ProjectId> = s
-                    .projects
-                    .iter()
-                    .filter(|p| &p.environment_id == id)
-                    .map(|p| p.id.clone())
-                    .collect();
-                for project in gone {
-                    self.forget_project(&project);
-                }
-            }
-            Update::InitialProjects { projects, .. } => self.record_projects(projects),
-            Update::ProjectUpserted(project) => self.record_projects(std::slice::from_ref(project)),
-            Update::NetworkAccessChanged(network) => self.network = Some((**network).clone()),
-            Update::LinkedEnvironmentsSetting(on) => self.linked_environments = Some(*on),
-            Update::LimitRecoverySettings(settings) => self.limit_recovery = Some(*settings),
-            Update::WorktrunkSetting(on) => self.worktrunk = Some(*on),
-            Update::TextGenerationSettings(settings) => self.text_generation.clone_from(settings),
-            Update::ProjectRemoved(id) => self.forget_project(id),
             Update::ThreadUpserted(shell) => {
-                if let Some(env) = self.project_env.get(&shell.project_id) {
-                    self.thread_env.insert(shell.id.clone(), env.clone());
+                if let Some(env) = self.project_env(&shell.project_id).cloned() {
+                    self.thread_env.insert(shell.id.clone(), env);
                 }
-                self.dropped.remove(&shell.id);
-                upsert(&mut s.threads, shell.clone(), |t| &t.id);
             }
-            Update::ThreadRemoved(id) => {
-                if let Some(mut shell) = s.threads.iter().find(|t| &t.id == id).cloned() {
-                    shell.archived = true;
-                    self.dropped.insert(id.clone(), shell);
+            Update::ProjectRemoved(id) => {
+                for thread in self.retained.threads_in(id) {
+                    self.thread_env.remove(&thread.id);
                 }
-                s.threads.retain(|t| &t.id != id);
-                // Kept: an archived thread leaves the live stream but can still be unarchived
-                // or deleted, and those commands go to its environment.
             }
-            Update::ProvidersUpdated {
-                environment_id,
-                catalog,
-            } => {
-                s.catalogs.retain(|(id, _)| id != environment_id);
-                s.catalogs.push((environment_id.clone(), catalog.clone()));
-            }
+            Update::EnvironmentRemoved(id) => self.thread_env.retain(|_, env| env != id),
             _ => {}
         }
-    }
-
-    fn forget_project(&mut self, id: &ProjectId) {
-        self.snapshot.projects.retain(|p| &p.id != id);
-        self.project_env.remove(id);
-        let gone: Vec<ThreadId> = self
-            .snapshot
-            .threads
-            .iter()
-            .filter(|t| &t.project_id == id)
-            .map(|t| t.id.clone())
-            .collect();
-        for thread in gone {
-            self.snapshot.threads.retain(|t| t.id != thread);
-            self.thread_env.remove(&thread);
-        }
-    }
-}
-
-fn upsert<T, K: PartialEq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &K) {
-    match items.iter().position(|e| key(e) == key(&item)) {
-        Some(ix) => items[ix] = item,
-        None => items.push(item),
     }
 }
 
@@ -376,6 +311,22 @@ impl Shared {
 
     fn broadcast(&self, update: Update) {
         self.hub.lock().unwrap().broadcast(update);
+    }
+
+    fn reassert(&self, update: Update) {
+        self.hub.lock().unwrap().reassert(update);
+    }
+
+    /// Sends what the config says of `client`'s providers, even if unchanged. Read under the
+    /// hub's lock, so it cannot overtake a later value from the watcher.
+    fn reassert_provider_settings(&self, client: &EnvironmentClient) {
+        let mut hub = self.hub.lock().unwrap();
+        if let Some(settings) = provider_settings(client) {
+            hub.reassert(Update::ProviderSettings {
+                environment_id: EnvironmentId::new(client.environment_id()),
+                settings,
+            });
+        }
     }
 
     fn environment_of(&self, thread_id: &ThreadId) -> Option<Arc<EnvironmentClient>> {
@@ -472,9 +423,13 @@ impl Shared {
             self.broadcast(Update::EnvironmentRemoved(EnvironmentId::new(id)));
         }
         for (id, client) in current {
-            watchers
-                .entry(id)
-                .or_insert_with(|| self.handle.spawn(watch_environment(self.clone(), client)));
+            watchers.entry(id).or_insert_with_key(|id| {
+                // Before the watcher starts: anything it publishes has to be accepted.
+                let mut hub = self.hub.lock().unwrap();
+                hub.retained.admit(EnvironmentId::new(id));
+                drop(hub);
+                self.handle.spawn(watch_environment(self.clone(), client))
+            });
         }
     }
 
@@ -506,11 +461,9 @@ impl Shared {
             Failed::Thread(id) => {
                 let known = {
                     let hub = self.hub.lock().unwrap();
-                    hub.snapshot
-                        .threads
-                        .iter()
-                        .find(|t| &t.id == id)
-                        .or_else(|| hub.dropped.get(id))
+                    hub.retained
+                        .thread(id)
+                        .or_else(|| hub.retained.archived_thread(id))
                         .cloned()
                 };
                 if let Some(shell) = known {
@@ -518,10 +471,7 @@ impl Shared {
                 }
             }
             Failed::Project(id) => {
-                let known = {
-                    let hub = self.hub.lock().unwrap();
-                    hub.snapshot.projects.iter().find(|p| &p.id == id).cloned()
-                };
+                let known = self.hub.lock().unwrap().retained.project(id).cloned();
                 if let Some(project) = known {
                     self.broadcast(Update::ProjectUpserted(project));
                 }
@@ -543,7 +493,7 @@ impl Shared {
                 },
             }),
         });
-        self.reassert(thread_id);
+        self.reassert_thread(thread_id);
     }
 
     /// The server would not take a message: says why beside the composer.
@@ -555,20 +505,12 @@ impl Shared {
             text: text.to_owned(),
             message: message.to_owned(),
         });
-        self.reassert(thread_id);
+        self.reassert_thread(thread_id);
     }
 
     /// Repeats the server's view, so a failed send does not leave the thread "running".
-    fn reassert(&self, thread_id: &ThreadId) {
-        let known = self
-            .hub
-            .lock()
-            .unwrap()
-            .snapshot
-            .threads
-            .iter()
-            .find(|t| &t.id == thread_id)
-            .cloned();
+    fn reassert_thread(&self, thread_id: &ThreadId) {
+        let known = self.hub.lock().unwrap().retained.thread(thread_id).cloned();
         if let Some(shell) = known {
             self.broadcast(Update::ThreadUpserted(shell));
         }
@@ -625,13 +567,7 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
     let mut config = client.config().subscribe();
     let mut mirror = EnvMirror::default();
     let mut catalog: Option<Catalog> = None;
-    let mut editors = None;
-    let mut linked_setting: Option<bool> = None;
-    let mut limit_settings: Option<crate::model::LimitRecoverySettings> = None;
-    let mut worktrunk_setting: Option<bool> = None;
-    let mut title_model = None;
     let mut read_access_for: Option<(bool, Option<bool>)> = None;
-    let mut provider_state: Option<crate::model::providers::ProviderSettings> = None;
     loop {
         // Once connected (and when its Linked environments switch turns), read what this app may
         // do there, for Settings → Connections → Machines.
@@ -677,8 +613,12 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
             let state = client.shell().read();
             mirror.sync(environment, &state)
         };
-        for update in updates {
-            shared.broadcast(update);
+        {
+            let environment_id = EnvironmentId::new(id.as_str());
+            let mut hub = shared.hub.lock().unwrap();
+            for update in updates {
+                hub.broadcast_from(&environment_id, update);
+            }
         }
         let next_editors = client
             .config()
@@ -689,13 +629,10 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
                 targets: config.remote_open_targets.clone().unwrap_or_default(),
             })
             .unwrap_or_default();
-        if editors.as_ref() != Some(&next_editors) {
-            editors = Some(next_editors.clone());
-            shared.broadcast(Update::EditorConfig {
-                environment_id: EnvironmentId::new(id.as_str()),
-                config: next_editors,
-            });
-        }
+        shared.broadcast(Update::EditorConfig {
+            environment_id: EnvironmentId::new(id.as_str()),
+            config: next_editors,
+        });
         let next = client.config().read().as_ref().map(|c| {
             let mut catalog = Catalog::from_wire(&c.providers);
             catalog.preferences =
@@ -711,42 +648,13 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
                 catalog: next,
             });
         }
-        // Settings → Labs shows this computer's server's Linked environments setting.
-        if kind == EnvironmentKind::Local
-            && let Some(on) = linked_environments_setting(&client)
-            && linked_setting != Some(on)
-        {
-            linked_setting = Some(on);
-            shared.broadcast(Update::LinkedEnvironmentsSetting(on));
-        }
-        // Settings → Threads shows its usage-limit settings.
-        if kind == EnvironmentKind::Local
-            && let Some(settings) = limit_recovery_settings(&client)
-            && limit_settings != Some(settings)
-        {
-            limit_settings = Some(settings);
-            shared.broadcast(Update::LimitRecoverySettings(settings));
-        }
-        // And whether it makes worktrees with worktrunk (a T3 server has no such setting).
-        if kind == EnvironmentKind::Local
-            && let Some(on) = worktrunk_setting_of(&client)
-            && worktrunk_setting != Some(on)
-        {
-            worktrunk_setting = Some(on);
-            shared.broadcast(Update::WorktrunkSetting(on));
-        }
         if kind == EnvironmentKind::Local {
-            let next = ready.then(|| text_generation_settings(&client)).flatten();
-            if title_model != next {
-                title_model = next.clone();
-                shared.broadcast(Update::TextGenerationSettings(next));
+            for update in local_settings(&client, ready) {
+                shared.broadcast(update);
             }
         }
         // Settings → Providers keeps a snapshot for each environment.
-        if let Some(settings) = provider_settings(&client)
-            && provider_state.as_ref() != Some(&settings)
-        {
-            provider_state = Some(settings.clone());
+        if let Some(settings) = provider_settings(&client) {
             shared.broadcast(Update::ProviderSettings {
                 environment_id: EnvironmentId::new(id.as_str()),
                 settings,
@@ -759,6 +667,20 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
             more = config.changed() => if !more { break },
         }
     }
+}
+
+/// What Settings shows of this computer's server's settings. A switch is left out until the
+/// config has it (a T3 server has no worktrunk one); text generation says it is unavailable.
+fn local_settings(client: &EnvironmentClient, ready: bool) -> impl Iterator<Item = Update> {
+    let text_generation = ready.then(|| text_generation_settings(client)).flatten();
+    [
+        linked_environments_setting(client).map(Update::LinkedEnvironmentsSetting),
+        limit_recovery_settings(client).map(Update::LimitRecoverySettings),
+        worktrunk_setting_of(client).map(Update::WorktrunkSetting),
+        Some(Update::TextGenerationSettings(text_generation)),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// The usage-limit settings in an environment's config, once it is known.
@@ -829,7 +751,6 @@ async fn mirror_access_requests(shared: Arc<Shared>, client: Arc<EnvironmentClie
     let subscription = client.subscribe_access_requests();
     let state = subscription.state().clone();
     let mut changes = state.subscribe();
-    let mut last: Option<crate::model::AccessRequests> = None;
     let mut collecting: std::collections::HashSet<String> = Default::default();
     loop {
         let next = state
@@ -837,9 +758,7 @@ async fn mirror_access_requests(shared: Arc<Shared>, client: Arc<EnvironmentClie
             .snapshot
             .as_ref()
             .map(crate::model::discovery::parse_access_requests);
-        if let Some(next) = next
-            && last.as_ref() != Some(&next)
-        {
+        if let Some(next) = next {
             // "Show in this app" was granted: collect the client pairing and save it.
             for request in &next.outgoing {
                 let ready = request
@@ -855,7 +774,6 @@ async fn mirror_access_requests(shared: Arc<Shared>, client: Arc<EnvironmentClie
                     ));
                 }
             }
-            last = Some(next.clone());
             shared.broadcast(Update::AccessRequestsChanged(next));
         }
         if !changes.changed().await {
@@ -929,6 +847,11 @@ async fn read_machine_access(shared: &Arc<Shared>, client: &Arc<EnvironmentClien
             // Kiln's descriptor capability (LINK2); a T3 server has none.
             .contains_key("kilnRemoteWorktreeTasks")
     });
+    // Removed and added again while this was reading: the answer is about the old client.
+    let current = shared.registry.get(&client.environment_id());
+    if current.is_some_and(|current| !Arc::ptr_eq(&current, client)) {
+        return;
+    }
     shared.broadcast(Update::MachineAccess {
         environment_id: EnvironmentId::new(client.environment_id()),
         access: crate::model::EnvironmentAccess {
@@ -1208,7 +1131,7 @@ impl ClientBackend {
                     message: format!("Could not change Linked environments: {error}"),
                 });
                 if let Some(held) = linked_environments_setting(&client) {
-                    shared.broadcast(Update::LinkedEnvironmentsSetting(held));
+                    shared.reassert(Update::LinkedEnvironmentsSetting(held));
                 }
             }
         });
@@ -1240,7 +1163,7 @@ impl ClientBackend {
                     message: format!("Could not change {label}: {error}"),
                 });
                 if let Some(held) = limit_recovery_settings(&client) {
-                    shared.broadcast(Update::LimitRecoverySettings(held));
+                    shared.reassert(Update::LimitRecoverySettings(held));
                 }
             }
         });
@@ -1267,7 +1190,7 @@ impl ClientBackend {
                     message: format!("Could not change Worktrunk: {error}"),
                 });
                 if let Some(held) = worktrunk_setting_of(&client) {
-                    shared.broadcast(Update::WorktrunkSetting(held));
+                    shared.reassert(Update::WorktrunkSetting(held));
                 }
             }
         });
@@ -1312,12 +1235,7 @@ impl ClientBackend {
                 shared.broadcast(Update::ActionFailed {
                     message: format!("Could not change the provider: {error}"),
                 });
-                if let Some(held) = provider_settings(&client) {
-                    shared.broadcast(Update::ProviderSettings {
-                        environment_id: EnvironmentId::new(client.environment_id()),
-                        settings: held,
-                    });
-                }
+                shared.reassert_provider_settings(&client);
             }
         });
     }
@@ -1330,21 +1248,15 @@ impl ClientBackend {
             let Some(client) = client else {
                 return;
             };
-            match client
-                .call("server.refreshProviders", serde_json::json!({}))
-                .await
-            {
-                // The answer's statuses also arrive on the config stream; send them now so the
-                // page's "Checked" time moves even when nothing else changed.
+            // As the config stream is subscribed, so the answer's providers list the same
+            // commands.
+            let input = serde_json::json!({"usageLimitsCommand": true});
+            match client.call("server.refreshProviders", input).await {
+                // The answer's arrival is what ends the page's "refreshing" state.
                 Ok(answer) => {
-                    if let (Some(mut held), Some(providers)) =
-                        (provider_settings(&client), answer["providers"].as_array())
-                    {
-                        held.providers = providers.clone();
-                        shared.broadcast(Update::ProviderSettings {
-                            environment_id: EnvironmentId::new(client.environment_id()),
-                            settings: held,
-                        });
+                    if let Some(providers) = answer["providers"].as_array() {
+                        client.apply_refreshed_providers(providers);
+                        shared.reassert_provider_settings(&client);
                     }
                 }
                 Err(error) => shared.broadcast(Update::ActionFailed {
@@ -1640,8 +1552,7 @@ impl ClientBackend {
         let shared = self.shared.clone();
         let client = {
             let hub = shared.hub.lock().unwrap();
-            hub.project_env
-                .get(&project_id)
+            hub.project_env(&project_id)
                 .and_then(|env| shared.registry.get(env.as_str()))
         };
         self.shared.handle.spawn(async move {
@@ -2340,11 +2251,7 @@ impl ClientBackend {
         }
         let known = {
             let hub = self.shared.hub.lock().unwrap();
-            hub.snapshot
-                .environments
-                .iter()
-                .find(|e| &e.id == id)
-                .cloned()
+            hub.retained.environment(id).cloned()
         };
         if let Some(environment) = known {
             self.shared
@@ -2779,42 +2686,7 @@ impl Backend for ClientBackend {
     }
 
     fn subscribe(&self) -> async_channel::Receiver<Update> {
-        let (tx, rx) = async_channel::unbounded();
-        let mut hub = self.shared.hub.lock().unwrap();
-        let _ = tx.try_send(Update::Snapshot(hub.snapshot.clone()));
-        if let Some(network) = hub.network.clone() {
-            let _ = tx.try_send(Update::NetworkAccessChanged(Box::new(network)));
-        }
-        if let Some(on) = hub.linked_environments {
-            let _ = tx.try_send(Update::LinkedEnvironmentsSetting(on));
-        }
-        if let Some(settings) = hub.limit_recovery {
-            let _ = tx.try_send(Update::LimitRecoverySettings(settings));
-        }
-        if let Some(on) = hub.worktrunk {
-            let _ = tx.try_send(Update::WorktrunkSetting(on));
-        }
-        let _ = tx.try_send(Update::TextGenerationSettings(hub.text_generation.clone()));
-        for (environment_id, config) in &hub.editors {
-            let _ = tx.try_send(Update::EditorConfig {
-                environment_id: environment_id.clone(),
-                config: config.clone(),
-            });
-        }
-        for (environment_id, settings) in &hub.providers {
-            let _ = tx.try_send(Update::ProviderSettings {
-                environment_id: environment_id.clone(),
-                settings: settings.clone(),
-            });
-        }
-        for (environment_id, access) in &hub.access {
-            let _ = tx.try_send(Update::MachineAccess {
-                environment_id: environment_id.clone(),
-                access: access.clone(),
-            });
-        }
-        hub.subscribers.push(tx);
-        rx
+        self.shared.hub.lock().unwrap().subscribe()
     }
 
     fn execute(&self, command: Command) {

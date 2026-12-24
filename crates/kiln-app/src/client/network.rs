@@ -194,7 +194,6 @@ async fn watch_network(shared: Arc<Shared>, host: Arc<ServerControl>) {
     let mut environments = shared.registry.environments().subscribe();
     let mut subscription: Option<(Arc<EnvironmentClient>, AccessSubscription)> = None;
     let mut access_changes = None;
-    let mut last: Option<NetworkAccess> = None;
     loop {
         let client = shared
             .local_environment_id
@@ -219,10 +218,7 @@ async fn watch_network(shared: Arc<Shared>, host: Arc<ServerControl>) {
             .as_ref()
             .map(|(_, access)| access.state().get());
         let next = view(&status, access.as_ref());
-        if last.as_ref() != Some(&next) {
-            last = Some(next.clone());
-            shared.broadcast(Update::NetworkAccessChanged(Box::new(next)));
-        }
+        shared.broadcast(Update::NetworkAccessChanged(Box::new(next)));
         tokio::select! {
             changed = host_changes.changed() => if changed.is_err() { return },
             alive = environments.changed() => if !alive { return },

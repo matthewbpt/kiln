@@ -300,6 +300,31 @@ fn apply_provider_statuses(config: Option<&mut ServerConfig>, payload: &Value) -
     true
 }
 
+/// A `server.refreshProviders` answer: each provider held takes the answer's entry for its
+/// instance, unless a status that arrived meanwhile was checked later. Instances are added and
+/// removed by `providerStatuses` only, so an answer cannot bring a removed one back. Whether
+/// anything changed.
+pub(crate) fn apply_refreshed_providers(
+    config: Option<&mut ServerConfig>,
+    answered: &[Value],
+) -> bool {
+    let Some(config) = config else {
+        return false;
+    };
+    let mut changed = false;
+    for held in &mut config.providers {
+        let newer = answered.iter().find(|answer| {
+            answer["instanceId"] == held["instanceId"]
+                && answer["checkedAt"].as_str() > held["checkedAt"].as_str()
+        });
+        if let Some(newer) = newer {
+            *held = newer.clone();
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// `settingsUpdated`: replaces the settings. Whether anything changed.
 fn apply_settings_updated(config: Option<&mut ServerConfig>, payload: &Value) -> bool {
     let (Some(config), Some(settings)) = (config, payload.get("settings")) else {
@@ -349,6 +374,35 @@ mod tests {
             Some(&mut config),
             &json!({})
         ));
+    }
+
+    #[test]
+    fn a_refresh_answer_replaces_only_providers_not_checked_later() {
+        let ServerConfigStreamEvent {
+            event: ServerConfigEvent::Snapshot { config },
+            ..
+        } = serde_json::from_value(config_snapshot("env-1")).unwrap()
+        else {
+            panic!("a snapshot")
+        };
+        let mut config = *config;
+        let provider = |id: &str, hour: u8, version: &str| json!({"instanceId": id, "checkedAt": format!("2026-12-24T{hour:02}:00:00.000Z"), "version": version});
+        config.providers = vec![provider("a", 8, "1"), provider("b", 10, "2")];
+        let answer = [
+            provider("a", 9, "answer"),
+            provider("b", 9, "answer"),
+            provider("gone", 9, "answer"),
+        ];
+        assert!(super::apply_refreshed_providers(Some(&mut config), &answer));
+        assert_eq!(
+            config.providers,
+            [provider("a", 9, "answer"), provider("b", 10, "2")]
+        );
+        assert!(!super::apply_refreshed_providers(
+            Some(&mut config),
+            &answer
+        ));
+        assert!(!super::apply_refreshed_providers(None, &answer));
     }
 
     #[test]

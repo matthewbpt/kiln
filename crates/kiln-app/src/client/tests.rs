@@ -193,12 +193,11 @@ fn an_unchanged_projection_sends_nothing_and_a_reordering_reloads() {
 
 #[test]
 fn broadcasts_and_reloads_share_unchanged_transcript_items() {
-    let (first_tx, first_rx) = async_channel::unbounded();
-    let (second_tx, second_rx) = async_channel::unbounded();
-    let mut hub = Hub {
-        subscribers: vec![first_tx, second_tx],
-        ..Hub::default()
-    };
+    let mut hub = Hub::default();
+    let (first_rx, second_rx) = (hub.subscribe(), hub.subscribe());
+    for receiver in [&first_rx, &second_rx] {
+        assert!(matches!(receiver.try_recv(), Ok(Update::Snapshot(_))));
+    }
     let mut prev = items();
     for update in transcript_updates(&tid(), None, &mut prev) {
         hub.broadcast(update);
