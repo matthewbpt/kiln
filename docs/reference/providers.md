@@ -207,7 +207,7 @@ generation, version and usage checks) starts through the registry's `Supervisor`
   `on_app_quit` (macOS quit ends the process inside `run`).
 - `<home>/processes/<pid>-<start>.json` records each one and the server that owns it: pid, group,
   start time (plus boot id on Linux), executable, and a count and hash of the arguments (they can
-  hold tokens). At startup, and before opening a thread's session, records whose owner is gone are
+  hold tokens), and the socket it listens on, if any, which goes with it. At startup, and before opening a thread's session, records whose owner is gone are
   checked: a process is ended only if start time, group and executable or arguments still match.
   Other records are just removed.
 - Not covered: a descendant that left the group and whose parent had already exited, and group
@@ -547,10 +547,20 @@ Verified live against `claude` 2.1.333 (Haiku) and T3's recordings
 - There is **one shared app-server per instance**, serving every Codex thread. Each frame is
   routed by `threadId` (`CodexAdapterV2.ts:1849`), with elicitations using `turnId` when supplied
   (§3.3). The process shares its environment, so set per-thread identity in per-thread config.
+- **Kiln's transport differs.** T3 uses stdio. Kiln appends `--listen unix://PATH`, so that Codex's
+  own CLI can attach to the same server (`codex resume <id> --remote unix://PATH`), and falls back to
+  stdio, logging why, when the socket doesn't open (`codex/socket.rs`). Seen with Codex 0.177.4:
+  - The socket speaks WebSocket, one JSON-RPC message in each text message.
+  - Codex makes PATH a symlink to a `0600` socket in `/private/tmp/codex-daemon-<uid>/` (`0700`).
+    It removes both on SIGTERM, but neither when killed.
+  - On SIGTERM it waits for running turns, so Kiln's shutdown kills it after the 2 s grace period.
+  - It hangs up over a frame of more than 16 MiB or a message of more than 64 MiB, and on a client
+    that reads too slowly. A lost connection ends every thread on the instance.
+  - `--stdio` and `--listen` exclude each other, and `--listen` can be given once.
 
 ### 3.2 Wire protocol
 
-The protocol is JSON-RPC over stdio, one JSON object per line (`\n`), **without** the
+The protocol is JSON-RPC, over stdio one JSON object per line (`\n`), **without** the
 `"jsonrpc":"2.0"` member. Recorded frames look like `{"id":1,"method":"initialize","params":{…}}` and
 `{"id":1,"result":{…}}`, and notifications are `{"method":"…","params":{…}}`. Sources:
 `packages/effect-codex-app-server/src/protocol.ts:111` and `:461`, and fixture

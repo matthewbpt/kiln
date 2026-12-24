@@ -89,18 +89,25 @@ fn hash(args: &[impl AsRef<[u8]>]) -> u64 {
 struct Entry {
     owner: Identity,
     process: Recorded,
+    /// See [`Supervisor::spawn_listening`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    socket: Option<PathBuf>,
 }
 
 struct Live {
     pid: i32,
     start: Option<u64>,
     record: Option<PathBuf>,
+    socket: Option<PathBuf>,
     /// A dropped [`Supervised`] has a thread ending it.
     ending: bool,
 }
 
 impl Live {
     fn forget(&self) {
+        if let Some(socket) = &self.socket {
+            remove_socket(socket);
+        }
         if let Some(path) = &self.record {
             let _ = std::fs::remove_file(path);
         }
@@ -169,6 +176,17 @@ impl Supervisor {
 
     /// Starts `command` in a process group of its own. Fails once shut down.
     pub fn spawn(&self, command: &mut Command) -> io::Result<Supervised> {
+        self.spawn_listening(command, None)
+    }
+
+    /// [`Supervisor::spawn`], for a process that will listen on `socket`, which is alone in a
+    /// folder made for it. Both are removed once the process has ended or, after a crash, by
+    /// [`Supervisor::recover`].
+    pub fn spawn_listening(
+        &self,
+        command: &mut Command,
+        socket: Option<PathBuf>,
+    ) -> io::Result<Supervised> {
         command.process_group(0).kill_on_drop(true);
         let program = command.as_std().get_program().to_owned();
         let args: Vec<Vec<u8>> = command
@@ -188,12 +206,13 @@ impl Supervisor {
         let id = state.next;
         let record = identity.as_ref().and_then(|identity| {
             let exe = os::executable(pid).unwrap_or_else(|| program.to_string_lossy().into_owned());
-            self.write(Recorded {
+            let process = Recorded {
                 identity: identity.clone(),
                 exe,
                 args: args.len(),
                 args_hash: hash(&args),
-            })
+            };
+            self.write(process, socket.clone())
         });
         state.live.insert(
             id,
@@ -201,6 +220,7 @@ impl Supervisor {
                 pid,
                 start: identity.map(|identity| identity.start),
                 record,
+                socket,
                 ending: false,
             },
         );
@@ -224,14 +244,19 @@ impl Supervisor {
     }
 
     /// Writes a process's record; `None` without a registry, or when it cannot be written.
-    fn write(&self, process: Recorded) -> Option<PathBuf> {
+    fn write(&self, process: Recorded, socket: Option<PathBuf>) -> Option<PathBuf> {
         let registry = self.inner.registry.as_ref()?;
         let owner = Identity::of(std::process::id() as i32)?;
         let path = registry.join(format!(
             "{}-{}.json",
             process.identity.pid, process.identity.start
         ));
-        match write_private(&path, &Entry { owner, process }) {
+        let entry = Entry {
+            owner,
+            process,
+            socket,
+        };
+        match write_private(&path, &entry) {
             Ok(()) => Some(path),
             Err(error) => {
                 tracing::warn!(%error, path = %path.display(), "could not record a process");
@@ -303,7 +328,12 @@ fn recover(registry: &std::path::Path) -> usize {
         let entry: Option<Entry> = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        let Some(Entry { owner, process }) = entry else {
+        let Some(Entry {
+            owner,
+            process,
+            socket,
+        }) = entry
+        else {
             let _ = std::fs::remove_file(&path);
             continue;
         };
@@ -313,14 +343,17 @@ fn recover(registry: &std::path::Path) -> usize {
         }
         if process.matches_live_process() {
             tracing::warn!(pid = process.identity.pid, exe = %process.exe, "ending a process left by an earlier run");
-            survivors.push((path, process.identity));
+            survivors.push((path, process.identity, socket));
         } else {
+            if let Some(socket) = &socket {
+                remove_socket(socket);
+            }
             let _ = std::fs::remove_file(&path);
         }
     }
     let roots: Vec<_> = survivors
         .iter()
-        .map(|(_, identity)| (identity.pid, Some(identity.start)))
+        .map(|(_, identity, _)| (identity.pid, Some(identity.start)))
         .collect();
     let tree = Tree::of(&roots);
     tree.terminate();
@@ -328,10 +361,30 @@ fn recover(registry: &std::path::Path) -> usize {
     if !tree.finish(|| ()) {
         return 0;
     }
-    for (path, _) in &survivors {
+    for (path, _, socket) in &survivors {
+        if let Some(socket) = socket {
+            remove_socket(socket);
+        }
         let _ = std::fs::remove_file(path);
     }
     survivors.len()
+}
+
+/// Removes a socket whose process has ended, and its folder. Codex makes the path a link to a
+/// socket in a folder of its own, which it can't tidy up when it is killed.
+fn remove_socket(path: &std::path::Path) {
+    use std::os::unix::fs::FileTypeExt;
+    if let Ok(target) = std::fs::read_link(path)
+        && target
+            .symlink_metadata()
+            .is_ok_and(|target| target.file_type().is_socket())
+    {
+        let _ = std::fs::remove_file(target);
+    }
+    let _ = std::fs::remove_file(path);
+    if let Some(folder) = path.parent() {
+        let _ = std::fs::remove_dir(folder);
+    }
 }
 
 /// Written whole or not at all, readable by the user only.

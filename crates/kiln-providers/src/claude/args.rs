@@ -144,6 +144,7 @@ pub fn launch_spec(
         cwd: input.cwd.clone(),
         env,
         env_remove: vec!["NODE_OPTIONS".into(), "DEBUG".into()],
+        socket: None,
     }
 }
 
@@ -172,5 +173,6 @@ pub fn probe_launch_spec(
         cwd: cwd.to_path_buf(),
         env,
         env_remove: vec!["NODE_OPTIONS".into(), "DEBUG".into()],
+        socket: None,
     }
 }
