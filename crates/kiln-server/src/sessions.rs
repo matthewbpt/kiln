@@ -14,7 +14,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use kiln_domain::{ProviderInput, TurnOutcome, TurnStarted};
+use kiln_domain::{ProviderInput, TurnStarted};
 use kiln_protocol::ids::{self, ProviderSessionId, ProviderTurnId, RuntimeRequestId, ThreadId};
 use kiln_protocol::orchestration::{
     CreationSource, ProviderRef, ProviderSessionStatus, Run, ThreadProjection,
@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 
-use crate::orchestrator::{EventMapper, Orchestrator, failure};
+use crate::orchestrator::{EventMapper, Orchestrator};
 
 /// What the runs of a provider that ended by itself fail with.
 const ENDED_MID_TURN: &str = "The provider session ended before the turn finished.";
@@ -163,7 +163,8 @@ impl LiveSession {
     }
 }
 
-/// The server's live sessions. The orchestrator holds it; only this module reaches into it.
+/// The server's live sessions. The orchestrator holds it. Only this module reaches the sessions
+/// themselves; the orchestrator also reads what providers said privately about a request.
 #[derive(Default)]
 pub(crate) struct Sessions {
     live: Mutex<HashMap<String, Arc<LiveSession>>>,
@@ -491,14 +492,12 @@ pub(crate) async fn run_turn(
         live.start_turn(input).await
     };
     // The run is already `running`. End it if sending the prompt failed.
-    if let Err(error) = started {
-        let input = ProviderInput::TurnCompleted {
-            run_id: run_id.clone(),
-            outcome: TurnOutcome::Failed(failure(&error.to_string())),
-        };
-        if let Err(error) = orchestrator.ingest(thread_id, input).await {
-            tracing::warn!(%thread_id, %error, "could not fail the run");
-        }
+    if let Err(error) = started
+        && let Err(error) = orchestrator
+            .fail_run(thread_id, run_id.clone(), &error.to_string())
+            .await
+    {
+        tracing::warn!(%thread_id, %error, "could not fail the run");
     }
     Ok(())
 }
@@ -552,11 +551,9 @@ async fn end(
         Ending::ProviderEnded => {}
     }
     for run_id in open {
-        let input = ProviderInput::TurnCompleted {
-            run_id,
-            outcome: TurnOutcome::Failed(failure(ENDED_MID_TURN)),
-        };
-        let _ = orchestrator.ingest(thread_id, input).await;
+        let _ = orchestrator
+            .fail_run(thread_id, run_id, ENDED_MID_TURN)
+            .await;
     }
 }
 
@@ -602,21 +599,25 @@ async fn record_session_end(
     }
 }
 
-/// Whether `run` is the first of an imported CLI session whose transcript is gone.
-async fn imported_session_gone(
-    orchestrator: &Orchestrator,
-    projection: &kiln_protocol::orchestration::ThreadProjection,
-    run: &kiln_protocol::orchestration::Run,
-) -> bool {
-    if !projection.thread.id.as_str().starts_with("import:") {
-        return false;
-    }
-    let Some(session) = projection
+/// The native id of the run's provider thread, once it has one.
+fn native_session_id(projection: &ThreadProjection, run: &Run) -> Option<String> {
+    projection
         .provider_threads
         .iter()
         .filter(|pt| Some(&pt.id) == run.provider_thread_id.as_ref())
         .find_map(|pt| pt.native_thread_ref.as_ref()?.native_id.clone())
-    else {
+}
+
+/// Whether `run` is the first of an imported CLI session whose transcript is gone.
+async fn imported_session_gone(
+    orchestrator: &Orchestrator,
+    projection: &ThreadProjection,
+    run: &Run,
+) -> bool {
+    if !projection.thread.id.as_str().starts_with("import:") {
+        return false;
+    }
+    let Some(session) = native_session_id(projection, run) else {
         return false;
     };
     !crate::import::sessions::transcript_exists(
@@ -628,11 +629,7 @@ async fn imported_session_gone(
 }
 
 /// A notice in the run that the session it continues is not on this computer any more.
-async fn say_session_gone(
-    orchestrator: &Orchestrator,
-    thread_id: &ThreadId,
-    run: &kiln_protocol::orchestration::Run,
-) {
+async fn say_session_gone(orchestrator: &Orchestrator, thread_id: &ThreadId, run: &Run) {
     let now = orchestrator.now();
     let item = serde_json::from_value(json!({
         "id": format!("import:session-gone:{}", run.id),
@@ -658,8 +655,8 @@ async fn say_session_gone(
 /// The thread's live session, opening (or reopening) it when needed.
 async fn session_for(
     orchestrator: &Orchestrator,
-    projection: &kiln_protocol::orchestration::ThreadProjection,
-    run: &kiln_protocol::orchestration::Run,
+    projection: &ThreadProjection,
+    run: &Run,
     cwd: &std::path::Path,
     wake: bool,
 ) -> std::result::Result<Arc<LiveSession>, String> {
@@ -681,11 +678,7 @@ async fn session_for(
         .get(&instance_id)
         .ok_or_else(|| format!("Provider instance {instance_id} is not available."))?;
     let provider_session_id = Orchestrator::provider_session_id(&thread.id, &instance_id);
-    let native = projection
-        .provider_threads
-        .iter()
-        .filter(|pt| Some(&pt.id) == run.provider_thread_id.as_ref())
-        .find_map(|pt| pt.native_thread_ref.as_ref()?.native_id.clone())
+    let native = native_session_id(projection, run)
         .map(NativeThread::Resume)
         .unwrap_or_else(NativeThread::start_new);
     // A rewound (or just finished) Claude thread resumes at its head, not at the newest
@@ -756,12 +749,11 @@ async fn session_for(
         .open_session(input)
         .await
         .map_err(|error| error.to_string())?;
-    let mapper = EventMapper::new(
+    let mut mapper = EventMapper::new(
         thread.id.clone(),
         spec.driver.as_str().into(),
         provider_session_id.clone(),
     );
-    let mut mapper = mapper;
     if let Some(record) = session_record(
         spec.instance.as_ref(),
         &spec.driver,
@@ -987,7 +979,7 @@ fn interaction_mode(
 /// Brings the open session to the run's model and options. `false`: it must be reopened.
 async fn follow_selection(
     live: &LiveSession,
-    projection: &kiln_protocol::orchestration::ThreadProjection,
+    projection: &ThreadProjection,
     selection: &kiln_protocol::orchestration::ModelSelection,
 ) -> std::result::Result<bool, String> {
     let wanted = provider_model_selection(selection);

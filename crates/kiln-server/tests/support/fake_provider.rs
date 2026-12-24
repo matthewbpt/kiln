@@ -163,16 +163,22 @@ impl FakeProvider {
         self.inner.state.lock().unwrap().hold_closes = Some(gate.to_owned());
     }
 
-    async fn released(&self, gate: &str) {
+    /// Waits until `done`, looking again whenever a gate is released or a request answered.
+    async fn wait_until(&self, done: impl Fn(&State) -> bool) {
         loop {
             let notified = self.inner.wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.inner.state.lock().unwrap().released.contains_key(gate) {
+            if done(&self.inner.state.lock().unwrap()) {
                 break;
             }
             notified.await;
         }
+    }
+
+    async fn released(&self, gate: &str) {
+        self.wait_until(|state| state.released.contains_key(gate))
+            .await;
     }
 
     pub fn fail_open_with(&self, message: &str) {
@@ -445,6 +451,7 @@ impl ProviderAdapter for FakeAdapter {
                 provider: self.provider.clone(),
                 native,
                 cwd: input.cwd.clone(),
+                selection: Mutex::new(input.model_selection),
                 index,
                 link,
             }),
@@ -457,6 +464,8 @@ struct FakeSession {
     provider: FakeProvider,
     native: String,
     cwd: PathBuf,
+    /// What the session runs with: what it was opened with, or last took.
+    selection: Mutex<kiln_providers::models::ModelSelection>,
     /// Which of the opened sessions this is.
     index: usize,
     link: Arc<Link>,
@@ -504,23 +513,13 @@ impl FakeSession {
                 match step {
                     Step::Emit(event) => link.emit(event),
                     Step::Gate(name) => provider.released(&name).await,
-                    Step::AwaitResponse(request_id) => loop {
-                        let notified = provider.inner.wake.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-                        if provider
-                            .inner
-                            .state
-                            .lock()
-                            .unwrap()
-                            .responses
-                            .iter()
-                            .any(|r| r.request_id == request_id)
-                        {
-                            break;
-                        }
-                        notified.await;
-                    },
+                    Step::AwaitResponse(request_id) => {
+                        provider
+                            .wait_until(|state| {
+                                state.responses.iter().any(|r| r.request_id == request_id)
+                            })
+                            .await
+                    }
                 }
             }
         });
@@ -564,11 +563,7 @@ impl ProviderSession for FakeSession {
         if let Some(message) = state.fail_apply.pop_front() {
             return Err(ProviderError::Spawn(message));
         }
-        // What the session runs with: what it last took, or what it was opened with.
-        let current = state
-            .applied
-            .last()
-            .map_or(&state.opened[self.index].model_selection, |(_, s)| s);
+        let mut current = self.selection.lock().unwrap();
         if state.fixed_selection || (state.fixed_options && selection.options != current.options) {
             return Err(ProviderError::Unsupported {
                 driver: driver_kind::CLAUDE_AGENT,
@@ -576,6 +571,7 @@ impl ProviderSession for FakeSession {
             });
         }
         let turns = state.turns.len();
+        *current = selection.clone();
         state.applied.push((turns, selection));
         Ok(())
     }

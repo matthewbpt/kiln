@@ -20,7 +20,7 @@ use kiln_store::{EffectClaim, EffectLane, EffectRecord, REPLAY_SAFE_EFFECT_TYPES
 use serde_json::Value;
 use tokio::sync::{Notify, watch};
 
-use crate::orchestrator::{DispatchError, Orchestrator, failure};
+use crate::orchestrator::{DispatchError, Orchestrator};
 use crate::sessions::{self, SessionError};
 
 /// How long another worker must wait after a claim or renewal to take the effect.
@@ -498,7 +498,11 @@ impl EffectHandler for OrchestratorEffects {
         match serde_json::from_value::<Effect>(record.payload.clone()) {
             // The run never reached its provider: end it, or the thread's queue stalls.
             Ok(Effect::ProviderTurnStart { run_id }) => {
-                match self.fail_run(&record.thread_id, run_id, error).await {
+                match self
+                    .orchestrator
+                    .fail_run(&record.thread_id, run_id, error)
+                    .await
+                {
                     Err(DispatchError::Internal(error)) => Err(error),
                     // A replay can find that the run was already settled or removed.
                     Ok(()) | Err(DispatchError::Rejected(_)) => Ok(()),
@@ -551,19 +555,6 @@ impl RollbackFailure {
 const ROLLBACK_FAILED_MESSAGE: &str = "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs.";
 
 impl OrchestratorEffects {
-    async fn fail_run(
-        &self,
-        thread_id: &ThreadId,
-        run_id: RunId,
-        message: &str,
-    ) -> Result<(), DispatchError> {
-        let input = ProviderInput::TurnCompleted {
-            run_id,
-            outcome: TurnOutcome::Failed(failure(message)),
-        };
-        self.orchestrator.ingest(thread_id, input).await
-    }
-
     async fn turn_start(&self, thread_id: &ThreadId, run_id: &RunId) -> Result<(), String> {
         let orchestrator = &self.orchestrator;
         let projection = orchestrator

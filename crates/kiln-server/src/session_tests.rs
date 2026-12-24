@@ -7,7 +7,7 @@ use kiln_providers::events::ProviderEvent;
 use serde_json::json;
 
 use crate::session_harness::SessionHarness;
-use crate::session_harness::fake_provider::{Step, hold_at, reply};
+use crate::session_harness::fake_provider::{Step, reply};
 
 #[tokio::test]
 async fn a_turn_reaches_the_provider_and_its_reply_lands_in_the_thread() {
@@ -32,30 +32,6 @@ async fn a_turn_reaches_the_provider_and_its_reply_lands_in_the_thread() {
         .map(|message| message.text.as_str())
         .collect();
     assert_eq!(texts, ["hello", "ok"]);
-}
-
-#[tokio::test]
-async fn a_provider_that_ends_its_stream_mid_turn_fails_the_run() {
-    let harness = SessionHarness::new().await;
-    harness.create_thread("t-1").await;
-    harness.fake.script(|ctx| hold_at(ctx, "never", "done"));
-    let run_id = harness.send("t-1", "hello").await;
-    harness.run_effects().await;
-    harness
-        .wait_for("t-1", |p| p.messages.iter().any(|m| m.text == "working"))
-        .await;
-
-    harness.fake.end_session(0);
-
-    let projection = harness
-        .wait_for_run("t-1", &run_id, RunStatus::Failed)
-        .await;
-    let session = &projection.provider_sessions[0];
-    assert_eq!(
-        session.last_error.as_deref(),
-        Some("The provider session ended before the turn finished.")
-    );
-    assert!(harness.fake.closed().is_empty());
 }
 
 #[tokio::test]

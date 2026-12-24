@@ -26,9 +26,9 @@ pub(crate) use streams::{shell_stream, thread_stream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use kiln_domain::{Caps, IdSource, PendingEffect, Plan, ProviderInput, TurnCaps};
+use kiln_domain::{Caps, IdSource, PendingEffect, Plan, ProviderInput, TurnCaps, TurnOutcome};
 use kiln_mcp::McpTokens;
-use kiln_protocol::ids::{ProviderSessionId, ThreadId, encode_part};
+use kiln_protocol::ids::{ProviderSessionId, RunId, ThreadId, encode_part};
 use kiln_protocol::orchestration::{Command, ThreadProjection};
 use kiln_protocol::server_config::ExecutionEnvironmentDescriptor;
 use kiln_protocol::time::Timestamp;
@@ -828,6 +828,20 @@ impl Orchestrator {
         self.commit(Self::plan_commit(plan, thread_id, None))
             .await?;
         Ok(())
+    }
+
+    /// Ends a run as failed, with `message` as the provider's reason.
+    pub(crate) async fn fail_run(
+        &self,
+        thread_id: &ThreadId,
+        run_id: RunId,
+        message: &str,
+    ) -> Result<(), DispatchError> {
+        let input = ProviderInput::TurnCompleted {
+            run_id,
+            outcome: TurnOutcome::Failed(failure(message)),
+        };
+        self.ingest(thread_id, input).await
     }
 
     /// Commits what a provider reported about one of its own subagents: it writes the parent

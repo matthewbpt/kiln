@@ -6,7 +6,7 @@ use kiln_domain::{ProviderInput, TurnOutcome, TurnStarted};
 use kiln_protocol::ids::{self, RunId};
 use kiln_protocol::orchestration::RunStatus;
 use kiln_store::EffectRecord;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::effects::EffectHandler;
 use crate::orchestrator::EventMapper;
@@ -19,20 +19,10 @@ const ANSWER_GONE: &str = "The provider session is gone, so the request cannot b
 /// Takes the next effect of `effect_type`, running whatever is due before it except turn starts:
 /// each test starts its turns itself.
 async fn claim(harness: &SessionHarness, effect_type: &str) -> EffectRecord {
-    while let Some(record) = harness.claim() {
-        if record.effect_type == effect_type {
-            return record;
-        }
-        if record.effect_type != "provider-turn.start" {
-            harness.effects.run(&record).await.unwrap();
-        }
-        harness
-            .orchestrator
-            .store()
-            .succeed_effect(&record)
-            .unwrap();
-    }
-    panic!("no {effect_type} effect is due");
+    harness
+        .settle_until(Some(effect_type))
+        .await
+        .unwrap_or_else(|| panic!("no {effect_type} effect is due"))
 }
 
 /// Records a turn as started with no session behind it: what a restart leaves.
@@ -111,10 +101,20 @@ async fn interrupt(harness: &SessionHarness, thread_id: &str, run_id: &RunId) ->
     claim(harness, "provider-turn.interrupt").await
 }
 
-/// Queues a steer of `run_id`; `change` alters the steering message before it is sent.
 async fn steer(harness: &SessionHarness, thread_id: &str, run_id: &RunId) -> EffectRecord {
+    steer_with(harness, thread_id, run_id, |_| {}).await
+}
+
+/// Queues a steer of `run_id`; `change` alters the steering message before it is sent.
+async fn steer_with(
+    harness: &SessionHarness,
+    thread_id: &str,
+    run_id: &RunId,
+    change: impl FnOnce(&mut Value),
+) -> EffectRecord {
     let mut message = harness.message(thread_id, "and this");
     message["dispatchMode"] = json!({"type": "steer_active", "targetRunId": run_id});
+    change(&mut message);
     harness.dispatch(message).await;
     claim(harness, "provider-turn.steer").await
 }
@@ -233,14 +233,13 @@ async fn steer_with_a_lost_attachment(
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("notes.txt");
     std::fs::write(&file, "n").unwrap();
-    let mut message = harness.message(thread_id, "and this");
-    message["dispatchMode"] = json!({"type": "steer_active", "targetRunId": run_id});
-    message["attachments"] = json!([{
-        "type": "file", "id": "notes", "name": "notes.txt",
-        "mimeType": "text/plain", "sizeBytes": 1,
-    }]);
-    harness.dispatch(message).await;
-    let effect = claim(harness, "provider-turn.steer").await;
+    let effect = steer_with(harness, thread_id, run_id, |message| {
+        message["attachments"] = json!([{
+            "type": "file", "id": "notes", "name": "notes.txt",
+            "mimeType": "text/plain", "sizeBytes": 1,
+        }]);
+    })
+    .await;
     std::fs::remove_file(file).unwrap();
     effect
 }
