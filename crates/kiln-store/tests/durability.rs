@@ -21,6 +21,7 @@ fn receipt(thread: &str) -> CommandReceipt {
 
 fn effect() -> NewEffect {
     NewEffect {
+        command_id: None,
         effect_id: "effect:1".into(),
         thread_id: "t".into(),
         effect_type: "provider-turn.start".into(),

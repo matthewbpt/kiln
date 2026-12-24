@@ -165,10 +165,8 @@ async fn settings_for_one_launch_are_in_a_file_only_the_user_can_read() {
         .await;
     let launch = cli.launch(1).await;
     let (settings, modes) = launch.private_file("--settings");
-    assert_eq!(
-        serde_json::from_str::<Value>(&settings).unwrap(),
-        json!({"alwaysThinkingEnabled": false})
-    );
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["alwaysThinkingEnabled"], false);
     assert_eq!(modes, ["drwx------", "-rw-------"]);
 
     let path = Path::new(launch.option("--settings").unwrap()).to_owned();
@@ -334,6 +332,7 @@ async fn agents_only_ever_start_chat_threads() {
     let tools = mcp.tools().await.to_string();
     assert!(tools.contains("create_threads"));
     assert!(!tools.contains("\"surface\":"), "a tool offers a surface");
+    cli.launch(1).await;
     assert_eq!(cli.launches().len(), 1);
 }
 

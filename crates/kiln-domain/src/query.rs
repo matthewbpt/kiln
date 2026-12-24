@@ -66,7 +66,7 @@ pub(crate) fn awaits_checkpoint_capture(projection: &ThreadProjection, run: &Run
 /// The run commands must line up behind: the latest active run, or the latest run while its
 /// capture is pending. Upstream decides as if such a run were still `waiting`
 /// (`holdRunAwaitingCapture`).
-pub(crate) fn blocking_run(projection: &ThreadProjection) -> Option<&Run> {
+pub fn blocking_run(projection: &ThreadProjection) -> Option<&Run> {
     projection
         .runs
         .iter()

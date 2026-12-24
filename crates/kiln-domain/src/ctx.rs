@@ -157,6 +157,11 @@ impl<'a> Ctx<'a> {
         });
     }
 
+    /// Drops effects asked for so far that turn out not to be needed.
+    pub fn retain_effects(&mut self, keep: impl Fn(&Effect) -> bool) {
+        self.effects.retain(|effect| keep(&effect.request));
+    }
+
     pub fn cancel_unsettled(&mut self, effect_types: Vec<&'static str>, reason: String) {
         self.cancel_unsettled = Some(CancelUnsettled {
             effect_types,

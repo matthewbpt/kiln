@@ -3,6 +3,7 @@
 
 pub mod args;
 mod auth;
+pub mod hooks;
 mod mcp;
 pub mod models;
 pub mod replay;

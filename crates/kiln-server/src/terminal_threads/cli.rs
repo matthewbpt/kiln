@@ -9,10 +9,13 @@ use std::path::{Path, PathBuf};
 
 use kiln_protocol::ids::ThreadId;
 use kiln_providers::provider::{NativeThread, RuntimePolicy, TerminalLaunch};
+use tokio::task::JoinSet;
 
 use crate::orchestrator::Orchestrator;
 use crate::sessions::{interaction_mode, provider_model_selection, runtime_mode};
 use crate::terminal::AgentLaunch;
+
+use super::recording;
 
 /// What clients call the terminal.
 const LABEL: &str = "Claude Code";
@@ -35,12 +38,11 @@ pub(super) async fn start(
         .filter(|thread| thread.deleted_at.is_none() && thread.archived_at.is_none())
         .ok_or("The thread was archived or deleted.")?;
     let instance_id = thread.provider_instance_id.as_str();
-    let instance = orchestrator
+    let provider = orchestrator
         .inner
         .providers
         .usable(instance_id)
-        .map_err(|unavailable| unavailable.message(instance_id))?
-        .instance;
+        .map_err(|unavailable| unavailable.message(instance_id))?;
     let cwd = match &thread.worktree_path {
         Some(path) => path.clone(),
         None => orchestrator
@@ -50,7 +52,15 @@ pub(super) async fn start(
     };
     let files = private_dir(&orchestrator.inner.home)
         .map_err(|error| format!("Could not make a folder for the launch: {error}"))?;
-    let spec = instance
+    let (recording, hooks) = recording::begin(
+        orchestrator,
+        &thread,
+        &provider.driver,
+        provider.instance.clone(),
+        cwd.clone().into(),
+    )?;
+    let spec = provider
+        .instance
         .terminal_launch(&TerminalLaunch {
             cwd: cwd.into(),
             model_selection: provider_model_selection(&thread.model_selection),
@@ -61,6 +71,7 @@ pub(super) async fn start(
             native_thread,
             first_prompt,
             private_dir: files.path().to_owned(),
+            hooks,
         })
         .map_err(|error| error.to_string())?;
     let run = orchestrator
@@ -74,12 +85,20 @@ pub(super) async fn start(
         })
         .map_err(|error| error.to_string())?;
     let thread_id = thread_id.clone();
-    tokio::spawn(async move {
+    let mut running = orchestrator.inner.recordings.running();
+    while running.try_join_next().is_some() {}
+    running.spawn(async move {
         let exit = run.exited().await;
         tracing::info!(%thread_id, ?exit, "a Terminal thread's CLI ended");
+        recording.finish(exit).await;
         drop(files);
     });
     Ok(())
+}
+
+/// What is still to be recorded of the CLIs that run, or have just been ended. For the shutdown.
+pub(crate) fn ending(orchestrator: &Orchestrator) -> JoinSet<()> {
+    std::mem::take(&mut *orchestrator.inner.recordings.running())
 }
 
 fn launches_dir(home: &Path) -> PathBuf {

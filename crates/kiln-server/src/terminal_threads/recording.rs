@@ -1,0 +1,446 @@
+//! Recording what a Terminal thread's CLI does, as ordinary runs.
+//!
+//! [`begin`] prepares one launch: a token of its own, and the [`HookEndpoint`] the CLI posts its
+//! hooks to. The provider's [`HookReader`] says what each hook means; the [`Recorder`] carries
+//! that out in order, through the event mapper sessions use. [`Recording::finish`] closes the
+//! launch when the CLI is gone.
+//!
+//! The endpoint listens on loopback only, whatever address the server is on. Most hooks are
+//! answered at once, before their events are stored. One that begins a turn is held until the
+//! baseline checkpoint is taken, for [`crate::ServerOptions::terminal_hook_hold`] at most.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::routing::post;
+use kiln_domain::{ProviderInput, TurnStarted};
+use kiln_protocol::ids::{RunId, ThreadId};
+use kiln_protocol::orchestration::{
+    AppThread, MessageDispatch, NativeRefStrength, ProviderRef, ProviderSessionStatus, Run,
+    ThreadProjection,
+};
+use kiln_providers::claude::hooks::{HookReader, Step};
+use kiln_providers::events::ProviderEvent;
+use kiln_providers::provider::{HookEndpoint, ProviderInstance};
+use kiln_store::NewEvent;
+use rand::Rng as _;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use crate::effects;
+use crate::orchestrator::{EventMapper, Orchestrator};
+use crate::sessions::session_record;
+use crate::terminal::AgentExit;
+
+/// The longest a hook that begins a turn is kept waiting, by default.
+pub(crate) const HOLD: Duration = Duration::from_secs(8);
+const PATH: &str = "/hooks";
+/// The largest payload taken: a tool's whole input and response are in it.
+const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+
+/// The launches whose hooks are accepted. The orchestrator holds it.
+#[derive(Default)]
+pub(crate) struct Recordings {
+    /// By the hash of each launch's token.
+    launches: Mutex<HashMap<TokenHash, Arc<Launch>>>,
+    /// Set once the server listens for hooks.
+    endpoint: OnceLock<(String, Duration)>,
+    /// One task for each CLI that runs, which ends once its exit is recorded.
+    running: Mutex<JoinSet<()>>,
+}
+
+type TokenHash = [u8; 32];
+
+struct Launch {
+    reader: Mutex<HookReader>,
+    work: mpsc::UnboundedSender<Work>,
+}
+
+struct Work {
+    steps: Vec<Step>,
+    /// When the CLI stops waiting for them.
+    until: Instant,
+    /// Told once they are carried out.
+    done: Option<oneshot::Sender<()>>,
+}
+
+impl Recordings {
+    pub(super) fn running(&self) -> MutexGuard<'_, JoinSet<()>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn of_token(&self, headers: &HeaderMap) -> Option<Arc<Launch>> {
+        let given = headers.get(header::AUTHORIZATION)?.as_bytes();
+        let launches = self.launches.lock().unwrap_or_else(|e| e.into_inner());
+        launches.get(&hash(given)).cloned()
+    }
+
+    fn revoke(&self, token: &TokenHash) -> Option<Arc<Launch>> {
+        let mut launches = self.launches.lock().unwrap_or_else(|e| e.into_inner());
+        launches.remove(token)
+    }
+}
+
+fn hash(authorization: &[u8]) -> TokenHash {
+    Sha256::digest(authorization).into()
+}
+
+impl Launch {
+    /// Queues what `read` finds, in the order hooks are read. Returns when to go on, if the CLI
+    /// should wait for it.
+    fn report(
+        &self,
+        hold: Duration,
+        read: impl FnOnce(&mut HookReader) -> Vec<Step>,
+    ) -> Option<oneshot::Receiver<()>> {
+        // Held over the send as well: what is read first is recorded first.
+        let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let steps = read(&mut reader);
+        if steps.is_empty() {
+            return None;
+        }
+        let starts = steps
+            .iter()
+            .any(|step| matches!(step, Step::StartTurn { .. }));
+        let (done, wait) = oneshot::channel();
+        let _ = self.work.send(Work {
+            steps,
+            until: Instant::now() + hold,
+            done: starts.then_some(done),
+        });
+        starts.then_some(wait)
+    }
+}
+
+/// Listens for hooks until the server stops.
+pub(crate) async fn serve(
+    orchestrator: &Orchestrator,
+    hold: Duration,
+    mut stopping: watch::Receiver<bool>,
+) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let url = format!("http://{}{PATH}", listener.local_addr()?);
+    let _ = orchestrator.inner.recordings.endpoint.set((url, hold));
+    let router = Router::new()
+        .route(PATH, post(hook))
+        .with_state((orchestrator.clone(), hold));
+    Ok(tokio::spawn(async move {
+        let stop = async move {
+            let _ = stopping.wait_for(|stop| *stop).await;
+        };
+        if let Err(error) = axum::serve(listener, router)
+            .with_graceful_shutdown(stop)
+            .await
+        {
+            tracing::error!(%error, "no longer listening for the hooks of Terminal threads");
+        }
+    }))
+}
+
+/// Takes one hook. The answer has no body, as Claude shows one to the user.
+async fn hook(
+    State((orchestrator, hold)): State<(Orchestrator, Duration)>,
+    headers: HeaderMap,
+    body: Body,
+) -> StatusCode {
+    let Some(launch) = orchestrator.inner.recordings.of_token(&headers) else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    let Ok(body) = axum::body::to_bytes(body, MAX_PAYLOAD).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE;
+    };
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if let Some(done) = launch.report(hold, |reader| reader.read(&payload))
+        && tokio::time::timeout(hold, done).await.is_err()
+    {
+        tracing::warn!("a Terminal thread's turn goes on before its start is recorded");
+    }
+    StatusCode::NO_CONTENT
+}
+
+/// One launch being recorded. Dropping it refuses the launch's hooks from then on.
+pub(super) struct Recording {
+    orchestrator: Orchestrator,
+    token: TokenHash,
+    recorder: tokio::task::JoinHandle<()>,
+}
+
+/// Prepares to record a launch of the thread's CLI in `cwd`.
+pub(super) fn begin(
+    orchestrator: &Orchestrator,
+    thread: &AppThread,
+    driver: &str,
+    instance: Arc<dyn ProviderInstance>,
+    cwd: PathBuf,
+) -> Result<(Recording, HookEndpoint), String> {
+    let recordings = &orchestrator.inner.recordings;
+    let (url, hold) = recordings
+        .endpoint
+        .get()
+        .cloned()
+        .ok_or("Kiln is not listening for the CLI's hooks yet.")?;
+    let secret: [u8; 32] = rand::rng().random();
+    let secret: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
+    let authorization_header = format!("Bearer {secret}");
+    let token = hash(authorization_header.as_bytes());
+    let (work, queue) = mpsc::unbounded_channel();
+    let launch = Launch {
+        reader: Mutex::default(),
+        work,
+    };
+    let session_id =
+        Orchestrator::provider_session_id(&thread.id, thread.provider_instance_id.as_str());
+    let recorder = Recorder {
+        orchestrator: orchestrator.clone(),
+        thread_id: thread.id.clone(),
+        driver: driver.to_owned(),
+        instance,
+        cwd,
+        mapper: EventMapper::new(thread.id.clone(), driver.into(), session_id),
+    };
+    recordings
+        .launches
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(token, Arc::new(launch));
+    let recording = Recording {
+        orchestrator: orchestrator.clone(),
+        token,
+        recorder: tokio::spawn(recorder.run(queue)),
+    };
+    let endpoint = HookEndpoint {
+        url,
+        authorization_header,
+        hold,
+    };
+    Ok((recording, endpoint))
+}
+
+impl Recording {
+    /// The CLI is gone: ends what it left open, and returns once that is stored.
+    pub(super) async fn finish(mut self, exit: AgentExit) {
+        let crashed = !matches!(
+            exit,
+            AgentExit::Stopped | AgentExit::Exited { code: 0, signal: 0 }
+        );
+        if let Some(launch) = self.orchestrator.inner.recordings.revoke(&self.token) {
+            launch.report(Duration::ZERO, |reader| reader.exited(crashed));
+        }
+        // The queue has no more senders, so the recorder ends once it is empty.
+        let _ = (&mut self.recorder).await;
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.orchestrator.inner.recordings.revoke(&self.token);
+    }
+}
+
+/// Carries out one launch's steps, one after another.
+struct Recorder {
+    orchestrator: Orchestrator,
+    thread_id: ThreadId,
+    driver: String,
+    instance: Arc<dyn ProviderInstance>,
+    cwd: PathBuf,
+    mapper: EventMapper,
+}
+
+impl Recorder {
+    async fn run(mut self, mut queue: mpsc::UnboundedReceiver<Work>) {
+        while let Some(work) = queue.recv().await {
+            for step in work.steps {
+                if let Err(error) = self.carry_out(step, work.until).await {
+                    tracing::warn!(thread_id = %self.thread_id, %error, "a hook was not recorded");
+                }
+            }
+            if let Some(done) = work.done {
+                let _ = done.send(());
+            }
+        }
+        self.session_is(ProviderSessionStatus::Stopped).await;
+    }
+
+    async fn carry_out(&mut self, step: Step, until: Instant) -> Result<(), String> {
+        match step {
+            Step::StartTurn {
+                provider_turn_id,
+                native_thread_id,
+                prompt,
+            } => {
+                let run = self.typed(&prompt, None).await?;
+                self.mapper.register_turn(&provider_turn_id, run.id.clone());
+                let started = self
+                    .turn_started(&run, provider_turn_id, native_thread_id, until)
+                    .await;
+                if let Err(error) = &started {
+                    // Nothing would ever end a run that did not start.
+                    let _ = self
+                        .orchestrator
+                        .fail_run(&self.thread_id, run.id, error)
+                        .await;
+                }
+                started
+            }
+            Step::Steer {
+                provider_turn_id,
+                text,
+            } => {
+                let run = self.mapper.run_of(&provider_turn_id);
+                let run = run.ok_or("the turn it joins was not recorded")?;
+                self.typed(&text, Some(run)).await.map(drop)
+            }
+            Step::Event(event) => {
+                let ended = match &event {
+                    ProviderEvent::TurnTerminal(end) => self
+                        .mapper
+                        .run_of(&end.provider_turn_id)
+                        .map(|run| (end.provider_turn_id.clone(), run)),
+                    _ => None,
+                };
+                for input in self.mapper.map(event, self.orchestrator.now()) {
+                    self.ingest(input).await?;
+                }
+                if let Some((turn, run)) = ended {
+                    // The CLI may carry on with it (see `HookReader`): that is shown there too.
+                    self.mapper.register_turn(&turn, run);
+                    self.session_is(ProviderSessionStatus::Ready).await;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn ingest(&self, input: ProviderInput) -> Result<(), String> {
+        self.orchestrator
+            .ingest(&self.thread_id, input)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn projection(&self) -> Result<ThreadProjection, String> {
+        self.orchestrator
+            .projection(&self.thread_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "the thread is gone".into())
+    }
+
+    /// Records what the user typed, as a new run or as part of `joins`, and returns the run.
+    async fn typed(&self, prompt: &str, joins: Option<RunId>) -> Result<Run, String> {
+        let message_id = format!("message:terminal:{}", uuid::Uuid::new_v4());
+        let mode = match &joins {
+            Some(run) => json!({"type": "steer_active", "targetRunId": run}),
+            None => {
+                self.previous_run_over().await?;
+                json!({"type": "start_immediately"})
+            }
+        };
+        let message: MessageDispatch = serde_json::from_value(json!({
+            "commandId": format!("terminal-prompt:{message_id}"),
+            "threadId": self.thread_id,
+            "messageId": message_id,
+            "text": prompt,
+            "attachments": [],
+            "titleSeed": effects::title_from(prompt),
+            "dispatchMode": mode,
+            "createdBy": "user",
+            "creationSource": "provider",
+        }))
+        .map_err(|error| error.to_string())?;
+        self.ingest(ProviderInput::PromptTyped(Box::new(message)))
+            .await?;
+        self.projection()
+            .await?
+            .runs
+            .into_iter()
+            .find(|run| match &joins {
+                Some(joined) => run.id == *joined,
+                None => run.user_message_id.as_str() == message_id,
+            })
+            .ok_or_else(|| "the prompt's run is missing".into())
+    }
+
+    /// Waits until the run before has its checkpoint, which is what the next one's changes are
+    /// compared with. One always lands, if only to say that it could not be taken.
+    async fn previous_run_over(&self) -> Result<(), String> {
+        // Subscribed first, so that nothing is missed between looking and waiting.
+        let mut events = self.orchestrator.subscribe();
+        while kiln_domain::blocking_run(&self.projection().await?).is_some() {
+            loop {
+                match events.recv().await {
+                    Ok(batch) if batch.iter().any(|logged| self.is_about(&logged.event)) => break,
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(broadcast::error::RecvError::Closed) => return Err("stopping".into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_about(&self, event: &NewEvent) -> bool {
+        matches!(event, NewEvent::Thread(event) if event.thread_id == self.thread_id)
+    }
+
+    async fn turn_started(
+        &mut self,
+        run: &Run,
+        provider_turn_id: String,
+        native_thread_id: String,
+        until: Instant,
+    ) -> Result<(), String> {
+        // Once the CLI goes on, the folder is no longer as the turn found it.
+        let left = until.saturating_duration_since(Instant::now());
+        effects::capture_baseline(&self.orchestrator, &self.projection().await?, run, left).await;
+        let session = session_record(
+            self.instance.as_ref(),
+            &self.driver,
+            &Orchestrator::provider_session_id(&self.thread_id, run.provider_instance_id.as_str()),
+            run.provider_instance_id.as_str(),
+            &self.cwd,
+            &run.model_selection.model,
+            ProviderSessionStatus::Running,
+            self.orchestrator.now(),
+        );
+        if let Some(session) = &session {
+            self.mapper.set_session(session.clone());
+        }
+        self.ingest(ProviderInput::TurnStarted(TurnStarted {
+            run_id: run.id.clone(),
+            provider_turn_id: provider_turn_id.into(),
+            native_turn_ref: None,
+            native_thread_ref: Some(ProviderRef {
+                driver: self.driver.as_str().into(),
+                native_id: Some(native_thread_id),
+                strength: NativeRefStrength::Strong,
+                fingerprint: None,
+                ordinal: None,
+            }),
+            provider_session: session,
+        }))
+        .await
+    }
+
+    /// Records the session's status, once a turn has put it in the thread.
+    async fn session_is(&mut self, status: ProviderSessionStatus) {
+        let now = self.orchestrator.now();
+        if let Some(input) = self.mapper.session_is(status, None, now)
+            && let Err(error) = self.ingest(input).await
+        {
+            tracing::debug!(thread_id = %self.thread_id, %error, "session status not recorded");
+        }
+    }
+}
