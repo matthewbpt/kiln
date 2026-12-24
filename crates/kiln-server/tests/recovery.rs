@@ -98,6 +98,7 @@ fn provider_effect(
         _ => {}
     }
     NewEffect {
+        command_id: None,
         effect_id: id.to_owned(),
         thread_id: ThreadId::new(thread),
         effect_type: kind.to_owned(),
@@ -289,6 +290,7 @@ fn enqueue_crashed_capture(store: &Store, projection: &Value) -> RunId {
     );
     store
         .enqueue_effect(&NewEffect {
+            command_id: None,
             effect_id: format!("effect:checkpoint.capture:{run_id}"),
             thread_id: ThreadId::new("capture"),
             effect_type: "checkpoint.capture".into(),

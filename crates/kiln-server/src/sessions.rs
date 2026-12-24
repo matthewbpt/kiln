@@ -815,7 +815,7 @@ async fn record_session_end(
         .mapper
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .ended_session(status, error, orchestrator.now());
+        .session_is(status, error, orchestrator.now());
     if let Some(input) = input
         && let Err(error) = orchestrator.ingest(thread_id, input).await
     {
@@ -1166,7 +1166,7 @@ async fn is_current(orchestrator: &Orchestrator, thread_id: &ThreadId, live: &Li
 
 /// A provider session's record, as attached to a thread.
 #[allow(clippy::too_many_arguments)]
-fn session_record(
+pub(crate) fn session_record(
     instance: &dyn kiln_providers::provider::ProviderInstance,
     driver: &str,
     id: &kiln_protocol::ids::ProviderSessionId,

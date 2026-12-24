@@ -108,6 +108,8 @@ pub(crate) struct Inner {
     pub terminals: crate::terminal::TerminalManager,
     pub launch_pauses: crate::telegram::pauses::Pauses,
     pub sessions: Sessions,
+    /// The Terminal threads' CLIs that run.
+    pub recordings: crate::terminal_threads::Recordings,
     pub mcp_tokens: McpTokens,
     /// Answers to `request_secret` cards, until the asking call takes them.
     pub secrets: crate::secrets::SecretRequests,
@@ -183,6 +185,7 @@ impl Orchestrator {
                 terminals: parts.terminals,
                 launch_pauses: parts.launch_pauses,
                 sessions: Sessions::default(),
+                recordings: Default::default(),
                 mcp_tokens: McpTokens::new(),
                 secrets: crate::secrets::SecretRequests::new(&parts.home),
                 home: parts.home,
@@ -1188,6 +1191,7 @@ fn new_effect(effect: &PendingEffect) -> NewEffect {
     let payload = serde_json::to_value(&effect.request).unwrap_or(Value::Null);
     NewEffect {
         effect_id: effect.id.clone(),
+        command_id: effect.command_id.clone(),
         thread_id: effect.thread_id.clone(),
         effect_type: payload["type"].as_str().unwrap_or_default().to_owned(),
         payload,

@@ -24,7 +24,7 @@ use crate::{Caps, IdSource, Plan, Rejection};
 pub use checkpoint::{
     OTHER_CONVERSATION_MESSAGE, PROVIDER_CHANGED_MESSAGE, SHARED_WORKSPACE_RESTORE_MESSAGE,
 };
-pub(crate) use message::dispatch as dispatch_message;
+pub(crate) use message::{dispatch as dispatch_message, typed_in_cli};
 pub(crate) use queue::cancel as cancel_queued_run_by_id;
 pub(crate) use queue::{hold_queue, start_next_queued};
 

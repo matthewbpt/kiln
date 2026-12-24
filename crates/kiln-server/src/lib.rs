@@ -197,6 +197,8 @@ pub struct ServerOptions {
     pub telegram: telegram::Options,
     /// How long one settle script holds the server-wide settle slot before the next may start.
     pub settle_script_slot_timeout: Duration,
+    /// The longest a Terminal thread's CLI waits for Kiln at the start of a turn.
+    pub terminal_hook_hold: Duration,
     /// The environment terminal shells start from. `None`: the server's own.
     pub terminal_env: Option<Vec<(String, String)>>,
     /// The transcripts `server.getUsageSummary` reads. `None`: the user's own.
@@ -237,6 +239,7 @@ impl ServerOptions {
             scheduler: None,
             telegram: telegram::Options::default(),
             settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
+            terminal_hook_hold: terminal_threads::HOLD,
             terminal_env: None,
             usage_roots: None,
             session_env: None,
@@ -559,6 +562,13 @@ impl App {
         // checkouts.
         orchestrator.inner.providers.processes().recover().await;
         terminal_threads::remove_stale_files(&self.state.home);
+        let hooks = terminal_threads::listen_for_hooks(
+            &orchestrator,
+            self.options.terminal_hook_hold,
+            self.state.shutdown.clone(),
+        )
+        .await
+        .context("listening for the hooks of Terminal threads")?;
         // Settled before the first request can start a run for recovery to interrupt.
         let writer = text_writer::TextWriter {
             settings: self.state.settings.subscribe(),
@@ -639,6 +649,7 @@ impl App {
             effect_handler,
         );
         workers.push(settling);
+        workers.push(hooks);
         workers.push(settlement::spawn(
             orchestrator.clone(),
             self.state.home.clone(),
@@ -847,7 +858,11 @@ impl RunningServer {
         self.terminals.shutdown();
         // Together, so that one slow session does not keep the others from being closed.
         let mut sessions = sessions::end_all_sessions(&self.orchestrator);
-        let closed = async { while sessions.join_next().await.is_some() {} };
+        let mut clis = terminal_threads::ending(&self.orchestrator);
+        let closed = async {
+            while sessions.join_next().await.is_some() {}
+            while clis.join_next().await.is_some() {}
+        };
         if tokio::time::timeout(SHUTDOWN_WAIT, closed).await.is_err() {
             tracing::warn!("a provider session did not close");
         }

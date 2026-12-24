@@ -51,7 +51,9 @@ pub use native_subagent::{
     orphaned_subagents, subagent_child_thread,
 };
 pub use projection::{apply, empty_projection, refresh_visible_turn_items};
-pub use query::{is_provider_wake, promote_steers, queued_in_delivery_order, run_message};
+pub use query::{
+    blocking_run, is_provider_wake, promote_steers, queued_in_delivery_order, run_message,
+};
 pub use rejection::Rejection;
 pub use settlement::{
     AutoSettleRules, auto_settlement_at, background_work_holds, is_auto_settlement_candidate,

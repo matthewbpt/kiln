@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::ClaudeAdapterConfig;
 use super::args::{T3_MCP_TOOL_WILDCARD, effort, mcp_config, permission_mode, thinking_enabled};
+use super::{ClaudeAdapterConfig, hooks};
 use crate::error::{ProviderError, Result};
 use crate::provider::{NativeThread, TerminalLaunch};
 use crate::transport::LaunchSpec;
@@ -33,21 +33,19 @@ pub(super) fn launch_spec(
     }
     let mode = permission_mode(input.runtime_policy);
     push(&["--permission-mode", mode]);
-    let settings = settings(input);
-    if !settings.is_empty() {
-        let file = private_file(
-            &input.private_dir,
-            "settings.json",
-            &Value::Object(settings).to_string(),
-        )?;
-        push(&["--settings", &file.to_string_lossy()]);
-    }
+    let (launch_args, theirs) = take_settings(&config.launch_args, &input.cwd)?;
+    let file = private_file(
+        &input.private_dir,
+        "settings.json",
+        &Value::Object(settings(input, theirs)).to_string(),
+    )?;
+    push(&["--settings", &file.to_string_lossy()]);
     if let Some(text) = &input.append_system_prompt {
         // Claude appends an instance's own `--append-system-prompt` as well.
         let file = private_file(&input.private_dir, "system-prompt.txt", text)?;
         push(&["--append-system-prompt-file", &file.to_string_lossy()]);
     }
-    args.extend(config.launch_args.iter().cloned());
+    args.extend(launch_args);
     // After the instance's own arguments: Claude loads the servers of every `--mcp-config`, and
     // of two with the same name the last. The token is in the file, not in the arguments.
     if let Some(mcp) = &input.mcp {
@@ -77,13 +75,61 @@ pub(super) fn launch_spec(
     })
 }
 
-/// Settings for this launch only; the user's own files are left alone.
-fn settings(input: &TerminalLaunch) -> Map<String, Value> {
-    let mut settings = Map::new();
+/// Settings for this launch only; the user's own files are left alone. `settings` are those the
+/// instance's arguments name: Claude takes the last `--settings` alone, so theirs are joined with
+/// Kiln's here. Their hooks run beside Kiln's.
+fn settings(input: &TerminalLaunch, mut settings: Map<String, Value>) -> Map<String, Value> {
     if !thinking_enabled(&input.model_selection) {
         settings.insert("alwaysThinkingEnabled".into(), json!(false));
     }
+    let hooks = settings.entry("hooks").or_insert_with(|| json!({}));
+    if !hooks.is_object() {
+        *hooks = json!({});
+    }
+    for (event, ours) in hooks::settings(&input.hooks) {
+        match &mut hooks[&event] {
+            Value::Array(theirs) => theirs.extend(ours.as_array().cloned().unwrap_or_default()),
+            empty => *empty = ours,
+        }
+    }
     settings
+}
+
+/// Takes `--settings` out of the instance's arguments, and reads what the last one names (JSON,
+/// or a file), as Claude would.
+fn take_settings(args: &[String], cwd: &Path) -> Result<(Vec<String>, Map<String, Value>)> {
+    const FLAG: &str = "--settings";
+    let mut rest = Vec::new();
+    let mut named = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            rest.push(arg.clone());
+            rest.extend(args.cloned());
+            break;
+        }
+        match arg.strip_prefix(FLAG) {
+            Some("") => named = args.next().cloned(),
+            Some(value) if value.starts_with('=') => named = Some(value[1..].to_owned()),
+            _ => rest.push(arg.clone()),
+        }
+    }
+    let Some(named) = named else {
+        return Ok((rest, Map::new()));
+    };
+    let unusable = |why: String| {
+        ProviderError::Spawn(format!(
+            "The {FLAG} in this provider's launch arguments could not be used: {why}"
+        ))
+    };
+    let text = if named.trim_start().starts_with('{') {
+        named
+    } else {
+        std::fs::read_to_string(cwd.join(&named))
+            .map_err(|error| unusable(format!("{named}: {error}")))?
+    };
+    let settings = serde_json::from_str(&text).map_err(|error| unusable(error.to_string()))?;
+    Ok((rest, settings))
 }
 
 /// Writes a file only the user can read, for what must not show in the process arguments.

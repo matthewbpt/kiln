@@ -571,6 +571,9 @@ impl RollbackFailure {
     }
 }
 
+/// How long a turn waits for the snapshot of the workspace before it.
+const BASELINE_BUDGET: Duration = Duration::from_secs(10);
+
 /// `ROLLBACK_FAILED_MESSAGE` in T3's `CheckpointRollbackService`.
 const ROLLBACK_FAILED_MESSAGE: &str = "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs.";
 
@@ -615,7 +618,12 @@ impl OrchestratorEffects {
             attachments: &message.attachments,
             wake,
         };
-        sessions::run_turn(orchestrator, turn, self.capture_baseline(&projection, &run)).await
+        sessions::run_turn(
+            orchestrator,
+            turn,
+            capture_baseline(orchestrator, &projection, &run, BASELINE_BUDGET),
+        )
+        .await
     }
 
     /// A message as a provider takes it: its text and the attachment files, which must exist.
@@ -802,83 +810,6 @@ impl OrchestratorEffects {
                 }
                 error => text(error),
             })
-    }
-
-    /// Snapshots the workspace before a run, so the turn's changes can be diffed. Best effort,
-    /// with a short budget: a turn starts without one rather than wait. When no checkpoint
-    /// already stands for the state before the run (the first run's, or the one after a rollback
-    /// made it stale) a baseline checkpoint records it, as T3 does, so "before this message" is
-    /// a place to rewind to.
-    async fn capture_baseline(
-        &self,
-        projection: &kiln_protocol::orchestration::ThreadProjection,
-        run: &kiln_protocol::orchestration::Run,
-    ) {
-        let scope_id = ids::checkpoint_scope(&projection.thread.id, "root");
-        let Some(scope) = projection
-            .checkpoint_scopes
-            .iter()
-            .find(|s| s.id == scope_id)
-        else {
-            return;
-        };
-        let ordinal = run.ordinal.saturating_sub(1);
-        let reference = kiln_git::checkpoint::checkpoint_ref(scope_id.as_str(), ordinal as u32);
-        let already = projection.checkpoints.iter().any(|c| {
-            c.scope_id == scope_id
-                && c.ordinal_within_scope == ordinal
-                && c.status == CheckpointStatus::Ready
-        });
-        let cwd = PathBuf::from(&scope.cwd);
-        // Never over a checkpoint that exists: ref `n-1` is the previous run's own snapshot, and
-        // what changed between the turns belongs to the next turn's diff, as in T3.
-        if already {
-            return;
-        }
-        let capture = kiln_git::checkpoint::capture_checkpoint(&cwd, &reference);
-        let captured = match tokio::time::timeout(Duration::from_secs(10), capture).await {
-            Ok(Ok(_)) => true,
-            Ok(Err(error)) => {
-                tracing::debug!(%error, "no baseline checkpoint");
-                false
-            }
-            Err(_) => {
-                tracing::debug!("baseline checkpoint timed out");
-                false
-            }
-        };
-        let Some(node_id) = run.root_node_id.clone() else {
-            return;
-        };
-        let baseline = Checkpoint {
-            id: ids::checkpoint(&scope_id, &ordinal.to_string()),
-            thread_id: projection.thread.id.clone(),
-            scope_id: scope_id.clone(),
-            run_id: None,
-            node_id,
-            parent_checkpoint_id: None,
-            ordinal_within_scope: ordinal,
-            app_run_ordinal: None,
-            git_ref: reference.into(),
-            status: if captured {
-                CheckpointStatus::Ready
-            } else {
-                CheckpointStatus::Missing
-            },
-            files: Vec::new(),
-            files_total: None,
-            captured_at: self.orchestrator.now(),
-        };
-        if let Err(error) = self
-            .orchestrator
-            .ingest(
-                &projection.thread.id,
-                ProviderInput::BaselineCaptured(baseline),
-            )
-            .await
-        {
-            tracing::warn!(%error, "could not record the baseline checkpoint");
-        }
     }
 
     /// Lands the checkpoint of a finished run. Always lands one, even a failed one: the domain
@@ -1207,6 +1138,83 @@ impl OrchestratorEffects {
             target_ordinal: target,
             provider_thread: rewound,
         })
+    }
+}
+
+/// Snapshots the workspace before a run, so the turn's changes can be diffed. Best effort,
+/// within a short `budget`: a turn starts without one rather than wait. When no checkpoint
+/// already stands for the state before the run (the first run's, or the one after a rollback
+/// made it stale) a baseline checkpoint records it, as T3 does, so "before this message" is
+/// a place to rewind to.
+pub(crate) async fn capture_baseline(
+    orchestrator: &Orchestrator,
+    projection: &kiln_protocol::orchestration::ThreadProjection,
+    run: &kiln_protocol::orchestration::Run,
+    budget: Duration,
+) {
+    let scope_id = ids::checkpoint_scope(&projection.thread.id, "root");
+    let Some(scope) = projection
+        .checkpoint_scopes
+        .iter()
+        .find(|s| s.id == scope_id)
+    else {
+        return;
+    };
+    let ordinal = run.ordinal.saturating_sub(1);
+    let reference = kiln_git::checkpoint::checkpoint_ref(scope_id.as_str(), ordinal as u32);
+    let already = projection.checkpoints.iter().any(|c| {
+        c.scope_id == scope_id
+            && c.ordinal_within_scope == ordinal
+            && c.status == CheckpointStatus::Ready
+    });
+    let cwd = PathBuf::from(&scope.cwd);
+    // Never over a checkpoint that exists: ref `n-1` is the previous run's own snapshot, and
+    // what changed between the turns belongs to the next turn's diff, as in T3.
+    if already {
+        return;
+    }
+    let capture = kiln_git::checkpoint::capture_checkpoint(&cwd, &reference);
+    let captured = match tokio::time::timeout(budget, capture).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "no baseline checkpoint");
+            false
+        }
+        Err(_) => {
+            tracing::debug!("baseline checkpoint timed out");
+            false
+        }
+    };
+    let Some(node_id) = run.root_node_id.clone() else {
+        return;
+    };
+    let baseline = Checkpoint {
+        id: ids::checkpoint(&scope_id, &ordinal.to_string()),
+        thread_id: projection.thread.id.clone(),
+        scope_id: scope_id.clone(),
+        run_id: None,
+        node_id,
+        parent_checkpoint_id: None,
+        ordinal_within_scope: ordinal,
+        app_run_ordinal: None,
+        git_ref: reference.into(),
+        status: if captured {
+            CheckpointStatus::Ready
+        } else {
+            CheckpointStatus::Missing
+        },
+        files: Vec::new(),
+        files_total: None,
+        captured_at: orchestrator.now(),
+    };
+    if let Err(error) = orchestrator
+        .ingest(
+            &projection.thread.id,
+            ProviderInput::BaselineCaptured(baseline),
+        )
+        .await
+    {
+        tracing::warn!(%error, "could not record the baseline checkpoint");
     }
 }
 

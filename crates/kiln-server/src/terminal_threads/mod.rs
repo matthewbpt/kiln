@@ -2,11 +2,12 @@
 //! server runs in the thread's reserved terminal.
 //!
 //! This module creates them, tells a client what surface a thread has, and ends the CLI with the
-//! thread; [`cli`] starts the CLI. That a thread is one is a row in the store, written with the
+//! thread; [`cli`] starts the CLI, and [`recording`] turns its hooks into runs. That a thread is one is a row in the store, written with the
 //! thread itself. What such a thread refuses, the domain decides
 //! (`kiln_domain::Caps::terminal`), and the session module opens no session for one.
 
 mod cli;
+mod recording;
 
 use kiln_protocol::auth::AuthScope;
 use kiln_protocol::ids::ThreadId;
@@ -21,7 +22,8 @@ use serde_json::json;
 use crate::orchestrator::{self, Orchestrator};
 use crate::rpc::{Registry, RpcError};
 
-pub(crate) use cli::remove_stale_files;
+pub(crate) use cli::{ending, remove_stale_files};
+pub(crate) use recording::{HOLD, Recordings, serve as listen_for_hooks};
 
 const UNSUPPORTED: &str = "Terminal threads are not available for this provider.";
 

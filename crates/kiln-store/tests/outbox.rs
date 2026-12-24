@@ -12,6 +12,7 @@ use serde_json::json;
 
 fn effect(id: &str, thread: &str, effect_type: &str) -> NewEffect {
     NewEffect {
+        command_id: None,
         effect_id: id.into(),
         thread_id: thread.into(),
         effect_type: effect_type.into(),
