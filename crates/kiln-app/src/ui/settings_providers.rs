@@ -18,7 +18,7 @@ use gpui_kit::*;
 
 use super::Workspace;
 use crate::model::providers::{
-    self, DRIVERS, ProviderRow, ProviderSettings, ProviderUpdateRequest, ProviderUpdateTarget,
+    self, DRIVERS, ProviderRow, ProviderSettings, ProviderUpdateRequestState, ProviderUpdateTarget,
     StatusKey, derive_instance_id, looks_secret, runtime_fields,
 };
 use crate::model::{Command, ConnectionState, Environment, EnvironmentKind};
@@ -579,11 +579,11 @@ impl Workspace {
             let selected = !adding && selected.as_deref() == Some(&row.instance_id);
             let progress = match status.request {
                 _ if selected => None,
-                ProviderUpdateRequest::Failed(error) => Some(request_failed(&error)),
-                ProviderUpdateRequest::Requesting => {
+                ProviderUpdateRequestState::Failed(error) => Some(request_failed(&error)),
+                ProviderUpdateRequestState::Requesting => {
                     status.outcome.or_else(|| Some(REQUESTING.to_owned()))
                 }
-                ProviderUpdateRequest::None => status.outcome,
+                ProviderUpdateRequestState::None => status.outcome,
             };
             list = list.child(self.render_provider_row(
                 row,
@@ -621,7 +621,7 @@ impl Workspace {
                 .find(|row| row.instance_id == *id)
                 .expect("selected provider");
             div()
-                .children(settings.provider(id).map(|_| {
+                .children(settings.provider(id).is_some().then(|| {
                     self.render_provider_maintenance(environment, row, &tokens, cx)
                         .px_4()
                         .pt_3()
@@ -719,7 +719,7 @@ impl Workspace {
                                         .child(detail)
                                 })),
                         )
-                        .children(settings.provider(&row.instance_id).map(|_| {
+                        .children(settings.provider(&row.instance_id).is_some().then(|| {
                             self.render_provider_maintenance(environment, &row, tokens, cx)
                         })),
                 );
@@ -754,7 +754,7 @@ impl Workspace {
         if let Some(message) = status.outcome {
             controls = controls.child(maintenance_text("outcome", &id, message));
         }
-        if let ProviderUpdateRequest::Failed(error) = &status.request {
+        if let ProviderUpdateRequestState::Failed(error) = &status.request {
             let message = request_failed(error);
             controls = controls.child(div().text_color(tokens.error).child(maintenance_text(
                 "request-error",
@@ -762,7 +762,7 @@ impl Workspace {
                 message,
             )));
         }
-        if status.request == ProviderUpdateRequest::Requesting {
+        if status.request == ProviderUpdateRequestState::Requesting {
             controls = controls.when(!status.active, |d| {
                 d.child(maintenance_text("requesting", &id, REQUESTING))
             });

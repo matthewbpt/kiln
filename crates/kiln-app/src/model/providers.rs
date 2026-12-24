@@ -63,7 +63,7 @@ impl<'a> ProviderMaintenance<'a> {
         })
     }
 
-    pub fn individual_update_blocker(
+    fn individual_update_blocker(
         &self,
         connection: ConnectionState,
         can_manage: Option<bool>,
@@ -145,25 +145,25 @@ impl RequestedUpdate {
 
     /// The error, unless the server has reported something newer: its state can arrive even when
     /// the request's connection was lost. Read afresh each time, so the request itself is kept.
-    fn state(&self, maintenance: Option<&ProviderMaintenance>) -> ProviderUpdateRequest {
+    fn state(&self, maintenance: Option<&ProviderMaintenance>) -> ProviderUpdateRequestState {
         let Some(error) = &self.error else {
-            return ProviderUpdateRequest::Requesting;
+            return ProviderUpdateRequestState::Requesting;
         };
         let overtaken = maintenance.is_some_and(|maintenance| {
             maintenance.update_status().is_some()
                 && maintenance.update_state() != &self.previous_state
         });
         if overtaken {
-            ProviderUpdateRequest::None
+            ProviderUpdateRequestState::None
         } else {
-            ProviderUpdateRequest::Failed(error.clone())
+            ProviderUpdateRequestState::Failed(error.clone())
         }
     }
 }
 
 /// How far this app's own request for an update has got.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProviderUpdateRequest {
+pub enum ProviderUpdateRequestState {
     None,
     Requesting,
     Failed(String),
@@ -178,9 +178,10 @@ pub struct ProviderUpdateStatus {
     pub outcome: Option<String>,
     /// The server has the update queued or running.
     pub active: bool,
-    pub request: ProviderUpdateRequest,
-    /// Why this provider cannot be updated on its own; `None` when it can. A pending `request`
-    /// is not a reason.
+    pub request: ProviderUpdateRequestState,
+    /// Why the provider itself cannot be updated on its own, if anything stops it. A pending
+    /// `request` or a target naming another driver is not among the reasons, though
+    /// [`AppState::request_provider_update`] refuses both.
     pub blocker: Option<&'static str>,
 }
 
@@ -260,6 +261,7 @@ impl AppState {
         }
     }
 
+    /// What to show of one provider's updates, whether or not it can be updated.
     pub fn provider_update_status(&self, target: &ProviderUpdateTarget) -> ProviderUpdateStatus {
         let maintenance = self
             .update_target_provider(target)
@@ -267,7 +269,7 @@ impl AppState {
         let request = self
             .provider_updates
             .get(target)
-            .map_or(ProviderUpdateRequest::None, |request| {
+            .map_or(ProviderUpdateRequestState::None, |request| {
                 request.state(maintenance.as_ref())
             });
         ProviderUpdateStatus {

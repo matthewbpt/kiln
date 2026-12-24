@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::{ProviderSettings, ProviderUpdateRequest, ProviderUpdateTarget};
+use super::{ProviderSettings, ProviderUpdateRequestState, ProviderUpdateTarget};
 use crate::model::{
     AppState, Command, ConnectionState, Environment, EnvironmentAccess, EnvironmentId,
     EnvironmentKind, Snapshot, Update,
@@ -79,7 +79,7 @@ fn an_individual_request_is_sent_once() {
     let claude = target("a", "claude");
     let status = state.provider_update_status(&claude);
     assert_eq!(status.available.as_deref(), Some("v2.1.333"));
-    assert_eq!(status.request, ProviderUpdateRequest::None);
+    assert_eq!(status.request, ProviderUpdateRequestState::None);
 
     assert_eq!(
         state.request_provider_update(claude.clone()),
@@ -87,7 +87,7 @@ fn an_individual_request_is_sent_once() {
     );
     assert_eq!(
         state.provider_update_status(&claude).request,
-        ProviderUpdateRequest::Requesting
+        ProviderUpdateRequestState::Requesting
     );
     assert_eq!(state.request_provider_update(claude), None, "duplicate");
 }
@@ -103,7 +103,7 @@ fn a_request_needs_a_provider_its_environment_reported() {
         assert_eq!(state.request_provider_update(unknown.clone()), None);
         assert_eq!(
             state.provider_update_status(&unknown).request,
-            ProviderUpdateRequest::None
+            ProviderUpdateRequestState::None
         );
     }
 }
@@ -115,8 +115,8 @@ fn finish(state: &mut AppState, target: &ProviderUpdateTarget, error: Option<&st
     });
 }
 
-fn failed(message: &str) -> ProviderUpdateRequest {
-    ProviderUpdateRequest::Failed(message.into())
+fn failed(message: &str) -> ProviderUpdateRequestState {
+    ProviderUpdateRequestState::Failed(message.into())
 }
 
 #[test]
@@ -127,8 +127,9 @@ fn finishing_without_an_error_clears_the_request() {
     finish(&mut state, &claude, None);
     assert_eq!(
         state.provider_update_status(&claude).request,
-        ProviderUpdateRequest::None
+        ProviderUpdateRequestState::None
     );
+    assert!(state.request_provider_update(claude).is_some(), "again");
 }
 
 #[test]
@@ -144,7 +145,7 @@ fn a_request_error_is_shown_until_the_retry() {
     assert!(state.request_provider_update(claude.clone()).is_some());
     assert_eq!(
         state.provider_update_status(&claude).request,
-        ProviderUpdateRequest::Requesting
+        ProviderUpdateRequestState::Requesting
     );
 }
 
@@ -165,7 +166,7 @@ fn newer_server_state_overtakes_a_request_error() {
         (
             "newer",
             json!({"status": "succeeded"}),
-            ProviderUpdateRequest::None,
+            ProviderUpdateRequestState::None,
         ),
         ("unchanged", old.clone(), shown.clone()),
         ("cleared", Value::Null, shown.clone()),
@@ -214,7 +215,7 @@ fn a_pending_request_is_never_overtaken() {
         )],
     );
     let status = state.provider_update_status(&claude);
-    assert_eq!(status.request, ProviderUpdateRequest::Requesting);
+    assert_eq!(status.request, ProviderUpdateRequestState::Requesting);
     assert_eq!(status.outcome.as_deref(), Some("Updating · Installing"));
     assert!(status.active);
 }
@@ -228,7 +229,7 @@ fn requests_outlive_snapshots_and_their_environment() {
     let requesting = |state: &AppState| {
         assert_eq!(
             state.provider_update_status(&claude).request,
-            ProviderUpdateRequest::Requesting
+            ProviderUpdateRequestState::Requesting
         );
     };
 
@@ -284,6 +285,7 @@ fn only_an_updatable_provider_can_be_requested() {
         (Connected, manage, advisory("unknown", false), Some("Manual update required"), false),
         (Connected, manage, manual_retry, Some("Manual update required"), false),
         (Connected, manage, advisory("unknown", true), Some("Update availability unknown"), false),
+        (Connected, manage, json!({"updateState": {"status": "failed"}}), None, true),
         // A failed update can be retried on its own even when the newest version is not known.
         (Connected, manage, retry, None, false),
     ];
@@ -340,7 +342,7 @@ fn update_all_asks_for_every_eligible_provider_in_order() {
     for target in &expected {
         assert_eq!(
             state.provider_update_status(target).request,
-            ProviderUpdateRequest::Requesting
+            ProviderUpdateRequestState::Requesting
         );
     }
     assert!(!state.can_update_all_providers());
@@ -375,7 +377,7 @@ fn update_all_retries_a_failed_request() {
     );
     assert_eq!(
         state.provider_update_status(&claude).request,
-        ProviderUpdateRequest::Requesting
+        ProviderUpdateRequestState::Requesting
     );
 }
 
