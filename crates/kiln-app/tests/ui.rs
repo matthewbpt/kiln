@@ -1714,6 +1714,10 @@ fn empty_world(
             .iter()
             .map(|(id, kind)| environment(id, *kind))
             .collect(),
+        project_lists: machines
+            .iter()
+            .map(|(id, _)| kiln_app::model::EnvironmentId::new(*id))
+            .collect(),
         ..Default::default()
     }))
     .unwrap();
@@ -1901,6 +1905,57 @@ fn a_remote_environment_gets_a_path_dialog_that_completes_folders_from_its_serve
         window.render_frame(cx);
         assert!(window.try_find("add-project").is_some(), "stays open");
     });
+}
+
+#[gpui_kit::test]
+fn a_reconnecting_environment_does_not_claim_no_projects_yet(cx: &mut TestAppContext) {
+    use kiln_app::model::{
+        ConnectionState, EnvironmentId, EnvironmentKind, Project, ProjectId, Update,
+    };
+    let (window, _workspace, _commands, _selections, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    // The way the client builds the world: an environment appears as soon as its watcher
+    // starts, and its projects arrive later, in InitialProjects. A reconnecting environment
+    // has not delivered its projects yet.
+    let mut local = environment("local", EnvironmentKind::Local);
+    local.connection = ConnectionState::Connected;
+    let mut yoga = environment("matthew-yoga", EnvironmentKind::Remote);
+    yoga.connection = ConnectionState::Backoff;
+    tx.try_send(Update::EnvironmentUpserted(local)).unwrap();
+    tx.try_send(Update::EnvironmentUpserted(yoga)).unwrap();
+    tx.try_send(Update::InitialProjects {
+        environment_id: EnvironmentId::new("local"),
+        projects: vec![Project {
+            id: ProjectId::new("p-local"),
+            environment_id: EnvironmentId::new("local"),
+            name: "app".into(),
+            workspace_root: "/Users/me/code/app".into(),
+            archived: false,
+            repository_key: None,
+            repository_name: None,
+            repository_at_root: false,
+            default_workspace: None,
+            pinned: false,
+            settings: Default::default(),
+        }],
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // One environment has projects, the other is reconnecting with none loaded yet:
+        // a single "Add project" row, and no "No projects yet" claim about the reconnecting one.
+        assert!(
+            window.try_find("add-project").is_some(),
+            "the quiet row shows"
+        );
+        assert!(
+            window.try_find("no-projects-matthew-yoga").is_none(),
+            "a reconnecting environment's projects are not known to be empty"
+        );
+        assert!(window.try_find("add-project-matthew-yoga").is_none());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

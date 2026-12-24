@@ -153,18 +153,21 @@ impl Workspace {
                             )),
                     );
                 }
-                list = list.child(add_project_entry(
-                    Some(env_id),
-                    group.projects.is_empty(),
-                    &tokens,
-                    cx,
-                ));
+                if self.state.projects_loaded(env_id) {
+                    list = list.child(add_project_entry(
+                        Some(env_id),
+                        group.projects.is_empty(),
+                        &tokens,
+                        cx,
+                    ));
+                }
             }
         }
         if mode != SidebarListMode::ByMachine {
             // A machine with no project at all says how to add one; otherwise one quiet row.
             for env in self.state.environments() {
-                if !self.state.has_projects_on(&env.id) {
+                // A machine whose projects have not been received yet is not known to be empty.
+                if self.state.projects_loaded(&env.id) && !self.state.has_projects_on(&env.id) {
                     list = list.child(add_project_entry(Some(&env.id), true, &tokens, cx));
                 }
             }
