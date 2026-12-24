@@ -22,6 +22,8 @@ impl Workspace {
         let Some(thread) = self.state.selected().cloned() else {
             return;
         };
+        // What it searches is the conversation.
+        self.state.show_conversation(&thread, true);
         if let Some(find) = self
             .thread_find
             .as_ref()

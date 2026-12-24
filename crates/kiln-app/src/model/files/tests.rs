@@ -448,6 +448,7 @@ fn world() -> AppState {
         scratch_root: None,
         pull_request_watch: false,
         telegram: false,
+        terminal_threads: None,
     };
     let project = |id: &str, env: &str, root: &str| Project {
         id: ProjectId::new(id),

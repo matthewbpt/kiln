@@ -156,6 +156,9 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if self.refuse_without_composer(cx) {
+            return;
+        }
         if self.state.pending_question().is_some() {
             self.info = Some(super::context_chips::QUESTION_PENDING.to_owned());
             cx.notify();

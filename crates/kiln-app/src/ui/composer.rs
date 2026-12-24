@@ -178,6 +178,7 @@ impl Workspace {
                     .pb_2()
                     .child(super::attachments::attach_button(cx))
                     .child(model_picker)
+                    .children(self.render_draft_surface(&tokens, cx))
                     .when(!drafting, |d| d.child(mode_picker))
                     .child(div().flex_1())
                     .children(usage_chip)

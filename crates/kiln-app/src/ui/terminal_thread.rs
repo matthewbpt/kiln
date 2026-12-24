@@ -1,0 +1,350 @@
+//! Terminal threads: the new-thread page's choice of Chat or Terminal, and the provider's own CLI
+//! in the thread's main area, where the composer and conversation of a Chat thread are.
+//!
+//! The CLI runs on the thread's server, on this computer too, so it outlives the app: the pane
+//! only attaches to the server's terminal ([`AGENT_TERMINAL_ID`]). One stays attached while its
+//! thread or its terminal is out of sight.
+
+use gpui_kit::accesskit::Toggled;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Icon, IconName, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use kiln_protocol::terminal::AGENT_TERMINAL_ID;
+
+use super::Workspace;
+use super::linked::read_only_composer_bar;
+use super::terminal_pane::{PaneEvent, TerminalPane};
+use crate::backend::TerminalRequest;
+use crate::model::{Surface, ThreadId};
+use crate::theme::{ActiveTokens as _, Tokens};
+
+/// A Terminal thread's CLI, as this window shows it.
+pub(super) struct AgentTerminal {
+    pane: Entity<TerminalPane>,
+    _subscription: Subscription,
+}
+
+/// One of the options of [`choice`].
+struct ChoiceOption {
+    id: &'static str,
+    label: &'static str,
+    icon: IconName,
+    selected: bool,
+}
+
+/// Two or more options side by side, one of them on. Each is a radio button to screen readers and
+/// a tab stop.
+fn choice(
+    id: &'static str,
+    label: &'static str,
+    options: [ChoiceOption; 2],
+    tokens: &Tokens,
+    cx: &mut Context<Workspace>,
+    pick: fn(&mut Workspace, usize, &mut Window, &mut Context<Workspace>),
+) -> impl IntoElement + use<> {
+    let tokens = *tokens;
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::RadioGroup)
+        .aria_label(label)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded_md()
+        .bg(tokens.muted)
+        .children(options.into_iter().enumerate().map(|(ix, option)| {
+            div()
+                .id(option.id)
+                .test_support()
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(22.))
+                .px_2()
+                .rounded_md()
+                .text_xs()
+                .cursor_pointer()
+                .border_1()
+                .border_color(transparent_black())
+                .map(|d| {
+                    if option.selected {
+                        d.bg(tokens.background)
+                            .border_color(tokens.border)
+                            .text_color(tokens.foreground)
+                    } else {
+                        d.text_color(tokens.muted_foreground)
+                            .hover(|s| s.text_color(tokens.foreground))
+                    }
+                })
+                .focus_visible(|s| s.border_color(tokens.primary))
+                .role(Role::RadioButton)
+                .aria_label(option.label)
+                .aria_toggled(if option.selected {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+                .tab_index(0)
+                .on_click(cx.listener(move |this, _, window, cx| pick(this, ix, window, cx)))
+                .child(Icon::new(option.icon).xsmall())
+                .child(option.label)
+        }))
+}
+
+impl Workspace {
+    /// Chat or Terminal, for the thread a draft will start. `None` where there is no choice.
+    pub(super) fn render_draft_surface(
+        &self,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let surface = self.state.draft_surface()?;
+        Some(choice(
+            "draft-surface",
+            "Run the thread as",
+            [
+                ChoiceOption {
+                    id: "draft-surface-chat",
+                    label: "Chat",
+                    icon: IconName::Bot,
+                    selected: surface == Surface::Chat,
+                },
+                ChoiceOption {
+                    id: "draft-surface-terminal",
+                    label: "Terminal",
+                    icon: IconName::SquareTerminal,
+                    selected: surface == Surface::Terminal,
+                },
+            ],
+            tokens,
+            cx,
+            |this, ix, _, cx| {
+                this.state
+                    .set_draft_surface([Surface::Chat, Surface::Terminal][ix]);
+                cx.notify();
+            },
+        ))
+    }
+
+    /// The header's switch between a Terminal thread's terminal and its conversation.
+    pub(super) fn render_thread_surface(
+        &self,
+        thread: &ThreadId,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if !self.state.runs_in_terminal(thread) {
+            return None;
+        }
+        let terminal = self.state.shows_terminal(thread);
+        Some(choice(
+            "thread-surface",
+            "Show",
+            [
+                ChoiceOption {
+                    id: "thread-surface-terminal",
+                    label: "Terminal",
+                    icon: IconName::SquareTerminal,
+                    selected: terminal,
+                },
+                ChoiceOption {
+                    id: "thread-surface-conversation",
+                    label: "Conversation",
+                    icon: IconName::BookOpen,
+                    selected: !terminal,
+                },
+            ],
+            tokens,
+            cx,
+            |this, ix, window, cx| this.show_conversation(ix == 1, window, cx),
+        ))
+    }
+
+    /// Shows the open Terminal thread's conversation, or its terminal, which then takes the keys.
+    pub(super) fn show_conversation(
+        &mut self,
+        on: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread) = self.state.selected().cloned() else {
+            return;
+        };
+        self.state.show_conversation(&thread, on);
+        self.activate_file_tab(&crate::model::TabId::Chat, cx);
+        self.sync_agent_terminal(window, cx);
+        self.focus_main(window, cx);
+        cx.notify();
+    }
+
+    /// The open thread's CLI, once this window has attached to it.
+    pub fn agent_terminal(&self) -> Option<Entity<TerminalPane>> {
+        let agent = self.agents.get(self.state.selected()?)?;
+        Some(agent.pane.clone())
+    }
+
+    /// Focuses where the open thread is typed to: its CLI, or its composer. A Terminal thread's
+    /// conversation has neither, so the window keeps its shortcuts.
+    pub(super) fn focus_main(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.state.selected();
+        if !selected.is_some_and(|id| self.state.runs_in_terminal(id)) {
+            self.composer.focus_handle(cx).focus(window, cx);
+        } else if let Some(pane) = self
+            .agent_terminal()
+            .filter(|_| selected.is_some_and(|id| self.state.shows_terminal(id)))
+        {
+            let focus = pane.read(cx).focus_handle().clone();
+            focus.focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    /// Before a frame: attaches to the CLI the open thread shows, and moves the keys along when
+    /// what had them (the composer, a CLI) made way for something else.
+    pub(super) fn sync_agent_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.state.selected().cloned();
+        let shown = selected.filter(|id| self.state.shows_terminal(id));
+        if let Some(thread) = &shown
+            && !self.agents.contains_key(thread)
+        {
+            self.attach_agent(thread, window, cx);
+        }
+        let left = self.agents.iter().any(|(id, agent)| {
+            Some(id) != shown.as_ref() && agent.pane.read(cx).focus_handle().is_focused(window)
+        });
+        let covered = self
+            .state
+            .selected()
+            .is_some_and(|id| self.state.runs_in_terminal(id))
+            && self.composer.focus_handle(cx).is_focused(window);
+        if left || covered {
+            self.focus_main(window, cx);
+        }
+    }
+
+    fn attach_agent(&mut self, thread: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        // The server's, whether or not that is this computer: a local one would end with the app.
+        let Some(environment_id) = self.state.thread_environment(thread) else {
+            return;
+        };
+        let request = TerminalRequest {
+            environment_id,
+            thread_id: thread.clone(),
+            terminal_id: AGENT_TERMINAL_ID.to_owned(),
+            // Attaching never starts it, so there is no folder to name.
+            cwd: String::new(),
+            cols: 80,
+            rows: 24,
+        };
+        let Some(link) = self.backend.open_terminal(request) else {
+            return;
+        };
+        let appearance = cx.tokens().appearance;
+        let started = match TerminalPane::start_remote(appearance) {
+            Ok(started) => started,
+            Err(error) => {
+                self.notice = Some(format!("Could not show the terminal: {error}"));
+                return;
+            }
+        };
+        let pane = cx.new(|cx| {
+            TerminalPane::new_remote(started, link, appearance, window, cx).without_add_to_chat()
+        });
+        // Ended or not, it stays: its last output and why it ended are worth reading.
+        let subscription = cx.subscribe(&pane, |_, _, _: &PaneEvent, cx| cx.notify());
+        self.agents.insert(
+            thread.clone(),
+            AgentTerminal {
+                pane,
+                _subscription: subscription,
+            },
+        );
+    }
+
+    /// The thread's CLI, filling the main area, with what is to be said of it underneath.
+    pub(super) fn render_agent_terminal(
+        &self,
+        thread: &ThreadId,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let agent = self.agents.get(thread);
+        let status = agent.map_or_else(Default::default, |agent| agent.pane.read(cx).status());
+        let notice = self.state.cli_notice(thread, status);
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id("agent-terminal")
+                    .test_support()
+                    .role(Role::Terminal)
+                    .aria_label(format!("{} terminal", self.state.cli_name(thread)))
+                    // For a screen reader's Click; the pointer's press focuses the pane itself.
+                    .on_click(cx.listener(|this, _, window, cx| this.focus_main(window, cx)))
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(6.))
+                    .bg(tokens.code_background)
+                    .children(agent.map(|agent| agent.pane.clone())),
+            )
+            .children(notice.map(|notice| {
+                div()
+                    .id("cli-notice")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(notice.clone())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(tokens.border)
+                    .text_sm()
+                    .text_color(tokens.muted_foreground)
+                    .child(Icon::new(IconName::Info).small().flex_none())
+                    .child(div().flex_1().min_w_0().child(notice))
+            }))
+    }
+
+    /// Stands where the composer would under a Terminal thread's conversation.
+    pub(super) fn terminal_thread_bar(
+        &self,
+        thread: &ThreadId,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let text = format!("This thread runs in {}.", self.state.cli_name(thread));
+        let parts = [
+            Icon::new(IconName::SquareTerminal)
+                .small()
+                .text_color(tokens.muted_foreground)
+                .into_any_element(),
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .child(text)
+                .into_any_element(),
+            Button::new("open-agent-terminal")
+                .ghost()
+                .small()
+                .label("Open terminal")
+                .accessibility_label("Open terminal")
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.show_conversation(false, window, cx)),
+                )
+                .into_any_element(),
+        ];
+        read_only_composer_bar("terminal-thread-bar", tokens, parts)
+    }
+}

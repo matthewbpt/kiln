@@ -110,6 +110,7 @@ impl AppState {
         };
         self.clear_find_target();
         self.select(&thread);
+        self.show_conversation(&thread, true);
         self.citation_jump = Some(CitationJump {
             // A thread that was not on screen is read again: what is held of it may be old.
             waiting: previous.as_ref() != Some(&thread),

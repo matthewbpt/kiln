@@ -86,6 +86,9 @@ pub struct Environment {
     pub pull_request_watch: bool,
     /// Whether this server offers Kiln’s Telegram configuration RPCs.
     pub telegram: bool,
+    /// Which providers' own CLIs this server can run a thread in (Terminal threads). `None` on
+    /// real T3 servers and older Kiln ones.
+    pub terminal_threads: Option<kiln_protocol::terminal_thread::Support>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

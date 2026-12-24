@@ -25,17 +25,20 @@ use kiln_client::registry::EnvironmentRegistry;
 use kiln_client::shell::ShellState;
 use kiln_client::terminal::{LaunchOptions, TerminalClientError, TerminalRef};
 use kiln_protocol::ids as wire_ids;
-use kiln_protocol::terminal::TerminalAttachStreamEvent as TerminalEvent;
+use kiln_protocol::terminal::{
+    AGENT_TERMINAL_ID, TerminalAttachStreamEvent as TerminalEvent, TerminalError,
+};
+use kiln_protocol::terminal_thread;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
 use crate::backend::{Backend, TerminalRequest};
 use crate::model::{
     Catalog, Command, Environment, EnvironmentId, EnvironmentKind, ItemId, ItemKind, LaunchTarget,
-    LinkAccess, Project, ProjectId, Task, TaskAction, ThreadCheckpoints, ThreadId, ThreadShell,
-    TranscriptItem, Update,
+    LinkAccess, Project, ProjectId, Surface, Task, TaskAction, ThreadCheckpoints, ThreadId,
+    ThreadShell, TranscriptItem, Update,
 };
-use crate::terminal::remote::{RemoteCommand, RemoteLink};
+use crate::terminal::remote::{RemoteCommand, RemoteEvent, RemoteLink};
 use retained::Retained;
 
 /// Label of the embedded server's environment.
@@ -607,6 +610,11 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
                     .and_then(serde_json::Value::as_bool)
                     == Some(true)
             }),
+            terminal_threads: client
+                .config()
+                .read()
+                .as_ref()
+                .and_then(|c| map::terminal_threads(&c.environment.capabilities.other)),
             ..map::environment(&id, &label, kind, &client.connection_state().get())
         };
         let updates = {
@@ -1525,10 +1533,31 @@ impl ClientBackend {
         );
         let shared = self.shared.clone();
         self.shared.handle.spawn(async move {
-            if let Err(message) = launch(client, &command).await {
-                tracing::warn!("starting thread {}: {message}", thread_id.as_str());
-                shared.broadcast(Update::LaunchFailed { thread_id, message });
-            }
+            let update = match launch(client, &command).await {
+                Ok(None) => return,
+                Ok(Some(launched)) => Update::CliLaunched {
+                    thread_id,
+                    start_error: launched.start_error,
+                },
+                Err(message) => {
+                    tracing::warn!("starting thread {}: {message}", thread_id.as_str());
+                    Update::LaunchFailed { thread_id, message }
+                }
+            };
+            shared.broadcast(update);
+        });
+    }
+
+    /// Reads what a thread runs in (Kiln-only).
+    fn load_surface(&self, thread_id: ThreadId) {
+        let shared = self.shared.clone();
+        let client = shared.environment_of(&thread_id);
+        self.shared.handle.spawn(async move {
+            let surface = match client {
+                Some(client) => read_surface(&client, &thread_id).await,
+                None => None,
+            };
+            shared.broadcast(Update::SurfaceLoaded { thread_id, surface });
         });
     }
 
@@ -2284,15 +2313,21 @@ async fn refresh_links(shared: &Arc<Shared>, client: Option<Arc<EnvironmentClien
 }
 
 /// `orchestration.launchThread` for a draft's first send; with no project, into the machine's
-/// "No project" project (`projects.ensureScratch` makes it on first use).
-async fn launch(client: Option<Arc<EnvironmentClient>>, command: &Command) -> Result<(), String> {
+/// "No project" project (`projects.ensureScratch` makes it on first use). A Terminal thread goes
+/// through Kiln's own RPC, which answers how its CLI started once the workspace is ready: that
+/// can take minutes, and nothing here gives up on it sooner.
+async fn launch(
+    client: Option<Arc<EnvironmentClient>>,
+    command: &Command,
+) -> Result<Option<terminal_thread::Launched>, String> {
     let Command::LaunchThread {
         target,
         attachments,
+        surface,
         ..
     } = command
     else {
-        return Ok(());
+        return Ok(None);
     };
     let client = client.ok_or("The environment is not available.")?;
     let uploaded = upload_all(&client, attachments).await?;
@@ -2307,17 +2342,42 @@ async fn launch(client: Option<Arc<EnvironmentClient>>, command: &Command) -> Re
             ProjectId::new(id.ok_or("This server did not say where to put the thread.")?)
         }
     };
+    if *surface == Surface::Terminal {
+        let input = map::terminal_launch_input(command, &project_id)
+            .and_then(|input| serde_json::to_value(input).ok())
+            .ok_or("The thread could not be described.")?;
+        let answer = client
+            .call(terminal_thread::LAUNCH, input)
+            .await
+            .map_err(|error| map::project_error(&error))?;
+        return serde_json::from_value(answer)
+            .map(Some)
+            .map_err(|error| error.to_string());
+    }
     let payload = map::launch_input(command, &project_id, &uploaded)
         .ok_or("The thread could not be described.")?;
     let launched = client
         .call("orchestration.launchThread", payload)
         .await
-        .map(|_| ())
+        .map(|_| None)
         .map_err(|error| map::project_error(&error));
     if launched.is_err() {
         discard_all(&client, &uploaded).await;
     }
     launched
+}
+
+async fn read_surface(client: &EnvironmentClient, thread_id: &ThreadId) -> Option<Surface> {
+    let input = serde_json::json!({"threadId": thread_id.as_str()});
+    let answer = client.call(terminal_thread::SURFACE, input).await;
+    let read = answer
+        .map_err(|error| error.to_string())
+        .and_then(|value| {
+            serde_json::from_value::<terminal_thread::SurfaceResult>(value)
+                .map_err(|error| error.to_string())
+        })
+        .inspect_err(|error| tracing::warn!("what {} runs in: {error}", thread_id.as_str()));
+    Some(read.ok()?.surface)
 }
 
 /// Puts a message's files on the server before the message is sent. All or nothing: when one
@@ -2411,6 +2471,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::Import(_)
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
+        | Command::LoadSurface { .. }
         | Command::LoadIssue { .. }
         | Command::SaveScheduledTask { .. }
         | Command::SetScheduledTaskEnabled { .. }
@@ -2927,6 +2988,7 @@ impl Backend for ClientBackend {
                 environment_ids,
             } => self.search_threads(query, environment_ids),
             launch @ Command::LaunchThread { .. } => self.launch_thread(launch),
+            Command::LoadSurface { thread_id } => self.load_surface(thread_id),
             Command::LoadAttachment {
                 thread_id,
                 attachment,
@@ -2974,15 +3036,20 @@ impl Backend for ClientBackend {
 /// Serves one remote terminal: attaches to the server's terminal and forwards events to the pane
 /// and the pane's input back. Re-attaches after a reconnect; ends when the pane goes away (the
 /// terminal keeps running on the server) or closes the terminal.
+///
+/// A thread's agent terminal is only ever started by the server, maybe later than this: while
+/// there is none the pane is told so, and the server is asked again.
 async fn run_terminal(
     client: Arc<EnvironmentClient>,
     request: TerminalRequest,
-    events: async_channel::Sender<TerminalEvent>,
+    events: async_channel::Sender<RemoteEvent>,
     commands: async_channel::Receiver<RemoteCommand>,
 ) {
     let terminal = TerminalRef::new(request.thread_id.as_str(), request.terminal_id.clone());
     let mut size = (request.cols, request.rows);
     let mut resume = false;
+    let agent = request.terminal_id == AGENT_TERMINAL_ID;
+    let mut missing = false;
     let failure = |message: String| TerminalEvent::Error {
         thread_id: terminal.thread_id.clone(),
         terminal_id: terminal.terminal_id.clone(),
@@ -3001,8 +3068,13 @@ async fn run_terminal(
                 },
             }
         };
-        let mut options = LaunchOptions::in_dir(request.cwd.clone()).size(size.0, size.1);
-        options.resume = resume;
+        let options = if agent {
+            LaunchOptions::default()
+        } else {
+            LaunchOptions::in_dir(request.cwd.clone())
+        };
+        let mut options = options.size(size.0, size.1);
+        options.resume = resume && !agent;
         options.max_history_bytes = Some(512 * 1024);
         let mut stream = terminals.attach(&terminal, &options);
         resume = true;
@@ -3010,12 +3082,24 @@ async fn run_terminal(
             tokio::select! {
                 item = stream.next() => match item {
                     Some(Ok(event)) => {
-                        if events.send(event).await.is_err() {
+                        missing = false;
+                        if events.send(RemoteEvent::Stream(Box::new(event))).await.is_err() {
                             return;
                         }
                     }
+                    Some(Err(TerminalClientError::Terminal(
+                        TerminalError::TerminalSessionLookupError { .. },
+                    ))) if agent => {
+                        if !std::mem::replace(&mut missing, true)
+                            && events.send(RemoteEvent::Missing).await.is_err()
+                        {
+                            return;
+                        }
+                        break;
+                    }
                     Some(Err(TerminalClientError::Terminal(error))) => {
-                        let _ = events.send(failure(error.to_string())).await;
+                        let failure = RemoteEvent::Stream(Box::new(failure(error.to_string())));
+                        let _ = events.send(failure).await;
                         return;
                     }
                     // The session dropped or the stream ended: attach again on the next one.
@@ -3044,6 +3128,9 @@ async fn run_terminal(
                     Err(_) => return,
                 },
             }
+        }
+        if events.is_closed() {
+            return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }

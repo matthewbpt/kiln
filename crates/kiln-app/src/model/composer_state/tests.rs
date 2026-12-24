@@ -50,6 +50,7 @@ fn state() -> AppState {
             scratch_root: None,
             pull_request_watch: false,
             telegram: false,
+            terminal_threads: None,
         }],
         projects: vec![Project {
             id: ProjectId::new("p"),

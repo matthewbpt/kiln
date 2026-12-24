@@ -203,6 +203,7 @@ impl AppState {
         // The thread already on screen is no pick (T3 skips it too), so nothing is left waiting.
         let already_open = self.selected.as_ref() == Some(&row.thread_id);
         self.select(&row.thread_id);
+        self.show_conversation(&row.thread_id, true);
         self.find_target = Some(FindTarget {
             thread_id: row.thread_id.clone(),
             message_id: row.find.message_id.clone(),

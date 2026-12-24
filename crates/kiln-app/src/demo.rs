@@ -587,6 +587,8 @@ impl Backend for DemoBackend {
                     });
                 }
             }
+            // The demo runs no CLIs, so no thread runs in one.
+            Command::LoadSurface { .. } => {}
             // The demo has no server whose providers could change.
             Command::SetTextGenerationModel { .. }
             | Command::MutateProviderInstance { .. }
@@ -904,6 +906,7 @@ impl Backend for DemoBackend {
                 runtime_mode,
                 workspace,
                 attachments,
+                surface: _,
             } => {
                 let project_id = match target {
                     LaunchTarget::Project(project) => project,
@@ -2547,6 +2550,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 scratch_root: None,
                 pull_request_watch: true,
                 telegram: false,
+                terminal_threads: None,
             },
             Environment {
                 id: EnvironmentId::new("env-devbox"),
@@ -2556,6 +2560,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 scratch_root: None,
                 pull_request_watch: false,
                 telegram: false,
+                terminal_threads: None,
             },
         ],
         projects: vec![
