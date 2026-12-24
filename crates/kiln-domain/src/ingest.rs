@@ -699,19 +699,15 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
         request.resolved_at = Some(now);
         ctx.emit(meta.clone(), EventBody::RuntimeRequestUpdated(request));
     }
-    // Work still open under the root ends with it.
+    // Work still open under the root ends with it, except subagents: a native one settles by its
+    // own rules, and a delegated task runs in its own thread until `child_settled` records it.
     let open_nodes: Vec<ExecutionNode> = ctx
         .projection
         .nodes
         .iter()
         .filter(|node| node.run_id.as_ref() == Some(&run.id) && node.id != root_id)
         .filter(|node| !stays_open(&ctx.projection, node))
-        .filter(|node| {
-            !ctx.projection.subagents.iter().any(|row| {
-                row.id == node.id
-                    && row.origin == kiln_protocol::orchestration::SubagentOrigin::ProviderNative
-            })
-        })
+        .filter(|node| !ctx.projection.subagents.iter().any(|row| row.id == node.id))
         .filter(|node| {
             matches!(
                 node.status,
@@ -731,10 +727,12 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
         .iter()
         .filter_map(TurnItem::known)
         .filter(|item| item.run_id.as_ref() == Some(&run.id) && is_open(item.status))
-        .filter(|item| !ctx.projection.nodes.iter().any(|node| {
-            Some(&node.id) == item.node_id.as_ref() && stays_open(&ctx.projection, node)
-        }))
-        .filter(|item| !matches!(&item.body, TurnItemBody::Subagent(row) if row.origin == kiln_protocol::orchestration::SubagentOrigin::ProviderNative))
+        .filter(|item| {
+            !ctx.projection.nodes.iter().any(|node| {
+                Some(&node.id) == item.node_id.as_ref() && stays_open(&ctx.projection, node)
+            })
+        })
+        .filter(|item| !matches!(item.body, TurnItemBody::Subagent(_)))
         .cloned()
         .collect();
     for mut item in open_items {

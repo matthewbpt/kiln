@@ -1630,7 +1630,9 @@ What the desktop sidebar (`crates/kiln-app/src/model/sidebar.rs`) takes from the
   request for the user. The sidebar reads the shell's `runningSubagentCount`, with child shells
   and the open thread's task projection as a fallback when the field is absent (older servers,
   and any server once nothing is running). An idle provider-created child does not count there:
-  it never has a run, so idle says nothing about whether it is still going. The
+  it never has a run, so idle says nothing about whether it is still going. The tally counts
+  open `subagent` items, so a parent's run ending must leave its delegated tasks' items open (as
+  T3's `cascadeTerminalizeRunOwnedSubagents` does); they end when the task's result lands. The
   thread stays in Working for 2 s when work ends to cover short gaps before a continuation.
 - **Settled** = `settledOverride == "settled"`; ordered by `settledAt` desc. `thread.settle` (refused while a
   run is going, a request is pending or a message is queued) and `thread.unsettle {reason:"user"}` are the
