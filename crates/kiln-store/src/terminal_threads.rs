@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::{Result, Store};
 
 pub(crate) const MIGRATION: &str = "
-CREATE TABLE terminal_threads (
+CREATE TABLE IF NOT EXISTS terminal_threads (
   thread_id TEXT PRIMARY KEY,
   native_session_id TEXT NOT NULL
 );
