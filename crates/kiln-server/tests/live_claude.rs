@@ -478,3 +478,50 @@ async fn a_real_claude_session_takes_a_new_model_between_turns() {
     }
     session.close().await;
 }
+
+/// Someone resumes the thread's session outside Kiln while Kiln still has it open: the next turn
+/// knows what was said there, and the thread says so once.
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn a_real_claude_thread_keeps_turns_added_outside_kiln() {
+    let (harness, mut rpc, repo) = live_server().await;
+    let thread = launch(&mut rpc, "Remember the word APPLE. Reply only: ok").await;
+    let done = |n: usize| move |p: &serde_json::Value| p["runs"][n]["checkpointId"].is_string();
+    let first = wait_for(&mut rpc, &thread, 120, done(0)).await;
+    let session = first["providerThreads"][0]["nativeThreadRef"]["nativeId"].clone();
+
+    let outside = tokio::process::Command::new("claude")
+        .args(["-p", "--model", "haiku", "--resume"])
+        .arg(session.as_str().unwrap())
+        .arg("Remember the word BANANA as well. Reply only: ok")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .env_remove("CLAUDECODE")
+        .current_dir(repo.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(outside.status.success(), "{outside:?}");
+
+    for (n, prompt) in ["Which words did I ask you to remember?", "And once more?"]
+        .into_iter()
+        .enumerate()
+    {
+        rpc.ok(
+            "orchestration.dispatchCommand",
+            json!({"type": "message.dispatch", "createdBy": "user", "creationSource": "mobile",
+                   "commandId": format!("send-{n}"), "threadId": thread,
+                   "messageId": format!("message-{n}"), "text": prompt, "attachments": [],
+                   "dispatchMode": {"type": "start_immediately"}}),
+        )
+        .await;
+        let after = wait_for(&mut rpc, &thread, 120, done(n + 1)).await;
+        let said = assistant_texts(&after, &after["runs"][n + 1]);
+        println!("{prompt} {said}");
+        assert!(said.contains("APPLE") && said.contains("BANANA"), "{said}");
+        let notices = after["turnItems"].as_array().unwrap().iter();
+        let notices = notices.filter(|item| item["type"] == "system_notice");
+        assert_eq!(notices.count(), 1);
+    }
+    harness.stop().await;
+}

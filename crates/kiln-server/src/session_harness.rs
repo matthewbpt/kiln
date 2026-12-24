@@ -71,7 +71,12 @@ impl SessionHarness {
             home: home.clone(),
             descriptor: crate::environment::descriptor("environment-test", "Test", "0.0.0"),
             providers: ProviderRegistry::new(&ProviderSetup::Explicit(instances), &home),
-            session_env: None,
+            // Never the transcripts of whoever runs the tests.
+            session_env: Some(crate::import::sessions::SessionEnv {
+                home: root.clone(),
+                vars: Vec::new(),
+                temp_folders: Vec::new(),
+            }),
             terminals: crate::terminal::TerminalManager::new(Default::default()),
             launch_pauses: Default::default(),
         });
@@ -104,6 +109,13 @@ impl SessionHarness {
             workspace,
             _dir: dir,
         }
+    }
+
+    /// Where Claude would keep the transcript of `session_id`.
+    pub fn transcript(&self, session_id: &str) -> PathBuf {
+        self.workspace
+            .with_file_name(".claude/projects/-workspace")
+            .join(format!("{session_id}.jsonl"))
     }
 
     pub fn workspace(&self) -> &Path {

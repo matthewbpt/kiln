@@ -286,6 +286,18 @@ fn inherited_records(home: &Path, records: &[serde_json::Value]) -> Option<Vec<s
     Some(prefixes.into_iter().flatten().collect())
 }
 
+/// The newest file named after a Claude session, with its time.
+pub fn claude_transcript(root: &Root, session_id: &str) -> Option<(SystemTime, PathBuf)> {
+    read_dir(&root.dir.join("projects"))
+        .iter()
+        .map(|project| project.join(format!("{session_id}.jsonl")))
+        .filter_map(|path| {
+            let file = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+            Some((file.modified().ok()?, path))
+        })
+        .max()
+}
+
 /// Whether the root still holds a transcript of the session.
 pub fn has_transcript(root: &Root, session_id: &str) -> bool {
     match root.provider {
