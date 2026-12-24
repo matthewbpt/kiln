@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -100,6 +101,18 @@ pub struct TerminalLaunch {
     /// An empty folder of this launch alone, which only the user can read. Tokens and settings
     /// for the CLI go in files there; it is removed once the CLI has ended.
     pub private_dir: PathBuf,
+    /// Where the CLI reports what it does.
+    pub hooks: HookEndpoint,
+}
+
+/// Where a CLI's hooks go. It is made for one launch, and stops working when that ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookEndpoint {
+    pub url: String,
+    /// The full header value, `"Bearer <token>"`. It must not show in the process arguments.
+    pub authorization_header: String,
+    /// The longest the server keeps a hook waiting before a turn may go on.
+    pub hold: Duration,
 }
 
 /// Opens sessions for one instance.

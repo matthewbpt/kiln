@@ -67,6 +67,8 @@ pub struct NewEffect {
     /// Deterministic where a retried command could enqueue it twice (e.g.
     /// `effect:checkpoint.capture:<runId>`); enqueueing an id that exists is a no-op.
     pub effect_id: String,
+    /// The command that asked for it, when that is not the one being committed.
+    pub command_id: Option<CommandId>,
     pub thread_id: ThreadId,
     pub effect_type: String,
     pub payload: Value,
@@ -240,7 +242,7 @@ pub(crate) fn enqueue(
          VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6, ?6)",
         params![
             effect.effect_id,
-            command_id.map(CommandId::as_str),
+            effect.command_id.as_ref().or(command_id).map(CommandId::as_str),
             effect.thread_id.as_str(),
             effect.effect_type,
             serde_json::to_string(&effect.payload)?,

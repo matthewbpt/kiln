@@ -76,8 +76,8 @@ impl EventMapper {
         self.session = Some(session);
     }
 
-    /// The record as it stands now, with the status and error a session end carries.
-    pub fn ended_session(
+    /// The record as it stands now, with this status and error.
+    pub fn session_is(
         &mut self,
         status: ProviderSessionStatus,
         last_error: Option<String>,
@@ -440,7 +440,8 @@ impl EventMapper {
         }
     }
 
-    fn run_of(&self, provider_turn_id: &str) -> Option<RunId> {
+    /// The run of a turn that has not reported its end.
+    pub fn run_of(&self, provider_turn_id: &str) -> Option<RunId> {
         let run = self.runs.get(provider_turn_id).cloned();
         if run.is_none() {
             tracing::debug!(

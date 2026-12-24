@@ -12,11 +12,12 @@ use kiln_protocol::ids::{
 };
 use kiln_protocol::orchestration::{
     Checkpoint, CheckpointItem, ContextHandoff, ConversationMessage, ErrorItem, EventBody,
-    ExecutionNode, ItemStatus, KnownTurnItem, NativeRefStrength, NodeKind, NodeStatus,
-    ProviderFailure, ProviderFailureClass, ProviderRef, ProviderSession, ProviderSessionDetached,
-    ProviderThread, ProviderThreadStatus, ProviderTurn, ProviderTurnStatus, ProviderTurnTokenUsage,
-    ResponseCapability, Run, RunAttemptStatus, RunInterruptResultItem, RunStatus, RuntimeRequest,
-    RuntimeRequestStatus, StartedModes, ThreadProjection, TurnItem, TurnItemBody,
+    ExecutionNode, ItemStatus, KnownTurnItem, MessageDispatch, NativeRefStrength, NodeKind,
+    NodeStatus, ProviderFailure, ProviderFailureClass, ProviderRef, ProviderSession,
+    ProviderSessionDetached, ProviderThread, ProviderThreadStatus, ProviderTurn,
+    ProviderTurnStatus, ProviderTurnTokenUsage, ResponseCapability, Run, RunAttemptStatus,
+    RunInterruptResultItem, RunStatus, RuntimeRequest, RuntimeRequestStatus, StartedModes,
+    ThreadProjection, TurnItem, TurnItemBody,
 };
 use kiln_protocol::time::Timestamp;
 
@@ -29,6 +30,9 @@ use crate::{Caps, Effect, IdSource, Plan, Rejection};
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)] // short-lived input value; boxing buys nothing
 pub enum ProviderInput {
+    /// The user typed a prompt in the CLI of a Terminal thread. The only way such a thread gets
+    /// a run; a client's `message.dispatch` is refused.
+    PromptTyped(Box<MessageDispatch>),
     /// The provider accepted the run's prompt and began a turn.
     TurnStarted(TurnStarted),
     /// A turn item (assistant text, a tool call, reasoning...) was created or changed. An item
@@ -168,6 +172,7 @@ pub fn ingest(
 ) -> Result<Plan, Rejection> {
     let mut ctx = Ctx::new(thread.clone(), caps, now, Origin::Provider, ids);
     match input {
+        ProviderInput::PromptTyped(message) => crate::decide::typed_in_cli(&mut ctx, message)?,
         ProviderInput::TurnStarted(started) => turn_started(&mut ctx, started)?,
         ProviderInput::ItemUpdated {
             run_id,

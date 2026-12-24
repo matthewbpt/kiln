@@ -166,10 +166,8 @@ async fn settings_for_one_launch_are_in_a_file_only_the_user_can_read() {
         .await;
     let launch = cli.launch(1).await;
     let (settings, modes) = launch.private_file("--settings");
-    assert_eq!(
-        serde_json::from_str::<Value>(&settings).unwrap(),
-        json!({"alwaysThinkingEnabled": false})
-    );
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["alwaysThinkingEnabled"], false);
     assert_eq!(modes, ["drwx------", "-rw-------"]);
 
     let path = Path::new(launch.option("--settings").unwrap()).to_owned();
@@ -336,6 +334,7 @@ async fn agents_only_ever_start_chat_threads() {
     let tools = mcp.tools().await.to_string();
     assert!(tools.contains("create_threads"));
     assert!(!tools.contains("\"surface\":"), "a tool offers a surface");
+    cli.launch(1).await;
     assert_eq!(cli.launches().len(), 1);
 }
 
@@ -583,45 +582,6 @@ async fn the_cli_is_given_kilns_tools_with_a_token_of_its_own() {
     panic!("the token outlived its launch");
 }
 
-/// Gives the Terminal thread a running turn, as a prompt in its CLI does: that of `chat`, a Chat
-/// thread which has one.
-async fn turn_runs(cli: &ClaudeCli, rpc: &mut Rpc, thread: &str, chat: &str) {
-    let mut shown = Value::Null;
-    for _ in 0..500 {
-        shown = projection(rpc, chat).await;
-        if shown["runs"][0]["status"] == "running" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let run = &shown["runs"][0];
-    assert_eq!(run["status"], "running");
-    let node = shown["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|node| node["id"] == run["rootNodeId"])
-        .unwrap();
-    let events = [("run.created", run), ("node.updated", node)]
-        .into_iter()
-        .map(|(kind, payload)| {
-            let event = json!({"id": format!("seed:{kind}"), "threadId": chat, "type": kind,
-                               "occurredAt": run["requestedAt"], "payload": payload});
-            let event = event.to_string().replace(chat, thread);
-            kiln_store::NewEvent::Thread(serde_json::from_str(&event).unwrap())
-        })
-        .collect();
-    cli.harness
-        .server
-        .orchestrator()
-        .store()
-        .commit(kiln_store::Commit {
-            events,
-            ..Default::default()
-        })
-        .unwrap();
-}
-
 #[tokio::test]
 async fn an_agent_in_the_cli_collects_the_result_of_a_task_it_delegated() {
     let codex = FakeProvider::new();
@@ -640,13 +600,11 @@ async fn an_agent_in_the_cli_collects_the_result_of_a_task_it_delegated() {
         assert!(prompt.contains(tool), "{prompt}");
     }
 
-    codex.script(|ctx| hold_at(ctx, "chat", "done"));
     codex.script(|ctx| hold_at(ctx, "child", "the bug is in parse()"));
-    let chat = json!({"threadId": "chat-1", "initialMessage": {"text": "hold", "attachments": []},
-                      "modelSelection": {"instanceId": "codex", "model": "fake-model"}});
-    rpc.ok("orchestration.launchThread", launch_input("chat", chat))
-        .await;
-    turn_runs(&cli, &mut rpc, &thread, "chat-1").await;
+    // Delegating needs a turn, which the prompt starts.
+    let prompt = json!({"hook_event_name": "UserPromptSubmit", "session_id": "session-1",
+                        "prompt_id": "p1", "prompt": "delegate it"});
+    assert_eq!(launch.hook(&prompt).await, [204]);
 
     let (url, token) = mcp_server(&launch);
     let mut mcp = Mcp::connect(&url, &token).await;
@@ -697,6 +655,6 @@ async fn an_agent_in_the_cli_collects_the_result_of_a_task_it_delegated() {
     let mut rpc = cli.harness.rpc().await;
     let parent = projection(&mut rpc, &thread).await;
     assert_eq!(parent["runs"].as_array().unwrap().len(), 1);
-    assert_eq!(parent["messages"], json!([]));
+    assert_eq!(parent["messages"].as_array().unwrap().len(), 1);
     assert_eq!(cli.sessions(), 0);
 }

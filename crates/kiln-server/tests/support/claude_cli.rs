@@ -238,8 +238,67 @@ impl Launch {
         (read("file").unwrap(), modes)
     }
 
-    /// Has the CLI run a shell snippet, after the ones it was given before.
-    pub fn tell(&self, snippet: &str) {
+    /// The hooks the CLI was given for `event`, as it reads them: the settings' own shape.
+    pub fn hooks(&self, event: &str) -> Vec<Value> {
+        let (settings, _) = self.private_file("--settings");
+        let settings: Value = serde_json::from_str(&settings).unwrap();
+        settings["hooks"][event]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|group| group["hooks"].as_array().unwrap().clone())
+            .collect()
+    }
+
+    /// Has the CLI post `payload` as Claude Code does: to the hooks set for its event, giving up
+    /// after their timeout. Returns the answers' statuses (0: none came) once they are in.
+    pub async fn hook(&self, payload: &Value) -> Vec<u16> {
+        let event = payload["hook_event_name"].as_str().unwrap();
+        let mut statuses = Vec::new();
+        for hook in self.hooks(event) {
+            if hook["type"] == "http" {
+                let token = hook["headers"]["Authorization"].as_str().unwrap();
+                statuses.push(self.post(&hook, Some(token), &payload.to_string()).await);
+            }
+        }
+        statuses
+    }
+
+    /// Posts `body` to a hook's address with this `Authorization`.
+    pub async fn post(&self, hook: &Value, authorization: Option<&str>, body: &str) -> u16 {
+        let file = |kind: &str| self.dir.join(kind).display().to_string();
+        std::fs::write(file("body"), body).unwrap();
+        let header = authorization.map(|value| format!("Authorization: {value}"));
+        std::fs::write(file("header"), header.unwrap_or_default()).unwrap();
+        let step = self.tell(&format!(
+            "curl -s -o /dev/null -w '%{{http_code}}' --max-time {} -H @'{}' \
+             -H 'Content-Type: application/json' --data-binary @'{}' {} > '{}'",
+            hook["timeout"],
+            file("header"),
+            file("body"),
+            hook["url"].as_str().unwrap(),
+            file("status"),
+        ));
+        self.finished(step).await;
+        let status = std::fs::read_to_string(file("status")).unwrap();
+        status.parse().unwrap()
+    }
+
+    /// Waits for a snippet given with [`Self::tell`] to have run.
+    pub async fn finished(&self, step: u32) {
+        let done = self.dir.join("do").join(format!("{step}.done"));
+        let started = Instant::now();
+        while !done.exists() {
+            assert!(
+                started.elapsed() < DEADLINE,
+                "the CLI did not get to {step}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Has the CLI run a shell snippet, after the ones it was given before. Returns its number.
+    pub fn tell(&self, snippet: &str) -> u32 {
         let steps = self.dir.join("do");
         let n = (1..)
             .find(|n: &u32| !steps.join(n.to_string()).exists())
@@ -247,6 +306,7 @@ impl Launch {
         let draft = self.dir.join("draft");
         std::fs::write(&draft, format!("{snippet}\n")).unwrap();
         std::fs::rename(draft, steps.join(n.to_string())).unwrap();
+        n
     }
 
     pub fn alive(&self) -> bool {

@@ -69,6 +69,7 @@ fn setup() -> (
 fn enqueue(store: &Store, id: &str, thread: &str) {
     store
         .enqueue_effect(&NewEffect {
+            command_id: None,
             effect_id: id.into(),
             thread_id: thread.into(),
             effect_type: "checkpoint.capture".into(),
