@@ -257,13 +257,17 @@ fn an_exit_before_the_first_prompt_explains_the_trust_question() {
         surface: Some(Surface::Terminal),
     });
     assert_eq!(s.cli_notice(&id, CliStatus::Running), None);
-    let notice = s.cli_notice(&id, CliStatus::Exited).unwrap();
+    let refused = CliStatus::Exited { failed: true };
+    let notice = s.cli_notice(&id, refused).unwrap();
     assert!(notice.contains("“No, exit”"), "{notice}");
     assert!(notice.contains("trust"), "{notice}");
+    // "No, exit" is a failure to Claude; leaving with `/exit` is not.
+    let left = s.cli_notice(&id, CliStatus::Exited { failed: false });
+    assert_eq!(left.unwrap(), "Claude Code has exited.");
     // Once it has taken a prompt, the question was answered.
     let mut prompted = shell(&id, "p");
     prompted.activity.latest_run_id = Some("run-1".into());
     s.apply(Update::ThreadUpserted(prompted));
-    let notice = s.cli_notice(&id, CliStatus::Exited).unwrap();
+    let notice = s.cli_notice(&id, refused).unwrap();
     assert_eq!(notice, "Claude Code has exited.");
 }

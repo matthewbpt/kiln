@@ -368,7 +368,7 @@ fn a_cli_that_closes_at_the_trust_question_keeps_its_output_and_explains(cx: &mu
     // A clean exit does not take the terminal away either.
     exited(cx, 0);
     assert!(shown(cx, window, "agent-terminal"));
-    assert!(shown(cx, window, "cli-notice"));
+    assert!(says(cx, window, "Claude Code has exited."));
     server(cx, RemoteEvent::Missing);
     assert!(says(cx, window, "Claude Code is not running."));
 }

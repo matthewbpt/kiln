@@ -539,6 +539,9 @@ fn status_after(event: &RemoteEvent) -> Option<CliStatus> {
     use kiln_protocol::terminal::{
         TerminalAttachStreamEvent as Event, TerminalSessionStatus as Status,
     };
+    let ended = |code: Option<i32>, signal: Option<i32>| CliStatus::Exited {
+        failed: code.unwrap_or(0) != 0 || signal.unwrap_or(0) != 0,
+    };
     let RemoteEvent::Stream(event) = event else {
         return Some(CliStatus::Missing);
     };
@@ -546,11 +549,16 @@ fn status_after(event: &RemoteEvent) -> Option<CliStatus> {
         Event::Snapshot { snapshot } | Event::Restarted { snapshot } => {
             Some(match snapshot.status {
                 Status::Starting | Status::Running => CliStatus::Running,
-                Status::Exited => CliStatus::Exited,
+                Status::Exited => ended(snapshot.exit_code, snapshot.exit_signal),
                 Status::Error => CliStatus::Failed,
             })
         }
-        Event::Exited { .. } | Event::Closed { .. } => Some(CliStatus::Exited),
+        Event::Exited {
+            exit_code,
+            exit_signal,
+            ..
+        } => Some(ended(*exit_code, *exit_signal)),
+        Event::Closed { .. } => Some(CliStatus::Exited { failed: false }),
         Event::Error { .. } => Some(CliStatus::Failed),
         Event::Output { .. } | Event::Cleared { .. } | Event::Activity { .. } => None,
     }

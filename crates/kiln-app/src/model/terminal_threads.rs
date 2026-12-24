@@ -74,8 +74,10 @@ pub enum CliStatus {
     #[default]
     Connecting,
     Running,
-    /// It ended; its last output is still there.
-    Exited,
+    /// It ended, `failed` when with an error; its last output is still there.
+    Exited {
+        failed: bool,
+    },
     /// It could not be started; the terminal says why.
     Failed,
     /// The server has no terminal for it: it was not started yet, or the server restarted.
@@ -186,12 +188,12 @@ impl AppState {
                 None => format!("{name} is not running."),
             }),
             CliStatus::Failed => Some(format!("{name} did not start.")),
-            CliStatus::Exited if self.closed_before_a_prompt(id) => Some(format!(
+            CliStatus::Exited { failed: true } if self.closed_before_a_prompt(id) => Some(format!(
                 "{name} closed before its first prompt. If it asked whether you trust this \
                  folder, “No, exit” was preselected: choose “Yes, I trust this folder” before \
                  you press Enter."
             )),
-            CliStatus::Exited => Some(format!("{name} has exited.")),
+            CliStatus::Exited { .. } => Some(format!("{name} has exited.")),
         }
     }
 
