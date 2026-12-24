@@ -75,8 +75,19 @@ pub(super) struct Retained {
 }
 
 impl Retained {
-    /// Keeps what a late subscriber needs of `update`.
-    pub fn publish(&mut self, update: &Update) {
+    /// Keeps what a late subscriber needs of `update` and says whether to send it: a retained
+    /// value equal to the one held is not.
+    pub fn publish(&mut self, update: &Update) -> bool {
+        let repeat = self.values.values().any(|held| same_value(held, update));
+        if !repeat {
+            self.reassert(update);
+        }
+        !repeat
+    }
+
+    /// Keeps `update`, which is to be sent even if it repeats the held value: the window shows a
+    /// change before the server answers, so after a refusal it has to hear the value again.
+    pub fn reassert(&mut self, update: &Update) {
         // No catch-all arm: a new update has to be classified here to compile.
         let key = match update {
             // In the snapshot.
@@ -248,6 +259,39 @@ impl Retained {
             .threads
             .retain(|t| !gone.contains(&t.project_id));
         self.archived.retain(|_, t| !gone.contains(&t.project_id));
+    }
+}
+
+/// Whether two retained updates carry the same value for the same environment. Anything that
+/// cannot be compared is different.
+fn same_value(held: &Update, next: &Update) -> bool {
+    use Update::*;
+    macro_rules! per_environment {
+        ($variant:ident, $value:ident) => {
+            (
+                $variant {
+                    environment_id: a,
+                    $value: x,
+                },
+                $variant {
+                    environment_id: b,
+                    $value: y,
+                },
+            )
+        };
+    }
+    match (held, next) {
+        (NetworkAccessChanged(x), NetworkAccessChanged(y)) => x == y,
+        (LinkedEnvironmentsSetting(x), LinkedEnvironmentsSetting(y)) => x == y,
+        (LimitRecoverySettings(x), LimitRecoverySettings(y)) => x == y,
+        (WorktrunkSetting(x), WorktrunkSetting(y)) => x == y,
+        (TextGenerationSettings(x), TextGenerationSettings(y)) => x == y,
+        (AccessRequestsChanged(x), AccessRequestsChanged(y)) => x == y,
+        per_environment!(EditorConfig, config) => a == b && x == y,
+        per_environment!(ProviderSettings, settings) => a == b && x == y,
+        per_environment!(MachineAccess, access) => a == b && x == y,
+        per_environment!(ScheduledTasksChanged, tasks) => a == b && x == y,
+        _ => false,
     }
 }
 

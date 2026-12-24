@@ -116,6 +116,81 @@ fn a_late_subscriber_receives_the_latest_value_of_every_retained_kind() {
 }
 
 #[test]
+fn publishing_the_held_value_again_sends_nothing_and_a_changed_one_is_sent() {
+    for kind in KINDS {
+        let mut hub = Hub::default();
+        hub.broadcast(sample(*kind, "box", 1));
+        let (_, current) = subscribe(&mut hub);
+        received(&current);
+
+        hub.broadcast(sample(*kind, "box", 1));
+        assert_eq!(received(&current), Vec::<String>::new(), "{kind:?}");
+        hub.broadcast(sample(*kind, "box", 2));
+        assert_eq!(
+            received(&current),
+            text(&[sample(*kind, "box", 2)]),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn reasserting_the_held_value_sends_it() {
+    for kind in KINDS {
+        let mut hub = Hub::default();
+        hub.broadcast(sample(*kind, "box", 1));
+        let (_, current) = subscribe(&mut hub);
+        received(&current);
+
+        hub.reassert(sample(*kind, "box", 1));
+        assert_eq!(
+            received(&current),
+            text(&[sample(*kind, "box", 1)]),
+            "{kind:?}"
+        );
+        hub.reassert(sample(*kind, "box", 2));
+        let (_, late) = subscribe(&mut hub);
+        assert_eq!(
+            received(&late),
+            text(&[sample(*kind, "box", 2)]),
+            "a reasserted value is held: {kind:?}"
+        );
+    }
+}
+
+#[test]
+fn each_environment_is_compared_with_its_own_value() {
+    for kind in PER_ENVIRONMENT {
+        let mut hub = Hub::default();
+        let (_, current) = subscribe(&mut hub);
+        hub.broadcast(sample(kind, "one", 1));
+        hub.broadcast(sample(kind, "two", 1));
+        assert_eq!(received(&current).len(), 2, "{kind:?}");
+    }
+}
+
+#[test]
+fn snapshot_entities_are_forwarded_even_when_unchanged() {
+    let mut hub = Hub::default();
+    fill(&mut hub, "box");
+    let (_, current) = subscribe(&mut hub);
+    received(&current);
+    let again = [
+        environment("box"),
+        Update::ProjectUpserted(project("box")),
+        Update::ThreadUpserted(thread("box", "live")),
+        Update::ProvidersUpdated {
+            environment_id: env_id("box"),
+            catalog: Catalog::default(),
+        },
+    ];
+    for update in &again {
+        hub.broadcast(update.clone());
+    }
+    assert_eq!(received(&current), text(&again));
+}
+
+#[test]
 fn retained_kinds_do_not_replace_each_other() {
     let mut hub = Hub::default();
     let mut expected = Vec::new();
@@ -155,10 +230,13 @@ fn one_off_updates_reach_current_subscribers_and_are_not_replayed() {
             items: Vec::new(),
         },
     ];
-    for update in &one_offs {
+    for update in one_offs.iter().chain(&one_offs) {
         hub.broadcast(update.clone());
     }
-    assert_eq!(received(&current), text(&one_offs));
+    assert_eq!(
+        received(&current),
+        [text(&one_offs), text(&one_offs)].concat()
+    );
 
     let (snapshot, late) = subscribe(&mut hub);
     assert_eq!(received(&late), Vec::<String>::new());

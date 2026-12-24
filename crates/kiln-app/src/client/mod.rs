@@ -176,9 +176,21 @@ struct Hub {
 }
 
 impl Hub {
+    /// Publishes `update`: a retained value equal to the one held is dropped.
     fn broadcast(&mut self, update: Update) {
         self.locate_threads(&update);
-        self.retained.publish(&update);
+        if self.retained.publish(&update) {
+            self.send(update);
+        }
+    }
+
+    /// Sends a retained value even if it is the one held, to undo what the window shows.
+    fn reassert(&mut self, update: Update) {
+        self.retained.reassert(&update);
+        self.send(update);
+    }
+
+    fn send(&mut self, update: Update) {
         self.subscribers
             .retain(|tx| tx.try_send(update.clone()).is_ok());
     }
@@ -289,6 +301,10 @@ impl Shared {
 
     fn broadcast(&self, update: Update) {
         self.hub.lock().unwrap().broadcast(update);
+    }
+
+    fn reassert(&self, update: Update) {
+        self.hub.lock().unwrap().reassert(update);
     }
 
     fn environment_of(&self, thread_id: &ThreadId) -> Option<Arc<EnvironmentClient>> {
@@ -509,13 +525,7 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
     let mut config = client.config().subscribe();
     let mut mirror = EnvMirror::default();
     let mut catalog: Option<Catalog> = None;
-    let mut editors = None;
-    let mut linked_setting: Option<bool> = None;
-    let mut limit_settings: Option<crate::model::LimitRecoverySettings> = None;
-    let mut worktrunk_setting: Option<bool> = None;
-    let mut title_model = None;
     let mut read_access_for: Option<(bool, Option<bool>)> = None;
-    let mut provider_state: Option<crate::model::providers::ProviderSettings> = None;
     loop {
         // Once connected (and when its Linked environments switch turns), read what this app may
         // do there, for Settings → Connections → Machines.
@@ -573,13 +583,10 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
                 targets: config.remote_open_targets.clone().unwrap_or_default(),
             })
             .unwrap_or_default();
-        if editors.as_ref() != Some(&next_editors) {
-            editors = Some(next_editors.clone());
-            shared.broadcast(Update::EditorConfig {
-                environment_id: EnvironmentId::new(id.as_str()),
-                config: next_editors,
-            });
-        }
+        shared.broadcast(Update::EditorConfig {
+            environment_id: EnvironmentId::new(id.as_str()),
+            config: next_editors,
+        });
         let next = client.config().read().as_ref().map(|c| {
             let mut catalog = Catalog::from_wire(&c.providers);
             catalog.preferences =
@@ -595,42 +602,13 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
                 catalog: next,
             });
         }
-        // Settings → Labs shows this computer's server's Linked environments setting.
-        if kind == EnvironmentKind::Local
-            && let Some(on) = linked_environments_setting(&client)
-            && linked_setting != Some(on)
-        {
-            linked_setting = Some(on);
-            shared.broadcast(Update::LinkedEnvironmentsSetting(on));
-        }
-        // Settings → Threads shows its usage-limit settings.
-        if kind == EnvironmentKind::Local
-            && let Some(settings) = limit_recovery_settings(&client)
-            && limit_settings != Some(settings)
-        {
-            limit_settings = Some(settings);
-            shared.broadcast(Update::LimitRecoverySettings(settings));
-        }
-        // And whether it makes worktrees with worktrunk (a T3 server has no such setting).
-        if kind == EnvironmentKind::Local
-            && let Some(on) = worktrunk_setting_of(&client)
-            && worktrunk_setting != Some(on)
-        {
-            worktrunk_setting = Some(on);
-            shared.broadcast(Update::WorktrunkSetting(on));
-        }
         if kind == EnvironmentKind::Local {
-            let next = ready.then(|| text_generation_settings(&client)).flatten();
-            if title_model != next {
-                title_model = next.clone();
-                shared.broadcast(Update::TextGenerationSettings(next));
+            for update in local_settings(&client, ready) {
+                shared.broadcast(update);
             }
         }
         // Settings → Providers keeps a snapshot for each environment.
-        if let Some(settings) = provider_settings(&client)
-            && provider_state.as_ref() != Some(&settings)
-        {
-            provider_state = Some(settings.clone());
+        if let Some(settings) = provider_settings(&client) {
             shared.broadcast(Update::ProviderSettings {
                 environment_id: EnvironmentId::new(id.as_str()),
                 settings,
@@ -643,6 +621,20 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
             more = config.changed() => if !more { break },
         }
     }
+}
+
+/// What Settings shows of this computer's server's settings. A switch is left out until the
+/// config has it (a T3 server has no worktrunk one); text generation says it is unavailable.
+fn local_settings(client: &EnvironmentClient, ready: bool) -> impl Iterator<Item = Update> {
+    let text_generation = ready.then(|| text_generation_settings(client)).flatten();
+    [
+        linked_environments_setting(client).map(Update::LinkedEnvironmentsSetting),
+        limit_recovery_settings(client).map(Update::LimitRecoverySettings),
+        worktrunk_setting_of(client).map(Update::WorktrunkSetting),
+        Some(Update::TextGenerationSettings(text_generation)),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// The usage-limit settings in an environment's config, once it is known.
@@ -713,7 +705,6 @@ async fn mirror_access_requests(shared: Arc<Shared>, client: Arc<EnvironmentClie
     let subscription = client.subscribe_access_requests();
     let state = subscription.state().clone();
     let mut changes = state.subscribe();
-    let mut last: Option<crate::model::AccessRequests> = None;
     let mut collecting: std::collections::HashSet<String> = Default::default();
     loop {
         let next = state
@@ -721,9 +712,7 @@ async fn mirror_access_requests(shared: Arc<Shared>, client: Arc<EnvironmentClie
             .snapshot
             .as_ref()
             .map(crate::model::discovery::parse_access_requests);
-        if let Some(next) = next
-            && last.as_ref() != Some(&next)
-        {
+        if let Some(next) = next {
             // "Show in this app" was granted: collect the client pairing and save it.
             for request in &next.outgoing {
                 let ready = request
@@ -739,7 +728,6 @@ async fn mirror_access_requests(shared: Arc<Shared>, client: Arc<EnvironmentClie
                     ));
                 }
             }
-            last = Some(next.clone());
             shared.broadcast(Update::AccessRequestsChanged(next));
         }
         if !changes.changed().await {
@@ -1092,7 +1080,7 @@ impl ClientBackend {
                     message: format!("Could not change Linked environments: {error}"),
                 });
                 if let Some(held) = linked_environments_setting(&client) {
-                    shared.broadcast(Update::LinkedEnvironmentsSetting(held));
+                    shared.reassert(Update::LinkedEnvironmentsSetting(held));
                 }
             }
         });
@@ -1124,7 +1112,7 @@ impl ClientBackend {
                     message: format!("Could not change {label}: {error}"),
                 });
                 if let Some(held) = limit_recovery_settings(&client) {
-                    shared.broadcast(Update::LimitRecoverySettings(held));
+                    shared.reassert(Update::LimitRecoverySettings(held));
                 }
             }
         });
@@ -1151,7 +1139,7 @@ impl ClientBackend {
                     message: format!("Could not change Worktrunk: {error}"),
                 });
                 if let Some(held) = worktrunk_setting_of(&client) {
-                    shared.broadcast(Update::WorktrunkSetting(held));
+                    shared.reassert(Update::WorktrunkSetting(held));
                 }
             }
         });
@@ -1197,7 +1185,7 @@ impl ClientBackend {
                     message: format!("Could not change the provider: {error}"),
                 });
                 if let Some(held) = provider_settings(&client) {
-                    shared.broadcast(Update::ProviderSettings {
+                    shared.reassert(Update::ProviderSettings {
                         environment_id: EnvironmentId::new(client.environment_id()),
                         settings: held,
                     });
@@ -1219,13 +1207,14 @@ impl ClientBackend {
                 .await
             {
                 // The answer's statuses also arrive on the config stream; send them now so the
-                // page's "Checked" time moves even when nothing else changed.
+                // page's "Checked" time moves even when nothing else changed. Its arrival is
+                // what ends the page's "refreshing" state.
                 Ok(answer) => {
                     if let (Some(mut held), Some(providers)) =
                         (provider_settings(&client), answer["providers"].as_array())
                     {
                         held.providers = providers.clone();
-                        shared.broadcast(Update::ProviderSettings {
+                        shared.reassert(Update::ProviderSettings {
                             environment_id: EnvironmentId::new(client.environment_id()),
                             settings: held,
                         });
