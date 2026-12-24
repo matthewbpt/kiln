@@ -252,7 +252,14 @@ impl OrchestratorApi {
                 remote.thread_id.as_str(),
                 Some(remote_title(task, &remote)),
             );
-            return Ok(crate::peer::remote_task_json(task, &remote, &link));
+            let mut result = crate::peer::remote_task_json(task, &remote, &link);
+            if result.get("next").is_some() && self.in_terminal(parent_id).await? {
+                result["next"] = json!(collect_result(
+                    &remote.thread_id,
+                    Some(remote.environment_id.as_str())
+                ));
+            }
+            return Ok(result);
         }
         let child_id = task.child_thread_id.clone().ok_or_else(not_found)?;
         let child = self.projection(&child_id).await?;
@@ -291,11 +298,22 @@ impl OrchestratorApi {
             "link": self.link(child_id.as_str(), &child.thread.title),
         });
         if !terminal {
-            result["next"] = json!(
-                "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left."
-            );
+            result["next"] = if self.in_terminal(parent_id).await? {
+                json!(collect_result(&child_id, None))
+            } else {
+                json!(
+                    "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left."
+                )
+            };
         }
         Ok(result)
+    }
+
+    /// Whether the thread is one no message can wake.
+    async fn in_terminal(&self, thread_id: &ThreadId) -> Result<bool, McpFailure> {
+        crate::terminal_threads::is_terminal(&self.orchestrator, thread_id)
+            .await
+            .map_err(McpFailure::orchestration_error)
     }
 
     /// Reading a finished task's result counts as delivering it, so it never wakes the parent.
@@ -331,6 +349,14 @@ impl OrchestratorApi {
             tracing::debug!(%error, "task result not acknowledged");
         }
     }
+}
+
+/// How an agent in a Terminal thread gets the result of a task that still runs.
+fn collect_result(child: &ThreadId, environment: Option<&str>) -> String {
+    let environment = environment.map_or(String::new(), |id| format!(" and environmentId {id}"));
+    format!(
+        "Nothing wakes this thread. When you need the result, call t3_thread_wait with threadId {child}{environment}, then task_status."
+    )
 }
 
 /// The title a remote task's thread was launched with.

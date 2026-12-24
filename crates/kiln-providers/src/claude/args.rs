@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::models::ModelSelection;
 use crate::provider::{
-    InteractionMode, NativeThread, OpenSessionInput, RuntimeMode, RuntimePolicy,
+    InteractionMode, McpServerConfig, NativeThread, OpenSessionInput, RuntimeMode, RuntimePolicy,
 };
 use crate::transport::LaunchSpec;
 
@@ -100,17 +100,7 @@ pub fn cli_args(input: &OpenSessionInput) -> Vec<String> {
     }
     push(&["--tools", "default"]);
     if let Some(mcp) = &input.mcp {
-        let config = json!({
-            "mcpServers": {
-                T3_MCP_SERVER: {
-                    "type": "http",
-                    "url": mcp.endpoint,
-                    "headers": { "Authorization": mcp.authorization_header },
-                    "timeout": T3_MCP_TOOL_TIMEOUT_MS,
-                }
-            }
-        });
-        push(&["--mcp-config", &config.to_string()]);
+        push(&["--mcp-config", &mcp_config(mcp).to_string()]);
     }
     let mode = permission_mode(input.runtime_policy);
     push(&["--permission-mode", mode]);
@@ -128,6 +118,20 @@ pub fn cli_args(input: &OpenSessionInput) -> Vec<String> {
     }
     push(&["--settings", &settings(thinking).to_string()]);
     args
+}
+
+/// What `--mcp-config` takes, inline or in a file: T3's own server, with the thread's token.
+pub(super) fn mcp_config(mcp: &McpServerConfig) -> Value {
+    json!({
+        "mcpServers": {
+            T3_MCP_SERVER: {
+                "type": "http",
+                "url": mcp.endpoint,
+                "headers": { "Authorization": mcp.authorization_header },
+                "timeout": T3_MCP_TOOL_TIMEOUT_MS,
+            }
+        }
+    })
 }
 
 /// Flag settings (`options.settings`): thinking summaries on, or thinking off.

@@ -93,6 +93,10 @@ pub struct TerminalLaunch {
     pub native_thread: NativeThread,
     /// What the user typed before the CLI opened.
     pub first_prompt: Option<String>,
+    /// T3's own MCP server for this thread, with this launch's token.
+    pub mcp: Option<McpServerConfig>,
+    /// Text appended to the provider's system prompt.
+    pub append_system_prompt: Option<String>,
     /// An empty folder of this launch alone, which only the user can read. Tokens and settings
     /// for the CLI go in files there; it is removed once the CLI has ended.
     pub private_dir: PathBuf,
