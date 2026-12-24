@@ -266,20 +266,6 @@ impl Retained {
 /// cannot be compared is different.
 fn same_value(held: &Update, next: &Update) -> bool {
     use Update::*;
-    macro_rules! per_environment {
-        ($variant:ident, $value:ident) => {
-            (
-                $variant {
-                    environment_id: a,
-                    $value: x,
-                },
-                $variant {
-                    environment_id: b,
-                    $value: y,
-                },
-            )
-        };
-    }
     match (held, next) {
         (NetworkAccessChanged(x), NetworkAccessChanged(y)) => x == y,
         (LinkedEnvironmentsSetting(x), LinkedEnvironmentsSetting(y)) => x == y,
@@ -287,10 +273,46 @@ fn same_value(held: &Update, next: &Update) -> bool {
         (WorktrunkSetting(x), WorktrunkSetting(y)) => x == y,
         (TextGenerationSettings(x), TextGenerationSettings(y)) => x == y,
         (AccessRequestsChanged(x), AccessRequestsChanged(y)) => x == y,
-        per_environment!(EditorConfig, config) => a == b && x == y,
-        per_environment!(ProviderSettings, settings) => a == b && x == y,
-        per_environment!(MachineAccess, access) => a == b && x == y,
-        per_environment!(ScheduledTasksChanged, tasks) => a == b && x == y,
+        (
+            EditorConfig {
+                environment_id: a,
+                config: x,
+            },
+            EditorConfig {
+                environment_id: b,
+                config: y,
+            },
+        ) => a == b && x == y,
+        (
+            ProviderSettings {
+                environment_id: a,
+                settings: x,
+            },
+            ProviderSettings {
+                environment_id: b,
+                settings: y,
+            },
+        ) => a == b && x == y,
+        (
+            MachineAccess {
+                environment_id: a,
+                access: x,
+            },
+            MachineAccess {
+                environment_id: b,
+                access: y,
+            },
+        ) => a == b && x == y,
+        (
+            ScheduledTasksChanged {
+                environment_id: a,
+                tasks: x,
+            },
+            ScheduledTasksChanged {
+                environment_id: b,
+                tasks: y,
+            },
+        ) => a == b && x == y,
         _ => false,
     }
 }
