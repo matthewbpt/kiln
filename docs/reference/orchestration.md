@@ -1502,7 +1502,9 @@ What runs today, and where it differs from upstream.
 - **Sessions** (`sessions.rs`): one live provider session per thread, reopened when the working
   directory or instance changes, resumed (`NativeThread::Resume`) from the stored native thread
   after a restart. The T3 MCP token is minted per session and passed as `McpServerConfig`. A turn
-  starts through `sessions::run_turn`, which also runs the session's event pump.
+  starts through `sessions::run_turn`, which also runs the session's event pump. Everything else
+  asked of a live session (steer, interrupt, answer, awaited background work, MCP sign-in) goes
+  through the module by thread; rollback and shutdown still end sessions themselves (#98).
 - **Ingestion mapping** (`orchestrator/ingest_map.rs`): provider item ids become
   `turn-item:provider:<driver>:native-item:<id>`; assistant items also write the
   `ConversationMessage`; a runtime request opens once both its record and its approval item have

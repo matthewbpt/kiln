@@ -2,8 +2,11 @@
 //! workspace or provider changes, a model change it cannot take, the session ends, or the server
 //! stops.
 //!
-//! [`run_turn`] is how a turn starts: it opens, resumes or reuses the session, and runs the
-//! pump that carries the session's events into the thread.
+//! Callers name a thread, never a session. [`run_turn`] is how a turn starts: it opens, resumes
+//! or reuses the session, and runs the pump that carries the session's events into the thread.
+//! [`steer_turn`], [`interrupt_turn`], [`respond_to_request`], [`await_background_tasks`] and
+//! the MCP sign-ins reach the open session, and say why they could not ([`SessionError`]).
+//! Rollback and shutdown still end sessions by hand.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -11,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use kiln_domain::{ProviderInput, TurnOutcome, TurnStarted};
-use kiln_protocol::ids::{self, ProviderSessionId, RuntimeRequestId, ThreadId};
+use kiln_protocol::ids::{self, ProviderSessionId, ProviderTurnId, RuntimeRequestId, ThreadId};
 use kiln_protocol::orchestration::{
     CreationSource, ProviderRef, ProviderSessionStatus, Run, ThreadProjection,
 };
@@ -28,11 +31,11 @@ use tokio::sync::RwLock;
 use crate::orchestrator::{EventMapper, Orchestrator, failure};
 
 pub(crate) struct LiveSession {
-    pub instance_id: String,
-    pub provider_session_id: ProviderSessionId,
-    pub cwd: PathBuf,
-    pub native_thread_id: String,
-    pub mapper: Mutex<EventMapper>,
+    instance_id: String,
+    provider_session_id: ProviderSessionId,
+    cwd: PathBuf,
+    native_thread_id: String,
+    mapper: Mutex<EventMapper>,
     /// The model and options the session runs with.
     selection: Mutex<ModelSelection>,
     session: RwLock<Option<Box<dyn ProviderSession>>>,
@@ -40,7 +43,7 @@ pub(crate) struct LiveSession {
 }
 
 impl LiveSession {
-    pub fn new(
+    fn new(
         instance_id: String,
         provider_session_id: ProviderSessionId,
         cwd: PathBuf,
@@ -61,14 +64,14 @@ impl LiveSession {
     }
 
     /// Whether this session still owns the provider turn (it has not ended).
-    pub fn has_turn(&self, provider_turn_id: &str) -> bool {
+    fn has_turn(&self, provider_turn_id: &str) -> bool {
         self.mapper
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .has_turn(provider_turn_id)
     }
 
-    pub fn set_pump(&self, handle: tokio::task::AbortHandle) {
+    fn set_pump(&self, handle: tokio::task::AbortHandle) {
         *self.pump.lock().unwrap() = Some(handle);
     }
 
@@ -87,7 +90,7 @@ impl LiveSession {
         }
     }
 
-    pub fn selection(&self) -> ModelSelection {
+    fn selection(&self) -> ModelSelection {
         self.selection
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -95,7 +98,7 @@ impl LiveSession {
     }
 
     /// Changes what the open session runs with, from its next turn on.
-    pub async fn apply_model_selection(&self, selection: ModelSelection) -> Result<()> {
+    async fn apply_model_selection(&self, selection: ModelSelection) -> Result<()> {
         let wanted = selection.clone();
         self.with(|s| Box::pin(s.apply_model_selection(wanted)))
             .await?;
@@ -103,15 +106,15 @@ impl LiveSession {
         Ok(())
     }
 
-    pub async fn start_turn(&self, input: TurnInput) -> Result<()> {
+    async fn start_turn(&self, input: TurnInput) -> Result<()> {
         self.with(|s| Box::pin(s.start_turn(input))).await
     }
 
-    pub async fn start_wake_turn(&self, input: TurnInput) -> Result<()> {
+    async fn start_wake_turn(&self, input: TurnInput) -> Result<()> {
         self.with(|s| Box::pin(s.start_wake_turn(input))).await
     }
 
-    pub async fn await_background_tasks(
+    async fn await_background_tasks(
         &self,
         task_ids: Vec<String>,
         awaited: bool,
@@ -120,26 +123,26 @@ impl LiveSession {
             .await
     }
 
-    pub async fn steer_turn(&self, input: SteerInput) -> Result<()> {
+    async fn steer_turn(&self, input: SteerInput) -> Result<()> {
         self.with(|s| Box::pin(s.steer_turn(input))).await
     }
 
-    pub async fn interrupt_turn(&self, provider_turn_id: String) -> Result<()> {
+    async fn interrupt_turn(&self, provider_turn_id: String) -> Result<()> {
         self.with(|s| Box::pin(async move { s.interrupt_turn(&provider_turn_id).await }))
             .await
     }
 
-    pub async fn respond(&self, response: RuntimeRequestResponse) -> Result<()> {
+    async fn respond(&self, response: RuntimeRequestResponse) -> Result<()> {
         self.with(|s| Box::pin(s.respond_to_runtime_request(response)))
             .await
     }
 
-    pub async fn mcp_sign_in_start(&self, server: String) -> Result<Option<String>> {
+    async fn mcp_sign_in_start(&self, server: String) -> Result<Option<String>> {
         self.with(|s| Box::pin(async move { s.mcp_sign_in_start(&server).await }))
             .await
     }
 
-    pub async fn mcp_sign_in_complete(&self, server: String, callback_url: String) -> Result<()> {
+    async fn mcp_sign_in_complete(&self, server: String, callback_url: String) -> Result<()> {
         self.with(|s| Box::pin(async move { s.mcp_sign_in_complete(&server, &callback_url).await }))
             .await
     }
@@ -168,7 +171,7 @@ impl Sessions {
         self.live.lock().unwrap().get(thread_id).cloned()
     }
 
-    pub fn insert(&self, thread_id: &str, session: Arc<LiveSession>) -> Option<Arc<LiveSession>> {
+    fn insert(&self, thread_id: &str, session: Arc<LiveSession>) -> Option<Arc<LiveSession>> {
         self.live
             .lock()
             .unwrap()
@@ -192,7 +195,7 @@ impl Sessions {
     }
 
     /// Keeps what `event` says privately about a request, if anything.
-    pub fn remember(&self, session: &ProviderSessionId, event: &ProviderEvent) {
+    fn remember(&self, session: &ProviderSessionId, event: &ProviderEvent) {
         let request = match event {
             ProviderEvent::RuntimeRequestUpdated { runtime_request } => runtime_request,
             ProviderEvent::CodexSubagentRequest { event, .. } => match &**event {
@@ -221,6 +224,146 @@ impl Sessions {
     pub fn drain(&self) -> Vec<(String, Arc<LiveSession>)> {
         self.live.lock().unwrap().drain().collect()
     }
+}
+
+/// Why a request to a thread's session was not carried out. Each caller has its own words for
+/// these; only [`SessionError::Input`] and [`SessionError::Provider`] carry one.
+#[derive(Debug)]
+pub(crate) enum SessionError {
+    /// The thread has no live session.
+    NoSession,
+    /// The session no longer owns the turn.
+    TurnOver,
+    /// The caller could not build what the provider was to be sent.
+    Input(String),
+    Provider(ProviderError),
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionError::NoSession => f.write_str("the thread has no live session"),
+            SessionError::TurnOver => f.write_str("the session no longer owns the turn"),
+            SessionError::Input(error) => f.write_str(error),
+            SessionError::Provider(error) => error.fmt(f),
+        }
+    }
+}
+
+impl From<ProviderError> for SessionError {
+    fn from(error: ProviderError) -> Self {
+        SessionError::Provider(error)
+    }
+}
+
+fn live_session(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+) -> std::result::Result<Arc<LiveSession>, SessionError> {
+    orchestrator
+        .inner
+        .sessions
+        .get(thread_id.as_str())
+        .ok_or(SessionError::NoSession)
+}
+
+/// The thread's live session, if it still owns the turn.
+fn session_of_turn(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    provider_turn_id: &ProviderTurnId,
+) -> std::result::Result<Arc<LiveSession>, SessionError> {
+    let live = live_session(orchestrator, thread_id)?;
+    if !live.has_turn(provider_turn_id.as_str()) {
+        return Err(SessionError::TurnOver);
+    }
+    Ok(live)
+}
+
+/// Adds a message to a running turn. `message` is called only once the turn is known to be live.
+pub(crate) async fn steer_turn(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    provider_turn_id: &ProviderTurnId,
+    message: impl FnOnce() -> std::result::Result<TurnMessage, String>,
+) -> std::result::Result<(), SessionError> {
+    let live = session_of_turn(orchestrator, thread_id, provider_turn_id)?;
+    let input = SteerInput {
+        provider_turn_id: provider_turn_id.to_string(),
+        message: message().map_err(SessionError::Input)?,
+    };
+    Ok(live.steer_turn(input).await?)
+}
+
+/// Stops a running turn. Its end arrives on the session's pump.
+pub(crate) async fn interrupt_turn(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    provider_turn_id: &ProviderTurnId,
+) -> std::result::Result<(), SessionError> {
+    let live = session_of_turn(orchestrator, thread_id, provider_turn_id)?;
+    Ok(live.interrupt_turn(provider_turn_id.to_string()).await?)
+}
+
+/// Passes a person's answer to the thread's session.
+pub(crate) async fn respond_to_request(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    response: RuntimeRequestResponse,
+) -> std::result::Result<(), SessionError> {
+    Ok(live_session(orchestrator, thread_id)?
+        .respond(response)
+        .await?)
+}
+
+/// Marks background work as waited for (or not), and returns the ids that are running.
+pub(crate) async fn await_background_tasks(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    task_ids: Vec<String>,
+    awaited: bool,
+) -> std::result::Result<Vec<String>, SessionError> {
+    Ok(live_session(orchestrator, thread_id)?
+        .await_background_tasks(task_ids, awaited)
+        .await?)
+}
+
+/// The thread's live session, when it is the provider session the caller expects: any other has
+/// taken its place, so for the caller it is over.
+fn expected_session(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    provider_session_id: &ProviderSessionId,
+) -> std::result::Result<Arc<LiveSession>, SessionError> {
+    let live = live_session(orchestrator, thread_id)?;
+    if live.provider_session_id != *provider_session_id {
+        return Err(SessionError::NoSession);
+    }
+    Ok(live)
+}
+
+/// Starts signing the session in to an MCP server: the page to open, or `None` when the server
+/// needs no sign-in.
+pub(crate) async fn mcp_sign_in_start(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    provider_session_id: &ProviderSessionId,
+    server: String,
+) -> std::result::Result<Option<String>, SessionError> {
+    let live = expected_session(orchestrator, thread_id, provider_session_id)?;
+    Ok(live.mcp_sign_in_start(server).await?)
+}
+
+/// Finishes a sign-in with the address the server's page redirected to.
+pub(crate) async fn mcp_sign_in_complete(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    provider_session_id: &ProviderSessionId,
+    server: String,
+    callback_url: String,
+) -> std::result::Result<(), SessionError> {
+    let live = expected_session(orchestrator, thread_id, provider_session_id)?;
+    Ok(live.mcp_sign_in_complete(server, callback_url).await?)
 }
 
 /// One turn to run on a thread's session.

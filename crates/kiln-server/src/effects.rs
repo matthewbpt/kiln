@@ -16,13 +16,13 @@ use kiln_protocol::orchestration::{
     Checkpoint, CheckpointFileSummary, CheckpointStatus, CreationSource, ProviderSessionStatus,
     RunStatus,
 };
-use kiln_providers::provider::{RuntimeRequestResponse, SteerInput, TurnMessage};
+use kiln_providers::provider::{RuntimeRequestResponse, TurnMessage};
 use kiln_store::{EffectClaim, EffectLane, EffectRecord, REPLAY_SAFE_EFFECT_TYPES, Store};
 use serde_json::Value;
 use tokio::sync::{Notify, watch};
 
 use crate::orchestrator::{DispatchError, Orchestrator, failure};
-use crate::sessions;
+use crate::sessions::{self, SessionError};
 
 /// How long another worker must wait after a claim or renewal to take the effect.
 const LEASE_SECONDS: i64 = 120;
@@ -674,16 +674,14 @@ impl OrchestratorEffects {
         thread_id: &ThreadId,
         provider_turn_id: ProviderTurnId,
     ) -> Result<(), String> {
-        if let Some(live) = self.orchestrator.inner.sessions.get(thread_id.as_str()) {
+        let interrupted =
+            sessions::interrupt_turn(&self.orchestrator, thread_id, &provider_turn_id).await;
+        match interrupted {
             // A live session reports its own turns' ends; one that no longer owns the turn has
             // already ended it (or is about to commit that), so there is nothing to interrupt.
-            if !live.has_turn(provider_turn_id.as_str()) {
-                return Ok(());
-            }
-            return live
-                .interrupt_turn(provider_turn_id.to_string())
-                .await
-                .map_err(text);
+            Ok(()) | Err(SessionError::TurnOver) => return Ok(()),
+            Err(SessionError::NoSession) => {}
+            Err(error) => return Err(text(error)),
         }
         // No session at all: its process is gone (a restart). Only that turn's own run is
         // settled, and only if it is still open; a newer run is not ours.
@@ -719,33 +717,29 @@ impl OrchestratorEffects {
         else {
             return Ok(()); // a deleted thread has nobody left to steer
         };
-        let live = self
-            .orchestrator
-            .inner
-            .sessions
-            .get(thread_id.as_str())
-            .filter(|live| live.has_turn(provider_turn_id.as_str()));
-        let Some(live) = live else {
+        let message = || {
+            let message = projection
+                .messages
+                .iter()
+                .find(|m| m.id == message_id)
+                .ok_or("The steering message is missing.")?;
+            self.turn_message(message)
+        };
+        let steered =
+            sessions::steer_turn(&self.orchestrator, thread_id, &provider_turn_id, message).await;
+        match steered {
             // The turn is over: there is nobody to steer. A turn that should still be running
             // but has no session is worth a retry.
-            return match Self::open_run_of_turn(&projection, &provider_turn_id) {
-                Some(_) => {
-                    Err("The provider session is gone, so the message cannot be delivered.".into())
+            Err(SessionError::NoSession | SessionError::TurnOver) => {
+                match Self::open_run_of_turn(&projection, &provider_turn_id) {
+                    Some(_) => Err(
+                        "The provider session is gone, so the message cannot be delivered.".into(),
+                    ),
+                    None => Ok(()),
                 }
-                None => Ok(()),
-            };
-        };
-        let message = projection
-            .messages
-            .iter()
-            .find(|m| m.id == message_id)
-            .ok_or("The steering message is missing.")?;
-        live.steer_turn(SteerInput {
-            provider_turn_id: provider_turn_id.to_string(),
-            message: self.turn_message(message)?,
-        })
-        .await
-        .map_err(text)
+            }
+            steered => steered.map_err(text),
+        }
     }
 
     /// Hands a person's answer to the provider session that asked. An answer for a run that has
@@ -781,23 +775,23 @@ impl OrchestratorEffects {
         if !can_respond {
             return Ok(());
         }
-        let live = self
-            .orchestrator
-            .inner
-            .sessions
-            .get(thread_id.as_str())
-            .ok_or("The provider session is gone, so the request cannot be answered.")?;
         let decision = decision
             .and_then(|d| serde_json::to_value(d).ok())
             .and_then(|d| serde_json::from_value(d).ok());
-        live.respond(RuntimeRequestResponse {
+        let response = RuntimeRequestResponse {
             request_id: request_id.to_string(),
             decision,
             feedback,
             answers,
-        })
-        .await
-        .map_err(text)
+        };
+        sessions::respond_to_request(&self.orchestrator, thread_id, response)
+            .await
+            .map_err(|error| match error {
+                SessionError::NoSession => {
+                    "The provider session is gone, so the request cannot be answered.".into()
+                }
+                error => text(error),
+            })
     }
 
     /// Snapshots the workspace before a run, so the turn's changes can be diffed. Best effort,

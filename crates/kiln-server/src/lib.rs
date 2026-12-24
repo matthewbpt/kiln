@@ -21,6 +21,8 @@ mod branch_names;
 mod capability_models;
 pub mod cli;
 pub mod editor;
+#[cfg(test)]
+mod effect_result_tests;
 pub mod effects;
 pub mod environment;
 pub mod git_actions;

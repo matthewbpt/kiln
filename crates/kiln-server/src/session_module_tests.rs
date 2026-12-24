@@ -5,21 +5,25 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use kiln_protocol::ids::RunId;
+use kiln_protocol::ids::{ProviderSessionId, ProviderTurnId, RunId, ThreadId};
 use kiln_protocol::orchestration::{
     CreationSource, ProviderSessionStatus, RunStatus, ThreadProjection,
 };
 use kiln_providers::background::{
     BackgroundKind, BackgroundTask, NoticeOutcome, NoticeSource, WakeNotice,
 };
+use kiln_providers::error::ProviderError;
 use kiln_providers::events::{CodexSubagent, ItemStatus, ProviderEvent};
 use kiln_providers::models::{ModelSelection, OptionValue};
-use kiln_providers::provider::{NativeThread, TurnMessage};
+use kiln_providers::provider::{NativeThread, RuntimeRequestResponse, TurnMessage};
 use serde_json::{Value, json};
 
 use crate::session_harness::SessionHarness;
-use crate::session_harness::fake_provider::{Step, hold_at, reply};
-use crate::sessions::{Turn, run_turn};
+use crate::session_harness::fake_provider::{Step, approval_then_reply, hold_at, reply};
+use crate::sessions::{
+    SessionError, Turn, await_background_tasks, interrupt_turn, mcp_sign_in_complete,
+    mcp_sign_in_start, respond_to_request, run_turn, steer_turn,
+};
 
 /// Asks the module to run `run_id`, as the effect handler does for a run that is starting.
 async fn request(
@@ -551,4 +555,209 @@ async fn opening_again_invalidates_the_threads_previous_mcp_token() {
 
     assert!(tokens.resolve(&token(0)).is_none());
     assert!(tokens.resolve(&token(1)).is_some());
+}
+
+fn steering() -> TurnMessage {
+    TurnMessage {
+        message_id: "steering".into(),
+        text: "and this".into(),
+        attachments: Vec::new(),
+    }
+}
+
+/// Steers `turn`, recording whether the module asked for the message.
+async fn steer(
+    harness: &SessionHarness,
+    turn: &ProviderTurnId,
+    asked: &AtomicBool,
+) -> Result<(), SessionError> {
+    let thread_id = ThreadId::from("t-1");
+    steer_turn(&harness.orchestrator, &thread_id, turn, || {
+        asked.store(true, Ordering::SeqCst);
+        Ok(steering())
+    })
+    .await
+}
+
+async fn interrupt(harness: &SessionHarness, turn: &ProviderTurnId) -> Result<(), SessionError> {
+    let thread_id = ThreadId::from("t-1");
+    interrupt_turn(&harness.orchestrator, &thread_id, turn).await
+}
+
+fn provider_turn(harness: &SessionHarness, turn: usize) -> ProviderTurnId {
+    harness.fake.turns()[turn].provider_turn_id.as_str().into()
+}
+
+#[tokio::test]
+async fn steer_and_interrupt_say_there_is_no_session() {
+    let harness = SessionHarness::new().await;
+    harness.create_thread("t-1").await;
+    let turn = ProviderTurnId::from("turn");
+    let asked = AtomicBool::new(false);
+
+    let steered = steer(&harness, &turn, &asked).await;
+    let interrupted = interrupt(&harness, &turn).await;
+
+    assert!(matches!(steered, Err(SessionError::NoSession)));
+    assert!(matches!(interrupted, Err(SessionError::NoSession)));
+    assert!(!asked.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn steer_and_interrupt_say_the_turn_is_over() {
+    let harness = SessionHarness::new().await;
+    thread_with_session(&harness, "t-1").await;
+    let turn = provider_turn(&harness, 0);
+    let asked = AtomicBool::new(false);
+
+    let steered = steer(&harness, &turn, &asked).await;
+    let interrupted = interrupt(&harness, &turn).await;
+
+    assert!(matches!(steered, Err(SessionError::TurnOver)));
+    assert!(matches!(interrupted, Err(SessionError::TurnOver)));
+    assert!(!asked.load(Ordering::SeqCst));
+    assert!(harness.fake.steers().is_empty());
+    assert!(harness.fake.interrupts().is_empty());
+}
+
+#[tokio::test]
+async fn steer_and_interrupt_reach_a_live_turn() {
+    let harness = SessionHarness::new().await;
+    harness.create_thread("t-1").await;
+    harness.fake.script(|ctx| hold_at(ctx, "go", "done"));
+    let run_id = harness.send("t-1", "hello").await;
+    request(
+        &harness,
+        "t-1",
+        &run_id,
+        harness.workspace(),
+        false,
+        async {},
+    )
+    .await
+    .unwrap();
+    let turn = provider_turn(&harness, 0);
+    let asked = AtomicBool::new(false);
+
+    steer(&harness, &turn, &asked).await.unwrap();
+    interrupt(&harness, &turn).await.unwrap();
+
+    assert_eq!(
+        harness.fake.steers(),
+        [(turn.to_string(), "and this".to_owned())]
+    );
+    assert_eq!(harness.fake.interrupts(), [turn.to_string()]);
+    harness
+        .wait_for_run("t-1", &run_id, RunStatus::Interrupted)
+        .await;
+}
+
+fn accept(request_id: &str) -> RuntimeRequestResponse {
+    RuntimeRequestResponse {
+        request_id: request_id.into(),
+        decision: None,
+        feedback: Some("go on".into()),
+        answers: None,
+    }
+}
+
+#[tokio::test]
+async fn an_answer_reaches_the_session() {
+    let harness = SessionHarness::new().await;
+    harness.create_thread("t-1").await;
+    harness
+        .fake
+        .script(|ctx| approval_then_reply(ctx, "request-1", "done"));
+    let run_id = harness.send("t-1", "hello").await;
+    request(
+        &harness,
+        "t-1",
+        &run_id,
+        harness.workspace(),
+        false,
+        async {},
+    )
+    .await
+    .unwrap();
+
+    respond_to_request(&harness.orchestrator, &"t-1".into(), accept("request-1"))
+        .await
+        .unwrap();
+
+    assert_eq!(harness.fake.responses()[0].request_id, "request-1");
+    harness
+        .wait_for_run("t-1", &run_id, RunStatus::Completed)
+        .await;
+}
+
+#[tokio::test]
+async fn an_answer_with_no_session_says_so() {
+    let harness = SessionHarness::new().await;
+    harness.create_thread("t-1").await;
+
+    let answered =
+        respond_to_request(&harness.orchestrator, &"t-1".into(), accept("request-1")).await;
+
+    assert!(matches!(answered, Err(SessionError::NoSession)));
+    assert!(harness.fake.responses().is_empty());
+}
+
+#[tokio::test]
+async fn awaiting_background_tasks_reaches_the_live_session() {
+    let harness = SessionHarness::new().await;
+    harness.create_thread("t-1").await;
+    let thread_id = ThreadId::from("t-1");
+    let tasks = vec!["shell-1".to_owned(), "other".to_owned()];
+    harness.fake.set_background(&["shell-1"]);
+
+    let without =
+        await_background_tasks(&harness.orchestrator, &thread_id, tasks.clone(), true).await;
+    assert!(matches!(without, Err(SessionError::NoSession)));
+
+    let run_id = harness.send("t-1", "first").await;
+    finish(&harness, "t-1", &run_id).await;
+    let matched = await_background_tasks(&harness.orchestrator, &thread_id, tasks, true)
+        .await
+        .unwrap();
+
+    assert_eq!(matched, ["shell-1"]);
+    harness
+        .wait_for("t-1", |p| {
+            p.provider_threads.iter().any(|thread| {
+                let tasks = thread.pending_background_tasks.as_ref();
+                tasks.is_some_and(|tasks| !tasks.is_empty())
+            })
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_sign_in_aimed_at_another_session_is_refused() {
+    let harness = SessionHarness::new().await;
+    thread_with_session(&harness, "t-1").await;
+    let thread_id = ThreadId::from("t-1");
+    let projection = harness.projection("t-1").await;
+    let live = projection.provider_sessions[0].id.clone();
+    let other = ProviderSessionId::from("another-session");
+    let orchestrator = &harness.orchestrator;
+    let start = |session| mcp_sign_in_start(orchestrator, &thread_id, session, "linear".into());
+    let complete = |session| {
+        let callback = "http://localhost/?code=1".into();
+        mcp_sign_in_complete(orchestrator, &thread_id, session, "linear".into(), callback)
+    };
+
+    assert!(matches!(start(&other).await, Err(SessionError::NoSession)));
+    assert!(matches!(
+        complete(&other).await,
+        Err(SessionError::NoSession)
+    ));
+    // The fake cannot sign in: that it says so is the request having reached it.
+    assert!(matches!(
+        start(&live).await,
+        Err(SessionError::Provider(ProviderError::Unsupported { .. }))
+    ));
+    assert!(matches!(
+        complete(&live).await,
+        Err(SessionError::Provider(ProviderError::Unsupported { .. }))
+    ));
 }
