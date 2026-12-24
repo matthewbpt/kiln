@@ -286,6 +286,7 @@ async fn declined_write_is_denied_and_the_reply_streams() {
                 TurnItemKind::AssistantMessage {
                     text,
                     streaming: true,
+                    ..
                 } => Some(text.clone()),
                 _ => None,
             },

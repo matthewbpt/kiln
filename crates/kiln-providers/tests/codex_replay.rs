@@ -1866,3 +1866,37 @@ async fn an_async_question_is_offered_as_choices_answered_by_message() {
         "{seen:?}"
     );
 }
+
+#[tokio::test]
+async fn an_async_message_without_choices_streams_and_keeps_its_delivery() {
+    let mut frames = native_fixture("simple");
+    for entry in &mut frames {
+        if let Some(item) = entry.pointer_mut("/frame/params/item")
+            && item["type"] == "agentMessage"
+        {
+            item["delivery"] = json!("async");
+        }
+    }
+    let replay = replay_frames(&frames);
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen: Vec<Value> = collect_turn(&mut events)
+        .await
+        .iter()
+        .map(json_of)
+        .collect();
+    replay.script.finished().await.unwrap();
+    session.close().await;
+    let replies: Vec<_> = seen
+        .iter()
+        .filter(|e| e["turnItem"]["type"] == "assistant_message")
+        .collect();
+    assert!(replies.len() > 2, "{seen:?}");
+    assert!(
+        replies.iter().all(|e| e["turnItem"]["delivery"] == "async"),
+        "{replies:?}"
+    );
+}

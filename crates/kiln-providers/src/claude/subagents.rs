@@ -493,6 +493,7 @@ impl Subagents {
             let kind = TurnItemKind::AssistantMessage {
                 text: result,
                 streaming: false,
+                delivery: None,
             };
             let id = format!("task:{task_id}:result");
             emit_item(

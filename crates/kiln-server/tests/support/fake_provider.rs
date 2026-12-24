@@ -568,6 +568,7 @@ pub fn assistant(ctx: &TurnCtx, id: &str, text: &str, streaming: bool) -> Step {
             kind: TurnItemKind::AssistantMessage {
                 text: text.to_owned(),
                 streaming,
+                delivery: None,
             },
         },
     })

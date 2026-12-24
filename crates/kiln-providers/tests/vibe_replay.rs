@@ -289,7 +289,9 @@ async fn stop_sends_session_cancel_and_the_turn_is_interrupted() {
     assert!(terminal.failure.is_none());
     let last_reply = seen.iter().rev().find_map(|e| match e {
         ProviderEvent::TurnItemUpdated { turn_item } => match &turn_item.kind {
-            TurnItemKind::AssistantMessage { text, streaming } => Some((text.clone(), *streaming)),
+            TurnItemKind::AssistantMessage {
+                text, streaming, ..
+            } => Some((text.clone(), *streaming)),
             _ => None,
         },
         _ => None,

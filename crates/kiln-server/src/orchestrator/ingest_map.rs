@@ -860,6 +860,7 @@ mod tests {
                 TurnItemKind::AssistantMessage {
                     text: "hi".into(),
                     streaming: true,
+                    delivery: None,
                 },
                 ItemStatus::Running,
             ),
@@ -1104,6 +1105,7 @@ mod tests {
             TurnItemKind::AssistantMessage {
                 text: "hi".into(),
                 streaming: false,
+                delivery: None,
             },
             TurnItemKind::SystemNotice {
                 message: "plain".into(),

@@ -3162,7 +3162,7 @@ impl AppState {
     ) -> Option<Command> {
         let lone = self
             .pending_question_questions(request)
-            .is_some_and(|questions| questions.len() == 1 && !questions[0].multi_select);
+            .is_some_and(|questions| question::answered_by_one_pick(&questions));
         if lone {
             // A second click on the same option must send it, not clear it.
             self.question_drafts.remove(request);

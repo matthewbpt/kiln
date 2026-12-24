@@ -68,9 +68,10 @@ pub(crate) struct ActiveTurn {
     /// Items in the order they first appeared, so settling is deterministic.
     order: Vec<String>,
     pending: PendingRequests<PendingCodexRequest>,
-    /// Agent messages with `delivery: "async"`: shown when complete, not streamed, as their
-    /// completion may turn out to be a question.
+    /// Agent messages with `delivery: "async"`.
     async_messages: HashSet<String>,
+    /// Those that started with choices: the question replaces them, so they do not stream.
+    asking: HashSet<String>,
     /// Running command processes by item id, to terminate on interrupt.
     processes: HashMap<String, String>,
     interrupted: bool,
@@ -122,6 +123,7 @@ impl ActiveTurn {
             order: Vec::new(),
             pending: PendingRequests::default(),
             async_messages: HashSet::new(),
+            asking: HashSet::new(),
             processes: HashMap::new(),
             interrupted: false,
             failure: None,
@@ -225,7 +227,12 @@ impl ActiveTurn {
         self.publish(item, out);
     }
 
-    fn publish(&mut self, item: TurnItem, out: &mut Events) {
+    fn publish(&mut self, mut item: TurnItem, out: &mut Events) {
+        if let TurnItemKind::AssistantMessage { delivery, .. } = &mut item.kind
+            && self.async_messages.contains(&item.id)
+        {
+            *delivery = Some("async".into());
+        }
         out.push(ProviderEvent::TurnItemUpdated {
             turn_item: item.clone(),
         });
@@ -272,7 +279,7 @@ impl ActiveTurn {
             "item/agentMessage/delta"
                 if !params["itemId"]
                     .as_str()
-                    .is_some_and(|id| self.async_messages.contains(id)) =>
+                    .is_some_and(|id| self.asking.contains(id)) =>
             {
                 self.append_text(params, TextKind::Assistant, "", out);
             }
@@ -327,12 +334,13 @@ impl ActiveTurn {
             "agentMessage" => {
                 if item["delivery"] == "async" {
                     self.async_messages.insert(id.to_owned());
-                    if !completed {
-                        return;
-                    }
                     if let Some(questions) = item["questions"].as_array().filter(|q| !q.is_empty())
                     {
-                        self.ask_by_message(id, questions, out);
+                        if completed {
+                            self.ask_by_message(id, questions, out);
+                        } else {
+                            self.asking.insert(id.to_owned());
+                        }
                         return;
                     }
                 }
@@ -1222,7 +1230,11 @@ enum TextKind {
 impl TextKind {
     fn make(self, text: String, streaming: bool) -> TurnItemKind {
         match self {
-            Self::Assistant => TurnItemKind::AssistantMessage { text, streaming },
+            Self::Assistant => TurnItemKind::AssistantMessage {
+                text,
+                streaming,
+                delivery: None,
+            },
             Self::Reasoning => TurnItemKind::Reasoning { text, streaming },
             Self::Plan => TurnItemKind::ProposedPlan {
                 markdown: text,

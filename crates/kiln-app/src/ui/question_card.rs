@@ -8,7 +8,7 @@ use gpui_kit::*;
 
 use super::Workspace;
 use super::thread_view::CONTENT_MAX_WIDTH;
-use crate::model::question::{Question, is_option_selected};
+use crate::model::question::{Question, answered_by_one_pick, is_option_selected};
 use crate::model::{ItemKind, QuestionState, RequestId};
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -57,7 +57,7 @@ impl Workspace {
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let lone = questions.len() == 1 && !questions[0].multi_select;
+        let lone = answered_by_one_pick(questions);
         let mut body = div().flex().flex_col().gap_2();
         for question in questions {
             let draft = self.state.question_draft(request, &question.id).cloned();

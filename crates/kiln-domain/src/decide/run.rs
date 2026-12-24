@@ -268,7 +268,7 @@ struct Reply {
     attachments: Vec<Value>,
 }
 
-fn said(value: &Value) -> Option<&str> {
+fn non_blank(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
@@ -289,11 +289,11 @@ fn reply_by_message(
             Value::Array(items) if !items.is_empty() => Some(
                 items
                     .iter()
-                    .map(said)
+                    .map(non_blank)
                     .collect::<Option<Vec<_>>>()?
                     .join(", "),
             ),
-            value => said(value).map(str::to_owned),
+            value => non_blank(value).map(str::to_owned),
         }
     };
     let answered = |id: &str| answers.and_then(|answers| answers.get(id));

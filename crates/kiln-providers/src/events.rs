@@ -295,6 +295,9 @@ pub enum TurnItemKind {
     AssistantMessage {
         text: String,
         streaming: bool,
+        /// `async`: sent beside the turn's work, so it is not the turn's answer.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delivery: Option<String>,
     },
     Reasoning {
         text: String,
