@@ -178,6 +178,7 @@ struct Hub {
 impl Hub {
     /// Publishes `update`: a retained value equal to the one held is dropped.
     fn broadcast(&mut self, update: Update) {
+        // Locates only threads of held projects, so none of an environment not admitted.
         self.locate_threads(&update);
         if self.retained.publish(&update) {
             self.send(update);
@@ -186,8 +187,9 @@ impl Hub {
 
     /// Sends a retained value even if it is the one held, to undo what the window shows.
     fn reassert(&mut self, update: Update) {
-        self.retained.reassert(&update);
-        self.send(update);
+        if self.retained.reassert(&update) {
+            self.send(update);
+        }
     }
 
     fn send(&mut self, update: Update) {
@@ -401,9 +403,13 @@ impl Shared {
             self.broadcast(Update::EnvironmentRemoved(EnvironmentId::new(id)));
         }
         for (id, client) in current {
-            watchers
-                .entry(id)
-                .or_insert_with(|| self.handle.spawn(watch_environment(self.clone(), client)));
+            watchers.entry(id).or_insert_with_key(|id| {
+                // Before the watcher starts: anything it publishes has to be accepted.
+                let mut hub = self.hub.lock().unwrap();
+                hub.retained.admit(EnvironmentId::new(id));
+                drop(hub);
+                self.handle.spawn(watch_environment(self.clone(), client))
+            });
         }
     }
 
@@ -801,6 +807,11 @@ async fn read_machine_access(shared: &Arc<Shared>, client: &Arc<EnvironmentClien
             // Kiln's descriptor capability (LINK2); a T3 server has none.
             .contains_key("kilnRemoteWorktreeTasks")
     });
+    // Removed and added again while this was reading: the answer is about the old client.
+    let current = shared.registry.get(&client.environment_id());
+    if current.is_some_and(|current| !Arc::ptr_eq(&current, client)) {
+        return;
+    }
     shared.broadcast(Update::MachineAccess {
         environment_id: EnvironmentId::new(client.environment_id()),
         access: crate::model::EnvironmentAccess {
