@@ -51,6 +51,7 @@ pub(super) fn plan_delivery(
     parent_run: Option<&Run>,
     task: &Subagent,
     updated: Subagent,
+    caps: &Caps,
     ids: &mut dyn IdSource,
 ) -> DeliveryPlan {
     use CompletionDeliveryState::{Acknowledged, Claimed, Delivered, Disposed, Pending};
@@ -66,6 +67,10 @@ pub(super) fn plan_delivery(
     };
     if matches!(state(&updated), Some(Acknowledged | Delivered | Disposed)) {
         return unchanged(updated);
+    }
+    // Nothing can be sent to a Terminal thread: its agent collects the result itself.
+    if caps.terminal {
+        return unchanged(with_delivery(updated, Disposed));
     }
     let Some(parent_run) = parent_run else {
         return unchanged(with_delivery(updated, Disposed));
@@ -494,7 +499,7 @@ pub(super) fn record_result(
         .run_id
         .as_ref()
         .and_then(|id| parent.runs.iter().find(|run| &run.id == id));
-    let delivery = plan_delivery(parent, parent_run, task, updated, ids);
+    let delivery = plan_delivery(parent, parent_run, task, updated, caps, ids);
     let mut ctx = Ctx::new(
         parent.clone(),
         caps,

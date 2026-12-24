@@ -112,7 +112,7 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
         "t3_background_wait",
         ToolId::BackgroundWait,
         Access::ReadsAsCaller,
-        Visibility::ThreadsWithBackgroundWait,
+        Visibility::ThreadsWith(Capability::BackgroundWait),
         None,
     ),
     (
@@ -290,7 +290,8 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
         "t3_worktree_handoff",
         ToolId::WorktreeHandoff,
         Access::ActsAsCaller,
-        Visibility::ThreadsOnly,
+        // It ends the session and continues with a message.
+        Visibility::ThreadsWith(Capability::LiveSession),
         Some(Capability::Worktree),
     ),
     (
@@ -346,7 +347,8 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
         "watch_pull_request",
         ToolId::WatchPullRequest,
         Access::WritesThreads,
-        Visibility::Everyone,
+        // It wakes the agent with a message.
+        Visibility::OutsideOrThreadsWith(Capability::LiveSession),
         Some(Capability::PullRequests),
     ),
     (

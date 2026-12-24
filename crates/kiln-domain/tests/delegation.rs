@@ -240,6 +240,50 @@ fn a_terminal_threads_delegated_child_takes_its_task() {
     assert_eq!(child.messages[0].text, "find the bug");
 }
 
+/// Nothing can be sent to a Terminal thread: its agent reads the result itself.
+#[test]
+fn a_terminal_threads_task_settles_without_a_wake() {
+    for (wake, parent_ended) in [
+        (Some("always"), false),
+        (Some("settled_only"), false),
+        (Some("settled_only"), true),
+    ] {
+        let mut world = World::with_running_parent();
+        world.caps.terminal = true;
+        world.dispatch(delegate_command(wake)).unwrap();
+        child_started(&mut world);
+        child_says(&mut world, "the bug is in parse()");
+        child_finishes(&mut world, TurnOutcome::Completed);
+        if parent_ended {
+            world.threads.get_mut(&ThreadId::from(PARENT)).unwrap().runs[0].status =
+                RunStatus::Completed;
+        }
+        world.settle_child().unwrap();
+
+        let parent = world.parent();
+        let task = &parent.subagents[0];
+        assert_eq!(task.result.as_deref(), Some("the bug is in parse()"));
+        assert_eq!(task.status, ItemStatus::Completed);
+        let delivery = task.completion_delivery.as_ref().unwrap();
+        assert_eq!(delivery.state, CompletionDeliveryState::Disposed);
+        assert_eq!(parent.runs.len(), 1);
+        assert!(parent.runs[0].delegated_completion.is_none());
+
+        // Neither a repeat nor a wait that ran out offers it again.
+        assert!(world.settle_child().unwrap().events.is_empty());
+        if wake == Some("settled_only") {
+            world
+                .dispatch(json!({
+                    "type": "delegated_task.wake-policy", "commandId": "c-wake",
+                    "parentThreadId": PARENT, "taskId": task_id(), "completionWake": "always",
+                }))
+                .unwrap();
+        }
+        assert_eq!(world.parent().runs.len(), 1);
+        assert_eq!(world.child().runs[0].status, RunStatus::Completed);
+    }
+}
+
 #[test]
 fn delegating_creates_a_child_thread_linked_to_the_parent_run_and_node() {
     let mut world = World::with_running_parent();

@@ -20,7 +20,7 @@ use kiln_protocol::ids::{
     self, ProviderInstanceId, ProviderSessionId, ProviderTurnId, RunId, RuntimeRequestId, ThreadId,
 };
 use kiln_protocol::orchestration::{
-    Actor, ChatAttachment, ContextHandoff, CreationSource, HandoffStrategy, ProviderRef,
+    Actor, AppThread, ChatAttachment, ContextHandoff, CreationSource, HandoffStrategy, ProviderRef,
     ProviderSessionStatus, Run, ThreadProjection,
 };
 use kiln_protocol::time::Timestamp;
@@ -930,6 +930,31 @@ fn warned(orchestrator: &Orchestrator, projection: &ThreadProjection, run: &Run)
         .is_some_and(|message| message.created_by == Actor::User && message.created_at > since)
 }
 
+/// What the MCP token of the thread's own agent may do.
+pub(crate) fn mcp_grant(
+    orchestrator: &Orchestrator,
+    thread: &AppThread,
+    provider_session_id: &str,
+) -> kiln_mcp::TokenGrant {
+    let grant = kiln_mcp::TokenGrant::new(
+        orchestrator.environment_id(),
+        kiln_mcp::ThreadCaller {
+            thread_id: thread.id.clone(),
+            project_id: thread.project_id.clone(),
+            provider_session_id: provider_session_id.to_owned(),
+        },
+        kiln_mcp::Modes {
+            runtime_mode: thread.runtime_mode,
+            interaction_mode: thread.interaction_mode,
+        },
+    );
+    // An agent in a thread a peer link started stays within that link's fence.
+    match &thread.link_origin {
+        Some(origin) => grant.with_link_origin(origin.clone()),
+        None => grant,
+    }
+}
+
 /// The thread's live session, opening (or reopening) it when needed. `terminal_head` is where
 /// another program left the conversation: the open session does not know, so it is replaced.
 async fn session_for(
@@ -984,25 +1009,10 @@ async fn session_for(
     };
     let mcp = orchestrator.inner.mcp_endpoint.get().map(|endpoint| {
         orchestrator.inner.mcp_tokens.revoke_thread(&thread.id);
-        let mut grant = kiln_mcp::TokenGrant::new(
-            orchestrator.environment_id(),
-            kiln_mcp::ThreadCaller {
-                thread_id: thread.id.clone(),
-                project_id: thread.project_id.clone(),
-                provider_session_id: provider_session_id.to_string(),
-            },
-            kiln_mcp::Modes {
-                runtime_mode: thread.runtime_mode,
-                interaction_mode: thread.interaction_mode,
-            },
-        );
+        let mut grant = mcp_grant(orchestrator, thread, provider_session_id.as_str());
         // Claude can hold its thread in Working for background work (`t3_background_wait`).
         if spec.driver == "claudeAgent" {
             grant = grant.with_capability(kiln_mcp::Capability::BackgroundWait);
-        }
-        // An agent in a thread a peer link started stays within that link's fence.
-        if let Some(origin) = &thread.link_origin {
-            grant = grant.with_link_origin(origin.clone());
         }
         let issued = orchestrator.inner.mcp_tokens.issue(grant);
         McpServerConfig {
