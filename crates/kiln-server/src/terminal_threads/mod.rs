@@ -2,12 +2,14 @@
 //! server runs in the thread's reserved terminal.
 //!
 //! This module creates them, tells a client what surface a thread has, and ends the CLI with the
-//! thread; [`cli`] starts the CLI, and [`recording`] turns its hooks into runs. That a thread is one is a row in the store, written with the
-//! thread itself. What such a thread refuses, the domain decides
+//! thread; [`cli`] starts the CLI, [`recording`] turns its hooks into runs, and [`watch`] finds out
+//! what the hooks don't say. That a thread is one is a row in the store, written with the thread
+//! itself. What such a thread refuses, the domain decides
 //! (`kiln_domain::Caps::terminal`), and the session module opens no session for one.
 
 mod cli;
 mod recording;
+mod watch;
 
 use kiln_protocol::auth::AuthScope;
 use kiln_protocol::ids::ThreadId;

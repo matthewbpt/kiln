@@ -3,7 +3,7 @@
 
 mod support;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -14,8 +14,17 @@ use support::telegram::{OWNER, until};
 
 /// A recorded session's payloads, in order.
 fn recorded(name: &str) -> Vec<Value> {
+    fixture("claude-hooks", name)
+}
+
+/// The rows Claude wrote to a recorded session's transcript, in order.
+fn rows(name: &str) -> Vec<Value> {
+    fixture("claude-transcripts", name)
+}
+
+fn fixture(folder: &str, name: &str) -> Vec<Value> {
     let path = format!(
-        "{}/tests/fixtures/claude-hooks/{name}.ndjson",
+        "{}/tests/fixtures/{folder}/{name}.ndjson",
         env!("CARGO_MANIFEST_DIR")
     );
     let text = std::fs::read_to_string(path).unwrap();
@@ -75,6 +84,50 @@ impl Scene {
                 assert_eq!(status, 204, "{payload}");
             }
         }
+    }
+
+    /// The transcript Claude keeps of this launch's session.
+    fn transcript(&self) -> PathBuf {
+        let session = self.launch.option("--session-id").unwrap();
+        let folder = self.cli.config.path().join("projects/-work-repo");
+        std::fs::create_dir_all(&folder).unwrap();
+        folder.join(format!("{session}.jsonl"))
+    }
+
+    /// `payloads`, naming this launch's transcript.
+    fn here(&self, payloads: &[Value]) -> Vec<Value> {
+        let mut payloads = payloads.to_vec();
+        for payload in &mut payloads {
+            payload["transcript_path"] = json!(self.transcript());
+        }
+        payloads
+    }
+
+    /// Has Claude add rows to the transcript, as of now.
+    fn write_rows(&self, rows: &[Value]) {
+        use std::io::Write as _;
+        let mut lines = String::new();
+        for row in rows {
+            let mut row = row.clone();
+            if row["timestamp"].is_string() {
+                row["timestamp"] = json!(chrono::Utc::now());
+            }
+            lines += &format!("{row}\n");
+        }
+        let mut file = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.transcript())
+            .unwrap();
+        file.write_all(lines.as_bytes()).unwrap();
+    }
+
+    /// Has the CLI set its terminal's title.
+    async fn title(&self, title: &str) {
+        let step = self
+            .launch
+            .tell(&format!("printf '\\033]0;%s\\007' '{title}'"));
+        self.launch.finished(step).await;
     }
 
     async fn now(&mut self) -> Value {
@@ -389,6 +442,188 @@ async fn a_new_prompt_closes_a_run_left_open() {
     assert_eq!(statuses(&thread), ["interrupted", "completed"]);
 }
 
+/// Esc fires no hook: only the transcript tells.
+#[tokio::test]
+async fn esc_during_a_tool_call_or_a_reply_interrupts_the_run() {
+    for name in ["esc-in-tool", "esc-in-reply"] {
+        let mut scene = Scene::start().await;
+        let written = rows(name);
+        let interrupted = |row: &Value| row.to_string().contains("[Request interrupted by user");
+        let esc = written.iter().position(interrupted).unwrap();
+        scene.play(&scene.here(&recorded(name))).await;
+        scene.write_rows(&written[..esc]);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(statuses(&scene.now().await), ["running"], "{name}");
+
+        scene.write_rows(&written[esc..]);
+        let thread = scene.after(1).await;
+        assert_eq!(statuses(&thread), ["interrupted"], "{name}");
+        assert!(items(&thread, "error").is_empty());
+        for call in items(&thread, "command_execution") {
+            assert_ne!(call["status"], "running");
+        }
+        scene
+            .when("ready", |thread| {
+                thread["providerSessions"][0]["status"] == "ready"
+            })
+            .await;
+        assert_eq!(scene.shell().await["status"], "interrupted");
+
+        // The CLI goes on, and the row stays where it is.
+        scene
+            .play(&scene.here(&[typed("p2", "again"), stop("p2", "ok")]))
+            .await;
+        let thread = scene.after(2).await;
+        assert_eq!(statuses(&thread), ["interrupted", "completed"], "{name}");
+    }
+}
+
+/// Claude then puts the prompt back in its input, and tells nobody but the terminal's title.
+#[tokio::test]
+async fn esc_before_claude_did_anything_interrupts_the_run() {
+    let mut scene = Scene::start().await;
+    scene.title("✳ Claude Code").await;
+    scene.title("◐ Claude Code").await;
+    scene.play(&scene.here(&recorded("esc-before-reply"))).await;
+    scene.write_rows(&rows("esc-before-reply"));
+    scene.title("◑ River story").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(statuses(&scene.now().await), ["running"]);
+    scene.title("✳ River story").await;
+    let thread = scene.after(1).await;
+    assert_eq!(statuses(&thread), ["interrupted"]);
+}
+
+#[tokio::test]
+async fn a_title_that_says_idle_ends_no_turn_that_waits_for_the_user_or_finishes_by_itself() {
+    let mut scene = Scene::start().await;
+    // Claude never looked at work: the title does not mean what it did.
+    scene.title("✳ Claude Code").await;
+    scene.play(&[typed("p1", "one")]).await;
+    scene.title("✳ Other").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(statuses(&scene.now().await), ["running"]);
+
+    // A permission prompt or a question looks idle.
+    scene.title("◐ Other").await;
+    let ask = json!({"tool_use_id": "t1", "tool_name": "AskUserQuestion", "tool_input": {}});
+    scene.play(&[payload("PreToolUse", "p1", ask)]).await;
+    scene.title("✳ Other").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(statuses(&scene.now().await), ["running"]);
+    scene.play(&[stop("p1", "done")]).await;
+    scene.after(1).await;
+
+    // The hook may come after the title.
+    scene.title("◐ Other").await;
+    scene.play(&[typed("p2", "two")]).await;
+    scene.title("✳ Other").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    scene.play(&[stop("p2", "done")]).await;
+    assert_eq!(statuses(&scene.after(2).await), ["completed"; 2]);
+}
+
+#[tokio::test]
+async fn unknown_and_broken_transcript_rows_are_ignored() {
+    let mut scene = Scene::start().await;
+    scene.play(&scene.here(&[typed("p1", "one")])).await;
+    let mut said = rows("esc-in-tool")
+        .into_iter()
+        .rfind(|row| row.to_string().contains("[Request interrupted by user"))
+        .unwrap();
+    let with = |key: &str, value: Value| {
+        let mut row = said.clone();
+        row["promptId"] = json!("p1");
+        row[key] = value;
+        row
+    };
+    let ignored = [
+        with("promptId", json!("p0")),
+        with("promptId", Value::Null),
+        with("isSidechain", json!(true)),
+        // The user typed the same words.
+        with("origin", json!({"kind": "human"})),
+        with(
+            "message",
+            json!({"content": "[Request interrupted by user]"}),
+        ),
+        with("message", json!([7])),
+        with("type", json!("brand-new")),
+        json!([1, 2]),
+        json!("text"),
+    ];
+    scene.write_rows(&ignored);
+    let file = scene.transcript();
+    let add = |text: &[u8]| {
+        use std::io::Write as _;
+        let mut file = std::fs::File::options().append(true).open(&file).unwrap();
+        file.write_all(text).unwrap();
+    };
+    add(b"not json\n\xff\xfe\n\n");
+    said["promptId"] = json!("p1");
+    let line = said.to_string();
+    let (start, end) = line.split_at(100);
+    // Read while it is being written.
+    add(start.as_bytes());
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(statuses(&scene.now().await), ["running"]);
+    add(format!("{end}\n").as_bytes());
+    assert_eq!(statuses(&scene.after(1).await), ["interrupted"]);
+}
+
+fn notices(thread: &Value) -> Vec<&str> {
+    items(thread, "system_notice")
+        .iter()
+        .map(|notice| notice["message"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_cli_that_is_used_but_reports_nothing_gets_one_notice() {
+    let mut scene = Scene::start().await;
+    let written = rows("hooks-off");
+    let prompt = written
+        .iter()
+        .position(|row| !row["origin"].is_null())
+        .unwrap();
+    // Left by an earlier launch of the session.
+    let mut old = written[prompt].clone();
+    old["timestamp"] = json!("2026-01-01T00:00:00.000Z");
+    std::fs::write(scene.transcript(), format!("{old}\n")).unwrap();
+    // `!ls` and `/model` have no prompt hook: they prove nothing.
+    scene.write_rows(&written[..prompt]);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(notices(&scene.now().await), [""; 0]);
+
+    scene.write_rows(&written[prompt..]);
+    let thread = scene
+        .when("told", |thread| !notices(thread).is_empty())
+        .await;
+    assert!(notices(&thread)[0].starts_with("Kiln can't follow this thread"));
+    let notice = items(&thread, "system_notice")[0];
+    assert_eq!(notice["runId"], Value::Null);
+    assert_eq!(notice["level"], "warning");
+    assert_eq!(thread["runs"], json!([]));
+
+    scene.write_rows(&written[prompt..]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(notices(&scene.now().await).len(), 1);
+}
+
+#[tokio::test]
+async fn a_cli_that_is_unused_or_reports_gets_no_notice() {
+    let mut scene = Scene::start().await;
+    scene.title("✳ Claude Code").await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(notices(&scene.now().await), [""; 0]);
+    let plain = recorded("plain");
+    scene.play(&plain[..1]).await;
+    scene.write_rows(&rows("hooks-off"));
+    scene.play(&plain[1..]).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(notices(&scene.after(1).await), [""; 0]);
+}
+
 #[tokio::test]
 async fn when_the_cli_exits_its_open_run_ends_and_the_session_is_stopped() {
     for (exit, outcome) in [("exit 0", "interrupted"), ("kill -9 $$", "failed")] {
@@ -617,9 +852,13 @@ async fn telegram_tells_of_a_finished_turn_as_in_a_chat_thread() {
 
 #[test]
 fn the_fixtures_name_nobody() {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-hooks");
-    for file in std::fs::read_dir(folder).unwrap() {
-        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
-        assert!(!text.contains("/Users/") && !text.contains('@'), "{text}");
+    for folder in ["claude-hooks", "claude-transcripts"] {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(folder);
+        for file in std::fs::read_dir(folder).unwrap() {
+            let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            assert!(!text.contains("/Users/") && !text.contains('@'), "{text}");
+        }
     }
 }

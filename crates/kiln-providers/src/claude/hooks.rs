@@ -4,11 +4,19 @@
 //! each payload into [`Step`]s. It knows nothing of runs: it names the turns itself, and says when
 //! one starts. Payloads were recorded from Claude Code 2.1.358; fields and events it does not know
 //! are ignored.
+//!
+//! Hooks say nothing of a turn the user stops, nor that they are turned off. For those the reader
+//! is also given new rows of the session's transcript ([`HookReader::transcript`]) and the
+//! terminal's title ([`HookReader::title`]). Both only add to the hooks: if Claude changes them,
+//! an interrupted run ends with the next prompt or the CLI instead.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
+use super::transcript::{self, RowKind};
 use super::turn::{tool_item_kind, tool_result_text};
 use crate::events::{
     FailureClass, ItemStatus, ProviderEvent, ProviderFailure, ThreadDisposition, TurnItem,
@@ -29,6 +37,9 @@ const REPORTING: [&str; 6] = [
 ];
 /// How long the CLI waits for an answer that Kiln does not hold.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long Claude must look idle before a turn it does not report on is over. A turn that ends
+/// otherwise has its hook or its row by then.
+pub const SETTLE: Duration = Duration::from_millis(1500);
 /// How much longer than Kiln holds an answer the CLI waits for it.
 const HOLD_MARGIN: Duration = Duration::from_secs(2);
 
@@ -67,6 +78,18 @@ pub enum Step {
         text: String,
     },
     Event(Box<ProviderEvent>),
+    /// The CLI is used, but its hooks do not reach Kiln: nothing of it can be recorded.
+    NotReporting,
+}
+
+/// The transcript whose new rows [`HookReader::transcript`] has a use for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wanted {
+    Nothing,
+    /// The one the hooks name.
+    File(PathBuf),
+    /// That of the session the CLI was started with; no hook has named it.
+    Launched,
 }
 
 struct Turn {
@@ -80,11 +103,23 @@ struct Turn {
     compacting: Option<TurnItem>,
     /// The turn is a `/compact` the user typed, so it ends with the compaction.
     only_compacts: bool,
+    /// The turn has called a tool.
+    used_tool: bool,
+    /// The terminal's title showed Claude at work on it.
+    seen_working: bool,
 }
 
 /// Follows one launch of the CLI through its hooks.
-#[derive(Default)]
 pub struct HookReader {
+    launched: DateTime<Utc>,
+    /// A hook has arrived.
+    heard: bool,
+    /// Kiln was told that none do.
+    told: bool,
+    /// The transcript the last hook named.
+    transcript: Option<PathBuf>,
+    /// Whether the terminal's title shows Claude at work.
+    working: bool,
     turn: Option<Turn>,
     /// The turn that ended last. Another program's Stop hook can have Claude carry on with it.
     last: Option<Turn>,
@@ -97,13 +132,108 @@ fn text(payload: &Value, key: &str) -> Option<String> {
     payload[key].as_str().map(str::to_owned)
 }
 
+/// Whether the title shows Claude at work, or idle: finished, or waiting for the user. `None`:
+/// it does not say.
+fn shows_working(title: &str) -> Option<bool> {
+    match title.chars().next()? {
+        '✳' => Some(false),
+        // The spinner, as it is and as it was in earlier versions.
+        '◐'..='◓' | '\u{2800}'..='\u{28ff}' => Some(true),
+        _ => None,
+    }
+}
+
 impl HookReader {
+    pub fn new(launched: DateTime<Utc>) -> Self {
+        HookReader {
+            launched,
+            heard: false,
+            told: false,
+            transcript: None,
+            working: false,
+            turn: None,
+            last: None,
+            queued: Vec::new(),
+        }
+    }
+
+    /// Where a row that matters now would be written.
+    pub fn wanted(&self) -> Wanted {
+        match (&self.turn, &self.transcript) {
+            (Some(_), Some(path)) => Wanted::File(path.clone()),
+            _ if !self.heard && !self.told => Wanted::Launched,
+            _ => Wanted::Nothing,
+        }
+    }
+
+    /// Reads new lines of the transcript. A line may be given twice.
+    pub fn transcript(&mut self, lines: &[u8]) -> Vec<Step> {
+        let mut out = Vec::new();
+        for row in lines
+            .split(|byte| *byte == b'\n')
+            .filter_map(transcript::read)
+        {
+            match row.kind {
+                RowKind::Interrupted => {
+                    let of_turn =
+                        |turn: &Turn| turn.prompt_id.is_some() && turn.prompt_id == row.prompt_id;
+                    if self.turn.as_ref().is_some_and(of_turn) {
+                        self.end(TurnStatus::Interrupted, None, &mut out);
+                    }
+                }
+                // Claude waits for the prompt's hook before it writes the row. An older one is
+                // from an earlier launch of the session.
+                RowKind::Prompt => {
+                    let new = row.written.is_some_and(|written| written >= self.launched);
+                    if new && !self.heard && !self.told {
+                        self.told = true;
+                        out.push(Step::NotReporting);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The terminal's title changed. Returns whether the turn may be over, to be decided by
+    /// [`Self::settled`] after [`SETTLE`].
+    pub fn title(&mut self, title: &str) -> bool {
+        if let Some(working) = shows_working(title) {
+            self.working = working;
+            if let Some(turn) = &mut self.turn {
+                turn.seen_working |= working;
+            }
+        }
+        self.withdrawn()
+    }
+
+    /// The title has stayed the same for [`SETTLE`].
+    pub fn settled(&mut self) -> Vec<Step> {
+        let mut out = Vec::new();
+        if self.withdrawn() {
+            self.end(TurnStatus::Interrupted, None, &mut out);
+        }
+        out
+    }
+
+    /// Whether the turn looks stopped before Claude had done anything: Esc then puts the prompt
+    /// back in the input, and leaves neither a hook nor a row. Once it has called a tool Claude
+    /// can be idle in a turn, waiting for the user, and a stop always leaves a row.
+    fn withdrawn(&self) -> bool {
+        let stopped = |turn: &Turn| turn.seen_working && !turn.used_tool;
+        !self.working && self.turn.as_ref().is_some_and(stopped)
+    }
+
     /// Reads one hook's payload. Payloads must come in the order the CLI sent them.
     pub fn read(&mut self, payload: &Value) -> Vec<Step> {
         let mut out = Vec::new();
+        self.heard = true;
         // A subagent's own work, not the thread's turn.
         if payload["agent_id"].is_string() {
             return out;
+        }
+        if let Some(path) = payload["transcript_path"].as_str() {
+            self.transcript = Some(path.into());
         }
         let manual = payload["trigger"] == "manual";
         match payload["hook_event_name"].as_str().unwrap_or_default() {
@@ -210,8 +340,7 @@ impl HookReader {
         out
     }
 
-    /// Begins a turn. One still open is over: a hook was missed, or the user pressed Esc, which
-    /// fires none.
+    /// Begins a turn. One still open is over: a hook was missed, or a stop went unnoticed.
     fn start(&mut self, payload: &Value, prompt: String, out: &mut Vec<Step>) {
         self.end(TurnStatus::Interrupted, None, out);
         let turn = Turn {
@@ -222,6 +351,8 @@ impl HookReader {
             compactions: 0,
             compacting: None,
             only_compacts: false,
+            used_tool: false,
+            seen_working: self.working,
         };
         out.push(Step::StartTurn {
             provider_turn_id: turn.id.clone(),
@@ -264,6 +395,7 @@ impl HookReader {
         let (Some(id), Some(turn)) = (text(payload, "tool_use_id"), self.turn_of(payload)) else {
             return;
         };
+        turn.used_tool = true;
         let name = payload["tool_name"].as_str().unwrap_or_default();
         // The input as it ran: another hook may have changed it since the call was announced.
         let mut kind = tool_item_kind(name, &payload["tool_input"]);
