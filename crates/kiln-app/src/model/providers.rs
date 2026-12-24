@@ -4,10 +4,13 @@
 //! `remove`) sent with `server.updateSettings` to this computer's server, as T3's client does.
 //!
 //! Pure: built from the server's config (`settings.providerInstances` and `providers`).
+//!
+//! Also the provider-update workflow: [`AppState`] remembers each requested update, so what may be
+//! requested and what to show of it are decided here rather than in the page.
 
 use serde_json::{Map, Value, json};
 
-use super::{ConnectionState, EnvironmentId};
+use super::{AppState, Command, ConnectionState, EnvironmentId};
 
 /// A provider update runs on the environment that reported this instance.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -125,6 +128,200 @@ impl<'a> ProviderMaintenance<'a> {
             }
             _ => Some("Update availability unknown"),
         }
+    }
+}
+
+/// An update this app asked for, kept until it finishes without an error.
+pub(super) struct RequestedUpdate {
+    /// The server's update state when it was asked, to tell when newer state overtakes an error.
+    previous_state: Value,
+    error: Option<String>,
+}
+
+impl RequestedUpdate {
+    fn is_pending(&self) -> bool {
+        self.error.is_none()
+    }
+
+    /// The error, unless the server has reported something newer: its state can arrive even when
+    /// the request's connection was lost. Read afresh each time, so the request itself is kept.
+    fn state(&self, maintenance: Option<&ProviderMaintenance>) -> ProviderUpdateRequest {
+        let Some(error) = &self.error else {
+            return ProviderUpdateRequest::Requesting;
+        };
+        let overtaken = maintenance.is_some_and(|maintenance| {
+            maintenance.update_status().is_some()
+                && maintenance.update_state() != &self.previous_state
+        });
+        if overtaken {
+            ProviderUpdateRequest::None
+        } else {
+            ProviderUpdateRequest::Failed(error.clone())
+        }
+    }
+}
+
+/// How far this app's own request for an update has got.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProviderUpdateRequest {
+    None,
+    Requesting,
+    Failed(String),
+}
+
+/// What Settings → Providers shows of a provider's updates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderUpdateStatus {
+    /// The newer version there is, labelled ("v2.1.333").
+    pub available: Option<String>,
+    /// What the server says of the last update, or the one it is running.
+    pub outcome: Option<String>,
+    /// The server has the update queued or running.
+    pub active: bool,
+    pub request: ProviderUpdateRequest,
+    /// Why this provider cannot be updated on its own; `None` when it can. A pending `request`
+    /// is not a reason.
+    pub blocker: Option<&'static str>,
+}
+
+impl AppState {
+    /// Asks for one provider's update, unless it may not be updated or is already being asked for.
+    pub fn request_provider_update(&mut self, target: ProviderUpdateTarget) -> Option<Command> {
+        let provider = self.update_target_provider(&target)?;
+        if provider["driver"] != target.driver
+            || self.individual_update_blocker(&target).is_some()
+            || self
+                .provider_updates
+                .get(&target)
+                .is_some_and(RequestedUpdate::is_pending)
+        {
+            return None;
+        }
+        self.record_update_request(&target);
+        Some(Command::UpdateProvider(target))
+    }
+
+    /// Whether **Update all** has anything to ask for.
+    pub fn can_update_all_providers(&self) -> bool {
+        self.eligible_provider_updates().next().is_some()
+    }
+
+    /// **Update all**: one batch of every eligible provider.
+    pub fn request_all_provider_updates(&mut self) -> Option<Command> {
+        let targets: Vec<_> = self.eligible_provider_updates().collect();
+        for target in &targets {
+            self.record_update_request(target);
+        }
+        (!targets.is_empty()).then_some(Command::UpdateAllProviders(targets))
+    }
+
+    /// Every provider **Update all** takes, in environment order and then the server's. An
+    /// environment with a request still pending is left out whole, so a batch never competes
+    /// with it.
+    fn eligible_provider_updates(&self) -> impl Iterator<Item = ProviderUpdateTarget> {
+        self.environments
+            .iter()
+            .filter(|environment| {
+                !self.provider_updates.iter().any(|(target, request)| {
+                    target.environment_id == environment.id && request.is_pending()
+                })
+            })
+            .filter_map(|environment| {
+                Some((environment, self.provider_settings_for(&environment.id)?))
+            })
+            .flat_map(|(environment, settings)| {
+                let access = self.can_manage_providers(&environment.id);
+                settings.providers.iter().filter_map(move |provider| {
+                    let driver = provider["driver"].as_str()?;
+                    let instance_id = provider["instanceId"].as_str()?;
+                    ProviderMaintenance::new(provider)
+                        .update_blocker(environment.connection, access)
+                        .is_none()
+                        .then(|| ProviderUpdateTarget {
+                            environment_id: environment.id.clone(),
+                            driver: driver.into(),
+                            instance_id: instance_id.into(),
+                        })
+                })
+            })
+    }
+
+    /// The answer to a requested update. An error stays, to show and to retry; without one the
+    /// server's own state says how the update went.
+    pub(super) fn finish_provider_update(
+        &mut self,
+        target: &ProviderUpdateTarget,
+        error: Option<String>,
+    ) {
+        if error.is_none() {
+            self.provider_updates.remove(target);
+        } else if let Some(request) = self.provider_updates.get_mut(target) {
+            request.error = error;
+        }
+    }
+
+    pub fn provider_update_status(&self, target: &ProviderUpdateTarget) -> ProviderUpdateStatus {
+        let maintenance = self
+            .update_target_provider(target)
+            .map(ProviderMaintenance::new);
+        let request = self
+            .provider_updates
+            .get(target)
+            .map_or(ProviderUpdateRequest::None, |request| {
+                request.state(maintenance.as_ref())
+            });
+        ProviderUpdateStatus {
+            available: maintenance.as_ref().and_then(ProviderMaintenance::latest),
+            outcome: maintenance
+                .as_ref()
+                .and_then(ProviderMaintenance::update_status),
+            active: maintenance
+                .as_ref()
+                .is_some_and(ProviderMaintenance::is_active),
+            request,
+            blocker: self.individual_update_blocker(target),
+        }
+    }
+
+    fn individual_update_blocker(&self, target: &ProviderUpdateTarget) -> Option<&'static str> {
+        let Some(environment) = self
+            .environments
+            .iter()
+            .find(|e| e.id == target.environment_id)
+        else {
+            return Some("Environment not found");
+        };
+        let Some(provider) = self.update_target_provider(target) else {
+            return Some("Provider not found");
+        };
+        ProviderMaintenance::new(provider).individual_update_blocker(
+            environment.connection,
+            self.can_manage_providers(&environment.id),
+        )
+    }
+
+    fn can_manage_providers(&self, environment: &EnvironmentId) -> Option<bool> {
+        self.environment_access(environment.as_str())?
+            .can_manage_providers()
+    }
+
+    fn update_target_provider(&self, target: &ProviderUpdateTarget) -> Option<&Value> {
+        self.provider_settings_for(&target.environment_id)?
+            .provider(&target.instance_id)
+    }
+
+    fn record_update_request(&mut self, target: &ProviderUpdateTarget) {
+        let previous_state = self
+            .update_target_provider(target)
+            .map(|provider| ProviderMaintenance::new(provider).update_state().clone())
+            .unwrap_or_default();
+        self.provider_updates.insert(
+            target.clone(),
+            RequestedUpdate {
+                previous_state,
+                error: None,
+            },
+        );
     }
 }
 
@@ -772,6 +969,9 @@ impl ProviderSettings {
 }
 
 #[cfg(test)]
+mod update_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -835,6 +1035,13 @@ mod tests {
                 .unwrap()
                 .contains("not available in this build")
         );
+    }
+
+    #[test]
+    fn rows_show_the_installed_version_over_the_reported_one() {
+        let updated = provider("claudeAgent", json!({"installedVersion": "2.1.333"}));
+        let rows = ProviderSettings::from_config(&Value::Null, &[updated]).rows();
+        assert_eq!(rows[0].version_label.as_deref(), Some("v2.1.333"));
     }
 
     #[test]
