@@ -9937,3 +9937,60 @@ fn telegram_settings_appear_only_for_a_server_that_offers_them(cx: &mut TestAppC
         assert!(window.try_find("settings-telegram").is_some());
     });
 }
+
+/// Codex's async question sits in the timeline as named buttons, the composer stays, and one
+/// click sends the answer.
+#[gpui_kit::test]
+fn a_question_asked_by_message_is_answered_from_the_timeline(cx: &mut TestAppContext) {
+    use kiln_app::model::question::Answer;
+    use kiln_app::model::{
+        ItemId, ItemKind, Question, QuestionOption, QuestionState, RequestId, TranscriptItem,
+    };
+    let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+    let option = |label: &str| QuestionOption {
+        label: label.into(),
+        description: String::new(),
+        value: None,
+    };
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("t-sidebar"),
+        items: vec![Arc::new(TranscriptItem {
+            turn: Default::default(),
+            id: ItemId::new("asked"),
+            created_at: Utc::now(),
+            kind: ItemKind::Question {
+                request_id: RequestId::new("req"),
+                questions: vec![Question {
+                    id: "0".into(),
+                    header: "Question".into(),
+                    question: "Which branch?".into(),
+                    options: vec![option("main"), option("dev")],
+                    multi_select: false,
+                    allow_custom_answer: None,
+                    initial_answer: None,
+                    required: None,
+                }],
+                state: QuestionState::Pending,
+                answers: Vec::new(),
+                by_message: true,
+            },
+        })],
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("question-card").is_none());
+        assert_eq!(window.find("message-question-req-0-1").label(), Some("dev"));
+        assert!(window.try_find("message-question-dismiss-req").is_some());
+        window.click("message-question-req-0-1", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("message-question-req-0-1").is_none());
+    });
+    let sent = commands.borrow().clone();
+    let [Command::RespondToQuestion { answers, .. }] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(answers, &[("0".to_owned(), Answer::Single("dev".into()))]);
+}

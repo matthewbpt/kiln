@@ -3,19 +3,24 @@
 
 use std::sync::Arc;
 
-use kiln_protocol::ids::{MessageId, RunId, run_signal_turn_item};
+use serde_json::{Map, Value};
+
+use kiln_protocol::ids::{
+    CommandId, MessageId, RunId, RuntimeRequestId, ThreadId, run_signal_turn_item,
+};
 use kiln_protocol::orchestration::{
-    Actor, ApprovalDecision, Command, ConversationMessage, CreationSource, EventBody, InputIntent,
-    ItemStatus, MessageRole, NodeStatus, ProviderTurnStatus, ResponseCapability, RunAttemptStatus,
-    RunInterruptRequestItem, RunInterruptResultItem, RunStatus, RuntimeRequestKind,
-    RuntimeRequestStatus, ThreadChange, TurnItem, TurnItemBody,
+    Actor, ApprovalDecision, Command, ConversationMessage, CreationSource, DispatchMode, EventBody,
+    InputIntent, ItemStatus, KnownTurnItem, MessageDispatch, MessageRole, NodeStatus,
+    ProviderTurnStatus, ResponseCapability, RunAttemptStatus, RunInterruptRequestItem,
+    RunInterruptResultItem, RunStatus, RuntimeRequestKind, RuntimeRequestStatus, ThreadChange,
+    TurnItem, TurnItemBody,
 };
 
 use crate::Rejection;
 use crate::build::{run_item, user_turn_item};
 use crate::ctx::{Ctx, Meta};
 use crate::effect::Effect;
-use crate::query::{is_active, next_turn_item_ordinal};
+use crate::query::{is_active, next_turn_item_ordinal, running_turn};
 use crate::rejection::request_status_name;
 
 /// What the transcript says when a user stops a run.
@@ -256,6 +261,155 @@ fn normalise_answers(
         .collect()
 }
 
+/// The answer to a question asked by message, as the user's next message
+/// (`Orchestrator.dispatchRuntimeRequestRespond`).
+struct Reply {
+    text: String,
+    attachments: Vec<Value>,
+}
+
+fn non_blank(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn reply_by_message(
+    item: Option<&KnownTurnItem>,
+    answers: Option<&Map<String, Value>>,
+    attachments_by_question_id: Option<&Map<String, Value>>,
+) -> Result<Reply, Rejection> {
+    let Some(TurnItemBody::UserInputRequest(body)) = item.map(|item| &item.body) else {
+        return Err(Rejection::Invalid(
+            "The question for this request was not found.".into(),
+        ));
+    };
+    let unanswered = || Rejection::Invalid("Answer each question before sending.".into());
+    // A non-empty string, or a non-empty list of them.
+    let text_of = |value: &Value| -> Option<String> {
+        match value {
+            Value::Array(items) if !items.is_empty() => Some(
+                items
+                    .iter()
+                    .map(non_blank)
+                    .collect::<Option<Vec<_>>>()?
+                    .join(", "),
+            ),
+            value => non_blank(value).map(str::to_owned),
+        }
+    };
+    let answered = |id: &str| answers.and_then(|answers| answers.get(id));
+    let stray = answers.into_iter().flatten().any(|(id, value)| {
+        !body.questions.iter().any(|question| &question.id == id) && text_of(value).is_none()
+    });
+    if stray {
+        return Err(unanswered());
+    }
+    let attached = |id: &str| {
+        attachments_by_question_id
+            .and_then(|by_question| by_question.get(id))
+            .and_then(Value::as_array)
+            .filter(|attachments| !attachments.is_empty())
+    };
+    let mut replies = Vec::new();
+    for question in &body.questions {
+        let answer = answered(&question.id);
+        let optional = question.required == Some(false);
+        if question.multi_select == Some(true)
+            && question.required != Some(true)
+            && answer.and_then(Value::as_array).is_some_and(Vec::is_empty)
+        {
+            replies.push(format!("{}\nNone selected", question.question));
+            continue;
+        }
+        match answer.and_then(text_of) {
+            Some(text) => replies.push(format!("{}\n{text}", question.question)),
+            None if attached(&question.id).is_some() => replies.push(question.question.clone()),
+            None if optional => {}
+            None => return Err(unanswered()),
+        }
+    }
+    if replies.is_empty() {
+        return Err(Rejection::Invalid("Enter an answer before sending.".into()));
+    }
+    Ok(Reply {
+        text: replies.join("\n\n"),
+        attachments: attachments_by_question_id
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, attachments)| attachments.as_array())
+            .flatten()
+            .cloned()
+            .collect(),
+    })
+}
+
+/// Steers the running turn when the provider can take it, and queues behind it otherwise.
+fn send_reply(
+    ctx: &mut Ctx,
+    command_id: &CommandId,
+    request_id: &RuntimeRequestId,
+    reply: Reply,
+) -> Result<(), Rejection> {
+    let steerable = ctx
+        .projection
+        .runs
+        .iter()
+        .find(|run| is_active(run) && running_turn(&ctx.projection, run).is_some())
+        .filter(|_| ctx.caps.turns.supports_active_steering);
+    let dispatch_mode = match steerable {
+        Some(run) => DispatchMode::SteerActive {
+            target_run_id: run.id.clone(),
+        },
+        None => DispatchMode::QueueAfterActive,
+    };
+    let message: MessageDispatch = serde_json::from_value(serde_json::json!({
+        "commandId": command_id,
+        "threadId": ctx.projection.thread.id,
+        "messageId": format!("async-answer:{request_id}"),
+        "text": reply.text,
+        "attachments": reply.attachments,
+        "createdBy": "user",
+        "creationSource": "server",
+        "dispatchMode": dispatch_mode,
+    }))
+    .map_err(|_| Rejection::InvalidAnswers)?;
+    super::message::dispatch(ctx, &message)
+}
+
+/// `thread.user-input.dismiss`: close a question nothing waits on, sending nothing.
+pub(super) fn dismiss(
+    ctx: &mut Ctx,
+    command_id: &CommandId,
+    thread_id: &ThreadId,
+    request_id: &RuntimeRequestId,
+) -> Result<(), Rejection> {
+    let request = ctx
+        .projection
+        .runtime_requests
+        .iter()
+        .find(|request| &request.id == request_id)
+        .filter(|request| request.status == RuntimeRequestStatus::Pending)
+        .ok_or_else(|| Rejection::Invalid("This question has already been answered.".into()))?;
+    if request.kind != RuntimeRequestKind::UserInput
+        || !matches!(request.response_capability, ResponseCapability::Message)
+    {
+        return Err(Rejection::Invalid(
+            "This question needs an answer. Answer it or stop the turn.".into(),
+        ));
+    }
+    respond(
+        ctx,
+        &Command::RuntimeRequestRespond {
+            command_id: command_id.clone(),
+            thread_id: thread_id.clone(),
+            request_id: request_id.clone(),
+            decision: Some(ApprovalDecision::Cancel),
+            feedback: None,
+            answers: None,
+            attachments_by_question_id: None,
+        },
+    )
+}
+
 /// `runtime-request.respond`: resolve a pending approval or question and tell the provider.
 pub(super) fn respond(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
     let Command::RuntimeRequestRespond {
@@ -294,11 +448,12 @@ pub(super) fn respond(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection>
         ResponseCapability::NotResumable { reason } => {
             return Err(Rejection::RequestNotResumable(reason.clone()));
         }
-        // The answer would travel as a new message; that path is not built yet.
+        // The answer travels as a new message; no provider call is waiting for it.
         ResponseCapability::Message => {
-            return Err(Rejection::Unsupported(
-                "answering a request by message".into(),
-            ));
+            if feedback.is_some() {
+                return Err(Rejection::InvalidFeedback);
+            }
+            None
         }
         ResponseCapability::Live {
             provider_session_id,
@@ -312,7 +467,7 @@ pub(super) fn respond(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection>
             }) {
                 return Err(Rejection::InvalidFeedback);
             }
-            provider_session_id.clone()
+            Some(provider_session_id.clone())
         }
     };
 
@@ -332,10 +487,20 @@ pub(super) fn respond(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection>
             _ => false,
         })
         .cloned();
-    let resolved_status = if matches!(
+    let cancelled = matches!(
         decision,
         Some(ApprovalDecision::Decline | ApprovalDecision::Cancel)
-    ) {
+    );
+    // Composed before anything is emitted, so an incomplete answer changes nothing.
+    let reply = match &session_id {
+        None if !cancelled => Some(reply_by_message(
+            item.as_ref(),
+            answers.as_ref(),
+            attachments_by_question_id.as_ref(),
+        )?),
+        _ => None,
+    };
+    let resolved_status = if cancelled {
         (NodeStatus::Cancelled, ItemStatus::Cancelled)
     } else {
         (NodeStatus::Completed, ItemStatus::Completed)
@@ -433,10 +598,16 @@ pub(super) fn respond(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection>
         item.updated_at = now;
         ctx.emit(run_meta, EventBody::TurnItemUpdated(item.into()));
     }
+    let Some(provider_session_id) = session_id else {
+        return match reply {
+            Some(reply) => send_reply(ctx, command_id, request_id, reply),
+            None => Ok(()),
+        };
+    };
     ctx.enqueue(
         format!("effect:{command_id}:runtime-request.respond:{request_id}"),
         Effect::RuntimeRequestRespond {
-            provider_session_id: session_id,
+            provider_session_id,
             request_id: request_id.clone(),
             decision: *decision,
             feedback: feedback.clone(),

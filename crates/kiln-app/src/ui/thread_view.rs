@@ -1180,6 +1180,13 @@ impl Workspace {
                     .into_any_element()
             }
             ItemKind::Question {
+                request_id,
+                questions,
+                state: QuestionState::Pending,
+                by_message: true,
+                ..
+            } => self.render_message_question(request_id, questions, tokens, cx),
+            ItemKind::Question {
                 questions,
                 state,
                 answers,

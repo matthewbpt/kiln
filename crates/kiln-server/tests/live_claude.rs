@@ -456,6 +456,7 @@ async fn a_real_claude_session_takes_a_new_model_between_turns() {
                         if let TurnItemKind::AssistantMessage {
                             text,
                             streaming: false,
+                            ..
                         } = turn_item.kind
                         {
                             reply = text;

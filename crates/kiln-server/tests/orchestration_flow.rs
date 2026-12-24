@@ -312,6 +312,53 @@ async fn an_approval_request_waits_for_the_answer_and_the_turn_continues() {
 }
 
 #[tokio::test]
+async fn a_question_asked_by_message_is_answered_with_the_next_turn() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    let project = create_project(&mut rpc, repo.path()).await;
+    fake.script(|ctx| ask_by_message(ctx, "async:q"));
+    let launched = rpc
+        .ok(
+            "orchestration.launchThread",
+            launch(&project, "cmd-launch", Some("do it")),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    let stream = rpc
+        .subscribe("orchestration.subscribeThread", json!({"threadId": thread}))
+        .await;
+    rpc.next(stream).await;
+    let request = rpc
+        .next_matching(stream, |i| event_type(i) == Some("runtime-request.updated"))
+        .await;
+    assert_eq!(
+        request["event"]["payload"]["responseCapability"],
+        json!({"type": "message"})
+    );
+    rpc.next_matching(stream, |i| event_type(i) == Some("checkpoint.captured"))
+        .await;
+
+    fake.script(|ctx| reply(ctx, "posting"));
+    rpc.ok(
+        "orchestration.dispatchCommand",
+        json!({"type": "runtime-request.respond", "commandId": "cmd-answer", "threadId": thread,
+               "requestId": "async:q", "answers": {"post": "Post"}}),
+    )
+    .await;
+    rpc.next_matching(stream, |i| {
+        event_type(i) == Some("run.updated")
+            && i["event"]["payload"]["ordinal"] == 2
+            && i["event"]["payload"]["status"] == "completed"
+    })
+    .await;
+    // The session was never asked to respond: the answer was the next turn's message.
+    assert!(fake.responses().is_empty());
+    assert_eq!(fake.turns().last().unwrap().text, "Post it?\nPost");
+}
+
+#[tokio::test]
 async fn a_thread_subscription_resumes_after_a_disconnect_without_losing_events() {
     let fake = FakeProvider::new();
     let harness = Harness::start_fake(&fake).await;

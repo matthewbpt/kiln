@@ -467,6 +467,7 @@ impl ActiveTurn {
             TurnItemKind::UserInputRequest {
                 request_id: String::new(),
                 questions: vec![question],
+                response_mode: None,
             },
             None,
             out,
@@ -491,6 +492,7 @@ impl ActiveTurn {
             TurnItemKind::UserInputRequest {
                 request_id: String::new(),
                 questions,
+                response_mode: None,
             },
             None,
             out,
@@ -806,7 +808,11 @@ fn failure(message: &str, code: Option<String>) -> ProviderFailure {
 
 fn text_kind(kind: TextKind, text: String, streaming: bool) -> TurnItemKind {
     match kind {
-        TextKind::Assistant => TurnItemKind::AssistantMessage { text, streaming },
+        TextKind::Assistant => TurnItemKind::AssistantMessage {
+            text,
+            streaming,
+            delivery: None,
+        },
         TextKind::Reasoning => TurnItemKind::Reasoning { text, streaming },
     }
 }

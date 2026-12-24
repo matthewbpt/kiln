@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use kiln_domain::{Caps, IdSource, PendingEffect, Plan, ProviderInput, TurnCaps};
 use kiln_mcp::McpTokens;
 use kiln_protocol::ids::{ProviderSessionId, ThreadId, encode_part};
-use kiln_protocol::orchestration::{Command, ThreadProjection};
+use kiln_protocol::orchestration::{ChatAttachment, Command, ThreadProjection};
 use kiln_protocol::server_config::ExecutionEnvironmentDescriptor;
 use kiln_protocol::time::Timestamp;
 use kiln_store::{
@@ -770,6 +770,28 @@ impl Orchestrator {
         command: &mut Command,
         thread_id: &ThreadId,
     ) -> Result<Vec<std::path::PathBuf>, String> {
+        // An answer's files hang off its question; claim them as one list and put them back.
+        if let Command::RuntimeRequestRespond {
+            attachments_by_question_id: Some(by_question),
+            ..
+        } = command
+        {
+            let mut counts = Vec::new();
+            let mut all = Vec::new();
+            for (question, attachments) in by_question.iter() {
+                let attachments: Vec<ChatAttachment> =
+                    serde_json::from_value(attachments.clone()).map_err(|e| e.to_string())?;
+                counts.push((question.clone(), attachments.len()));
+                all.extend(attachments);
+            }
+            let claimed = self.claim(thread_id, &mut all).await?;
+            let mut all = all.into_iter();
+            for (question, count) in counts {
+                let attachments: Vec<_> = all.by_ref().take(count).collect();
+                by_question.insert(question, serde_json::json!(attachments));
+            }
+            return Ok(claimed);
+        }
         let attachments = match command {
             Command::MessageDispatch(message) => &mut message.attachments,
             Command::QueuedRunEdit {
@@ -778,6 +800,14 @@ impl Orchestrator {
             } => attachments,
             _ => return Ok(Vec::new()),
         };
+        self.claim(thread_id, attachments).await
+    }
+
+    async fn claim(
+        &self,
+        thread_id: &ThreadId,
+        attachments: &mut Vec<ChatAttachment>,
+    ) -> Result<Vec<std::path::PathBuf>, String> {
         if attachments.is_empty() {
             return Ok(Vec::new());
         }

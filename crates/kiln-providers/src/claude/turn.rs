@@ -844,6 +844,7 @@ impl ActiveTurn {
                 TurnItemKind::UserInputRequest {
                     request_id: tool_use_id.clone(),
                     questions: user_input_questions(&input),
+                    response_mode: None,
                 },
             )
         } else {
@@ -1243,7 +1244,11 @@ pub(super) fn block_item_id(message_id: &str, kind: BlockKind, index: usize) -> 
 
 pub(super) fn block_kind(kind: BlockKind, text: String, streaming: bool) -> TurnItemKind {
     match kind {
-        BlockKind::Text => TurnItemKind::AssistantMessage { text, streaming },
+        BlockKind::Text => TurnItemKind::AssistantMessage {
+            text,
+            streaming,
+            delivery: None,
+        },
         BlockKind::Thinking => TurnItemKind::Reasoning { text, streaming },
     }
 }

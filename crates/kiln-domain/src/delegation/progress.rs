@@ -3,8 +3,8 @@
 
 use kiln_protocol::ids::{NodeId, RunId, RuntimeRequestId};
 use kiln_protocol::orchestration::{
-    ItemStatus, Run, RunStatus, RuntimeRequestKind, RuntimeRequestStatus, Subagent,
-    ThreadForkedFrom, ThreadProjection,
+    ItemStatus, ResponseCapability, Run, RunStatus, RuntimeRequestKind, RuntimeRequestStatus,
+    Subagent, ThreadForkedFrom, ThreadProjection,
 };
 use serde::Serialize;
 
@@ -266,9 +266,11 @@ pub fn task_snapshot(
         latest_terminal_run_id: terminal.map(|run| run.id.clone()),
         latest_terminal_status: terminal.map(task_status),
         summary: task.result.clone(),
-        has_pending_question: pending
-            .iter()
-            .any(|request| request.kind == RuntimeRequestKind::UserInput),
+        // Only a question the child waits on; one asked by message leaves it working.
+        has_pending_question: pending.iter().any(|request| {
+            request.kind == RuntimeRequestKind::UserInput
+                && matches!(request.response_capability, ResponseCapability::Live { .. })
+        }),
         pending_approval,
     })
 }
