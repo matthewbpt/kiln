@@ -821,3 +821,126 @@ fn editing_a_queued_message_keeps_its_diff_comment_and_what_kiln_cannot_make() {
         serde_json::json!([skill, made.record()])
     );
 }
+
+// ---- changing provider ---------------------------------------------------------------------
+
+fn ran_on(s: &mut AppState, instance: &str) {
+    s.apply(Update::QueueLoaded {
+        thread_id: ThreadId::new("t1"),
+        queue: ThreadQueue {
+            last_ran: Some(HandoffEndpoint {
+                instance_id: instance.into(),
+                model: Some("old-model".into()),
+            }),
+            ..ThreadQueue::default()
+        },
+    });
+}
+
+#[test]
+fn picking_another_provider_leaves_a_handoff_pending() {
+    let mut s = state();
+    let current = s.composer_model().unwrap().instance_id;
+    // Nothing ran yet: nothing to hand over.
+    assert_eq!(s.pending_handoff(), None);
+    ran_on(&mut s, &current);
+    assert_eq!(s.pending_handoff(), None);
+    ran_on(&mut s, "somewhere-else");
+    let pending = s.pending_handoff().unwrap();
+    assert_eq!(pending.from[0].instance_id, "somewhere-else");
+    assert_eq!(pending.to.instance_id, current);
+}
+
+#[test]
+fn instances_that_continue_each_others_conversations_need_no_handoff() {
+    let provider = |id: &str, group: &str| {
+        serde_json::json!({
+            "instanceId": id, "driver": "claudeAgent", "displayName": id, "enabled": true,
+            "installed": true, "status": "ready", "continuation": {"groupKey": group},
+            "models": [{"slug": "m1", "name": "M1", "isCustom": false}]
+        })
+    };
+    let catalog = crate::model::catalog::Catalog::from_wire(&[
+        provider("work", "home"),
+        provider("personal", "home"),
+        provider("other", "elsewhere"),
+    ]);
+    let from = HandoffEndpoint {
+        instance_id: "work".into(),
+        model: Some("m1".into()),
+    };
+    let to = |id: &str| catalog.select_model(id, "m1").unwrap();
+    assert_eq!(catalog.pending_handoff(&from, &to("personal")), None);
+    let pending = catalog.pending_handoff(&from, &to("other")).unwrap();
+    assert_eq!(catalog.handoff_label(&pending), "from M1 to M1");
+}
+
+fn refuse(s: &mut AppState, message_id: ItemId) {
+    s.apply(Update::SendRefused {
+        thread_id: ThreadId::new("t1"),
+        message_id,
+        text: "go".into(),
+        message: "Wait for them to finish.".into(),
+    });
+}
+
+#[test]
+fn a_refused_message_returns_to_the_composer_with_the_reason() {
+    let mut s = state();
+    s.set_draft("go");
+    let Some(Command::SendMessage { message_id, .. }) = s.submit_composer(t(2)) else {
+        panic!()
+    };
+    refuse(&mut s, message_id.clone());
+    assert_eq!(s.send_refusal(), Some("Wait for them to finish."));
+    assert_eq!(s.take_composer_reset(), Some("go".into()));
+    assert_eq!(s.draft(), "go");
+    assert!(
+        s.transcript(&ThreadId::new("t1"))
+            .get(&message_id)
+            .is_none()
+    );
+    // Sending it again takes the reason away.
+    assert!(s.submit_composer(t(3)).is_some());
+    assert_eq!(s.send_refusal(), None);
+}
+
+#[test]
+fn a_refused_message_does_not_replace_what_was_typed_since() {
+    let mut s = state();
+    s.set_draft("go");
+    let Some(Command::SendMessage { message_id, .. }) = s.submit_composer(t(2)) else {
+        panic!()
+    };
+    s.set_draft("next");
+    refuse(&mut s, message_id.clone());
+    assert_eq!(s.draft(), "next");
+    assert_eq!(s.take_composer_reset(), None);
+    assert!(
+        s.transcript(&ThreadId::new("t1"))
+            .get(&message_id)
+            .is_some()
+    );
+    s.dismiss_send_refusal();
+    assert_eq!(s.send_refusal(), None);
+}
+
+/// A message sent to the queue is not in the conversation, so the composer is the only place left
+/// for its text.
+#[test]
+fn a_refused_queued_message_comes_back_ahead_of_what_was_typed_since() {
+    let mut s = state();
+    running(&mut s);
+    s.set_draft("go");
+    let Some(Command::SendMessage {
+        message_id, mode, ..
+    }) = s.submit_composer_with(t(2), true)
+    else {
+        panic!()
+    };
+    assert_eq!(mode, SendMode::Queue);
+    s.set_draft("next");
+    refuse(&mut s, message_id);
+    assert_eq!(s.draft(), "go\n\nnext");
+    assert_eq!(s.take_composer_reset(), Some("go\n\nnext".into()));
+}

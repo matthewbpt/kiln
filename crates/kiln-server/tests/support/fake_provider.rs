@@ -50,6 +50,10 @@ struct State {
     responses: Vec<RuntimeRequestResponse>,
     released: HashMap<String, bool>,
     fail_open: VecDeque<String>,
+    /// Prompts the sessions refuse, with the error each gives.
+    fail_start: VecDeque<String>,
+    /// Native threads whose session was closed.
+    closed: Vec<String>,
     /// What the next probes report about the account's allowance.
     usage: Option<kiln_providers::models::UsageProbe>,
     /// What the next probes report about the sign-in (`ServerProviderAuth`).
@@ -114,6 +118,21 @@ impl FakeProvider {
             .unwrap()
             .fail_open
             .push_back(message.to_owned());
+    }
+
+    /// The next prompt is refused with this error (and still shows in [`Self::turns`]).
+    pub fn fail_start_with(&self, message: &str) {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .fail_start
+            .push_back(message.to_owned());
+    }
+
+    /// The native threads whose session was closed, in order.
+    pub fn closed(&self) -> Vec<String> {
+        self.inner.state.lock().unwrap().closed.clone()
     }
 
     /// Background shells the sessions run from now on: `t3_background_wait` can wait on them.
@@ -381,6 +400,9 @@ impl ProviderSession for FakeSession {
         let script = {
             let mut state = self.provider.inner.state.lock().unwrap();
             state.turns.push(ctx.clone());
+            if let Some(message) = state.fail_start.pop_front() {
+                return Err(ProviderError::Spawn(message));
+            }
             (state.scripts.pop_front(), state.fallback.clone())
         };
         let steps = match script {
@@ -512,7 +534,15 @@ impl ProviderSession for FakeSession {
         self.provider.inner.wake.notify_waiters();
         Ok(())
     }
-    async fn close(self: Box<Self>) {}
+    async fn close(self: Box<Self>) {
+        self.provider
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .closed
+            .push(self.native.clone());
+    }
 }
 
 // ---- script building blocks -------------------------------------------------------------

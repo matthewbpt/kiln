@@ -7,16 +7,16 @@
 use std::collections::HashSet;
 
 use kiln_protocol::ids::{
-    CheckpointScopeId, CommandId, NodeId, ProviderTurnId, RunId, RuntimeRequestId,
-    approval_turn_item, run_signal_turn_item, turn_item_from_provider_item,
+    CheckpointScopeId, CommandId, NodeId, ProviderSessionId, ProviderTurnId, RunId,
+    RuntimeRequestId, approval_turn_item, run_signal_turn_item, turn_item_from_provider_item,
 };
 use kiln_protocol::orchestration::{
-    Checkpoint, CheckpointItem, ConversationMessage, ErrorItem, EventBody, ExecutionNode,
-    ItemStatus, KnownTurnItem, NativeRefStrength, NodeKind, NodeStatus, ProviderFailure,
-    ProviderFailureClass, ProviderRef, ProviderSession, ProviderThread, ProviderThreadStatus,
-    ProviderTurn, ProviderTurnStatus, ProviderTurnTokenUsage, ResponseCapability, Run,
-    RunAttemptStatus, RunInterruptResultItem, RunStatus, RuntimeRequest, RuntimeRequestStatus,
-    StartedModes, ThreadProjection, TurnItem, TurnItemBody,
+    Checkpoint, CheckpointItem, ContextHandoff, ConversationMessage, ErrorItem, EventBody,
+    ExecutionNode, ItemStatus, KnownTurnItem, NativeRefStrength, NodeKind, NodeStatus,
+    ProviderFailure, ProviderFailureClass, ProviderRef, ProviderSession, ProviderSessionDetached,
+    ProviderThread, ProviderThreadStatus, ProviderTurn, ProviderTurnStatus, ProviderTurnTokenUsage,
+    ResponseCapability, Run, RunAttemptStatus, RunInterruptResultItem, RunStatus, RuntimeRequest,
+    RuntimeRequestStatus, StartedModes, ThreadProjection, TurnItem, TurnItemBody,
 };
 use kiln_protocol::time::Timestamp;
 
@@ -64,8 +64,26 @@ pub enum ProviderInput {
         run_id: RunId,
         outcome: TurnOutcome,
     },
+    /// The provider refused the run's prompt: its conversation holds nothing of it. The run
+    /// fails, and `handoffs` are the rows as they were before the prompt carried them.
+    PromptRefused {
+        run_id: RunId,
+        handoffs: Vec<ContextHandoff>,
+        failure: ProviderFailure,
+    },
+    /// The delivery state of context handoffs that go out with the run's prompt changed.
+    HandoffsUpdated {
+        run_id: RunId,
+        handoffs: Vec<ContextHandoff>,
+    },
     /// The provider session's own state changed (its phase, a failure, or its end).
     SessionUpdated(Box<ProviderSession>),
+    /// The session a `provider-session.detach` effect let go of is closed. Its row went with the
+    /// decision; a late report may have brought it back.
+    SessionDetached {
+        provider_session_id: ProviderSessionId,
+        reason: Option<String>,
+    },
     /// The `checkpoint.capture` effect landed a checkpoint for a finished run.
     CheckpointCaptured {
         run_id: RunId,
@@ -177,6 +195,35 @@ pub fn ingest(
         ProviderInput::TurnCompleted { run_id, outcome } => {
             turn_completed(&mut ctx, run_id, outcome)?
         }
+        ProviderInput::PromptRefused {
+            run_id,
+            handoffs,
+            failure,
+        } => {
+            let run = find_run(&ctx, run_id)?;
+            // The provider's end may have been reported first: the run is over, but its prompt
+            // was still never taken.
+            let turn = ctx.projection.provider_turns.iter().rfind(|turn| {
+                turn.run_attempt_id.is_some() && turn.run_attempt_id == run.active_attempt_id
+            });
+            if let Some(mut turn) = turn.cloned() {
+                turn.prompt_dropped = Some(true);
+                let meta = provider_meta(&ctx, &run);
+                ctx.emit(meta, EventBody::ProviderTurnUpdated(Box::new(turn)));
+            }
+            handoffs_updated(&mut ctx, &run, handoffs);
+            if is_active(&run) {
+                turn_completed(&mut ctx, run_id, &TurnOutcome::Failed(failure.clone()))?
+            }
+        }
+        ProviderInput::HandoffsUpdated { run_id, handoffs } => {
+            let run = find_run(&ctx, run_id)?;
+            handoffs_updated(&mut ctx, &run, handoffs)
+        }
+        ProviderInput::SessionDetached {
+            provider_session_id,
+            reason,
+        } => session_detached(&mut ctx, provider_session_id, reason.clone()),
         ProviderInput::CheckpointCaptured { run_id, checkpoint } => {
             checkpoint_captured(&mut ctx, run_id, checkpoint)?
         }
@@ -223,6 +270,39 @@ fn session_updated(ctx: &mut Ctx, session: &ProviderSession) {
         EventBody::ProviderSessionAttached(Box::new(session.clone()))
     };
     ctx.emit(meta, body);
+}
+
+fn session_detached(ctx: &mut Ctx, id: &ProviderSessionId, reason: Option<String>) {
+    let Some(session) = ctx
+        .projection
+        .provider_sessions
+        .iter()
+        .find(|s| &s.id == id)
+    else {
+        return;
+    };
+    let meta = Meta {
+        provider_instance_id: Some(session.provider_instance_id.clone()),
+        driver: Some(session.driver.clone()),
+        ..Meta::default()
+    };
+    let detached = ProviderSessionDetached {
+        provider_session_id: id.clone(),
+        detached_at: ctx.now,
+        reason,
+    };
+    ctx.emit(meta, EventBody::ProviderSessionDetached(detached));
+}
+
+fn handoffs_updated(ctx: &mut Ctx, run: &Run, handoffs: &[ContextHandoff]) {
+    for handoff in handoffs {
+        let handoff = ContextHandoff {
+            updated_at: ctx.now,
+            ..handoff.clone()
+        };
+        let meta = provider_meta(ctx, run);
+        ctx.emit(meta, EventBody::ContextHandoffUpdated(Box::new(handoff)));
+    }
 }
 
 fn find_run(ctx: &Ctx, run_id: &RunId) -> Result<Run, Rejection> {

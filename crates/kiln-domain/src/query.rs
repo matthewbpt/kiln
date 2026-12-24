@@ -1,11 +1,9 @@
 //! Read-only questions about a projection that commands, provider inputs and the shell share.
 
-use kiln_protocol::ids::{
-    ProviderInstanceId, ProviderSessionId, ProviderThreadId, ProviderTurnId, RunId,
-};
+use kiln_protocol::ids::{ProviderSessionId, ProviderThreadId, ProviderTurnId, RunId};
 use kiln_protocol::orchestration::{
-    ChatAttachment, ConversationMessage, ProviderTurn, ProviderTurnStatus, Run, RunStatus,
-    ThreadProjection, TurnItemBody,
+    ChatAttachment, ConversationMessage, CreationSource, ModelSelection, ProviderTurn,
+    ProviderTurnStatus, Run, RunStatus, ThreadProjection, TurnItemBody,
 };
 
 use crate::Rejection;
@@ -212,22 +210,56 @@ pub(crate) fn is_native_maintenance(message: &ConversationMessage) -> bool {
 
 /// The wire spelling of a run status, for messages.
 pub(crate) fn status_name(status: RunStatus) -> String {
-    serde_json::to_value(status)
+    wire_name(status)
+}
+
+/// The wire spelling of a unit enum value.
+pub(crate) fn wire_name(value: impl serde::Serialize) -> String {
+    serde_json::to_value(value)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_default()
 }
 
-/// The provider instance a queued run starts on (`queuedRunModelSelection`): the thread's pick
-/// for a message that named no model, else its own.
-pub(crate) fn queued_instance(projection: &ThreadProjection, run: &Run) -> ProviderInstanceId {
-    let follows_thread = run_message(projection, run)
-        .is_some_and(|message| message.follows_thread_selection == Some(true));
-    if follows_thread {
-        projection.thread.model_selection.instance_id.clone()
+/// A message that continues whatever conversation the thread is in when it starts: one that named
+/// no model, a delegated task's result, a watch's wake (`followsCurrentConversation`).
+pub(crate) fn follows_current_conversation(message: &ConversationMessage) -> bool {
+    message.follows_thread_selection == Some(true)
+        || message.delegated_completion.is_some()
+        || (!is_provider_wake(message)
+            && message
+                .notification
+                .as_ref()
+                .is_some_and(|notification| notification.source["kind"] == "monitor"))
+}
+
+/// A turn the provider began by itself. It lives in the session that reported it.
+pub fn is_provider_wake(message: &ConversationMessage) -> bool {
+    message.creation_source == CreationSource::Provider && message.notification.is_some()
+}
+
+/// What a queued run starts on (`queuedRunModelSelection`).
+pub(crate) fn queued_selection<'a>(
+    projection: &'a ThreadProjection,
+    run: &'a Run,
+) -> &'a ModelSelection {
+    if run_message(projection, run).is_some_and(follows_current_conversation) {
+        &projection.thread.model_selection
     } else {
-        run.model_selection.instance_id.clone()
+        &run.model_selection
     }
+}
+
+/// The selection the thread will be on once every queued run has started
+/// (`queueTailModelSelection`).
+pub(crate) fn queue_tail_selection(projection: &ThreadProjection) -> &ModelSelection {
+    queued_in_delivery_order(projection)
+        .into_iter()
+        .rev()
+        .find(|run| !run_message(projection, run).is_some_and(follows_current_conversation))
+        .map_or(&projection.thread.model_selection, |run| {
+            &run.model_selection
+        })
 }
 
 /// A run and the provider turn a steer would go into.
@@ -388,8 +420,11 @@ pub(crate) fn promote_route(
         ));
     }
     let target = steer_target(projection, target_run_id)?;
-    if queued_instance(projection, queued) != target.run.provider_instance_id {
-        return Err(Rejection::Unsupported("provider switching".into()));
+    if queued_selection(projection, queued).instance_id != target.run.provider_instance_id {
+        return Err(Rejection::Invalid(
+            "A message for another provider can't join this turn. It runs when the turn ends."
+                .into(),
+        ));
     }
     Ok(PromoteRoute::Steer(Box::new(target)))
 }

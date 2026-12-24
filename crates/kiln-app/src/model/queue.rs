@@ -10,7 +10,7 @@
 //! (`queued-run.start`).
 
 use super::attachments::MessageAttachment;
-use super::types::ItemId;
+use super::types::{HandoffEndpoint, ItemId};
 
 /// What Enter does while the agent is running (the *Follow-up behavior* setting).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,6 +101,9 @@ pub struct ThreadQueue {
     pub can_promote: bool,
     /// Nothing is running, so a queued message can be started at once.
     pub can_send_now: bool,
+    /// What the last started run used, once the conversation shows anything: a message to a
+    /// provider other than this one hands the conversation over.
+    pub last_ran: Option<HandoffEndpoint>,
 }
 
 impl Default for ThreadQueue {
@@ -112,6 +115,7 @@ impl Default for ThreadQueue {
             can_steer: true,
             can_promote: false,
             can_send_now: false,
+            last_ran: None,
         }
     }
 }

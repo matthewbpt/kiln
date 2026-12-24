@@ -519,6 +519,7 @@ async fn thread_snapshot_json(
         reason: "thread_not_found".into(),
         trace_id: trace_id(),
     })?;
+    let projection = crate::wire::projection(projection);
     Ok(serde_json::json!({"snapshotSequence": head, "projection": projection}))
 }
 

@@ -12,6 +12,7 @@ mod pull_request;
 mod queue;
 mod run;
 mod secret;
+mod switch;
 mod thread;
 
 use kiln_protocol::orchestration::{Command, PullRequestKey, ThreadIssueKey, ThreadProjection};
@@ -20,7 +21,9 @@ use kiln_protocol::time::Timestamp;
 use crate::ctx::{Ctx, Origin};
 use crate::{Caps, IdSource, Plan, Rejection};
 
-pub use checkpoint::SHARED_WORKSPACE_RESTORE_MESSAGE;
+pub use checkpoint::{
+    OTHER_CONVERSATION_MESSAGE, PROVIDER_CHANGED_MESSAGE, SHARED_WORKSPACE_RESTORE_MESSAGE,
+};
 pub(crate) use message::dispatch as dispatch_message;
 pub(crate) use queue::cancel as cancel_queued_run_by_id;
 pub(crate) use queue::{hold_queue, start_next_queued};
@@ -193,7 +196,10 @@ pub fn decide(
         } => thread::set_interaction_mode(&mut ctx, *interaction_mode)?,
         Command::ThreadModelSelectionSet {
             model_selection, ..
-        } => thread::set_model_selection(&mut ctx, model_selection)?,
+        } => switch::set_model_selection(&mut ctx, model_selection)?,
+        Command::ProviderSwitch {
+            model_selection, ..
+        } => switch::switch_provider(&mut ctx, model_selection)?,
         Command::MessageDispatch(message) => message::dispatch(&mut ctx, message)?,
         Command::PreparedRunProgress { run_id, phase, .. } => {
             message::prepared_progress(&mut ctx, run_id, *phase)?
@@ -406,6 +412,11 @@ fn target(
             ..
         }
         | ThreadModelSelectionSet {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ProviderSwitch {
             command_id,
             thread_id,
             ..

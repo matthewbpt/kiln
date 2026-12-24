@@ -17,14 +17,14 @@ use crate::model::question::answers_to_json;
 use crate::model::{
     ApprovalDecision, ApprovalOption, ApprovalState, ArchivedSnapshot, BadgeKind, ChangedFile,
     Command, ConnectionState, DefaultWorkspace, DirectoryEntry, DirectoryListing, EntryKind,
-    Environment, EnvironmentId, EnvironmentKind, FileBody, FileEntry, GitRef, ItemId, ItemKind,
-    ModelSelection, NoticeTone, PendingRequest, PlanStep, PlanStepStatus, Project, ProjectChange,
-    ProjectId, ProjectScript, ProjectSettings, ProviderKind, PullRequestBadge, PullRequestRef,
-    PullRequestState, Question, QuestionOption, QuestionState, RefList, RequestId, RevertPoint,
-    RuntimeMode, SecretAnswer, SecretCard, SecretCardField, SecretCardStatus, SessionStatus,
-    SubagentStatus, TaskCard, ThreadActivity, ThreadCheckpoints, ThreadId, ThreadPullRequests,
-    ThreadShell, ToolCallKind, ToolStatus, TranscriptItem, TurnChanges, TurnRef, UsageLimitHit,
-    WorkspacePlan,
+    Environment, EnvironmentId, EnvironmentKind, FileBody, FileEntry, GitRef, Handoff,
+    HandoffEndpoint, ItemId, ItemKind, ModelSelection, NoticeTone, PendingRequest, PlanStep,
+    PlanStepStatus, Project, ProjectChange, ProjectId, ProjectScript, ProjectSettings,
+    ProviderKind, PullRequestBadge, PullRequestRef, PullRequestState, Question, QuestionOption,
+    QuestionState, RefList, RequestId, RevertPoint, RuntimeMode, SecretAnswer, SecretCard,
+    SecretCardField, SecretCardStatus, SessionStatus, SubagentStatus, TaskCard, ThreadActivity,
+    ThreadCheckpoints, ThreadId, ThreadPullRequests, ThreadShell, ToolCallKind, ToolStatus,
+    TranscriptItem, TurnChanges, TurnRef, UsageLimitHit, WorkspacePlan,
 };
 use crate::model::{
     DelegatedFrom, Lineage, QueuedMessage, RemoteTask, SendMode, Task, TaskStatus, ThreadQueue,
@@ -1186,6 +1186,74 @@ pub fn queue(projection: &wire::ThreadProjection) -> ThreadQueue {
         can_send_now: active.is_none()
             && projection.thread.archived_at.is_none()
             && projection.thread.deleted_at.is_none(),
+        last_ran: last_ran(projection),
+    }
+}
+
+/// What the last run to reach a provider used (`resolvePendingHandoff`). A run being started with
+/// a handoff counts: its row is in the timeline already.
+fn last_ran(projection: &wire::ThreadProjection) -> Option<HandoffEndpoint> {
+    if projection.visible_turn_items.is_empty() {
+        return None;
+    }
+    projection
+        .runs
+        .iter()
+        .filter(|run| {
+            run.status != wire::RunStatus::RolledBack
+                && (run.started_at.is_some()
+                    || (run.status == wire::RunStatus::Starting
+                        && run.context_handoff_id.is_some()))
+        })
+        .max_by_key(|run| run.ordinal)
+        .map(|run| handoff_endpoint(&run.model_selection))
+}
+
+fn handoff_endpoint(selection: &wire::ModelSelection) -> HandoffEndpoint {
+    HandoffEndpoint {
+        instance_id: selection.instance_id.as_str().to_owned(),
+        model: Some(selection.model.clone()),
+    }
+}
+
+/// T3's `resolveHandoffEndpoints`: rows that do not name their models take them from the runs.
+fn handoff(
+    item: &wire::KnownTurnItem,
+    body: &wire::HandoffItem,
+    projection: &wire::ThreadProjection,
+) -> Handoff {
+    let run = item
+        .run_id
+        .as_ref()
+        .and_then(|id| projection.runs.iter().find(|run| &run.id == id));
+    let from = match body.from_model_selections.as_deref() {
+        Some(selections) if !selections.is_empty() => {
+            selections.iter().map(handoff_endpoint).collect()
+        }
+        _ => body
+            .from_provider_instance_ids
+            .iter()
+            .map(|instance| HandoffEndpoint {
+                instance_id: instance.as_str().to_owned(),
+                model: projection
+                    .runs
+                    .iter()
+                    .filter(|r| &r.provider_instance_id == instance)
+                    .filter(|r| run.is_none_or(|run| r.ordinal < run.ordinal))
+                    .max_by_key(|r| r.ordinal)
+                    .map(|r| r.model_selection.model.clone()),
+            })
+            .collect(),
+    };
+    Handoff {
+        from,
+        to: HandoffEndpoint {
+            instance_id: body.to_provider_instance_id.as_str().to_owned(),
+            model: body.to_model.clone().or_else(|| {
+                run.filter(|run| run.provider_instance_id == body.to_provider_instance_id)
+                    .map(|run| run.model_selection.model.clone())
+            }),
+        },
     }
 }
 
@@ -1554,6 +1622,13 @@ fn transcript_item(
                     _ => NoticeTone::Info,
                 },
                 notification: false,
+            },
+        ),
+        B::Handoff(h) => (
+            item.id.as_str(),
+            ItemKind::Handoff {
+                endpoints: handoff(item, h, projection),
+                failed: item.status == wire::ItemStatus::Failed,
             },
         ),
         B::Notification(n) => (

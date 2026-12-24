@@ -4,9 +4,8 @@
 use kiln_protocol::ids::RunId;
 use kiln_protocol::orchestration::{
     Actor, AppThread, Command, EventBody, InteractionMode, LimitRecovery, LimitRecoveryUpdate,
-    ModelSelection, ResponseCapability, RunStatus, RuntimeMode, RuntimeRequestKind,
-    RuntimeRequestStatus, SettledOverride, ThreadChange, ThreadLineage, ThreadProjection,
-    ThreadVisit, TitleRegeneration,
+    ResponseCapability, RunStatus, RuntimeMode, RuntimeRequestKind, RuntimeRequestStatus,
+    SettledOverride, ThreadChange, ThreadLineage, ThreadProjection, ThreadVisit, TitleRegeneration,
 };
 use kiln_protocol::time::Timestamp;
 
@@ -849,22 +848,6 @@ pub(super) fn set_interaction_mode(ctx: &mut Ctx, mode: InteractionMode) -> Resu
     let now = ctx.now;
     ctx.mutate_thread(ThreadChange::InteractionModeUpdated, |thread| {
         thread.interaction_mode = mode;
-        thread.updated_at = now;
-    });
-    Ok(())
-}
-
-pub(super) fn set_model_selection(
-    ctx: &mut Ctx,
-    selection: &ModelSelection,
-) -> Result<(), Rejection> {
-    // Moving to another provider instance is a provider switch with a context handoff.
-    if selection.instance_id != ctx.projection.thread.provider_instance_id {
-        return Err(Rejection::Unsupported("provider switching".into()));
-    }
-    let now = ctx.now;
-    ctx.mutate_thread(ThreadChange::ModelSelectionUpdated, |thread| {
-        thread.model_selection = selection.clone();
         thread.updated_at = now;
     });
     Ok(())

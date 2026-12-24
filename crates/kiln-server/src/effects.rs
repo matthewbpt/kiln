@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use kiln_domain::{Effect, ProviderInput, TitleKind, TurnOutcome, TurnStarted};
+use kiln_domain::{Effect, ProviderInput, TitleKind, TurnOutcome, TurnStarted, handoff};
 use kiln_protocol::ids::{self, ProviderTurnId, RunId, ThreadId};
 use kiln_protocol::orchestration::{
-    Checkpoint, CheckpointFileSummary, CheckpointStatus, CreationSource, ProviderRef,
-    ProviderSession, ProviderSessionStatus, RunStatus,
+    Checkpoint, CheckpointFileSummary, CheckpointStatus, ContextHandoff, CreationSource,
+    HandoffStrategy, ProviderRef, ProviderSession, ProviderSessionStatus, RunStatus,
 };
 use kiln_providers::provider::{
     McpServerConfig, NativeThread, OpenSessionInput, RuntimePolicy, RuntimeRequestResponse,
@@ -530,6 +530,23 @@ impl EffectHandler for OrchestratorEffects {
                 )
                 .await
             }
+            Effect::ProviderSessionDetach {
+                provider_session_id,
+                detail,
+            } => {
+                // The provider the thread moved to may have a session by now: only the one that
+                // was let go of is closed.
+                if let Some(live) = self
+                    .orchestrator
+                    .inner
+                    .sessions
+                    .get(thread_id.as_str())
+                    .filter(|live| live.provider_session_id == provider_session_id)
+                {
+                    self.detach(thread_id, &live, detail).await;
+                }
+                Ok(())
+            }
             Effect::ThreadTitleGenerate { kind } => {
                 self.titles.run(&self.orchestrator, record, kind).await
             }
@@ -543,7 +560,9 @@ impl EffectHandler for OrchestratorEffects {
                 match self.fail_run(&record.thread_id, run_id, error).await {
                     Err(DispatchError::Internal(error)) => Err(error),
                     // A replay can find that the run was already settled or removed.
-                    Ok(()) | Err(DispatchError::Rejected(_)) => Ok(()),
+                    Ok(()) | Err(DispatchError::Rejected(_) | DispatchError::ProviderBusy(_)) => {
+                        Ok(())
+                    }
                 }
             }
             // The domain starts the next queued run once a checkpoint lands, so land a failed one.
@@ -604,6 +623,24 @@ impl OrchestratorEffects {
             outcome: TurnOutcome::Failed(failure(message)),
         };
         self.orchestrator.ingest(thread_id, input).await
+    }
+
+    /// Ends the open session of a provider the thread has left, and its MCP token.
+    async fn detach(&self, thread_id: &ThreadId, live: &Arc<LiveSession>, reason: Option<String>) {
+        let inner = &self.orchestrator.inner;
+        if !inner.sessions.remove_if(thread_id.as_str(), live) {
+            return;
+        }
+        inner.mcp_tokens.revoke_thread(thread_id);
+        live.close().await;
+        // Its row went with the decision to leave, unless a last report brought it back.
+        let input = ProviderInput::SessionDetached {
+            provider_session_id: live.provider_session_id.clone(),
+            reason,
+        };
+        if let Err(error) = self.orchestrator.ingest(thread_id, input).await {
+            tracing::debug!(%thread_id, %error, "could not record a detached session");
+        }
     }
 
     /// Whether `run` is the first of an imported CLI session whose transcript is gone.
@@ -707,9 +744,31 @@ impl OrchestratorEffects {
         };
         // A message the provider made for a turn it began itself (`dispatch_wake`) is not sent:
         // the turn shows what the provider already does.
-        let wake =
-            message.creation_source == CreationSource::Provider && message.notification.is_some();
+        let wake = kiln_domain::is_provider_wake(message);
         let live = self.session_for(for_session, &run, &cwd, wake).await?;
+        let mut turn_message = turn_message;
+        let handoffs = if wake {
+            None
+        } else {
+            match owed_handoffs(
+                for_session,
+                &run,
+                &live.native_thread_id,
+                &turn_message,
+                message,
+            ) {
+                Ok(planned) => planned,
+                Err(error) => {
+                    return self
+                        .fail_run(thread_id, run_id.clone(), &error.to_string())
+                        .await
+                        .map_err(text);
+                }
+            }
+        };
+        if let Some(planned) = &handoffs {
+            turn_message.text = handoff::with_inline_context(&planned.context, &turn_message.text);
+        }
         let driver = orchestrator
             .inner
             .providers
@@ -765,6 +824,17 @@ impl OrchestratorEffects {
             self.say_session_gone(thread_id, &run).await;
         }
 
+        // Written before the prompt goes out: whatever happens to this process then, a delivery
+        // that was never confirmed is made again.
+        let (unsent, delivered) = match handoffs {
+            Some(planned) => {
+                self.record_handoffs(thread_id, run_id, planned.offered)
+                    .await;
+                (planned.unsent, planned.delivered)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+
         let input = TurnInput {
             provider_turn_id: provider_turn_id.to_string(),
             message: turn_message,
@@ -774,15 +844,37 @@ impl OrchestratorEffects {
         } else {
             live.start_turn(input).await
         };
-        // The run is already `running`. End it if sending the prompt failed.
-        if let Err(error) = started
-            && let Err(error) = self
-                .fail_run(thread_id, run_id.clone(), &error.to_string())
-                .await
-        {
-            tracing::warn!(%thread_id, %error, "could not fail the run");
+        match started {
+            Ok(()) if delivered.is_empty() => {}
+            Ok(()) => self.record_handoffs(thread_id, run_id, delivered).await,
+            // The run is already `running`. End it, as sending the prompt failed.
+            Err(error) => {
+                let input = ProviderInput::PromptRefused {
+                    run_id: run_id.clone(),
+                    handoffs: unsent,
+                    failure: failure(&error.to_string()),
+                };
+                if let Err(error) = orchestrator.ingest(thread_id, input).await {
+                    tracing::warn!(%thread_id, %error, "could not fail the run");
+                }
+            }
         }
         Ok(())
+    }
+
+    async fn record_handoffs(
+        &self,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+        handoffs: Vec<ContextHandoff>,
+    ) {
+        let input = ProviderInput::HandoffsUpdated {
+            run_id: run_id.clone(),
+            handoffs,
+        };
+        if let Err(error) = self.orchestrator.ingest(thread_id, input).await {
+            tracing::warn!(%thread_id, %error, "could not record a context handoff's delivery");
+        }
     }
 
     /// A message as a provider takes it: its text and the attachment files, which must exist.
@@ -840,14 +932,18 @@ impl OrchestratorEffects {
             {
                 return Ok(live);
             }
-            orchestrator
-                .inner
-                .sessions
-                .remove_if(thread.id.as_str(), &live);
-            orchestrator
-                .record_session_end(&thread.id, &live, ProviderSessionStatus::Stopped, None)
-                .await;
-            live.close().await;
+            if live.instance_id == instance_id {
+                orchestrator
+                    .inner
+                    .sessions
+                    .remove_if(thread.id.as_str(), &live);
+                orchestrator
+                    .record_session_end(&thread.id, &live, ProviderSessionStatus::Stopped, None)
+                    .await;
+                live.close().await;
+            } else {
+                self.detach(&thread.id, &live, None).await;
+            }
         }
         let spec = orchestrator
             .inner
@@ -901,10 +997,16 @@ impl OrchestratorEffects {
             }
         });
         // A new native session for a thread that already has turns knows none of them: it is given
-        // the transcript (T3 hands it a `full_thread_summary` context handoff).
+        // the transcript, unless a full context handoff brings it (if not with this prompt, a
+        // slash command, then with the next).
+        let handed_over = handoff::pending_handoffs(projection, run)
+            .iter()
+            .any(|handoff| handoff.strategy == HandoffStrategy::FullThreadSummary);
         let append_system_prompt = match native {
-            NativeThread::Start(_) => crate::import::transcript::preamble(projection, run),
-            NativeThread::Resume(_) => None,
+            NativeThread::Start(_) if !handed_over => {
+                crate::import::transcript::preamble(projection, run)
+            }
+            _ => None,
         };
         let selection = provider_model_selection(&run.model_selection);
         let input = OpenSessionInput {
@@ -969,6 +1071,10 @@ impl OrchestratorEffects {
                     if let kiln_providers::events::ProviderEvent::WakeRequested { notice, detail } =
                         &event
                     {
+                        // The turn lives in this session: one the thread has left has no more.
+                        if !is_current(&orchestrator, &thread_id, &live).await {
+                            continue;
+                        }
                         dispatch_wake(
                             &orchestrator,
                             &thread_id,
@@ -1489,7 +1595,9 @@ impl OrchestratorEffects {
             .iter()
             .find(|p| &p.id == provider_thread_id)
             .ok_or_else(|| RollbackFailure::invalid("The provider thread is gone."))?;
-        if thread.active_provider_thread_id.as_ref() != Some(&provider_thread.id) {
+        if thread.active_provider_thread_id.as_ref() != Some(&provider_thread.id)
+            || provider_thread.provider_instance_id != thread.model_selection.instance_id
+        {
             return Err(RollbackFailure::invalid(
                 "The thread's provider changed before the rollback could run.",
             ));
@@ -1528,6 +1636,11 @@ impl OrchestratorEffects {
                     .iter()
                     .find(|run| run.ordinal == target && run.status != RunStatus::RolledBack)
                     .ok_or_else(|| RollbackFailure::invalid("The target turn is gone."))?;
+                if kept.provider_thread_id.as_ref() != Some(&provider_thread.id) {
+                    return Err(RollbackFailure::invalid(
+                        kiln_domain::OTHER_CONVERSATION_MESSAGE,
+                    ));
+                }
                 let cursor = projection
                     .provider_turns
                     .iter()
@@ -1655,6 +1768,78 @@ fn codex_subagent_wake(subagent: &kiln_providers::events::CodexSubagent) -> (Val
         &subagent.native_thread_id,
     ));
     (notice, detail)
+}
+
+/// Whether the thread is still on the session's provider.
+async fn is_current(orchestrator: &Orchestrator, thread_id: &ThreadId, live: &LiveSession) -> bool {
+    orchestrator
+        .projection(thread_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|p| p.thread.provider_instance_id.as_str() == live.instance_id)
+}
+
+/// What the run's provider must be told ahead of its prompt, chosen for the room it has left.
+/// `None` when it is owed nothing, or when the prompt is a command it runs itself: that is sent
+/// alone, and the next prompt carries the history.
+fn owed_handoffs(
+    projection: &kiln_protocol::orchestration::ThreadProjection,
+    run: &kiln_protocol::orchestration::Run,
+    native_thread_id: &str,
+    prompt: &TurnMessage,
+    message: &kiln_protocol::orchestration::ConversationMessage,
+) -> Result<Option<handoff::PlannedDelivery>, handoff::BudgetError> {
+    let pending = handoff::pending_handoffs(projection, run);
+    let Some(target) = projection
+        .provider_threads
+        .iter()
+        .find(|pt| Some(&pt.id) == run.provider_thread_id.as_ref())
+        .filter(|_| !pending.is_empty() && !handoff::is_delivery_slash_command(&prompt.text))
+    else {
+        return Ok(None);
+    };
+    let resumed = target
+        .native_thread_ref
+        .as_ref()
+        .and_then(|native| native.native_id.as_deref())
+        == Some(native_thread_id);
+    let usage = projection
+        .provider_turns
+        .iter()
+        .filter(|turn| resumed && turn.provider_thread_id == target.id)
+        .filter_map(|turn| Some((turn.ordinal, turn.token_usage.as_ref()?)))
+        .max_by_key(|(ordinal, _)| *ordinal)
+        .map(|(_, usage)| usage);
+    let used = match usage {
+        Some(usage) => Some(usage.used_tokens),
+        // It holds a conversation nobody measured: its text is the best guess.
+        None if resumed => {
+            let runs: Vec<_> = projection
+                .runs
+                .iter()
+                .filter(|run| run.provider_thread_id.as_ref() == Some(&target.id))
+                .collect();
+            let history = handoff::build_history(
+                &handoff::items_of(projection, &runs),
+                &runs,
+                &run.thread_id,
+            );
+            let bytes = history.messages.iter().map(|m| m.text.len()).sum();
+            Some(handoff::estimate_text_tokens(bytes))
+        }
+        None => None,
+    };
+    let window = usage
+        .and_then(|usage| usage.max_tokens.flatten())
+        .filter(|window| *window > 0);
+    handoff::plan_delivery(
+        &pending,
+        &run.thread_id,
+        Some(native_thread_id),
+        &handoff::delivered_item_ids(projection, &target.id, Some(native_thread_id)),
+        handoff::delivery_budget(window, used, &prompt.text, &message.attachments),
+    )
 }
 
 async fn dispatch_wake(

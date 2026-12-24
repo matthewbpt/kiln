@@ -76,14 +76,16 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
         move |_, input: crate::orchestrator::LaunchInput| {
             let o = o.clone();
             async move {
-                o.launch(input, Actor::User).await.map_err(|error| {
+                let mut launched = o.launch(input, Actor::User).await.map_err(|error| {
                     RpcError::Fail(json!({
                         "_tag": "OrchestrationV2ThreadLaunchError",
                         "commandId": error.command_id,
                         "projectId": error.project_id,
                         "message": error.message,
                     }))
-                })
+                })?;
+                launched.projection = crate::wire::projection(launched.projection);
+                Ok(launched)
             }
         },
     );
@@ -101,7 +103,7 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
             let o = o.clone();
             async move {
                 match o.projection(&input.thread_id).await {
-                    Ok(Some(projection)) => Ok(projection),
+                    Ok(Some(projection)) => Ok(crate::wire::projection(projection)),
                     Ok(None) => Err(projection_error(&input.thread_id, "was not found")),
                     Err(error) => Err(projection_error(&input.thread_id, &error.to_string())),
                 }
@@ -155,7 +157,7 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
                         .cloned()
                 });
                 match item {
-                    Some(item) => Ok(json!({"item": item})),
+                    Some(item) => Ok(json!({"item": crate::wire::turn_item(item)})),
                     None => Err(projection_error(&input.thread_id, "has no such item")),
                 }
             }

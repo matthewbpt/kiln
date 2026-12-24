@@ -201,11 +201,77 @@ impl Workspace {
             .when_some(self.render_approval_card(&tokens, window, cx), |d, c| {
                 d.child(c)
             })
+            .children(self.render_pending_handoff(&tokens))
             .when_some(queue, |d, q| d.child(q))
             .when_some(background_work, |d, b| d.child(b))
             .when_some(usage_banner, |d, b| d.child(b))
             .when_some(usage_strip, |d, s| d.child(s))
+            .children(self.render_send_refusal(&tokens, cx))
             .child(card)
+    }
+
+    /// "Context handoff pending": the picked provider is not the one that ran last, so the next
+    /// message hands the conversation over (T3's timeline footer).
+    fn render_pending_handoff(&self, tokens: &Tokens) -> Option<AnyElement> {
+        let handoff = self.state.pending_handoff()?;
+        let label = format!(
+            "Context handoff pending {}",
+            self.state.composer_catalog().handoff_label(&handoff)
+        );
+        Some(
+            div()
+                .id("pending-handoff")
+                .test_support()
+                .role(Role::Status)
+                .aria_label(label.clone())
+                .w_full()
+                .max_w(px(CONTENT_MAX_WIDTH))
+                .child(super::thread_view::divider(
+                    label,
+                    tokens.muted_foreground,
+                    tokens,
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// Why the last message was refused, until it is sent again or dismissed.
+    fn render_send_refusal(&self, tokens: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let reason = self.state.send_refusal()?.to_owned();
+        Some(
+            div()
+                .id("send-refusal")
+                .test_support()
+                .role(Role::Alert)
+                .aria_label(reason.clone())
+                .flex()
+                .items_start()
+                .gap_2()
+                .w_full()
+                .max_w(px(CONTENT_MAX_WIDTH))
+                .px_3()
+                .py_2()
+                .rounded_xl()
+                .border_1()
+                .border_color(tokens.error.opacity(0.3))
+                .bg(tokens.error_surface)
+                .text_sm()
+                .text_color(tokens.error_foreground)
+                .child(Icon::new(IconName::CircleAlert).small())
+                .child(div().flex_1().min_w_0().child(reason))
+                .child(
+                    Button::new("dismiss-send-refusal")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .accessibility_label("Dismiss why the message was not sent")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.dismiss_send_refusal();
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_approval_card(

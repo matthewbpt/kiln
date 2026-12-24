@@ -54,6 +54,14 @@ pub enum Effect {
         checkpoint_id: CheckpointId,
         scope_id: CheckpointScopeId,
     },
+    /// Ends the session of a provider the thread has left.
+    #[serde(rename = "provider-session.detach")]
+    ProviderSessionDetach {
+        provider_session_id: ProviderSessionId,
+        /// Why, in words for the log.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
     /// A stub: the worker decides how (or whether) to generate a title.
     #[serde(rename = "thread-title.generate")]
     ThreadTitleGenerate { kind: TitleKind },
