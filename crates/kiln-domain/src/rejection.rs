@@ -21,6 +21,11 @@ pub enum Rejection {
     ThreadNotActive(ThreadId),
     #[error("Thread {0} {1}")]
     ThreadBusy(ThreadId, &'static str),
+    /// Another provider was picked while a turn runs (`ProviderSelectionBusyError`).
+    #[error(
+        "Thread {0} has an active turn. Wait for it to finish, then retry the provider selection change."
+    )]
+    ProviderSelectionBusy(ThreadId),
     #[error("Thread {0} worktree changed before the metadata update could be applied.")]
     WorktreeChanged(ThreadId),
     #[error("Thread {0} branch changed before the metadata update could be applied.")]

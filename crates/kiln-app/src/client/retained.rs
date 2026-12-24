@@ -396,6 +396,7 @@ fn classify(update: &Update) -> Class<'_> {
         | Update::PaletteFilesSearched { .. }
         | Update::ThreadsSearched { .. }
         | Update::LaunchFailed { .. }
+        | Update::SendRefused { .. }
         | Update::ProviderUpdateFinished { .. } => OneOff,
     }
 }

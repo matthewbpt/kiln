@@ -493,7 +493,23 @@ impl Shared {
                 },
             }),
         });
-        // Re-assert the server's view so a failed send does not leave the thread "running".
+        self.reassert_thread(thread_id);
+    }
+
+    /// The server would not take a message: says why beside the composer.
+    fn refuse_send(&self, thread_id: &ThreadId, message_id: &ItemId, text: &str, message: &str) {
+        tracing::warn!(thread = thread_id.as_str(), "message refused: {message}");
+        self.broadcast(Update::SendRefused {
+            thread_id: thread_id.clone(),
+            message_id: message_id.clone(),
+            text: text.to_owned(),
+            message: message.to_owned(),
+        });
+        self.reassert_thread(thread_id);
+    }
+
+    /// Repeats the server's view, so a failed send does not leave the thread "running".
+    fn reassert_thread(&self, thread_id: &ThreadId) {
         let known = self.hub.lock().unwrap().retained.thread(thread_id).cloned();
         if let Some(shell) = known {
             self.broadcast(Update::ThreadUpserted(shell));
@@ -2569,6 +2585,15 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
             Err(error) => {
                 // Reading a thread is bookkeeping: a refusal is nothing to tell the user.
                 if matches!(command, Command::VisitThread { .. }) {
+                    return;
+                }
+                if let Command::SendMessage {
+                    message_id, text, ..
+                } = &command
+                    && let kiln_client::environment::MutationError::Rejected { message, .. } =
+                        &error
+                {
+                    shared.refuse_send(&thread_id, message_id, text, message);
                     return;
                 }
                 match map::action_failure_title(&command) {

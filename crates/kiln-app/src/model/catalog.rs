@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use super::types::{ModelSelection, OptionValue, ProviderKind};
+use super::types::{Handoff, HandoffEndpoint, ModelSelection, OptionValue, ProviderKind};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
@@ -81,6 +81,9 @@ pub struct ProviderInstance {
     /// here" needs.
     pub supports_rollback: bool,
     pub supports_text_generation: bool,
+    /// Instances of one driver that share this can continue each other's conversations
+    /// (`continuation.groupKey`).
+    pub continuation_group: Option<String>,
     /// The account's allowance windows (`usageLimits`), when the server reports them.
     pub usage_limits: Option<super::usage::UsageLimits>,
     /// Who it is signed in as, for grouping limits by account.
@@ -300,6 +303,7 @@ fn instance(v: &Value) -> Option<ProviderInstance> {
         supports_rollback: flag("supportsConversationRollback", false),
         supports_text_generation: flag("supportsTextGeneration", true)
             && !v["usageLimits"]["zeroSpendCap"].as_bool().unwrap_or(false),
+        continuation_group: v["continuation"]["groupKey"].as_str().map(str::to_owned),
         usage_limits: super::usage::UsageLimits::from_wire(v),
         account: {
             let auth = |key: &str| {
@@ -351,6 +355,7 @@ impl Catalog {
                     usable: true,
                     supports_rollback: false,
                     supports_text_generation: true,
+                    continuation_group: None,
                     usage_limits: None,
                     account: ProviderAccount::default(),
                     note: None,
@@ -458,6 +463,57 @@ impl Catalog {
     pub fn provider_label(&self, selection: &ModelSelection) -> String {
         self.instance(&selection.instance_id)
             .map_or_else(|| selection.provider.label().to_owned(), |i| i.name.clone())
+    }
+
+    /// "from GPT-5.4 to Opus": each side by its model, or its provider when that is not known
+    /// (T3's `HandoffEndpoint`).
+    pub fn handoff_label(&self, handoff: &Handoff) -> String {
+        let label = |end: &HandoffEndpoint| match end.model.as_deref().map(str::trim) {
+            Some(model) if !model.is_empty() => self
+                .model(&end.instance_id, model)
+                .map_or_else(|| model.to_owned(), |m| m.name.clone()),
+            _ => self
+                .instance(&end.instance_id)
+                .map_or_else(|| end.instance_id.clone(), |i| i.name.clone()),
+        };
+        let from: Vec<_> = handoff.from.iter().map(label).collect();
+        let to = label(&handoff.to);
+        if from.is_empty() {
+            format!("to {to}")
+        } else {
+            format!("from {} to {to}", from.join(", "))
+        }
+    }
+
+    /// Whether a conversation held by `from` must be handed over for `to` to go on with it
+    /// (`resolvePendingHandoff`).
+    fn needs_handoff(&self, from: &str, to: &str) -> bool {
+        let shared = match (self.instance(from), self.instance(to)) {
+            (Some(from), Some(to)) => {
+                from.driver == to.driver
+                    && from.continuation_group.is_some()
+                    && from.continuation_group == to.continuation_group
+            }
+            _ => false,
+        };
+        from != to && !shared
+    }
+
+    /// The handoff that sending with `selection` would make, after a run on `last_ran`.
+    pub fn pending_handoff(
+        &self,
+        last_ran: &HandoffEndpoint,
+        selection: &ModelSelection,
+    ) -> Option<Handoff> {
+        (self.instance(&selection.instance_id)?.usable
+            && self.needs_handoff(&last_ran.instance_id, &selection.instance_id))
+        .then(|| Handoff {
+            from: vec![last_ran.clone()],
+            to: HandoffEndpoint {
+                instance_id: selection.instance_id.clone(),
+                model: Some(selection.model.clone()),
+            },
+        })
     }
 
     /// Picking a model resets its options to the model's defaults.

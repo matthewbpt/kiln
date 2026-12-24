@@ -71,6 +71,6 @@ impl LinkedThreadSource for OrchestratorThreadSource {
             .iter()
             .find(|item| item.known().is_some_and(|k| k.id.as_str() == item_id))
             .ok_or("The thread has no such item.")?;
-        Ok(json!({"item": item}))
+        Ok(json!({"item": crate::wire::turn_item(item.clone())}))
     }
 }

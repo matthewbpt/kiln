@@ -15,6 +15,7 @@ mod ctx;
 mod decide;
 mod delegation;
 mod effect;
+pub mod handoff;
 mod ids;
 mod ingest;
 mod limit_recovery;
@@ -28,8 +29,10 @@ pub mod schedule;
 mod settlement;
 mod shell;
 
-pub use caps::{Caps, TurnCaps};
-pub use decide::{SHARED_WORKSPACE_RESTORE_MESSAGE, decide};
+pub use caps::{Caps, HandoffCaps, InstanceCaps, TurnCaps};
+pub use decide::{
+    OTHER_CONVERSATION_MESSAGE, PROVIDER_CHANGED_MESSAGE, SHARED_WORKSPACE_RESTORE_MESSAGE, decide,
+};
 pub use delegation::{
     RemoteTaskChild, RemoteTaskRequest, TaskSnapshot, TaskStatus, WAKE_INLINE_BYTES, WorkState,
     child_settled, completion_notification, final_answer, follow_up_owner_run, remote_complete,
@@ -48,7 +51,7 @@ pub use native_subagent::{
     orphaned_subagents, subagent_child_thread,
 };
 pub use projection::{apply, empty_projection, refresh_visible_turn_items};
-pub use query::{promote_steers, queued_in_delivery_order, run_message};
+pub use query::{is_provider_wake, promote_steers, queued_in_delivery_order, run_message};
 pub use rejection::Rejection;
 pub use settlement::{
     AutoSettleRules, auto_settlement_at, background_work_holds, is_auto_settlement_candidate,

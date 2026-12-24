@@ -124,7 +124,7 @@ On the **same machine**, meaning a local install that was not marked as copied, 
 kept. Claude, Codex and ACP resume their own sessions from their CLI homes, so the thread
 continues as if nothing happened.
 
-Otherwise the next turn opens a **fresh native session**. `effects.rs` then passes it the earlier
+Otherwise the next turn opens a **fresh native session**. `sessions.rs` then passes it the earlier
 transcript through the provider's system-prompt channel (`OpenSessionInput.append_system_prompt`;
 all three adapters honour it). The transcript is built by `import/transcript.rs`:
 
@@ -132,8 +132,9 @@ all three adapters honour it). The transcript is built by `import/transcript.rs`
 - oldest first;
 - at most 8 000 characters per message and 48 000 in total, dropping the oldest messages first.
 
-This is T3's `needsFullContext` rule with a simpler delivery. T3 uses a context-handoff record;
-handoffs are not built here. The rule is general: it also covers a thread rewound on a provider
+This is T3's `needsFullContext` rule with a simpler delivery: T3 uses a context-handoff record for
+it, Kiln only for a change of provider (orchestration.md, "Changing provider"). When such a handoff is
+due with the whole history (`full_thread_summary`), the preamble is left out. The rule is general: it also covers a thread rewound on a provider
 that cannot truncate its history.
 
 ## 6. Settings
@@ -213,8 +214,8 @@ The wizard is reachable from three places:
 - Project scripts, default models, icons and other project metadata are not copied. Only the
   title and folder are. Scheduled tasks, issue-tracker bindings and pull request "files viewed"
   are not imported either.
-- T3's context-handoff records are not used for continuity; the transcript goes through the system
-  prompt instead (§5).
+- T3's context-handoff records are not used to continue an imported thread on its own provider; the
+  transcript goes through the system prompt instead (§5). Changing provider does use one.
 - Paths inside the transcript (tool inputs and file-change items) are kept as they were at the
   source.
 - A very large thread is one commit. The reducer refreshes the visible timeline on each turn-item
@@ -258,7 +259,7 @@ keeps the thread's title, settled and archived state. A deleted thread is never 
 **Continuing it.** The thread's first run resumes the native id (`NativeThread::Resume`), pinned
 in `tests/import_sessions.rs`. `transcript::preamble` also carries messages that belong to no
 run, so a fresh session is told the whole conversation. Before the first run of an imported
-thread, `effects.rs` checks the transcript still exists; when it does not, the session starts
+thread, `sessions.rs` checks the transcript still exists; when it does not, the session starts
 fresh with the preamble and the run gets a notice. The wizard tells the user to close the session
 in the terminal first, as both programs would write to one session.
 

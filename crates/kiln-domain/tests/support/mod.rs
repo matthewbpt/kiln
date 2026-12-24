@@ -63,6 +63,8 @@ pub fn caps(turns: TurnCaps) -> Caps {
         turns,
         can_rollback_thread: true,
         checkpoint_restore_isolated: true,
+        session_busy: false,
+        instances: Default::default(),
     }
 }
 
@@ -227,6 +229,7 @@ pub fn effect_types(plan: &Plan) -> Vec<&'static str> {
             Effect::RuntimeRequestRespond { .. } => "runtime-request.respond",
             Effect::CheckpointCapture { .. } => "checkpoint.capture",
             Effect::ProviderThreadRollback { .. } => "provider-thread.rollback",
+            Effect::ProviderSessionDetach { .. } => "provider-session.detach",
             Effect::ThreadTitleGenerate { .. } => "thread-title.generate",
         })
         .collect()

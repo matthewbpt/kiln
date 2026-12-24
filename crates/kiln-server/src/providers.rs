@@ -542,6 +542,23 @@ impl ProviderRegistry {
             .clone()
     }
 
+    /// Every instance new work may start on: its id, driver and implementation.
+    pub fn usable_instances(&self) -> Vec<(String, String, Arc<dyn ProviderInstance>)> {
+        self.entries
+            .read()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| {
+                let spec = entry.usable()?;
+                Some((
+                    entry.instance_id.clone(),
+                    spec.driver.clone(),
+                    spec.instance.clone(),
+                ))
+            })
+            .collect()
+    }
+
     /// The instance, if new work may start on it.
     pub fn usable(&self, instance_id: &str) -> Result<ProviderInstanceSpec, Unavailable> {
         let entries = self.entries.read().unwrap();

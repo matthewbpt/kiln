@@ -169,7 +169,7 @@ async fn the_callers_thread_is_read_and_set() {
 }
 
 #[tokio::test]
-async fn another_provider_and_an_unknown_one_are_refused_without_a_change() {
+async fn the_callers_own_turn_keeps_its_provider_and_an_unknown_one_is_refused() {
     let mut scene = scene().await;
     let (thread, mut mcp) = scene.thread("Own", "full-access", Value::Null).await;
     let before = scene.projection(&thread).await["thread"]["modelSelection"].clone();
@@ -183,7 +183,9 @@ async fn another_provider_and_an_unknown_one_are_refused_without_a_change() {
     assert_eq!(refused["code"], "invalid_request");
     assert_eq!(
         refused["message"],
-        "This server can't change a thread's provider yet: this thread runs on `claudeAgent`. Choose one of that provider's models, or start a new thread with `t3_thread_launch`."
+        format!(
+            "Thread {thread} has an active turn. Wait for it to finish, then retry the provider selection change."
+        )
     );
     let unknown = mcp
         .tool(
@@ -198,6 +200,26 @@ async fn another_provider_and_an_unknown_one_are_refused_without_a_change() {
         scene.projection(&thread).await["thread"]["modelSelection"],
         before
     );
+}
+
+#[tokio::test]
+async fn another_idle_thread_moves_to_another_provider() {
+    let mut scene = scene().await;
+    let (idle, _) = scene.thread("Idle", "full-access", Value::Null).await;
+    scene.finish(&idle, "Idle").await;
+    let (_, mut mcp) = scene.thread("Own", "full-access", Value::Null).await;
+    mcp.tool(
+        TOOL,
+        json!({"threadId": idle, "modelSelection": {"instanceId": "codex", "model": "m"}}),
+    )
+    .await
+    .unwrap();
+    let thread = scene.projection(&idle).await["thread"].clone();
+    assert_eq!(
+        thread["modelSelection"],
+        json!({"instanceId": "codex", "model": "m"})
+    );
+    assert_eq!(thread["providerInstanceId"], "codex");
 }
 
 #[tokio::test]

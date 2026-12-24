@@ -3,19 +3,22 @@
 
 use kiln_protocol::ids::{CommandId, RunId};
 use kiln_protocol::orchestration::{
-    Command, EventBody, InputIntent, NodeStatus, ProviderThread, Run, RunAttemptStatus, RunStatus,
-    ThreadProjection, TurnItem, TurnItemBody,
+    Command, ConversationMessage, EventBody, InputIntent, ModelSelection, NodeStatus,
+    ProviderThread, Run, RunAttemptStatus, RunStatus, ThreadProjection, TurnItem, TurnItemBody,
 };
 
 use crate::Rejection;
-use crate::build::user_turn_item;
+use crate::build::{placeholder_provider_thread, user_turn_item};
 use crate::ctx::{Ctx, Meta};
 use crate::effect::Effect;
+use crate::handoff::{context_boundary, latest_source_run};
 use crate::query::{
-    PromoteRoute, blocking_run, is_automatic_completion, is_automatic_delivery, next_queued_run,
-    next_run_ordinal, next_turn_item_ordinal, promote_route, queued_in_delivery_order,
-    queued_instance, run_message,
+    PromoteRoute, blocking_run, follows_current_conversation, is_automatic_completion,
+    is_automatic_delivery, next_queued_run, next_run_ordinal, next_turn_item_ordinal,
+    promote_route, queued_in_delivery_order, queued_selection, run_message,
 };
+
+use super::switch;
 
 /// Starts the head of the queue if the thread is free. Called whenever something that could
 /// have been in the way ends or is released.
@@ -31,7 +34,7 @@ pub(crate) fn start_next_queued(ctx: &mut Ctx) {
         return;
     };
     // A limited provider would fail and consume every waiting message.
-    let instance = queued_instance(&ctx.projection, &run);
+    let instance = queued_selection(&ctx.projection, &run).instance_id.clone();
     if crate::shell::usage_limit_holds_queue(&ctx.projection, &instance, Some(ctx.now)) {
         return;
     }
@@ -39,16 +42,21 @@ pub(crate) fn start_next_queued(ctx: &mut Ctx) {
 }
 
 /// `queue.resume` and `queued-run.start` while the provider is limited: the user continues the
-/// thread first (T3: "Continue the limited thread before resuming its queue.").
-fn refuse_while_limited(ctx: &Ctx, next: Option<&Run>) -> Result<(), Rejection> {
+/// thread first (T3: "Continue the limited thread before resuming its queue."). Nor may they end
+/// the background work of a provider the next message leaves.
+fn check_can_start(ctx: &Ctx, next: Option<&Run>) -> Result<(), Rejection> {
     let instance = next.map_or_else(
         || ctx.projection.thread.provider_instance_id.clone(),
-        |run| queued_instance(&ctx.projection, run),
+        |run| queued_selection(&ctx.projection, run).instance_id.clone(),
     );
     if crate::shell::usage_limit_holds_queue(&ctx.projection, &instance, None) {
         return Err(Rejection::Invalid(
             "Continue the limited thread before resuming its queue.".into(),
         ));
+    }
+    if next.is_some() {
+        switch::check_available(ctx, &instance)?;
+        switch::check_background_work(ctx, &instance)?;
     }
     Ok(())
 }
@@ -82,18 +90,14 @@ fn release_queue(ctx: &mut Ctx) {
     }
 }
 
+/// Starts `queued` on what it, or by then the thread, picked. Moving to another provider hands
+/// the conversation over as an immediate message does.
 fn start_queued_run(ctx: &mut Ctx, queued: Run) {
     let now = ctx.now;
-    let Some(message) = ctx
-        .projection
-        .messages
-        .iter()
-        .find(|message| message.id == queued.user_message_id)
-        .cloned()
-    else {
+    let Some(message) = run_message(&ctx.projection, &queued).cloned() else {
         return;
     };
-    let Some(provider_thread) = queued
+    let Some(stored) = queued
         .provider_thread_id
         .as_ref()
         .and_then(|id| {
@@ -107,12 +111,14 @@ fn start_queued_run(ctx: &mut Ctx, queued: Run) {
         return;
     };
 
-    // A message that named no model runs on the thread's pick as it stands now.
-    let model_selection = if message.follows_thread_selection == Some(true) {
-        ctx.projection.thread.model_selection.clone()
-    } else {
-        queued.model_selection.clone()
-    };
+    let model_selection = queued_selection(&ctx.projection, &queued).clone();
+    let instance = model_selection.instance_id.clone();
+    // Nobody waits on a queued start to refuse it.
+    if switch::check_available(ctx, &instance).is_err()
+        || switch::check_background_work(ctx, &instance).is_err()
+    {
+        return hold_queue(ctx);
+    }
     // Queued runs move past newer runs that started while they waited, to keep transcript and
     // checkpoint order.
     let started_ahead = ctx.projection.runs.iter().any(|run| {
@@ -126,24 +132,66 @@ fn start_queued_run(ctx: &mut Ctx, queued: Run) {
         queued.ordinal
     };
 
-    let mut starting = queued.clone();
-    starting.ordinal = ordinal;
-    starting.status = RunStatus::Starting;
-    starting.queue_position = Some(None);
-    starting.queue_held = None;
-    starting.provider_instance_id = model_selection.instance_id.clone();
-    starting.model_selection = model_selection;
-
-    let bound_thread = ProviderThread {
+    let fresh = queued.fresh_context == Some(true);
+    let boundary = if fresh {
+        ordinal
+    } else {
+        context_boundary(&ctx.projection)
+    };
+    let provider_thread =
+        provider_thread_for(ctx, &queued, &message, &stored, &model_selection, boundary);
+    let mut bound_thread = ProviderThread {
         provider_session_id: provider_thread
             .provider_session_id
             .clone()
-            .or_else(|| Some(ctx.caps.provider_session_id.clone())),
+            .or_else(|| Some(ctx.caps.session_of(&instance).clone())),
         first_run_ordinal: provider_thread.first_run_ordinal.or(Some(ordinal)),
         last_run_ordinal: Some(ordinal),
         updated_at: now,
         ..provider_thread
     };
+    let switching = !fresh
+        && latest_source_run(&ctx.projection)
+            .is_some_and(|run| run.provider_instance_id != instance);
+    let handoff = if switching {
+        match switch::prepare_handoff(
+            ctx,
+            &queued.id,
+            &bound_thread,
+            &model_selection,
+            boundary,
+            message.created_by,
+        ) {
+            Ok(handoff) => handoff,
+            Err(_) => return hold_queue(ctx),
+        }
+    } else {
+        None
+    };
+    bound_thread
+        .handoff_ids
+        .extend(handoff.iter().map(|handoff| handoff.id().clone()));
+
+    let mut starting = queued.clone();
+    starting.ordinal = ordinal;
+    starting.status = RunStatus::Starting;
+    starting.queue_position = Some(None);
+    starting.queue_held = None;
+    starting.provider_instance_id = instance.clone();
+    starting.model_selection = model_selection.clone();
+    starting.provider_thread_id = Some(bound_thread.id.clone());
+    starting.context_handoff_id = handoff.as_ref().map(|handoff| handoff.id().clone());
+
+    let command_id = ctx
+        .command_id()
+        .cloned()
+        .unwrap_or_else(|| CommandId::new(format!("command:system:start-queued:{}", starting.id)));
+    switch::follow_run(ctx, &model_selection);
+    if let Some(handoff) = &handoff {
+        handoff.emit(ctx, &starting);
+        handoff.emit_item(ctx, &starting);
+    }
+    switch::detach_others(ctx, &instance, &command_id);
     let item_ordinal = next_turn_item_ordinal(&ctx.projection, &starting);
     let item = user_turn_item(
         &message,
@@ -155,10 +203,13 @@ fn start_queued_run(ctx: &mut Ctx, queued: Run) {
         now,
     );
     let meta = Meta::run(&starting);
+    if stored.id != bound_thread.id || queued.provider_instance_id != instance {
+        rebind(ctx, &queued, &bound_thread, &meta);
+    }
     ctx.emit(
         Meta {
-            provider_instance_id: Some(starting.provider_instance_id.clone()),
-            driver: Some(ctx.caps.driver.clone()),
+            provider_instance_id: Some(instance),
+            driver: Some(bound_thread.driver.clone()),
             ..Meta::default()
         },
         EventBody::ProviderThreadUpdated(Box::new(bound_thread)),
@@ -166,10 +217,6 @@ fn start_queued_run(ctx: &mut Ctx, queued: Run) {
     ctx.emit(meta.clone(), EventBody::TurnItemUpdated(item));
     ctx.emit(meta, EventBody::RunUpdated(Box::new(starting.clone())));
 
-    let command_id = ctx
-        .command_id()
-        .cloned()
-        .unwrap_or_else(|| CommandId::new(format!("command:system:start-queued:{}", starting.id)));
     ctx.enqueue_as(
         Some(command_id.clone()),
         super::message::provider_turn_start_id(&command_id, &starting.id),
@@ -177,6 +224,72 @@ fn start_queued_run(ctx: &mut Ctx, queued: Run) {
             run_id: starting.id,
         },
     );
+}
+
+/// The conversation a queued run continues: the one it was queued on, unless the message
+/// follows the thread or the run has moved to another provider since.
+fn provider_thread_for(
+    ctx: &Ctx,
+    queued: &Run,
+    message: &ConversationMessage,
+    stored: &ProviderThread,
+    selection: &ModelSelection,
+    boundary: u64,
+) -> ProviderThread {
+    let instance = &selection.instance_id;
+    let run = &queued.id;
+    let seat = |seat: String| placeholder_provider_thread(ctx, &seat, false, None, selection);
+    let same_instance = &stored.provider_instance_id == instance;
+    if queued.fresh_context == Some(true) {
+        // The reserved seat belongs to the instance the run was queued on.
+        return if same_instance && switch::is_reserved(stored) {
+            stored.clone()
+        } else {
+            seat(format!("{run}:fresh"))
+        };
+    }
+    if same_instance
+        && !follows_current_conversation(message)
+        && !switch::predates_boundary(stored, boundary)
+    {
+        return stored.clone();
+    }
+    switch::active_provider_thread(&ctx.projection)
+        .filter(|active| {
+            &active.provider_instance_id == instance && !switch::predates_boundary(active, boundary)
+        })
+        .cloned()
+        .or_else(|| switch::conversation_on(&ctx.projection, instance))
+        .unwrap_or_else(|| {
+            seat(if same_instance {
+                run.to_string()
+            } else {
+                format!("{run}:{instance}")
+            })
+        })
+}
+
+/// Points what was made for the run when it was queued at the provider it starts on.
+fn rebind(ctx: &mut Ctx, queued: &Run, provider_thread: &ProviderThread, meta: &Meta) {
+    let node = queued
+        .root_node_id
+        .as_ref()
+        .and_then(|id| ctx.projection.nodes.iter().find(|node| &node.id == id))
+        .cloned();
+    if let Some(mut node) = node {
+        node.provider_thread_id = Some(provider_thread.id.clone());
+        ctx.emit(meta.clone(), EventBody::NodeUpdated(node));
+    }
+    let attempt = queued
+        .active_attempt_id
+        .as_ref()
+        .and_then(|id| ctx.projection.attempts.iter().find(|a| &a.id == id))
+        .cloned();
+    if let Some(mut attempt) = attempt {
+        attempt.provider_instance_id = provider_thread.provider_instance_id.clone();
+        attempt.provider_thread_id = provider_thread.id.clone();
+        ctx.emit(meta.clone(), EventBody::RunAttemptUpdated(attempt));
+    }
 }
 
 fn has_user_item(projection: &ThreadProjection, run: &Run) -> bool {
@@ -212,7 +325,7 @@ fn queued_run(ctx: &Ctx, run_id: &RunId) -> Result<Run, Rejection> {
 
 /// A queued run that never ran ends `cancelled`, with its attempt and root node
 /// (`queuedRunCancellationEvents`).
-fn cancel_queued_run(ctx: &mut Ctx, run: Run) {
+pub(super) fn cancel_queued_run(ctx: &mut Ctx, run: Run) {
     let now = ctx.now;
     let meta = Meta::run(&run);
     let attempt = run
@@ -275,7 +388,7 @@ pub(super) fn start(ctx: &mut Ctx, run_id: &RunId) -> Result<(), Rejection> {
             "A queued user message can only be sent now while the thread is stopped.".into(),
         ));
     }
-    refuse_while_limited(ctx, selected.as_ref())?;
+    check_can_start(ctx, selected.as_ref())?;
     release_queue(ctx);
     let selected = queued_run(ctx, run_id)?;
     start_queued_run(ctx, selected);
@@ -293,7 +406,7 @@ pub(super) fn resume(ctx: &mut Ctx) -> Result<(), Rejection> {
     let next = queued_in_delivery_order(&ctx.projection)
         .first()
         .map(|run| (*run).clone());
-    refuse_while_limited(ctx, next.as_ref())?;
+    check_can_start(ctx, next.as_ref())?;
     if any_queued {
         release_queue(ctx);
     } else {
@@ -331,14 +444,6 @@ pub(super) fn edit(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
             "Automatic completion deliveries cannot be edited.".into(),
         ));
     }
-    if model_selection
-        .as_ref()
-        .is_some_and(|selection| selection.instance_id != run.provider_instance_id)
-    {
-        return Err(Rejection::Unsupported(
-            "moving a queued run to another provider".into(),
-        ));
-    }
     let now = ctx.now;
     let meta = Meta::run(&run);
     if let Some(mut message) = ctx
@@ -360,6 +465,7 @@ pub(super) fn edit(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
     }
     if let Some(selection) = model_selection {
         let mut edited = run;
+        edited.provider_instance_id = selection.instance_id.clone();
         edited.model_selection = selection.clone();
         ctx.emit(meta, EventBody::RunUpdated(Box::new(edited)));
     }

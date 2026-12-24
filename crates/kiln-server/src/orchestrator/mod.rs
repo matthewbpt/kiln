@@ -26,9 +26,12 @@ pub(crate) use streams::{shell_stream, thread_stream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use kiln_domain::{Caps, IdSource, PendingEffect, Plan, ProviderInput, TurnCaps};
+use kiln_domain::{
+    Caps, HandoffCaps, IdSource, InstanceCaps, PendingEffect, Plan, ProviderInput, TurnCaps,
+    TurnOutcome,
+};
 use kiln_mcp::McpTokens;
-use kiln_protocol::ids::{ProviderSessionId, ThreadId, encode_part};
+use kiln_protocol::ids::{ProviderSessionId, RunId, ThreadId, encode_part};
 use kiln_protocol::orchestration::{ChatAttachment, Command, ThreadProjection};
 use kiln_protocol::server_config::ExecutionEnvironmentDescriptor;
 use kiln_protocol::time::Timestamp;
@@ -48,6 +51,10 @@ pub enum DispatchError {
     /// The domain (or the receipt of an earlier attempt) refused it; the text goes to the client.
     #[error("{0}")]
     Rejected(String),
+    /// Refused because a turn runs that the thread's provider must finish first
+    /// ([`kiln_domain::Rejection::ProviderSelectionBusy`]); it can be sent again.
+    #[error("{0}")]
+    ProviderBusy(String),
     #[error("{0}")]
     Internal(String),
 }
@@ -266,7 +273,41 @@ impl Orchestrator {
             turns,
             can_rollback_thread,
             checkpoint_restore_isolated: false,
+            session_busy: false,
+            instances: self
+                .inner
+                .providers
+                .usable_instances()
+                .into_iter()
+                .map(|(id, driver, instance)| {
+                    let context = &instance.adapter().capabilities().context;
+                    let takes_text = context.can_consume_handoff_summaries
+                        && context.accepts_synthetic_user_context;
+                    let caps = InstanceCaps {
+                        driver: driver.as_str().into(),
+                        provider_session_id: Self::provider_session_id(thread_id, &id),
+                        handoff: HandoffCaps {
+                            full: takes_text && context.supports_full_thread_handoff,
+                            delta: takes_text && context.supports_delta_handoff,
+                        },
+                    };
+                    (id.as_str().into(), caps)
+                })
+                .collect(),
         }
+    }
+
+    /// Whether the thread's open session still runs background agents or commands. A roster left
+    /// by a session that is gone does not count.
+    fn session_busy(&self, projection: &ThreadProjection) -> bool {
+        let thread = &projection.thread;
+        crate::sessions::is_open_on(self, &thread.id, &thread.provider_instance_id)
+            && projection
+                .provider_threads
+                .iter()
+                .find(|pt| Some(&pt.id) == thread.active_provider_thread_id.as_ref())
+                .and_then(|pt| pt.pending_background_tasks.as_ref())
+                .is_some_and(|tasks| !tasks.is_empty())
     }
 
     pub(crate) async fn workspace_root_of(
@@ -472,30 +513,13 @@ impl Orchestrator {
             .workspace_root_of(projection.thread.project_id.as_str())
             .await
             .unwrap_or_default();
-        self.caps(
-            &projection.thread.id,
-            projection.thread.provider_instance_id.as_str(),
-            root,
-        )
-    }
-
-    /// Records that a provider session is over (or failed), so clients stop showing it running.
-    pub(crate) async fn record_session_end(
-        &self,
-        thread_id: &ThreadId,
-        live: &crate::sessions::LiveSession,
-        status: kiln_protocol::orchestration::ProviderSessionStatus,
-        error: Option<String>,
-    ) {
-        let input = live
-            .mapper
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ended_session(status, error, self.now());
-        if let Some(input) = input
-            && let Err(error) = self.ingest(thread_id, input).await
-        {
-            tracing::debug!(%thread_id, %error, "could not record a provider session's end");
+        Caps {
+            session_busy: self.session_busy(projection),
+            ..self.caps(
+                &projection.thread.id,
+                projection.thread.provider_instance_id.as_str(),
+                root,
+            )
         }
     }
 
@@ -657,6 +681,21 @@ impl Orchestrator {
                 )));
             }
         }
+        // Moving to a provider takes one that can start work. Not recorded either.
+        if let Some(projection) = &projection
+            && let Some(wanted) = wire["modelSelection"]["instanceId"].as_str()
+            && wanted != projection.thread.provider_instance_id.as_str()
+            && matches!(
+                command,
+                Command::ProviderSwitch { .. }
+                    | Command::ThreadModelSelectionSet { .. }
+                    | Command::MessageDispatch(_)
+                    | Command::QueuedRunEdit { .. }
+            )
+            && let Err(unavailable) = self.inner.providers.usable(wanted)
+        {
+            return Err(DispatchError::Rejected(unavailable.message(wanted)));
+        }
         let claimed = match self.claim_attachments(&mut command, &thread_id).await {
             Ok(paths) => paths,
             Err(message) => return self.reject(&receipt, message, precondition).await,
@@ -666,6 +705,7 @@ impl Orchestrator {
             &instance_id,
             self.workspace_root_of(&project_id).await?,
         );
+        caps.session_busy = projection.as_ref().is_some_and(|p| self.session_busy(p));
         if let (
             Command::CheckpointRollback {
                 restore_files,
@@ -696,9 +736,16 @@ impl Orchestrator {
             Ok(plan) => plan,
             Err(rejection) => {
                 crate::attachments::release(&claimed);
-                return self
+                let refused = self
                     .reject(&receipt, rejection.to_string(), precondition)
                     .await;
+                return match (rejection, refused) {
+                    (
+                        kiln_domain::Rejection::ProviderSelectionBusy(_),
+                        Err(DispatchError::Rejected(text)),
+                    ) => Err(DispatchError::ProviderBusy(text)),
+                    (_, refused) => refused,
+                };
             }
         };
         let plan = match (&parent_guard, &projection) {
@@ -864,12 +911,15 @@ impl Orchestrator {
             .blocking(move |store| store.thread_projection(&id))
             .await?
             .ok_or_else(|| DispatchError::Rejected(format!("Thread {thread_id} was not found.")))?;
-        let caps = self.caps(
-            thread_id,
-            projection.thread.provider_instance_id.as_str(),
-            self.workspace_root_of(projection.thread.project_id.as_str())
-                .await?,
-        );
+        let caps = Caps {
+            session_busy: self.session_busy(&projection),
+            ..self.caps(
+                thread_id,
+                projection.thread.provider_instance_id.as_str(),
+                self.workspace_root_of(projection.thread.project_id.as_str())
+                    .await?,
+            )
+        };
         let plan = kiln_domain::ingest(&input, &projection, &caps, self.now(), &mut UuidIds)
             .map_err(|rejection| DispatchError::Rejected(rejection.to_string()))?;
         if plan.events.is_empty() && plan.effects.is_empty() {
@@ -878,6 +928,20 @@ impl Orchestrator {
         self.commit(Self::plan_commit(plan, thread_id, None))
             .await?;
         Ok(())
+    }
+
+    /// Ends a run as failed, with `message` as the provider's reason.
+    pub(crate) async fn fail_run(
+        &self,
+        thread_id: &ThreadId,
+        run_id: RunId,
+        message: &str,
+    ) -> Result<(), DispatchError> {
+        let input = ProviderInput::TurnCompleted {
+            run_id,
+            outcome: TurnOutcome::Failed(failure(message)),
+        };
+        self.ingest(thread_id, input).await
     }
 
     /// Commits what a provider reported about one of its own subagents: it writes the parent

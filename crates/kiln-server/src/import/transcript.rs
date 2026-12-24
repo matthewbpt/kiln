@@ -1,11 +1,10 @@
 //! The earlier conversation, as context for a provider session that has none of it (spec:
 //! `docs/reference/import.md` §5).
 //!
-//! T3 does this with a *context handoff* (`full_thread_summary`) whenever the thread's provider
-//! thread has no native session ref. Handoffs are not built here, so a fresh session opened for a
-//! thread that already has turns (an imported thread from another machine, or one rewound on a
-//! provider that cannot truncate) gets the transcript through the provider's system-prompt
-//! channel instead.
+//! A thread that moves to another provider hands it the conversation as a *context handoff*
+//! (`kiln_domain::handoff`). A fresh session opened for a thread that already has turns without
+//! one (an imported thread from another machine, or one rewound on a provider that cannot
+//! truncate) gets the transcript here, through the provider's system-prompt channel.
 
 use kiln_protocol::orchestration::{MessageRole, Run, RunStatus, ThreadProjection};
 
@@ -38,7 +37,7 @@ pub(crate) fn preamble(projection: &ThreadProjection, run: &Run) -> Option<Strin
         .filter(|m| !m.text.trim().is_empty() && !m.streaming)
         .filter(|m| match &m.run_id {
             Some(run_id) => earlier(run_id),
-            None => projection.thread.id.as_str().starts_with("import:"),
+            None => kiln_domain::handoff::is_imported(&projection.thread),
         })
         .collect();
     if messages.is_empty() {

@@ -10,6 +10,10 @@
 //! # Ok(()) }
 //! ```
 
+// The tests' fake provider names this crate as its integration tests do.
+#[cfg(test)]
+extern crate self as kiln_server;
+
 mod access;
 pub mod attachments;
 pub mod auth;
@@ -17,6 +21,8 @@ mod branch_names;
 mod capability_models;
 pub mod cli;
 pub mod editor;
+#[cfg(test)]
+mod effect_result_tests;
 pub mod effects;
 pub mod environment;
 pub mod git_actions;
@@ -52,6 +58,12 @@ pub mod scheduled_tasks;
 mod secrets;
 pub mod server_settings;
 mod session;
+#[cfg(test)]
+mod session_harness;
+#[cfg(test)]
+mod session_module_tests;
+#[cfg(test)]
+mod session_tests;
 mod sessions;
 pub mod settings_store;
 pub mod settle_scripts;
@@ -64,6 +76,7 @@ mod thread_search;
 mod thread_titles;
 pub mod usage;
 mod vcs_rpc;
+mod wire;
 mod workspace;
 mod workspace_assets;
 mod worktrunk_terminal;
@@ -825,21 +838,7 @@ impl RunningServer {
         }
         self.terminals.shutdown();
         // Together, so that one slow session does not keep the others from being closed.
-        let mut sessions = tokio::task::JoinSet::new();
-        for (thread_id, session) in self.orchestrator.inner.sessions.drain() {
-            let orchestrator = self.orchestrator.clone();
-            sessions.spawn(async move {
-                orchestrator
-                    .record_session_end(
-                        &kiln_protocol::ids::ThreadId::new(thread_id),
-                        &session,
-                        kiln_protocol::orchestration::ProviderSessionStatus::Stopped,
-                        None,
-                    )
-                    .await;
-                session.close().await;
-            });
-        }
+        let mut sessions = sessions::end_all_sessions(&self.orchestrator);
         let closed = async { while sessions.join_next().await.is_some() {} };
         if tokio::time::timeout(SHUTDOWN_WAIT, closed).await.is_err() {
             tracing::warn!("a provider session did not close");
