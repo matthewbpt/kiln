@@ -11,6 +11,7 @@ use crate::capabilities::ProviderCapabilities;
 use crate::error::{ProviderError, Result};
 use crate::events::{ApprovalDecision, ProviderEvent};
 use crate::models::{ModelSelection, ProviderModel, ProviderProbe};
+use crate::transport::LaunchSpec;
 
 /// Driver kind slugs (`ProviderDriverKind`).
 pub mod driver_kind {
@@ -69,6 +70,32 @@ pub trait ProviderInstance: Send + Sync {
     async fn usage_limits(&self, cwd: PathBuf) -> Result<Option<crate::models::UsageProbe>> {
         Ok(self.probe(cwd).await?.usage)
     }
+
+    /// How to start the provider's own CLI for a Terminal thread. The drivers that can are
+    /// [`TERMINAL_THREAD_DRIVERS`].
+    fn terminal_launch(&self, _input: &TerminalLaunch) -> Result<LaunchSpec> {
+        Err(ProviderError::Unsupported {
+            driver: self.adapter().driver(),
+            operation: "terminal threads",
+        })
+    }
+}
+
+/// The drivers whose own CLI can run a thread ([`ProviderInstance::terminal_launch`]).
+pub const TERMINAL_THREAD_DRIVERS: &[&str] = &[driver_kind::CLAUDE_AGENT];
+
+/// One launch of a provider's own CLI.
+#[derive(Debug, Clone)]
+pub struct TerminalLaunch {
+    pub cwd: PathBuf,
+    pub model_selection: ModelSelection,
+    pub runtime_policy: RuntimePolicy,
+    pub native_thread: NativeThread,
+    /// What the user typed before the CLI opened.
+    pub first_prompt: Option<String>,
+    /// An empty folder of this launch alone, which only the user can read. Tokens and settings
+    /// for the CLI go in files there; it is removed once the CLI has ended.
+    pub private_dir: PathBuf,
 }
 
 /// Opens sessions for one instance.

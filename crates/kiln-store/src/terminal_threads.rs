@@ -1,0 +1,50 @@
+//! Terminal threads (Kiln-only): the threads that run in their provider's own CLI. A row is
+//! written in the commit that creates its thread, so no thread is ever seen without its surface.
+//! A thread without a row is a Chat thread.
+
+use kiln_protocol::ids::ThreadId;
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::{Result, Store};
+
+pub(crate) const MIGRATION: &str = "
+CREATE TABLE terminal_threads (
+  thread_id TEXT PRIMARY KEY,
+  native_session_id TEXT NOT NULL
+);
+";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalThread {
+    pub thread_id: ThreadId,
+    /// The CLI's own id for its conversation.
+    pub native_session_id: String,
+}
+
+pub(crate) fn insert(conn: &Connection, thread: &TerminalThread) -> Result<()> {
+    conn.execute(
+        "INSERT INTO terminal_threads (thread_id, native_session_id) VALUES (?1, ?2)",
+        params![thread.thread_id.as_str(), thread.native_session_id],
+    )?;
+    Ok(())
+}
+
+impl Store {
+    /// The thread's CLI, or `None` for a Chat thread (and one that does not exist).
+    pub fn terminal_thread(&self, thread_id: &ThreadId) -> Result<Option<TerminalThread>> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT native_session_id FROM terminal_threads WHERE thread_id = ?1",
+                    params![thread_id.as_str()],
+                    |row| {
+                        Ok(TerminalThread {
+                            thread_id: thread_id.clone(),
+                            native_session_id: row.get(0)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+    }
+}

@@ -230,6 +230,7 @@ fn commit_as_crashed_process(store: &Store, thread: &str, input: ProviderInput) 
         can_rollback_thread: false,
         checkpoint_restore_isolated: false,
         session_busy: false,
+        terminal: false,
         instances: Default::default(),
     };
     struct Ids;
@@ -252,6 +253,7 @@ fn commit_as_crashed_process(store: &Store, thread: &str, input: ProviderInput) 
             events: plan.events.into_iter().map(NewEvent::Thread).collect(),
             effects: vec![],
             cancel_effects: vec![],
+            terminal_thread: None,
         })
         .unwrap();
 }

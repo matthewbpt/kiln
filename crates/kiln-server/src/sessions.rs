@@ -36,7 +36,7 @@ use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 
 use crate::orchestrator::{EventMapper, Orchestrator, failure};
-use crate::terminal_turns;
+use crate::{terminal_threads, terminal_turns};
 
 /// What the runs of a provider that ended by itself fail with.
 const ENDED_MID_TURN: &str = "The provider session ended before the turn finished.";
@@ -941,6 +941,10 @@ async fn session_for(
     terminal_head: Option<&str>,
 ) -> std::result::Result<Arc<LiveSession>, String> {
     let thread = &projection.thread;
+    // Its CLI holds the conversation, which must never have two writers.
+    if terminal_threads::is_terminal(orchestrator, &thread.id).await? {
+        return Err(kiln_protocol::terminal_thread::MESSAGE_REFUSED.into());
+    }
     let instance_id = run.provider_instance_id.to_string();
     if let Some(live) = orchestrator.inner.sessions.get(thread.id.as_str()) {
         // A wake shows what the open session already did: reopening would lose it.
@@ -1259,7 +1263,7 @@ async fn dispatch_wake(
     }
 }
 
-fn runtime_mode(
+pub(crate) fn runtime_mode(
     mode: kiln_protocol::orchestration::RuntimeMode,
 ) -> kiln_providers::provider::RuntimeMode {
     use kiln_protocol::orchestration::RuntimeMode as Wire;
@@ -1272,7 +1276,7 @@ fn runtime_mode(
     }
 }
 
-fn interaction_mode(
+pub(crate) fn interaction_mode(
     mode: kiln_protocol::orchestration::InteractionMode,
 ) -> kiln_providers::provider::InteractionMode {
     use kiln_protocol::orchestration::InteractionMode as Wire;
@@ -1332,7 +1336,7 @@ async fn follow_selection(
     }
 }
 
-fn provider_model_selection(
+pub(crate) fn provider_model_selection(
     selection: &kiln_protocol::orchestration::ModelSelection,
 ) -> kiln_providers::models::ModelSelection {
     let mut out = kiln_providers::models::ModelSelection::new(selection.model.clone());

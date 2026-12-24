@@ -64,6 +64,7 @@ pub fn caps(turns: TurnCaps) -> Caps {
         can_rollback_thread: true,
         checkpoint_restore_isolated: true,
         session_busy: false,
+        terminal: false,
         instances: Default::default(),
     }
 }

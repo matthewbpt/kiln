@@ -862,6 +862,7 @@ impl T3Api for OrchestratorApi {
             // Work a peer link starts here stays within that link.
             link_origin: caller.link_origin(),
             delegated_from: input.delegated_from.clone(),
+            terminal_session: None,
         };
         let outcome = self
             .orchestrator

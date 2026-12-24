@@ -100,6 +100,16 @@ pub fn descriptor(
                 "fileAttachments".to_owned(),
                 serde_json::json!({"maxUploadBytes": crate::attachments::MAX_FILE_BYTES}),
             )])
+            .chain([(
+                // Kiln-only (#109): threads that run in the provider's own CLI.
+                kiln_protocol::terminal_thread::CAPABILITY.to_owned(),
+                serde_json::json!(kiln_protocol::terminal_thread::Support {
+                    drivers: kiln_providers::provider::TERMINAL_THREAD_DRIVERS
+                        .iter()
+                        .map(|driver| (*driver).to_owned())
+                        .collect(),
+                }),
+            )])
             .collect(),
         },
     }

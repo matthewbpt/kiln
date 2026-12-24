@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod claude_cli;
 pub mod fake_provider;
 pub mod fake_telegram;
 pub mod import;

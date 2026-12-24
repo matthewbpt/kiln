@@ -1,0 +1,268 @@
+//! Terminal threads over a real server, with `stand-in-claude` in place of Claude Code's CLI. The
+//! provider instances are real ones from the settings, so their program, environment and
+//! arguments reach the CLI as they do for a user.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kiln_protocol::terminal::AGENT_TERMINAL_ID;
+use kiln_server::ServerOptions;
+use kiln_server::providers::{DriverSpec, ProviderSetup};
+use serde_json::{Value, json};
+
+use super::fake_provider::FakeProvider;
+use super::{Harness, Rpc, init_repo};
+
+const DEADLINE: Duration = Duration::from_secs(20);
+
+/// A server whose Claude is the stand-in, with one project (`project-1`) in a git repository.
+pub struct ClaudeCli {
+    pub harness: Harness,
+    pub repo: tempfile::TempDir,
+    /// The instance's `CLAUDE_CONFIG_DIR`.
+    pub config: tempfile::TempDir,
+    launches: tempfile::TempDir,
+}
+
+/// One launch of the CLI.
+pub struct Launch {
+    dir: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+    pub pid: u32,
+}
+
+impl ClaudeCli {
+    pub async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    /// [`Self::start`], with `tweak` applied to the options. A fake Codex is there too.
+    pub async fn start_with(tweak: impl FnOnce(&mut ServerOptions)) -> Self {
+        let launches = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("settings.json"),
+            json!({"providerInstances": {
+                "claudeAgent": instance(launches.path(), config.path(), "first", ""),
+                "claude-work": instance(launches.path(), config.path(), "work", "--chrome"),
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let harness = Self::serve(home, tweak).await;
+        let repo = init_repo();
+        harness
+            .rpc()
+            .await
+            .ok(
+                "projects.mutate",
+                json!({"type": "project.create", "commandId": "p", "projectId": "project-1",
+                       "title": "Demo", "workspaceRoot": repo.path().display().to_string()}),
+            )
+            .await;
+        ClaudeCli {
+            harness,
+            repo,
+            config,
+            launches,
+        }
+    }
+
+    async fn serve(home: tempfile::TempDir, tweak: impl FnOnce(&mut ServerOptions)) -> Harness {
+        let mut options = super::options(home.path());
+        options.providers = ProviderSetup::Drivers(vec![
+            DriverSpec {
+                driver: Arc::new(kiln_providers::claude::ClaudeDriver),
+                display_name: "Claude".into(),
+                default_binary: concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/support/stand-in-claude"
+                )
+                .into(),
+                models: FakeProvider::models(),
+                locate: false,
+            },
+            FakeProvider::new().driver_spec("codex"),
+        ]);
+        tweak(&mut options);
+        let app = kiln_server::App::open(options).unwrap();
+        let registry = app.default_registry();
+        let server = app.serve(registry).await.unwrap();
+        Harness {
+            home,
+            base: format!("http://{}", server.local_addr()),
+            server,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    /// Stops the server and starts it again on the same home.
+    pub async fn restart(self) -> Self {
+        let home = self.harness.stop().await;
+        ClaudeCli {
+            harness: Self::serve(home, |_| {}).await,
+            ..self
+        }
+    }
+
+    fn launched(&self) -> Vec<Launch> {
+        (1..)
+            .map(|n: u32| self.launches.path().join(n.to_string()))
+            .take_while(|dir| dir.exists())
+            .filter(|dir| dir.join("ready").exists())
+            .map(Launch::read)
+            .collect()
+    }
+
+    /// The interactive launches so far. Every one made earlier than an awaited one is here.
+    pub fn launches(&self) -> Vec<Launch> {
+        let mut launched = self.launched();
+        launched.retain(|launch| !launch.structured());
+        launched
+    }
+
+    /// The structured sessions opened so far; the server's probes persist none.
+    pub fn sessions(&self) -> usize {
+        self.launched()
+            .iter()
+            .filter(|launch| launch.structured() && !launch.has("--no-session-persistence"))
+            .count()
+    }
+
+    /// The `n`th interactive launch (from 1), once it is running.
+    pub async fn launch(&self, n: usize) -> Launch {
+        let started = Instant::now();
+        loop {
+            if let Some(launch) = self.launches().into_iter().nth(n - 1) {
+                return launch;
+            }
+            assert!(started.elapsed() < DEADLINE, "launch {n} never came");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Creates a Terminal thread with `extra` over a plain launch, and returns the answer.
+    pub async fn create(&self, rpc: &mut Rpc, command_id: &str, extra: Value) -> Value {
+        rpc.ok(
+            "kiln.terminalThreads.launch",
+            launch_input(command_id, extra),
+        )
+        .await
+    }
+
+    /// Attaches to the thread's CLI and returns the stream with its snapshot.
+    pub async fn attach(&self, rpc: &mut Rpc, thread_id: &str) -> (u64, Value) {
+        let stream = rpc
+            .subscribe(
+                "terminal.attach",
+                json!({"threadId": thread_id, "terminalId": AGENT_TERMINAL_ID,
+                       "cwd": "/", "restartIfNotRunning": true}),
+            )
+            .await;
+        let snapshot = rpc.next(stream).await["snapshot"].clone();
+        (stream, snapshot)
+    }
+}
+
+fn instance(launches: &Path, config: &Path, account: &str, args: &str) -> Value {
+    let variable =
+        |name: &str, value: &str| json!({"name": name, "value": value, "sensitive": false});
+    json!({"driver": "claudeAgent", "enabled": true,
+           "environment": [
+               variable("KILN_STAND_IN", &launches.display().to_string()),
+               variable("KILN_TEST_ACCOUNT", account),
+           ],
+           "config": {"homePath": config.display().to_string(), "launchArgs": args}})
+}
+
+pub fn launch_input(command_id: &str, extra: Value) -> Value {
+    let mut input = json!({
+        "commandId": command_id, "projectId": "project-1", "title": "In the terminal",
+        "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-5-5"},
+        "runtimeMode": "approval-required", "interactionMode": "default",
+        "workspaceStrategy": {"type": "root"},
+    });
+    input
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    input
+}
+
+impl Launch {
+    fn read(dir: PathBuf) -> Launch {
+        let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        Launch {
+            args: text("args")
+                .split_terminator('\0')
+                .map(str::to_owned)
+                .collect(),
+            env: text("env")
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect(),
+            cwd: text("cwd").trim_end().into(),
+            pid: text("ready").trim().parse().unwrap(),
+            dir,
+        }
+    }
+
+    fn structured(&self) -> bool {
+        self.has("stream-json")
+    }
+
+    pub fn has(&self, argument: &str) -> bool {
+        self.args.iter().any(|given| given == argument)
+    }
+
+    /// The argument after `flag`.
+    pub fn option(&self, flag: &str) -> Option<&str> {
+        let at = self.args.iter().position(|given| given == flag)?;
+        self.args.get(at + 1).map(String::as_str)
+    }
+
+    pub fn var(&self, name: &str) -> Option<&str> {
+        let (_, value) = self.env.iter().find(|(given, _)| given == name)?;
+        Some(value)
+    }
+
+    /// What the file passed with `flag` held, and the modes of its folder and of the file.
+    pub fn private_file(&self, flag: &str) -> (String, Vec<String>) {
+        let read = |kind: &str| std::fs::read_to_string(self.dir.join(format!("{kind}{flag}")));
+        let modes = read("mode").unwrap().lines().map(str::to_owned).collect();
+        (read("file").unwrap(), modes)
+    }
+
+    /// Has the CLI run a shell snippet, after the ones it was given before.
+    pub fn tell(&self, snippet: &str) {
+        let steps = self.dir.join("do");
+        let n = (1..)
+            .find(|n: &u32| !steps.join(n.to_string()).exists())
+            .unwrap();
+        let draft = self.dir.join("draft");
+        std::fs::write(&draft, format!("{snippet}\n")).unwrap();
+        std::fs::rename(draft, steps.join(n.to_string())).unwrap();
+    }
+
+    pub fn alive(&self) -> bool {
+        let state = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &self.pid.to_string()])
+            .output()
+            .unwrap()
+            .stdout;
+        state.first().is_some_and(|state| *state != b'Z')
+    }
+
+    pub async fn gone(&self) {
+        let started = Instant::now();
+        while self.alive() {
+            assert!(started.elapsed() < DEADLINE, "the CLI still runs");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}

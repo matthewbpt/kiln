@@ -67,4 +67,24 @@ impl Mcp {
             Ok(result["structuredContent"].clone())
         }
     }
+
+    /// Every tool the agent is offered (`tools/list`).
+    pub async fn tools(&mut self) -> Value {
+        self.next += 1;
+        let response: Value = self
+            .http
+            .post(&self.endpoint)
+            .header("authorization", &self.authorization)
+            .header("mcp-session-id", &self.session)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc": "2.0", "id": self.next, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        response["result"]["tools"].clone()
+    }
 }

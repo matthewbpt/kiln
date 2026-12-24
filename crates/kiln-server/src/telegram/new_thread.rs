@@ -374,6 +374,7 @@ impl Service {
             }),
             link_origin: None,
             delegated_from: None,
+            terminal_session: None,
         };
         self.0.options.pauses.reach(super::pauses::COMMIT).await;
         let precondition = self.precondition(grant, text);

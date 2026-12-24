@@ -158,11 +158,16 @@ pub(super) fn unarchive(ctx: &mut Ctx) -> Result<(), Rejection> {
     Ok(())
 }
 
+/// Whether anything happened in the thread. A Terminal thread's CLI works in it from the start.
+fn is_used(ctx: &Ctx) -> bool {
+    ctx.caps.terminal || !ctx.projection.runs.is_empty() || !ctx.projection.messages.is_empty()
+}
+
 /// Soft delete. Live work is cancelled first: queued runs end `cancelled`, and a running turn
 /// gets an interrupt effect. Cleanup effects (terminals, previews, attachments, purge) belong
 /// to the effect worker and are not decided here yet.
 pub(super) fn delete(ctx: &mut Ctx, only_if_unused: bool) -> Result<(), Rejection> {
-    if only_if_unused && (!ctx.projection.runs.is_empty() || !ctx.projection.messages.is_empty()) {
+    if only_if_unused && is_used(ctx) {
         return Ok(());
     }
     super::queue::cancel_all_queued(ctx);
@@ -613,9 +618,7 @@ pub(super) fn metadata_update(ctx: &mut Ctx, command: &Command) -> Result<(), Re
     {
         return Err(Rejection::BranchChanged(id));
     }
-    if *expected_empty == Some(true)
-        && (!ctx.projection.messages.is_empty() || !ctx.projection.runs.is_empty())
-    {
+    if *expected_empty == Some(true) && is_used(ctx) {
         return Err(Rejection::ThreadNotEmpty(id));
     }
     let now = ctx.now;

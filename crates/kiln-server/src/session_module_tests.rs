@@ -1005,3 +1005,34 @@ async fn a_session_that_ends_after_it_was_replaced_leaves_its_replacement() {
     finish(&harness, "t-1", &second).await;
     assert_eq!(harness.fake.opened().len(), 2);
 }
+
+#[tokio::test]
+async fn no_session_is_opened_for_a_terminal_thread() {
+    let harness = SessionHarness::new().await;
+    harness.create_thread("thread-1").await;
+    let run_id = harness.send("thread-1", "hello").await;
+    // No message reaches such a thread, so its surface is set behind the run's back.
+    harness
+        .orchestrator
+        .commit(kiln_store::Commit {
+            terminal_thread: Some(kiln_store::TerminalThread {
+                thread_id: "thread-1".into(),
+                native_session_id: "session-1".into(),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let refused = request(
+        &harness,
+        "thread-1",
+        &run_id,
+        harness.workspace(),
+        false,
+        async { panic!("no turn is prepared") },
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("runs in the terminal"), "{refused}");
+    assert!(harness.fake.opened().is_empty());
+}

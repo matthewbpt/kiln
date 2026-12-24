@@ -231,6 +231,16 @@ fn child_finishes(world: &mut World, outcome: TurnOutcome) {
 // --- slice 1: delegating creates a linked child thread -----------------------------------
 
 #[test]
+fn a_terminal_threads_delegated_child_takes_its_task() {
+    let mut world = World::with_running_parent();
+    world.caps.terminal = true;
+    world.dispatch(delegate_command(None)).unwrap();
+    let child = world.child();
+    assert_eq!(child.runs.len(), 1);
+    assert_eq!(child.messages[0].text, "find the bug");
+}
+
+#[test]
 fn delegating_creates_a_child_thread_linked_to_the_parent_run_and_node() {
     let mut world = World::with_running_parent();
 

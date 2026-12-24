@@ -59,7 +59,7 @@ pub fn effort(selection: &ModelSelection) -> Option<&str> {
     }
 }
 
-fn thinking_enabled(selection: &ModelSelection) -> bool {
+pub(super) fn thinking_enabled(selection: &ModelSelection) -> bool {
     selection.flag_option("thinking") != Some(false)
 }
 

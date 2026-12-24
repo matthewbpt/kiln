@@ -1627,6 +1627,7 @@ fn commit(store: &kiln_store::Store, event: kiln_protocol::orchestration::Domain
             events: vec![kiln_store::NewEvent::Thread(event)],
             effects: Vec::new(),
             cancel_effects: Vec::new(),
+            terminal_thread: None,
         })
         .unwrap();
 }

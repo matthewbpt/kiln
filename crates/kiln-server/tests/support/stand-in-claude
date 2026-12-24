@@ -1,0 +1,45 @@
+#!/bin/sh
+# Stands in for Claude Code's CLI in tests (see `claude_cli.rs`). A file, not written by each test:
+# macOS takes seconds to vet a new script. Each launch records its arguments, environment and
+# folder under $KILN_STAND_IN/<n>, then runs the shell snippets the test drops in <n>/do, in
+# order. A snippet may `exit`, `read` what is typed in the terminal, or post a hook.
+case " $* " in *" --version "*) echo "2.1.358 (Claude Code)"; exit 0;; esac
+[ -n "$KILN_STAND_IN" ] || exit 9
+n=1
+until mkdir "$KILN_STAND_IN/$n" 2>/dev/null; do
+  n=$((n + 1))
+  [ "$n" -lt 1000 ] || exit 9
+done
+here="$KILN_STAND_IN/$n"
+mkdir "$here/do"
+: > "$here/args"
+for argument; do printf '%s\0' "$argument" >> "$here/args"; done
+env > "$here/env"
+pwd -P > "$here/cwd"
+# What a private file held at launch, and who could read it.
+previous=
+for argument; do
+  case "$previous" in
+    --settings | --mcp-config | --append-system-prompt-file)
+      if [ -f "$argument" ]; then
+        cp "$argument" "$here/file$previous"
+        ls -ld "$argument" "$(dirname "$argument")" | cut -c1-10 > "$here/mode$previous"
+      fi ;;
+  esac
+  previous=$argument
+done
+echo $$ > "$here/pid"
+mv "$here/pid" "$here/ready"
+# The structured protocol: a probe, or a session no test here should cause.
+case " $* " in *" stream-json "*) exit 0;; esac
+echo "stand-in claude $n"
+step=1
+while :; do
+  if [ -f "$here/do/$step" ]; then
+    . "$here/do/$step"
+    : > "$here/do/$step.done"
+    step=$((step + 1))
+  else
+    sleep 0.02
+  fi
+done

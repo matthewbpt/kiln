@@ -71,6 +71,7 @@ pub mod settlement;
 pub mod tailnet;
 pub mod telegram;
 pub mod terminal;
+mod terminal_threads;
 mod terminal_turns;
 #[cfg(test)]
 mod terminal_turns_tests;
@@ -475,6 +476,7 @@ impl App {
         editor::register(&mut registry, self.state.editor.clone());
         access::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
+        terminal_threads::register(&mut registry, &self.state.orchestrator);
         secrets::register(&mut registry, &self.state.orchestrator);
         import::register(&mut registry, &self.state.orchestrator);
         thread_search::register(&mut registry, &self.state.orchestrator);
@@ -556,6 +558,7 @@ impl App {
         // Providers that a crash or `kill -9` left running would go on working in the threads'
         // checkouts.
         orchestrator.inner.providers.processes().recover().await;
+        terminal_threads::remove_stale_files(&self.state.home);
         // Settled before the first request can start a run for recovery to interrupt.
         let writer = text_writer::TextWriter {
             settings: self.state.settings.subscribe(),

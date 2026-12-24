@@ -10,7 +10,7 @@ use kiln_domain::{ProviderInput, TurnOutcome};
 use kiln_git::scripts::{ProjectScript, ScriptContext};
 use kiln_protocol::ids::{RunId, ThreadId};
 use kiln_protocol::orchestration::{
-    Command, ProviderFailure, ProviderFailureClass, Run, RunStatus, WorkspaceStrategy,
+    Command, ProviderFailure, ProviderFailureClass, RunStatus, WorkspaceStrategy,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -96,17 +96,26 @@ impl Orchestrator {
             .workspace_root_of(projection.thread.project_id.as_str())
             .await
             .unwrap_or_default();
-        let manager = self.worktree_manager_for(thread_id.as_str());
-        let _ = kiln_git::worktree::remove_worktree(
+        self.remove_new_worktree(
+            thread_id,
             Path::new(&root),
             &prepared.worktree,
-            true,
-            &manager,
+            &prepared.branch,
         )
         .await;
-        let _ =
-            kiln_git::repo::run_git(Path::new(&root), &["branch", "-D", "--", &prepared.branch])
-                .await;
+    }
+
+    /// Removes a worktree made for the thread, and its branch, before anything worked in it.
+    pub(super) async fn remove_new_worktree(
+        &self,
+        thread_id: &ThreadId,
+        root: &Path,
+        worktree: &Path,
+        branch: &str,
+    ) {
+        let manager = self.worktree_manager_for(thread_id.as_str());
+        let _ = kiln_git::worktree::remove_worktree(root, worktree, true, &manager).await;
+        let _ = kiln_git::repo::run_git(root, &["branch", "-D", "--", branch]).await;
     }
 
     async fn prepare_steps(
@@ -255,7 +264,7 @@ impl Orchestrator {
                 "threadId": thread_id, "runId": run_id, "phase": "setup",
             }))
             .await?;
-            run_setup_script(&root, cwd, &project, run).await?;
+            run_setup_script(&root, cwd, &project).await?;
         }
 
         self.command(json!({
@@ -318,11 +327,10 @@ pub(crate) async fn settle_script(
     kiln_git::scripts::settle_project_script(&project_scripts(root, project).await).cloned()
 }
 
-async fn run_setup_script(
+pub(super) async fn run_setup_script(
     root: &Path,
     worktree: &Path,
     project: &kiln_protocol::orchestration::ProjectShell,
-    _run: &Run,
 ) -> Result<(), String> {
     let Some(script) = setup_script(root, project).await else {
         return Ok(());

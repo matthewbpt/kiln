@@ -20,6 +20,8 @@ pub struct Caps {
     /// The thread's live session still runs background agents or commands, which leaving its
     /// provider would end.
     pub session_busy: bool,
+    /// The thread runs in its provider's own CLI (Kiln-only, a Terminal thread).
+    pub terminal: bool,
     /// The usable instances a run of this thread may move to. One that is missing is taken to be
     /// the thread's own.
     pub instances: BTreeMap<ProviderInstanceId, InstanceCaps>,

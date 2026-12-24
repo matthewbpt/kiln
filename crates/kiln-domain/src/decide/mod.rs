@@ -266,6 +266,15 @@ pub fn decide(
     Ok(ctx.finish())
 }
 
+/// Refuses, with `why`, what a Terminal thread's user does in the CLI instead. Every way to a
+/// message passes here (`message::dispatch`), so none is queued for one either.
+pub(crate) fn refuse_in_terminal(caps: &Caps, why: &'static str) -> Result<(), Rejection> {
+    if caps.terminal {
+        return Err(Rejection::TerminalThread(why));
+    }
+    Ok(())
+}
+
 /// The idempotency key and thread of the commands this build decides.
 fn target(
     command: &Command,
