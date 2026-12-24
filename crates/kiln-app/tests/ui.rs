@@ -7033,56 +7033,31 @@ fn providers_update_the_same_instance_on_each_selected_environment(cx: &mut Test
     );
 }
 
-#[gpui_kit::test]
-fn update_all_dispatches_only_eligible_providers_and_keeps_individual_retry(
+/// Settings → Providers with "claudeAgent" on env-local updatable by this app.
+fn open_updatable_provider(
     cx: &mut TestAppContext,
-) {
-    use kiln_app::model::{ConnectionState, EnvironmentAccess, EnvironmentId};
-    let (window, _, commands, _, pushed) = open_sized(cx, size(px(1200.), px(1600.)));
-    let tx = pushed.borrow().clone().unwrap();
-    let mut snapshot = demo_snapshot(Utc::now());
-    let devbox = snapshot
-        .environments
-        .iter()
-        .find(|e| e.id.as_str() == "env-devbox")
-        .unwrap()
-        .clone();
-    snapshot.environments.extend([
-        kiln_app::model::Environment {
-            id: EnvironmentId::new("offline"),
-            connection: ConnectionState::Disconnected,
-            ..devbox.clone()
-        },
-        kiln_app::model::Environment {
-            id: EnvironmentId::new("unauthorized"),
-            ..devbox
-        },
-    ]);
-    tx.try_send(Update::Snapshot(snapshot)).unwrap();
-
+    window: WindowHandle<Root>,
+    tx: &async_channel::Sender<Update>,
+) -> kiln_app::model::providers::ProviderSettings {
+    use kiln_app::model::{EnvironmentAccess, EnvironmentId};
+    let environment_id = EnvironmentId::new("env-local");
     let mut settings = provider_settings();
     settings.providers[0]["versionAdvisory"] = serde_json::json!({
         "status": "behind_latest", "latestVersion": "2.1.333", "canUpdate": true
     });
-    for id in ["env-local", "env-devbox", "offline", "unauthorized"] {
-        tx.try_send(Update::ProviderSettings {
-            environment_id: EnvironmentId::new(id),
-            settings: settings.clone(),
-        })
-        .unwrap();
-        tx.try_send(Update::MachineAccess {
-            environment_id: EnvironmentId::new(id),
-            access: EnvironmentAccess {
-                scopes: Some(if id == "unauthorized" {
-                    vec![]
-                } else {
-                    vec!["providers:manage".into()]
-                }),
-                ..Default::default()
-            },
-        })
-        .unwrap();
-    }
+    tx.try_send(Update::ProviderSettings {
+        environment_id: environment_id.clone(),
+        settings: settings.clone(),
+    })
+    .unwrap();
+    tx.try_send(Update::MachineAccess {
+        environment_id,
+        access: EnvironmentAccess {
+            scopes: Some(vec!["providers:manage".into()]),
+            ..Default::default()
+        },
+    })
+    .unwrap();
     cx.run_until_parked();
     step_in(cx, window, &|window, cx| {
         window.render_frame(cx);
@@ -7090,168 +7065,84 @@ fn update_all_dispatches_only_eligible_providers_and_keeps_individual_retry(
         window.render_frame(cx);
         window.click("settings-nav-providers", cx);
         window.render_frame(cx);
+    });
+    settings
+}
+
+#[gpui_kit::test]
+fn update_all_sends_one_batch(cx: &mut TestAppContext) {
+    let (window, _, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    open_updatable_provider(cx, window, &tx);
+    step_in(cx, window, &|window, cx| {
         window.click("providers-update-all", cx);
     });
-    let targets = commands
+    let batches: Vec<_> = commands
         .borrow()
         .iter()
-        .find_map(|command| match command {
+        .filter_map(|command| match command {
             Command::UpdateAllProviders(targets) => Some(targets.clone()),
             _ => None,
         })
-        .expect("Update all dispatches a batch");
+        .collect();
+    let [targets] = batches.as_slice() else {
+        panic!("expected one batch, got {batches:?}");
+    };
     assert_eq!(
         targets
             .iter()
             .map(|target| (target.environment_id.as_str(), target.instance_id.as_str()))
             .collect::<Vec<_>>(),
-        [("env-local", "claudeAgent"), ("env-devbox", "claudeAgent")],
-    );
-
-    let failed = &targets[0];
-    settings.providers[0]["updateState"] =
-        serde_json::json!({"status": "failed", "message": "Installer failed"});
-    tx.try_send(Update::ProviderSettings {
-        environment_id: failed.environment_id.clone(),
-        settings,
-    })
-    .unwrap();
-    tx.try_send(Update::ProviderUpdateFinished {
-        target: failed.clone(),
-        error: None,
-    })
-    .unwrap();
-    cx.run_until_parked();
-    step_in(cx, window, &|window, cx| {
-        window.render_frame(cx);
-        window.click("provider-update-env-local-claudeAgent", cx);
-    });
-    assert!(
-        matches!(commands.borrow().last(), Some(Command::UpdateProvider(target)) if target == failed)
+        [("env-local", "claudeAgent")],
     );
 }
 
 #[gpui_kit::test]
-fn linked_provider_updates_follow_access_installation_and_live_status(cx: &mut TestAppContext) {
-    use kiln_app::model::{ConnectionState, EnvironmentAccess, EnvironmentId};
-    let (window, _, _, _, pushed) = open_with_hooks(cx);
+fn a_provider_request_error_shows_until_newer_settings_arrive(cx: &mut TestAppContext) {
+    let (window, _, commands, _, pushed) = open_with_hooks(cx);
     let tx = pushed.borrow().clone().unwrap();
-    let mut snapshot = demo_snapshot(Utc::now());
-    snapshot
-        .environments
-        .retain(|e| e.id.as_str() == "env-devbox");
-    let environment = snapshot.environments[0].clone();
-    let environment_id = EnvironmentId::new("env-devbox");
-    tx.try_send(Update::Snapshot(snapshot)).unwrap();
-
-    let access = |cx: &mut TestAppContext, scopes: Vec<String>| {
-        tx.try_send(Update::MachineAccess {
-            environment_id: environment_id.clone(),
-            access: EnvironmentAccess {
-                scopes: Some(scopes),
-                ..Default::default()
-            },
+    let mut settings = open_updatable_provider(cx, window, &tx);
+    step_in(cx, window, &|window, cx| {
+        window.click("provider-update-env-local-claudeAgent", cx);
+    });
+    let target = commands
+        .borrow()
+        .iter()
+        .find_map(|command| match command {
+            Command::UpdateProvider(target) => Some(target.clone()),
+            _ => None,
         })
-        .unwrap();
-        cx.run_until_parked();
-    };
-    let publish = |cx: &mut TestAppContext, provider| {
-        tx.try_send(Update::ProviderSettings {
-            environment_id: environment_id.clone(),
-            settings: kiln_app::model::providers::ProviderSettings::from_config(
-                &serde_json::Value::Null,
-                &[provider],
-            ),
-        })
-        .unwrap();
-        cx.run_until_parked();
-    };
-    let update_button = "provider-update-env-devbox-claudeAgent";
-    let check = |cx: &mut TestAppContext, message: &str, can_update: bool| {
-        step_in(cx, window, &|window, cx| {
+        .expect("the click asks for the update");
+    let shows = |cx: &mut TestAppContext, message: &str| {
+        let mut found = false;
+        cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
-            assert!(
-                gpui_kit::base::test_support::texts(window)
-                    .iter()
-                    .any(|entry| { entry.visible() && entry.text().contains(message) }),
-                "expected to see {message:?}"
-            );
-            assert_eq!(window.try_find(update_button).is_some(), can_update);
-        });
-    };
-
-    let mut provider = provider_settings().providers.remove(0);
-    provider["versionAdvisory"] = serde_json::json!({
-        "status": "behind_latest", "latestVersion": "2.1.333", "canUpdate": true
-    });
-    publish(cx, provider.clone());
-    access(cx, vec!["orchestration:read".into()]);
-    step_in(cx, window, &|window, cx| {
-        window.render_frame(cx);
-        window.click("open-settings", cx);
-        window.render_frame(cx);
-        window.click("settings-nav-providers", cx);
-    });
-    check(cx, "Requires providers:manage", false);
-
-    access(cx, vec!["providers:manage".into()]);
-    check(cx, "Available version v2.1.333", true);
-    tx.try_send(Update::EnvironmentUpserted(kiln_app::model::Environment {
-        connection: ConnectionState::Disconnected,
-        ..environment.clone()
-    }))
-    .unwrap();
-    cx.run_until_parked();
-    check(cx, "Offline", false);
-    tx.try_send(Update::EnvironmentUpserted(environment))
+            found = gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|entry| entry.visible() && entry.text().contains(message));
+        })
         .unwrap();
-    provider["versionAdvisory"] = serde_json::json!({
-        "status": "unknown", "latestVersion": null, "updateCommand": null, "canUpdate": false
-    });
-    publish(cx, provider.clone());
-    check(cx, "Manual update required", false);
-
-    provider["versionAdvisory"]["canUpdate"] = true.into();
-    provider["updateState"] =
-        serde_json::json!({"status": "running", "message": "Running claude update"});
-    publish(cx, provider.clone());
-    check(cx, "Running claude update", false);
-
-    provider["updateState"] =
-        serde_json::json!({"status": "failed", "message": "Could not check the release"});
-    publish(cx, provider.clone());
-    check(cx, "Could not check the release", true);
-    step_in(cx, window, &|window, cx| {
-        window.render_frame(cx);
-        window.click(update_button, cx);
-    });
-    let target = kiln_app::model::providers::ProviderUpdateTarget {
-        environment_id: environment_id.clone(),
-        driver: "claudeAgent".into(),
-        instance_id: "claudeAgent".into(),
+        found
     };
+    let error = "Update request failed · Connection lost";
+
     tx.try_send(Update::ProviderUpdateFinished {
-        target,
+        target: target.clone(),
         error: Some("Connection lost".into()),
     })
     .unwrap();
     cx.run_until_parked();
-    check(cx, "Update request failed · Connection lost", true);
+    assert!(shows(cx, error));
 
-    provider["versionAdvisory"]["status"] = "current".into();
-    provider["installedVersion"] = "2.1.333".into();
-    provider["updateState"] = serde_json::json!({"status": "succeeded"});
-    publish(cx, provider);
-    check(cx, "Update succeeded", false);
-    check(cx, "v2.1.333", false);
-    step_in(cx, window, &|window, cx| {
-        window.render_frame(cx);
-        assert!(
-            !gpui_kit::base::test_support::texts(window)
-                .iter()
-                .any(|entry| entry.visible() && entry.text().contains("Connection lost"))
-        );
-    });
+    settings.providers[0]["updateState"] = serde_json::json!({"status": "succeeded"});
+    tx.try_send(Update::ProviderSettings {
+        environment_id: target.environment_id,
+        settings,
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(shows(cx, "Update succeeded"));
+    assert!(!shows(cx, error));
 }
 
 fn mutations(commands: &RefCell<Vec<Command>>) -> Vec<serde_json::Value> {

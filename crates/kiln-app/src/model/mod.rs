@@ -1197,6 +1197,9 @@ pub struct AppState {
     git: HashMap<ThreadId, ThreadGit>,
     /// Settings → Providers: the last provider snapshot from each environment.
     provider_settings: HashMap<EnvironmentId, providers::ProviderSettings>,
+    /// The provider updates asked for this session (see [`providers`]). They outlive snapshots and
+    /// their environment's connection, so a late result still finds its request.
+    provider_updates: HashMap<providers::ProviderUpdateTarget, providers::RequestedUpdate>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1629,7 +1632,9 @@ impl AppState {
             } => {
                 self.provider_settings.insert(environment_id, settings);
             }
-            Update::ProviderUpdateFinished { .. } => {}
+            Update::ProviderUpdateFinished { target, error } => {
+                self.finish_provider_update(&target, error);
+            }
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
             Update::MachinesDiscovered(machines) => {
                 self.available_machines = machines;
