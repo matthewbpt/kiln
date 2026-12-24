@@ -177,8 +177,11 @@ struct Hub {
 
 impl Hub {
     fn broadcast(&mut self, update: Update) {
+        // Locates only threads of held projects, so none of an environment not admitted.
         self.locate_threads(&update);
-        self.retained.publish(&update);
+        if !self.retained.publish(&update) {
+            return;
+        }
         self.subscribers
             .retain(|tx| tx.try_send(update.clone()).is_ok());
     }
@@ -385,9 +388,13 @@ impl Shared {
             self.broadcast(Update::EnvironmentRemoved(EnvironmentId::new(id)));
         }
         for (id, client) in current {
-            watchers
-                .entry(id)
-                .or_insert_with(|| self.handle.spawn(watch_environment(self.clone(), client)));
+            watchers.entry(id).or_insert_with_key(|id| {
+                // Before the watcher starts: anything it publishes has to be accepted.
+                let mut hub = self.hub.lock().unwrap();
+                hub.retained.admit(EnvironmentId::new(id));
+                drop(hub);
+                self.handle.spawn(watch_environment(self.clone(), client))
+            });
         }
     }
 
@@ -813,6 +820,11 @@ async fn read_machine_access(shared: &Arc<Shared>, client: &Arc<EnvironmentClien
             // Kiln's descriptor capability (LINK2); a T3 server has none.
             .contains_key("kilnRemoteWorktreeTasks")
     });
+    // Removed and added again while this was reading: the answer is about the old client.
+    let current = shared.registry.get(&client.environment_id());
+    if current.is_some_and(|current| !Arc::ptr_eq(&current, client)) {
+        return;
+    }
     shared.broadcast(Update::MachineAccess {
         environment_id: EnvironmentId::new(client.environment_id()),
         access: crate::model::EnvironmentAccess {

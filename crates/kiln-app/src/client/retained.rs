@@ -72,45 +72,74 @@ pub(super) struct Retained {
     /// as archived shells: what to show again when un-archiving one fails.
     archived: HashMap<ThreadId, ThreadShell>,
     values: BTreeMap<Key, Update>,
+    /// The environments whose values are accepted. Every held project belongs to one.
+    admitted: HashSet<EnvironmentId>,
 }
 
 impl Retained {
-    /// Keeps what a late subscriber needs of `update`.
-    pub fn publish(&mut self, update: &Update) {
+    /// Accepts values that name `id`, until [`Update::EnvironmentRemoved`] is published for it.
+    pub fn admit(&mut self, id: EnvironmentId) {
+        self.admitted.insert(id);
+    }
+
+    /// Keeps what a late subscriber needs of `update`. `false` when it names an environment that
+    /// is not admitted: it is not kept, and must not be sent either.
+    pub fn publish(&mut self, update: &Update) -> bool {
         // No catch-all arm: a new update has to be classified here to compile.
         let key = match update {
+            // From an environment that is not admitted.
+            Update::EnvironmentUpserted(Environment { id: environment_id, .. })
+            | Update::InitialProjects { environment_id, .. }
+            | Update::ProjectUpserted(Project { environment_id, .. })
+            | Update::ProvidersUpdated { environment_id, .. }
+                if !self.admitted.contains(environment_id) =>
+            {
+                return false;
+            }
+            // A thread names only its project, and only admitted environments' are held.
+            Update::ThreadUpserted(shell) if self.project(&shell.project_id).is_none() => {
+                return false;
+            }
+
             // In the snapshot.
             Update::EnvironmentUpserted(environment) => {
                 upsert(&mut self.snapshot.environments, environment, |e| &e.id);
-                return;
+                return true;
             }
-            Update::EnvironmentRemoved(id) => return self.forget_environment(id),
+            Update::EnvironmentRemoved(id) => {
+                self.forget_environment(id);
+                return true;
+            }
             Update::InitialProjects { projects, .. } => {
                 for project in projects {
                     upsert(&mut self.snapshot.projects, project, |p| &p.id);
                 }
-                return;
+                return true;
             }
             Update::ProjectUpserted(project) => {
                 upsert(&mut self.snapshot.projects, project, |p| &p.id);
-                return;
+                return true;
             }
             Update::ProjectRemoved(id) => {
-                return self.forget_projects(&HashSet::from([id.clone()]));
+                self.forget_projects(&HashSet::from([id.clone()]));
+                return true;
             }
             Update::ThreadUpserted(shell) => {
                 self.archived.remove(&shell.id);
                 upsert(&mut self.snapshot.threads, shell, |t| &t.id);
-                return;
+                return true;
             }
-            Update::ThreadRemoved(id) => return self.archive_thread(id),
+            Update::ThreadRemoved(id) => {
+                self.archive_thread(id);
+                return true;
+            }
             Update::ProvidersUpdated {
                 environment_id,
                 catalog,
             } => {
                 let entry = (environment_id.clone(), catalog.clone());
                 upsert(&mut self.snapshot.catalogs, &entry, |(id, _)| id);
-                return;
+                return true;
             }
 
             // Retained for each environment.
@@ -182,9 +211,15 @@ impl Retained {
             | Update::PaletteFilesSearched { .. }
             | Update::ThreadsSearched { .. }
             | Update::LaunchFailed { .. }
-            | Update::ProviderUpdateFinished { .. } => return,
+            | Update::ProviderUpdateFinished { .. } => return true,
         };
+        if let Some(id) = &key.environment
+            && !self.admitted.contains(id)
+        {
+            return false;
+        }
         self.values.insert(key, update.clone());
+        true
     }
 
     /// What a new subscriber is sent before anything live: the snapshot, then every retained
@@ -230,6 +265,7 @@ impl Retained {
     }
 
     fn forget_environment(&mut self, id: &EnvironmentId) {
+        self.admitted.remove(id);
         self.values
             .retain(|key, _| key.environment.as_ref() != Some(id));
         self.snapshot.environments.retain(|e| &e.id != id);
