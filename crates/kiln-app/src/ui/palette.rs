@@ -533,6 +533,13 @@ impl Workspace {
             PaletteTarget::Action(action) => match action {
                 PaletteAction::NewThread => self.new_thread(&NewThread, window, cx),
                 PaletteAction::ToggleTerminal => self.toggle_terminal(&ToggleTerminal, window, cx),
+                PaletteAction::ToggleConversation => {
+                    let terminal = self
+                        .state
+                        .selected()
+                        .is_some_and(|id| self.state.shows_terminal(id));
+                    self.show_conversation(terminal, window, cx)
+                }
                 PaletteAction::ToggleDiff => self.toggle_diff(&ToggleDiff, window, cx),
                 PaletteAction::OpenEditor => {
                     self.open_preferred_editor(&super::OpenEditor, window, cx)

@@ -19,7 +19,7 @@ use super::projects::comparable;
 use super::sidebar::project_group_key;
 use super::{
     AppState, Command, ConnectionState, DefaultWorkspace, Environment, EnvironmentId,
-    EnvironmentKind, ItemId, ModelSelection, Project, ProjectId, RuntimeMode, ThreadId,
+    EnvironmentKind, ItemId, ModelSelection, Project, ProjectId, RuntimeMode, Surface, ThreadId,
     ThreadShell, palette,
 };
 
@@ -132,6 +132,8 @@ pub struct NewThreadDraft {
     pub text: String,
     pub model: ModelSelection,
     pub runtime_mode: RuntimeMode,
+    /// Chat or Terminal, once the user has picked (see [`AppState::draft_surface`]).
+    pub surface: Option<Surface>,
     pub workspace: WorkspaceMode,
     pub existing_worktree: Option<WorktreeSelection>,
     worktree_read: Option<worktrees::WorktreeRead>,
@@ -555,6 +557,7 @@ impl AppState {
             text: String::new(),
             model,
             runtime_mode,
+            surface: None,
             workspace,
             workspace_explicit: false,
             existing_worktree: None,
@@ -754,6 +757,7 @@ impl AppState {
                 draft.attachments = moved.attachments;
             }
             draft.runtime_mode = moved.runtime_mode;
+            draft.surface = moved.surface.or(draft.surface);
             if moved.workspace == WorkspaceMode::ExistingWorktree {
                 draft.workspace = WorkspaceMode::CurrentCheckout;
                 draft.workspace_explicit = false;
@@ -1165,13 +1169,16 @@ impl AppState {
     }
 
     pub(super) fn draft_can_send(&self) -> bool {
+        // Its CLI can open at an empty prompt.
+        let in_terminal = self.draft_surface() == Some(Surface::Terminal);
         self.new_draft.as_ref().is_some_and(|d| {
             d.launching.is_none()
                 && !d
                     .refs_pending
                     .iter()
                     .any(|(query, cursor)| query.is_empty() && *cursor == 0)
-                && (!d.text.trim().is_empty() || !d.attachments.is_empty())
+                && (!d.text.trim().is_empty() || !d.attachments.is_empty() || in_terminal)
+                && self.draft_surface_problem().is_none()
                 && self.draft_workspace_plan().is_some()
         })
     }
@@ -1183,8 +1190,12 @@ impl AppState {
             return None;
         }
         let workspace = self.draft_workspace_plan()?;
+        let surface = self.draft_surface().unwrap_or_default();
         let draft = self.new_draft.as_mut()?;
         let thread_id = ThreadId::new(uuid::Uuid::new_v4().to_string());
+        if surface == Surface::Terminal {
+            self.terminal_threads.launch(&thread_id);
+        }
         draft.launching = Some(thread_id.clone());
         draft.error = None;
         // Kept until the server has the thread: a refused launch leaves the draft to resend.
@@ -1202,6 +1213,7 @@ impl AppState {
             runtime_mode: draft.runtime_mode,
             workspace,
             attachments,
+            surface,
         };
         Some(command)
     }

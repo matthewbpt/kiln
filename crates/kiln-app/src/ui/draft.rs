@@ -186,6 +186,7 @@ impl Workspace {
             .state
             .draft_worktree_validation_error()
             .map(str::to_owned)
+            .or_else(|| self.state.draft_surface_problem().map(str::to_owned))
             .or(draft.error);
         let branch_name = self.render_draft_branch_name(window, cx);
         let mode_picker = runtime_mode_button(draft.runtime_mode, entity);

@@ -80,6 +80,7 @@ fn state_where(threads: Vec<ThreadShell>, pull_request_watch: bool) -> AppState 
             scratch_root: None,
             pull_request_watch,
             telegram: false,
+            terminal_threads: None,
         }],
         projects: vec![project("p", "mac")],
         threads,

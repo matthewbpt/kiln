@@ -188,6 +188,9 @@ impl Workspace {
         if self.state.selected() != Some(thread) {
             return;
         }
+        if self.refuse_without_composer(cx) {
+            return;
+        }
         let Some((serial, label)) = self.terminals.get(thread).and_then(|t| {
             t.panes
                 .iter()
@@ -228,6 +231,19 @@ impl Workspace {
             &snapshot.text,
         );
         self.add_excerpt_to_chat(thread, Excerpt::Terminal(excerpt), window, cx);
+    }
+
+    /// Whether the open thread runs in the terminal, so there is no message to add to: says so.
+    pub(super) fn refuse_without_composer(&mut self, cx: &mut Context<Self>) -> bool {
+        let refused = self
+            .state
+            .selected()
+            .is_some_and(|id| self.state.runs_in_terminal(id));
+        if refused {
+            self.info = Some(kiln_protocol::terminal_thread::MESSAGE_REFUSED.to_owned());
+            cx.notify();
+        }
+        refused
     }
 
     /// Puts `excerpt` in the thread's draft, as a chip at the message's caret, and goes there.

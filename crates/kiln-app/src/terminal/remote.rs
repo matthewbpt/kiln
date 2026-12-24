@@ -21,9 +21,19 @@ pub enum RemoteCommand {
     Close,
 }
 
+/// What the connection behind a remote terminal tells its pane.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RemoteEvent {
+    /// The attach stream says so.
+    Stream(Event),
+    /// The server has no such terminal now. It is asked again until it has. Only for a thread's
+    /// agent terminal, which a client cannot start.
+    Missing,
+}
+
 /// The two ends a backend gives a remote terminal: what the server says, and what to tell it.
 pub struct RemoteLink {
-    pub events: async_channel::Receiver<Event>,
+    pub events: async_channel::Receiver<RemoteEvent>,
     pub commands: async_channel::Sender<RemoteCommand>,
 }
 
@@ -95,7 +105,7 @@ fn replay(term: &mut Terminal, snapshot: &TerminalSessionSnapshot) -> Vec<Termin
                 .as_bytes(),
             ),
         ),
-        TerminalSessionStatus::Starting | TerminalSessionStatus::Running => {}
+        TerminalSessionStatus::Starting | TerminalSessionStatus::Running => term.restarted(),
     }
     events
 }
@@ -294,6 +304,26 @@ mod tests {
                 .any(|e| matches!(e, TerminalEvent::Exited(s) if s.code == 2))
         );
         assert_eq!(screen(&mut term)[0], "bye");
+    }
+
+    #[test]
+    fn a_terminal_started_again_takes_input_again() {
+        let (mut term, input) =
+            Terminal::remote(Size { cols: 80, rows: 24 }, Theme::default()).unwrap();
+        let mut dead = snapshot("bye\r\n");
+        dead.status = TerminalSessionStatus::Exited;
+        apply(&mut term, &Event::Snapshot { snapshot: dead });
+        term.write(b"lost");
+        assert!(input.try_recv().is_err());
+        apply(
+            &mut term,
+            &Event::Restarted {
+                snapshot: snapshot("again\r\n"),
+            },
+        );
+        assert_eq!(term.exit_status(), None);
+        term.write(b"kept");
+        assert!(matches!(input.try_recv(), Ok(kiln_terminal::Input::Typed(b)) if b == b"kept"));
     }
 
     #[test]

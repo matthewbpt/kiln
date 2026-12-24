@@ -909,6 +909,7 @@ fn launch(workspace: WorkspacePlan) -> Command {
         runtime_mode: RuntimeMode::ApprovalRequired,
         workspace,
         attachments: Vec::new(),
+        surface: Surface::Chat,
     }
 }
 

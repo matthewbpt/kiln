@@ -1,0 +1,392 @@
+//! Terminal threads (#114): the choice of Chat or Terminal, and the CLI in place of the composer.
+
+use kiln_app::model::{
+    Catalog, ConnectionState, Environment, EnvironmentId, EnvironmentKind, Surface,
+};
+use kiln_app::terminal::remote::{RemoteCommand, RemoteEvent};
+use kiln_protocol::terminal::{
+    TerminalAttachStreamEvent as Event, TerminalSessionSnapshot, TerminalSessionStatus,
+};
+use kiln_protocol::terminal_thread::Support;
+
+use super::*;
+
+/// The demo's local machine, able to run these providers' CLIs (`None`: an older or a T3 server).
+fn local(drivers: Option<&[&str]>) -> Environment {
+    Environment {
+        id: EnvironmentId::new("env-local"),
+        label: "This Mac".into(),
+        kind: EnvironmentKind::Local,
+        connection: ConnectionState::Connected,
+        scratch_root: None,
+        pull_request_watch: true,
+        telegram: false,
+        terminal_threads: drivers.map(|drivers| Support {
+            drivers: drivers.iter().map(|d| (*d).to_owned()).collect(),
+        }),
+    }
+}
+
+fn push(cx: &mut TestAppContext, pushed: &Pushed, update: Update) {
+    pushed.borrow().as_ref().unwrap().try_send(update).unwrap();
+    cx.run_until_parked();
+}
+
+fn draw(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    step_in(cx, window, &|window, cx| window.render_frame(cx));
+}
+
+fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) {
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+    });
+    draw(cx, window);
+}
+
+fn shown(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> bool {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(id).is_some()
+    })
+    .unwrap()
+}
+
+/// Whether the row under the terminal says `text`, to a screen reader as well.
+fn says(cx: &mut TestAppContext, window: WindowHandle<Root>, text: &str) -> bool {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find("cli-notice")
+            .is_some_and(|notice| notice.label().unwrap_or_default().contains(text))
+    })
+    .unwrap()
+}
+
+/// A draft in the demo's kiln project, with Claude picked.
+fn draft(cx: &mut TestAppContext, drivers: Option<&[&str]>) -> Hooked {
+    let hooked = open_with_hooks(cx);
+    let (window, _, _, _, pushed) = &hooked;
+    push(cx, pushed, Update::EnvironmentUpserted(local(drivers)));
+    let provider = |id: &str, model: &str| {
+        serde_json::json!({"instanceId": id, "driver": id, "enabled": true, "installed": true,
+                           "status": "ready", "models": [{"slug": model, "name": model}]})
+    };
+    push(
+        cx,
+        pushed,
+        Update::ProvidersUpdated {
+            environment_id: EnvironmentId::new("env-local"),
+            catalog: Catalog::from_wire(&[
+                provider("claudeAgent", "Opus"),
+                provider("codex", "Gpt"),
+            ]),
+        },
+    );
+    step_in(cx, *window, &|window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-shift-n", cx);
+    });
+    pick_model(cx, *window, "Opus");
+    push(
+        cx,
+        pushed,
+        Update::RefsLoaded {
+            environment_id: EnvironmentId::new("env-local"),
+            cwd: "~/projects/kiln".into(),
+            query: String::new(),
+            cursor: 0,
+            result: Ok(Default::default()),
+        },
+    );
+    hooked
+}
+
+fn pick_model(cx: &mut TestAppContext, window: WindowHandle<Root>, name: &'static str) {
+    click(cx, window, "model-picker");
+    step_in(cx, window, &|window, cx| {
+        window.input(name, cx);
+        window.render_frame(cx);
+        window.click(("picker-model", 0usize), cx);
+    });
+    draw(cx, window);
+}
+
+/// The demo's first thread, which the server says runs in the terminal.
+fn terminal_thread(cx: &mut TestAppContext) -> Hooked {
+    TERMINALS.with(|t| t.borrow_mut().clear());
+    let hooked = open_with_hooks(cx);
+    let (window, _, commands, _, pushed) = &hooked;
+    push(
+        cx,
+        pushed,
+        Update::EnvironmentUpserted(local(Some(&["claudeAgent"]))),
+    );
+    let mut shell = demo_snapshot(Utc::now()).threads[0].clone();
+    shell.id = ThreadId::new("t-cli");
+    shell.title = "In the terminal".into();
+    shell.model =
+        kiln_app::model::ModelSelection::new(kiln_app::model::ProviderKind::ClaudeAgent, "opus");
+    shell.activity.latest_run_id = None;
+    push(cx, pushed, Update::ThreadUpserted(shell));
+    click(cx, *window, "thread-t-cli");
+    assert!(
+        commands.borrow().contains(&Command::LoadSurface {
+            thread_id: ThreadId::new("t-cli")
+        }),
+        "the server is asked what the thread runs in"
+    );
+    push(
+        cx,
+        pushed,
+        Update::SurfaceLoaded {
+            thread_id: ThreadId::new("t-cli"),
+            surface: Some(Surface::Terminal),
+        },
+    );
+    draw(cx, *window);
+    hooked
+}
+
+fn snapshot(status: TerminalSessionStatus, history: &str) -> TerminalSessionSnapshot {
+    TerminalSessionSnapshot {
+        thread_id: "t-cli".into(),
+        terminal_id: "agent".into(),
+        cwd: "/".into(),
+        worktree_path: None,
+        status,
+        pid: Some(1),
+        supports_conditional_writes: Some(true),
+        history: history.into(),
+        history_sequence_state: None,
+        exit_code: None,
+        exit_signal: None,
+        label: "Claude Code".into(),
+        updated_at: String::new(),
+        sequence: Some(1),
+        cols: Some(80),
+        rows: Some(24),
+        error: None,
+    }
+}
+
+/// What the server says of the CLI attached to last.
+fn server(cx: &mut TestAppContext, event: RemoteEvent) {
+    TERMINALS.with(|t| {
+        let t = t.borrow();
+        t.last().expect("attached").events.try_send(event).unwrap()
+    });
+    cx.run_until_parked();
+}
+
+fn running(cx: &mut TestAppContext, history: &str) {
+    server(
+        cx,
+        RemoteEvent::Stream(Event::Snapshot {
+            snapshot: snapshot(TerminalSessionStatus::Running, history),
+        }),
+    );
+}
+
+fn exited(cx: &mut TestAppContext, code: i32) {
+    server(
+        cx,
+        RemoteEvent::Stream(Event::Exited {
+            thread_id: "t-cli".into(),
+            terminal_id: "agent".into(),
+            sequence: Some(9),
+            exit_code: Some(code),
+            exit_signal: None,
+        }),
+    );
+}
+
+fn typed() -> String {
+    TERMINALS.with(|t| {
+        let t = t.borrow();
+        let commands = &t.last().expect("attached").commands;
+        let mut bytes = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let RemoteCommand::Write(more) = command {
+                bytes.extend(more);
+            }
+        }
+        String::from_utf8(bytes).unwrap()
+    })
+}
+
+#[gpui_kit::test]
+fn a_new_thread_offers_chat_or_terminal_and_the_first_message_is_optional(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, _) = draft(cx, Some(&["claudeAgent"]));
+    let surface =
+        |cx: &mut TestAppContext| workspace.read_with(cx, |ws, _| ws.state().draft_surface());
+    assert!(shown(cx, window, "draft-surface"));
+    assert_eq!(surface(cx), Some(Surface::Chat), "Chat is preselected");
+    // Both are named, and their accessible Click is `on_click`.
+    step_in(cx, window, &|window, cx| {
+        window.find_by_label("Chat");
+        click_label(window, "Terminal", cx);
+    });
+    assert_eq!(surface(cx), Some(Surface::Terminal));
+    click(cx, window, "draft-surface-chat");
+    assert_eq!(surface(cx), Some(Surface::Chat));
+
+    // Another provider has no such choice; the pick comes back with Claude.
+    click(cx, window, "draft-surface-terminal");
+    pick_model(cx, window, "Gpt");
+    assert!(!shown(cx, window, "draft-surface"));
+    pick_model(cx, window, "Opus");
+    assert!(shown(cx, window, "draft-surface"));
+
+    click(cx, window, "send");
+    let launched = commands.borrow().last().cloned();
+    let Some(Command::LaunchThread { surface, text, .. }) = launched else {
+        panic!("{launched:?}");
+    };
+    assert_eq!((surface, text.as_str()), (Surface::Terminal, ""));
+}
+
+#[gpui_kit::test]
+fn the_choice_is_hidden_where_the_server_has_no_terminal_threads(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, _) = draft(cx, None);
+    assert!(!shown(cx, window, "draft-surface"));
+    step_in(cx, window, &|window, cx| {
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.input("hello", cx);
+    });
+    step_in(cx, window, &|window, cx| window.press("enter", cx));
+    let launched = commands.borrow().last().cloned();
+    assert!(
+        matches!(
+            &launched,
+            Some(Command::LaunchThread {
+                surface: Surface::Chat,
+                ..
+            })
+        ),
+        "{launched:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_launched_terminal_thread_opens_at_its_terminal_ready_to_type(cx: &mut TestAppContext) {
+    TERMINALS.with(|t| t.borrow_mut().clear());
+    let (window, _, commands, _, pushed) = draft(cx, Some(&["claudeAgent"]));
+    click(cx, window, "draft-surface-terminal");
+    click(cx, window, "send");
+    let Some(Command::LaunchThread { thread_id, .. }) = commands.borrow().last().cloned() else {
+        panic!("not launched");
+    };
+    let mut shell = demo_snapshot(Utc::now()).threads[0].clone();
+    shell.id = thread_id;
+    push(cx, &pushed, Update::ThreadUpserted(shell));
+    draw(cx, window);
+    assert!(shown(cx, window, "agent-terminal"));
+    // The worktree may still be being made: there is no terminal to attach to yet.
+    server(cx, RemoteEvent::Missing);
+    assert!(says(cx, window, "Starting Claude Code"));
+    running(cx, "> ");
+    assert!(!shown(cx, window, "cli-notice"));
+    step_in(cx, window, &|window, cx| window.input("hi", cx));
+    cx.run_until_parked();
+    assert_eq!(typed(), "hi");
+}
+
+#[gpui_kit::test]
+fn a_terminal_thread_shows_its_cli_in_place_of_the_composer_and_switches_to_the_conversation(
+    cx: &mut TestAppContext,
+) {
+    let (window, _, _, _, _) = terminal_thread(cx);
+    // It is on the server although the project is on this computer, so it outlives the app.
+    let request = TERMINALS.with(|t| t.borrow().last().unwrap().request.clone());
+    assert_eq!(request.environment_id, EnvironmentId::new("env-local"));
+    assert_eq!(request.thread_id, ThreadId::new("t-cli"));
+    assert_eq!(request.terminal_id, "agent");
+
+    running(cx, "Welcome\r\n> ");
+    assert!(shown(cx, window, "agent-terminal"));
+    assert!(!shown(cx, window, "composer-card"));
+    assert!(!shown(cx, window, "transcript"));
+    click(cx, window, "agent-terminal");
+    step_in(cx, window, &|window, cx| window.input("hello", cx));
+    cx.run_until_parked();
+    assert_eq!(typed(), "hello");
+
+    step_in(cx, window, &|window, cx| {
+        click_label(window, "Conversation", cx)
+    });
+    assert!(shown(cx, window, "transcript"));
+    assert!(!shown(cx, window, "agent-terminal"));
+    assert!(
+        !shown(cx, window, "composer-card"),
+        "there is nowhere else to type to the agent"
+    );
+    step_in(cx, window, &|window, cx| {
+        click_label(window, "Open terminal", cx)
+    });
+    assert!(shown(cx, window, "agent-terminal"));
+    step_in(cx, window, &|window, cx| window.input("again", cx));
+    cx.run_until_parked();
+    assert_eq!(typed(), "again", "the terminal takes the keys");
+    let attached = TERMINALS.with(|t| t.borrow().len());
+    assert_eq!(attached, 1, "it stays attached while out of sight");
+
+    // A Chat thread has its composer, which gets the keys back.
+    click(cx, window, "thread-t-relay");
+    assert!(shown(cx, window, "composer-card"));
+    assert!(!shown(cx, window, "thread-surface"));
+    step_in(cx, window, &|window, cx| window.input("chat", cx));
+    cx.run_until_parked();
+    assert_eq!(typed(), "");
+}
+
+#[gpui_kit::test]
+fn a_cli_that_closes_at_the_trust_question_keeps_its_output_and_explains(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, _) = terminal_thread(cx);
+    running(cx, "Do you trust this folder?\r\n");
+    exited(cx, 1);
+    assert!(says(cx, window, "“No, exit” was preselected"));
+    let screen = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let pane = workspace.read(cx).agent_terminal().unwrap();
+            pane.update(cx, |pane, _| pane.screen_text())
+        })
+    };
+    assert!(screen(cx).contains("Do you trust this folder?"));
+
+    // Started again, from here or elsewhere: the pane follows.
+    running(cx, "> ");
+    assert!(!shown(cx, window, "cli-notice"));
+    click(cx, window, "agent-terminal");
+    step_in(cx, window, &|window, cx| window.input("y", cx));
+    cx.run_until_parked();
+    assert_eq!(typed(), "y");
+
+    // A clean exit does not take the terminal away either.
+    exited(cx, 0);
+    assert!(shown(cx, window, "agent-terminal"));
+    assert!(shown(cx, window, "cli-notice"));
+    server(cx, RemoteEvent::Missing);
+    assert!(says(cx, window, "Claude Code is not running."));
+}
+
+#[gpui_kit::test]
+fn the_palette_switches_views_for_the_keyboard(cx: &mut TestAppContext) {
+    let (window, _, _, _, _) = terminal_thread(cx);
+    running(cx, "> ");
+    for (command, id) in [
+        ("Show conversation", "transcript"),
+        ("Show agent terminal", "agent-terminal"),
+    ] {
+        step_in(cx, window, &|window, cx| {
+            window.press("secondary-k", cx);
+            window.render_frame(cx);
+            window.input(command, cx);
+        });
+        step_in(cx, window, &|window, cx| window.press("enter", cx));
+        assert!(shown(cx, window, id), "{command}");
+    }
+}

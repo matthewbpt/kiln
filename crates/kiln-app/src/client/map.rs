@@ -31,6 +31,7 @@ use crate::model::{
 };
 use crate::model::{IssueRef, IssueStatus, IssueTone, ThreadIssues};
 use kiln_protocol::composer_context::Excerpt;
+use kiln_protocol::terminal_thread;
 
 // ---- environments, projects, threads ---------------------------------------------------
 
@@ -58,7 +59,16 @@ pub fn environment(
         scratch_root: None,
         pull_request_watch: false,
         telegram: false,
+        terminal_threads: None,
     }
+}
+
+/// What a server's descriptor says of its Terminal threads (Kiln-only). One it cannot make sense
+/// of counts as none.
+pub fn terminal_threads(
+    capabilities: &std::collections::BTreeMap<String, Value>,
+) -> Option<terminal_thread::Support> {
+    serde_json::from_value(capabilities.get(terminal_thread::CAPABILITY)?.clone()).ok()
 }
 
 pub fn project(environment_id: &EnvironmentId, shell: &wire::ProjectShell) -> Project {
@@ -2327,6 +2337,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         Command::AddEnvironment { .. }
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
+        | Command::LoadSurface { .. }
         | Command::LoadAttachment { .. }
         | Command::LoadIssue { .. }
         | Command::SaveScheduledTask { .. }
@@ -2578,6 +2589,38 @@ pub fn launch_input(
             "attachments": attachments,
         },
     }))
+}
+
+/// The `kiln.terminalThreads.launch` input for a draft whose thread runs in the terminal: as
+/// [`launch_input`], with the first message as the CLI's prompt.
+pub fn terminal_launch_input(
+    command: &Command,
+    project_id: &ProjectId,
+) -> Option<terminal_thread::LaunchInput> {
+    let Command::LaunchThread {
+        thread_id,
+        text,
+        model,
+        runtime_mode,
+        workspace,
+        ..
+    } = command
+    else {
+        return None;
+    };
+    Some(terminal_thread::LaunchInput {
+        command_id: uuid::Uuid::new_v4().to_string(),
+        thread_id: Some(wire_ids::ThreadId::new(thread_id.as_str())),
+        creation_source: Some(wire::CreationSource::Web),
+        project_id: project_id.as_str().to_owned(),
+        title: crate::model::draft::title_from(text),
+        generate_title: Some(true),
+        model_selection: wire_model_selection(model, None),
+        runtime_mode: wire_runtime_mode(*runtime_mode),
+        interaction_mode: wire::InteractionMode::Default,
+        workspace_strategy: wire_workspace_strategy(workspace),
+        initial_message: (!text.is_empty()).then(|| text.clone()),
+    })
 }
 
 pub fn wire_workspace_strategy(plan: &WorkspacePlan) -> wire::WorkspaceStrategy {

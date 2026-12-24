@@ -114,7 +114,7 @@ impl Workspace {
         if let Some(before) = self.viewer_return_focus.take() {
             match before {
                 Some(handle) => handle.focus(window, cx),
-                None => self.composer.focus_handle(cx).focus(window, cx),
+                None => self.focus_main(window, cx),
             }
         }
         cx.notify();

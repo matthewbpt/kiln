@@ -1,0 +1,269 @@
+use kiln_protocol::terminal_thread::Support;
+use serde_json::json;
+
+use super::super::*;
+use super::CliStatus;
+
+fn env(id: &str, drivers: Option<&[&str]>) -> Environment {
+    Environment {
+        id: EnvironmentId::new(id),
+        label: id.to_owned(),
+        kind: EnvironmentKind::Local,
+        connection: ConnectionState::Connected,
+        scratch_root: Some("/scratch".into()),
+        pull_request_watch: false,
+        telegram: false,
+        terminal_threads: drivers.map(|drivers| Support {
+            drivers: drivers.iter().map(|d| (*d).to_owned()).collect(),
+        }),
+    }
+}
+
+/// `kiln` runs Claude's CLI; `old` is a server that knows nothing of Terminal threads. Both have
+/// Claude (one more instance with a name of its own) and Codex.
+fn world() -> AppState {
+    let provider = |id: &str, driver: &str| {
+        json!({"instanceId": id, "driver": driver, "enabled": true, "installed": true,
+               "status": "ready", "models": [{"slug": "m", "name": "M"}]})
+    };
+    let catalog = Catalog::from_wire(&[
+        provider("claudeAgent", "claudeAgent"),
+        provider("work", "claudeAgent"),
+        provider("codex", "codex"),
+    ]);
+    let mut s = AppState::default();
+    s.apply(Update::Snapshot(Snapshot {
+        environments: vec![env("kiln", Some(&["claudeAgent"])), env("old", None)],
+        catalogs: vec![
+            (EnvironmentId::new("kiln"), catalog.clone()),
+            (EnvironmentId::new("old"), catalog),
+        ],
+        ..Default::default()
+    }));
+    s
+}
+
+fn on(instance: &str) -> ModelSelection {
+    ModelSelection {
+        instance_id: instance.to_owned(),
+        ..ModelSelection::new(ProviderKind::from_instance(instance), "m")
+    }
+}
+
+fn draft(environment: &str, instance: &str) -> AppState {
+    let mut s = world();
+    s.start_draft(DraftTarget::NoProject(EnvironmentId::new(environment)));
+    s.set_composer_model(on(instance));
+    s
+}
+
+fn shell(id: &ThreadId, project: &str) -> ThreadShell {
+    let now = Utc::now();
+    ThreadShell {
+        id: id.clone(),
+        project_id: ProjectId::new(project),
+        title: "In the terminal".into(),
+        session: None,
+        has_pending_approval: false,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+        branch: None,
+        worktree_path: None,
+        model: on("claudeAgent"),
+        runtime_mode: RuntimeMode::FullAccess,
+        archived: false,
+        activity: ThreadActivity::default(),
+        pull_requests: Default::default(),
+        issues: Default::default(),
+        lineage: Default::default(),
+    }
+}
+
+/// `s` with the project its threads are in, and `t` open.
+fn opened(environment: &str) -> (AppState, ThreadId) {
+    let mut s = world();
+    s.apply(Update::ProjectUpserted(Project {
+        id: ProjectId::new("p"),
+        environment_id: EnvironmentId::new(environment),
+        name: "p".into(),
+        workspace_root: "/p".into(),
+        archived: false,
+        repository_key: None,
+        repository_name: None,
+        repository_at_root: false,
+        default_workspace: None,
+        pinned: false,
+        settings: Default::default(),
+    }));
+    let id = ThreadId::new("t");
+    s.apply(Update::ThreadUpserted(shell(&id, "p")));
+    s.select(&id);
+    (s, id)
+}
+
+fn surface_reads(s: &mut AppState) -> usize {
+    s.take_attachment_loads()
+        .iter()
+        .filter(|c| matches!(c, Command::LoadSurface { .. }))
+        .count()
+}
+
+#[test]
+fn the_choice_is_offered_only_where_the_server_can_run_the_providers_cli() {
+    assert_eq!(
+        draft("kiln", "claudeAgent").draft_surface(),
+        Some(Surface::Chat)
+    );
+    assert_eq!(draft("kiln", "work").draft_surface(), Some(Surface::Chat));
+    assert_eq!(draft("kiln", "codex").draft_surface(), None);
+    assert_eq!(draft("old", "claudeAgent").draft_surface(), None);
+    assert_eq!(world().draft_surface(), None, "no draft");
+}
+
+#[test]
+fn a_choice_that_stops_being_possible_launches_a_chat_thread_and_comes_back() {
+    let mut s = draft("kiln", "claudeAgent");
+    s.set_draft_surface(Surface::Terminal);
+    s.set_draft("hello");
+    s.set_composer_model(on("codex"));
+    assert_eq!(s.draft_surface(), None);
+    s.set_composer_model(on("claudeAgent"));
+    assert_eq!(s.draft_surface(), Some(Surface::Terminal));
+    s.set_composer_model(on("codex"));
+    let Some(Command::LaunchThread { surface, .. }) = s.submit_composer(Utc::now()) else {
+        panic!("not launched");
+    };
+    assert_eq!(surface, Surface::Chat);
+}
+
+#[test]
+fn the_first_message_is_optional_for_a_terminal_thread_only() {
+    let mut s = draft("kiln", "claudeAgent");
+    assert_eq!(s.composer_action(), ComposerAction::Send { enabled: false });
+    s.set_draft_surface(Surface::Terminal);
+    assert_eq!(s.composer_action(), ComposerAction::Send { enabled: true });
+    let Some(Command::LaunchThread { surface, text, .. }) = s.submit_composer(Utc::now()) else {
+        panic!("not launched");
+    };
+    assert_eq!((surface, text.as_str()), (Surface::Terminal, ""));
+}
+
+#[test]
+fn files_cannot_go_to_the_cli_and_the_draft_says_so() {
+    let mut s = draft("kiln", "claudeAgent");
+    s.set_draft("look");
+    s.add_composer_attachment("a.txt", "text/plain", b"x".to_vec().into())
+        .unwrap();
+    assert_eq!(s.draft_surface_problem(), None);
+    s.set_draft_surface(Surface::Terminal);
+    assert!(s.draft_surface_problem().unwrap().contains("files"));
+    assert_eq!(s.submit_composer(Utc::now()), None);
+    s.set_draft_surface(Surface::Chat);
+    assert!(s.submit_composer(Utc::now()).is_some());
+}
+
+#[test]
+fn a_thread_launched_here_is_known_to_run_in_the_terminal_without_asking() {
+    let mut s = draft("kiln", "claudeAgent");
+    s.set_draft_surface(Surface::Terminal);
+    let Some(Command::LaunchThread { thread_id, .. }) = s.submit_composer(Utc::now()) else {
+        panic!("not launched");
+    };
+    s.apply(Update::ThreadUpserted(shell(&thread_id, "p")));
+    assert!(s.shows_terminal(&thread_id));
+    assert_eq!(surface_reads(&mut s), 0);
+    // Making the worktree can take a while: no "isn't running" meanwhile.
+    let starting = s.cli_notice(&thread_id, CliStatus::Missing).unwrap();
+    assert!(starting.contains("Starting Claude Code"), "{starting}");
+    s.apply(Update::CliLaunched {
+        thread_id: thread_id.clone(),
+        start_error: Some("no such folder".into()),
+    });
+    let failed = s.cli_notice(&thread_id, CliStatus::Missing).unwrap();
+    assert!(failed.contains("did not start: no such folder"), "{failed}");
+}
+
+#[test]
+fn the_server_is_asked_once_what_an_opened_thread_runs_in() {
+    let (mut s, id) = opened("kiln");
+    assert_eq!(surface_reads(&mut s), 1);
+    assert_eq!(surface_reads(&mut s), 0);
+    assert!(!s.shows_terminal(&id), "a Chat thread until told otherwise");
+    s.apply(Update::SurfaceLoaded {
+        thread_id: id.clone(),
+        surface: Some(Surface::Terminal),
+    });
+    assert!(s.shows_terminal(&id));
+    // It never changes, so opening the thread again asks nothing.
+    s.select(&id);
+    assert_eq!(surface_reads(&mut s), 0);
+}
+
+#[test]
+fn a_failed_question_is_asked_again_when_the_thread_is_opened_or_its_machine_is_back() {
+    let (mut s, id) = opened("kiln");
+    let fail = |s: &mut AppState| {
+        s.apply(Update::SurfaceLoaded {
+            thread_id: id.clone(),
+            surface: None,
+        });
+    };
+    assert_eq!(surface_reads(&mut s), 1);
+    fail(&mut s);
+    assert_eq!(surface_reads(&mut s), 0, "not in a loop");
+    s.select(&id);
+    assert_eq!(surface_reads(&mut s), 1);
+    fail(&mut s);
+    s.apply(Update::EnvironmentUpserted(Environment {
+        connection: ConnectionState::Backoff,
+        ..env("kiln", Some(&["claudeAgent"]))
+    }));
+    assert_eq!(surface_reads(&mut s), 0, "nobody to ask");
+    s.apply(Update::EnvironmentUpserted(env(
+        "kiln",
+        Some(&["claudeAgent"]),
+    )));
+    assert_eq!(surface_reads(&mut s), 1);
+}
+
+#[test]
+fn servers_without_terminal_threads_are_not_asked() {
+    let (mut s, _) = opened("old");
+    assert_eq!(surface_reads(&mut s), 0);
+}
+
+#[test]
+fn a_terminal_thread_has_no_message_field_in_either_view() {
+    let (mut s, id) = opened("kiln");
+    assert!(s.has_message_field() && s.can_add_to_message());
+    s.apply(Update::SurfaceLoaded {
+        thread_id: id.clone(),
+        surface: Some(Surface::Terminal),
+    });
+    assert!(!s.has_message_field() && !s.can_add_to_message());
+    s.show_conversation(&id, true);
+    assert!(!s.shows_terminal(&id) && s.runs_in_terminal(&id));
+    assert!(!s.has_message_field());
+    s.show_conversation(&id, false);
+    assert!(s.shows_terminal(&id));
+}
+
+#[test]
+fn an_exit_before_the_first_prompt_explains_the_trust_question() {
+    let (mut s, id) = opened("kiln");
+    s.apply(Update::SurfaceLoaded {
+        thread_id: id.clone(),
+        surface: Some(Surface::Terminal),
+    });
+    assert_eq!(s.cli_notice(&id, CliStatus::Running), None);
+    let notice = s.cli_notice(&id, CliStatus::Exited).unwrap();
+    assert!(notice.contains("“No, exit”"), "{notice}");
+    assert!(notice.contains("trust"), "{notice}");
+    // Once it has taken a prompt, the question was answered.
+    let mut prompted = shell(&id, "p");
+    prompted.activity.latest_run_id = Some("run-1".into());
+    s.apply(Update::ThreadUpserted(prompted));
+    let notice = s.cli_notice(&id, CliStatus::Exited).unwrap();
+    assert_eq!(notice, "Claude Code has exited.");
+}

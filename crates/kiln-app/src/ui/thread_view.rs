@@ -170,6 +170,7 @@ impl Workspace {
             )
             .child(
                 claim_press(div().flex().flex_none().items_center().gap_3())
+                    .children(self.render_thread_surface(&thread.id, &tokens, cx))
                     .children(self.editor_control(&thread.id, cx))
                     .children(self.git_actions_control(&thread.id, &tokens, cx))
                     .children(self.tasks_button(task_counts, &tokens, cx))
@@ -228,6 +229,16 @@ impl Workspace {
                 .child(file_view)
                 .children(self.render_terminal_dock(cx));
         }
+
+        if self.state.shows_terminal(&thread.id) {
+            return main
+                .child(header)
+                .children(git_strip)
+                .children(tabs)
+                .child(self.render_agent_terminal(&thread.id, &tokens, cx))
+                .children(self.render_terminal_dock(cx));
+        }
+        let runs_in_terminal = self.state.runs_in_terminal(&thread.id);
 
         main.child(header)
             .children(git_strip)
@@ -295,7 +306,11 @@ impl Workspace {
                                     .items_center()
                                     .justify_center()
                                     .text_color(tokens.muted_foreground)
-                                    .child("Send a message to get started"),
+                                    .child(if runs_in_terminal {
+                                        "Nothing recorded yet"
+                                    } else {
+                                        "Send a message to get started"
+                                    }),
                             )
                         },
                     ),
@@ -303,6 +318,7 @@ impl Workspace {
             .child(match self.state.subagent_bar(&thread.id) {
                 // Its provider runs it: no composer (T3's `ProviderSubagentBar`).
                 Some(bar) => self.subagent_bar(&bar, &tokens, cx),
+                None if runs_in_terminal => self.terminal_thread_bar(&thread.id, &tokens, cx),
                 None => self.render_composer(window, cx),
             })
             .children(self.render_terminal_dock(cx))

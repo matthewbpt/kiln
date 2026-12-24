@@ -7,6 +7,8 @@ use super::{EnvironmentId, ProjectId, ThreadId};
 pub enum PaletteAction {
     NewThread,
     ToggleTerminal,
+    /// Switch a Terminal thread between its CLI and the recorded conversation.
+    ToggleConversation,
     OpenEditor,
     ToggleDiff,
     ToggleFiles,

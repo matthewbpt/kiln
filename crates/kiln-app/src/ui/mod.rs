@@ -49,6 +49,7 @@ mod sidebar;
 mod tasks_panel;
 mod terminal_dock;
 pub mod terminal_pane;
+mod terminal_thread;
 mod thread_find;
 mod thread_view;
 mod usage;
@@ -213,6 +214,8 @@ pub struct Workspace {
     /// A file the tree should scroll to as soon as its row is there.
     tree_reveal: Option<String>,
     terminals: HashMap<ThreadId, ThreadTerminals>,
+    /// The CLIs of Terminal threads shown so far.
+    agents: HashMap<ThreadId, terminal_thread::AgentTerminal>,
     draft_branch_input: Option<draft::DraftBranchInput>,
     question_inputs: HashMap<(RequestId, String), (Entity<InputState>, Subscription)>,
     /// The inputs of the open secret card, by card and field.
@@ -459,6 +462,7 @@ impl Workspace {
             tree_active: None,
             tree_reveal: None,
             terminals: HashMap::new(),
+            agents: HashMap::new(),
             draft_branch_input: None,
             question_inputs: HashMap::new(),
             secret_inputs: HashMap::new(),
@@ -728,6 +732,7 @@ impl Workspace {
         self.launched |= outcome.launched.is_some();
         let state = &self.state;
         self.terminals.retain(|id, _| state.thread(id).is_some());
+        self.agents.retain(|id, _| state.thread(id).is_some());
         if self.state.right_panel().shows_changes()
             && self
                 .state
@@ -1024,7 +1029,8 @@ impl Workspace {
         self.selection_changed(window, cx);
         self.composer
             .update(cx, |c, cx| c.set_value("", window, cx));
-        self.composer.focus_handle(cx).focus(window, cx);
+        self.sync_agent_terminal(window, cx);
+        self.focus_main(window, cx);
     }
 
     /// ⌘⇧S: settles the open thread, or brings it back from Settled.
@@ -1211,6 +1217,7 @@ impl Render for Workspace {
         }
         self.sync_image_viewer(window, cx);
         self.sync_citations(window, cx);
+        self.sync_agent_terminal(window, cx);
         let tokens = *cx.tokens();
         self.chrome = window_frame::Chrome::of(window, cx);
         let radii = gpui_kit::component::window_corner_radii(window, cx);

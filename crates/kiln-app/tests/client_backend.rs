@@ -427,7 +427,7 @@ fn screen(term: &mut kiln_terminal::Terminal) -> String {
 #[tokio::test]
 async fn a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input() {
     use kiln_app::backend::TerminalRequest;
-    use kiln_app::terminal::remote::{RemoteCommand, apply};
+    use kiln_app::terminal::remote::{RemoteCommand, RemoteEvent, apply};
 
     let home = tempfile::tempdir().unwrap();
     let launched = within(
@@ -487,6 +487,9 @@ async fn a_remote_terminal_streams_a_servers_shell_into_the_vt_and_takes_input()
     let wait = async {
         loop {
             let event = link.events.recv().await.expect("stream open");
+            let RemoteEvent::Stream(event) = event else {
+                panic!("only an agent's terminal can be missing");
+            };
             apply(&mut term, &event);
             // The echo of the command line also says "mark-", only the output says "mark-er".
             if screen(&mut term)
@@ -570,6 +573,7 @@ async fn renaming_archiving_and_removing_projects_and_threads_works_against_a_re
         runtime_mode: RuntimeMode::FullAccess,
         workspace: WorkspacePlan::Root { branch: None },
         attachments: Vec::new(),
+        surface: Surface::Chat,
     });
     let thread_state = |id: ThreadId, want: fn(&ThreadShell) -> bool| {
         move |u: &Update| match u {
@@ -717,6 +721,7 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
                 start_from_origin: false,
             },
             attachments: Vec::new(),
+            surface: Surface::Chat,
         });
         let shell = next(&rx, |u| match u {
             Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
@@ -766,6 +771,7 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
             branch: Some("main".into()),
         },
         attachments: Vec::new(),
+        surface: Surface::Chat,
     });
     let shell = next(&rx, |u| match u {
         Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
@@ -789,6 +795,7 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
         runtime_mode: RuntimeMode::FullAccess,
         workspace: WorkspacePlan::Root { branch: None },
         attachments: Vec::new(),
+        surface: Surface::Chat,
     });
     let scratch = next(&rx, |u| match u {
         Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
@@ -851,6 +858,7 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
             branch: Some(pick.name.clone()),
         },
         attachments: Vec::new(),
+        surface: Surface::Chat,
     });
     let shell = next(&rx, |u| match u {
         Update::LaunchFailed {
@@ -878,6 +886,7 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
             branch: None,
         },
         attachments: Vec::new(),
+        surface: Surface::Chat,
     });
     let message = next(&rx, |u| match u {
         Update::LaunchFailed { thread_id, message } if thread_id.as_str() == "t-bad" => {
@@ -1344,6 +1353,7 @@ async fn a_drafts_attachments_are_uploaded_with_the_launch_and_a_followup_can_fe
             outgoing("pixel.png", "image/png", PNG),
             outgoing("notes.txt", "text/plain", b"hello"),
         ],
+        surface: Surface::Chat,
     });
     let sent = next(&rx, |u| match u {
         Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
@@ -1406,6 +1416,7 @@ async fn a_message_whose_upload_fails_is_not_sent_and_says_why() {
             "image/png",
             &vec![0u8; 11 * 1024 * 1024],
         )],
+        surface: Surface::Chat,
     });
     let message = next(&rx, |u| match u {
         Update::LaunchFailed { message, .. } => Some(message.clone()),

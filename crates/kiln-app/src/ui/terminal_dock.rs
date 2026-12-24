@@ -98,7 +98,7 @@ impl Workspace {
         let open = self.terminals.entry(thread.clone()).or_default().open;
         if open {
             self.terminals.get_mut(&thread).expect("entry").open = false;
-            self.composer.focus_handle(cx).focus(window, cx);
+            self.focus_main(window, cx);
         } else {
             self.terminals.get_mut(&thread).expect("entry").open = true;
             if self.terminals[&thread].panes.is_empty() {
@@ -187,7 +187,7 @@ impl Workspace {
             let thread = thread.clone();
             let pane = pane.downgrade();
             move |this, _, event: &PaneEvent, window, cx| match event {
-                PaneEvent::TitleChanged => cx.notify(),
+                PaneEvent::TitleChanged | PaneEvent::StatusChanged => cx.notify(),
                 PaneEvent::Exited { success: true } => {
                     if let Some(pane) = pane.upgrade() {
                         this.close_terminal_pane(&thread, &pane, window, cx);
@@ -229,7 +229,7 @@ impl Workspace {
         entry.active = entry.active.min(entry.panes.len().saturating_sub(1));
         if entry.panes.is_empty() {
             entry.open = false;
-            self.composer.focus_handle(cx).focus(window, cx);
+            self.focus_main(window, cx);
         } else {
             self.focus_active_terminal(window, cx);
         }
