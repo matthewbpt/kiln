@@ -71,6 +71,9 @@ pub mod settlement;
 pub mod tailnet;
 pub mod telegram;
 pub mod terminal;
+mod terminal_turns;
+#[cfg(test)]
+mod terminal_turns_tests;
 mod text_writer;
 mod thread_search;
 mod thread_titles;

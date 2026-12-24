@@ -459,6 +459,21 @@ before the first user message.
   rollback `:16050`), which rewrite transcript files. In Rust, reimplement them with
   `--resume <id> --fork-session --resume-session-at <assistant-msg-uuid>`. **UNVERIFIED** whether the
   CLI flags alone reproduce the SDK helpers; the helpers operate on JSONL files directly.
+- **Turns added outside Kiln** (`claude --resume` in a terminal; `kiln-server/src/terminal_turns.rs`).
+  T3 restarts an open process that missed messages, but never a session with a pinned head
+  (`liveProcessMissedTranscriptMessages`). Kiln checks before every turn it sends, open session or
+  not: if another program's turn follows the thread's `nativeConversationHeadRef` on the
+  transcript's active branch, it reopens there and adds a notice. Seen in CLI 2.1.358:
+  - The active branch is the last user or assistant row, followed back by `parentUuid`. A
+    `compact_boundary` row has no parent, and its `logicalParentUuid` is often a row that was never
+    written: the row before it in the file is the one it follows.
+  - `entrypoint` says who wrote a row: `cli` for the terminal, `sdk-ts` for Kiln and T3.
+  - `--resume-session-at` takes user, compaction-summary and assistant rows, also a `tool_use` with
+    no result. An unknown uuid is an error ("No message found with message.uuid of").
+  - The CLI ignores a rewind, so rows up to the rollback's time that follow the head are undone, and
+    so is all that descends from them.
+  - Reopening ends background work. The first message then fails with a warning, and a person's
+    next message goes ahead (T3 keeps the stale process instead, which loses the turns).
 - **Steer:** write another `user` line with `"priority":"next"` (`:15308-15311`).
 
 ### 2.6 How T3 maps Claude messages to events

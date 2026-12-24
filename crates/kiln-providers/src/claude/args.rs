@@ -17,6 +17,19 @@ pub const T3_MCP_TOOL_WILDCARD: &str = "mcp__t3-code__*";
 /// `request_secret` can wait an hour; exceed Claude's default 60 s tool timeout.
 pub const T3_MCP_TOOL_TIMEOUT_MS: u64 = 65 * 60 * 1000;
 
+const ENTRYPOINT_VARIABLE: &str = "CLAUDE_CODE_ENTRYPOINT";
+/// The SDK sets this unless the caller did; Claude Code tailors its behaviour to it.
+const ENTRYPOINT: &str = "sdk-ts";
+
+/// What the sessions of an instance sign their transcript rows with (`entrypoint`).
+pub fn entrypoint(instance_env: &[(String, String)]) -> &str {
+    instance_env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == ENTRYPOINT_VARIABLE)
+        .map_or(ENTRYPOINT, |(_, value)| value)
+}
+
 /// Claude `permissionMode` for a runtime policy (`permissionModeForClaudeRuntimePolicy`).
 pub fn permission_mode(policy: RuntimePolicy) -> &'static str {
     if policy.interaction_mode == InteractionMode::Plan {
@@ -133,8 +146,7 @@ pub fn launch_spec(
     instance_env: &[(String, String)],
 ) -> LaunchSpec {
     let mut env = vec![
-        // The SDK sets this unless the caller did; Claude Code tailors its behaviour to it.
-        ("CLAUDE_CODE_ENTRYPOINT".to_string(), "sdk-ts".to_string()),
+        (ENTRYPOINT_VARIABLE.to_string(), ENTRYPOINT.to_string()),
         ("T3CODE_THREAD_ID".to_string(), input.thread_id.clone()),
     ];
     env.extend(instance_env.iter().cloned());
@@ -153,7 +165,7 @@ pub fn probe_launch_spec(
     cwd: &Path,
     instance_env: &[(String, String)],
 ) -> LaunchSpec {
-    let mut env = vec![("CLAUDE_CODE_ENTRYPOINT".to_string(), "sdk-ts".to_string())];
+    let mut env = vec![(ENTRYPOINT_VARIABLE.to_string(), ENTRYPOINT.to_string())];
     env.extend(instance_env.iter().cloned());
     LaunchSpec {
         program: binary.to_path_buf(),

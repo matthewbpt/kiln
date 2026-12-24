@@ -28,7 +28,7 @@ use crate::sessions::{
 };
 
 /// Asks the module to run `run_id`, as the effect handler does for a run that is starting.
-async fn request(
+pub(crate) async fn request(
     harness: &SessionHarness,
     thread_id: &str,
     run_id: &RunId,
@@ -72,7 +72,11 @@ async fn request_of(
 }
 
 /// Runs a turn to its end and settles what it queued.
-async fn finish(harness: &SessionHarness, thread_id: &str, run_id: &RunId) -> ThreadProjection {
+pub(crate) async fn finish(
+    harness: &SessionHarness,
+    thread_id: &str,
+    run_id: &RunId,
+) -> ThreadProjection {
     finish_in(harness, thread_id, run_id, harness.workspace()).await
 }
 
@@ -93,7 +97,7 @@ async fn finish_in(
 }
 
 /// A thread with one finished turn, so with a live session.
-async fn thread_with_session(harness: &SessionHarness, thread_id: &str) {
+pub(crate) async fn thread_with_session(harness: &SessionHarness, thread_id: &str) {
     harness.create_thread(thread_id).await;
     let run_id = harness.send(thread_id, "first").await;
     finish(harness, thread_id, &run_id).await;
