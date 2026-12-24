@@ -4,7 +4,7 @@ mod support;
 
 use kiln_domain::Rejection;
 use kiln_protocol::orchestration::{
-    ItemStatus, NodeStatus, RuntimeRequestKind, RuntimeRequestStatus, TurnItemBody,
+    ItemStatus, NodeStatus, RunStatus, RuntimeRequestKind, RuntimeRequestStatus, TurnItemBody,
 };
 use serde_json::json;
 use support::*;
@@ -248,5 +248,131 @@ fn other_answer_values_are_rejected_without_events() {
     assert_eq!(
         h.projection().runtime_requests[0].status,
         RuntimeRequestStatus::Pending
+    );
+}
+
+/// A harness whose running turn asked a question by message (Codex's `delivery: "async"`).
+fn asked_by_message(turns: kiln_domain::TurnCaps) -> Harness {
+    let mut h = Harness::with_thread_and_caps(turns);
+    h.dispatch(dispatch_message(
+        "m1",
+        "build it",
+        json!({"type": "start_immediately"}),
+    ))
+    .unwrap();
+    h.ingest(turn_started(1)).unwrap();
+    h.ingest(question_opened(1, "rr-1", json!({"type": "message"})))
+        .unwrap();
+    h
+}
+
+fn request_status(h: &Harness) -> RuntimeRequestStatus {
+    h.projection().runtime_requests[0].status
+}
+
+fn message_texts(h: &Harness) -> Vec<&str> {
+    h.projection()
+        .messages
+        .iter()
+        .map(|message| message.text.as_str())
+        .collect()
+}
+
+#[test]
+fn a_question_asked_by_message_outlives_its_turn() {
+    for outcome in [
+        kiln_domain::TurnOutcome::Completed,
+        kiln_domain::TurnOutcome::Interrupted,
+    ] {
+        let mut h = asked_by_message(steering_caps());
+        h.ingest(turn_ended(1, outcome)).unwrap();
+        assert_eq!(request_status(&h), RuntimeRequestStatus::Pending);
+        let item = h.item_of(|b| matches!(b, TurnItemBody::UserInputRequest(_)))[0];
+        assert_eq!(item.status, ItemStatus::Waiting);
+        let request = &h.projection().runtime_requests[0];
+        let node = h
+            .projection()
+            .nodes
+            .iter()
+            .find(|node| node.id == request.node_id)
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Waiting);
+        assert!(!node.counts_for_run);
+        assert_eq!(
+            h.shell().pending_runtime_request.unwrap().blocking,
+            Some(false)
+        );
+    }
+}
+
+#[test]
+fn answering_by_message_steers_the_running_turn() {
+    let mut h = asked_by_message(steering_caps());
+    let plan = h
+        .dispatch(respond("rr-1", json!({"answers": {"0": "x", "q": " A "}})))
+        .unwrap();
+    assert_eq!(request_status(&h), RuntimeRequestStatus::Resolved);
+    let item = h.item_of(|b| matches!(b, TurnItemBody::UserInputRequest(_)))[0];
+    assert_eq!(item.status, ItemStatus::Completed);
+    assert_eq!(message_texts(&h), ["build it", "Which?\nA"]);
+    assert_eq!(h.projection().messages[1].id.as_str(), "async-answer:rr-1");
+    assert_eq!(h.projection().runs.len(), 1, "steered, not queued");
+    assert!(!effect_types(&plan).contains(&"runtime-request.respond"));
+}
+
+#[test]
+fn answering_by_message_queues_for_a_provider_that_cannot_steer() {
+    let mut h = asked_by_message(queue_only_caps());
+    h.dispatch(respond("rr-1", json!({"answers": {"q": "A"}})))
+        .unwrap();
+    assert_eq!(h.run_status(2), RunStatus::Queued);
+}
+
+#[test]
+fn answering_by_message_after_the_turn_starts_another() {
+    let mut h = asked_by_message(steering_caps());
+    h.ingest(turn_ended(1, kiln_domain::TurnOutcome::Completed))
+        .unwrap();
+    h.dispatch(respond("rr-1", json!({"answers": {"q": "A"}})))
+        .unwrap();
+    assert_eq!(h.run(2).user_message_id.as_str(), "async-answer:rr-1");
+}
+
+#[test]
+fn an_unanswered_question_cannot_be_sent_by_message() {
+    let mut h = asked_by_message(steering_caps());
+    for answers in [json!({}), json!({"q": "  "}), json!({"other": []})] {
+        h.dispatch(respond("rr-1", json!({"answers": answers})))
+            .unwrap_err();
+    }
+    assert_eq!(request_status(&h), RuntimeRequestStatus::Pending);
+}
+
+#[test]
+fn dismissing_a_question_sends_nothing() {
+    let mut h = asked_by_message(steering_caps());
+    let dismiss = json!({"type": "thread.user-input.dismiss", "commandId": "d",
+        "threadId": THREAD, "requestId": "rr-1"});
+    h.dispatch(dismiss).unwrap();
+    assert_eq!(request_status(&h), RuntimeRequestStatus::Resolved);
+    let item = h.item_of(|b| matches!(b, TurnItemBody::UserInputRequest(_)))[0];
+    assert_eq!(item.status, ItemStatus::Cancelled);
+    assert_eq!(message_texts(&h), ["build it"]);
+}
+
+#[test]
+fn a_question_the_turn_waits_on_cannot_be_dismissed() {
+    let mut h = running_thread();
+    h.ingest(question_opened(1, "rr-1", live_capability()))
+        .unwrap();
+    let error = h
+        .dispatch(
+            json!({"type": "thread.user-input.dismiss", "commandId": "d",
+            "threadId": THREAD, "requestId": "rr-1"}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "This question needs an answer. Answer it or stop the turn."
     );
 }

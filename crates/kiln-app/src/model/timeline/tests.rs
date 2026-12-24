@@ -326,6 +326,7 @@ fn completed_work_after_the_answer_folds_but_a_question_stays() {
                 questions: Vec::new(),
                 state: crate::model::QuestionState::Answered,
                 answers: Vec::new(),
+                by_message: false,
             },
         ),
         assistant("answer", "turn-1", 3, 4),

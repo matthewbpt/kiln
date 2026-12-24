@@ -71,6 +71,7 @@ async fn live_codex_completes_a_trivial_turn() {
                 TurnItemKind::AssistantMessage {
                     text,
                     streaming: false,
+                    ..
                 } => Some(text.clone()),
                 _ => None,
             },

@@ -218,6 +218,11 @@ pub fn decide(
         )?,
         Command::ThreadStop { reason, .. } => run::stop(&mut ctx, reason.as_deref())?,
         Command::RuntimeRequestRespond { .. } => run::respond(&mut ctx, command)?,
+        Command::ThreadUserInputDismiss {
+            command_id,
+            thread_id,
+            request_id,
+        } => run::dismiss(&mut ctx, command_id, thread_id, request_id)?,
         Command::QueuedRunCancel { run_id, .. } => queue::cancel(&mut ctx, run_id)?,
         Command::QueuedRunStart { run_id, .. } => queue::start(&mut ctx, run_id)?,
         Command::QueuedRunEdit { .. } => queue::edit(&mut ctx, command)?,
@@ -421,6 +426,11 @@ fn target(
             ..
         }
         | RuntimeRequestRespond {
+            command_id,
+            thread_id,
+            ..
+        }
+        | ThreadUserInputDismiss {
             command_id,
             thread_id,
             ..

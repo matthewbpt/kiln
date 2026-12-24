@@ -295,6 +295,9 @@ pub enum TurnItemKind {
     AssistantMessage {
         text: String,
         streaming: bool,
+        /// `async`: sent beside the turn's work, so it is not the turn's answer.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delivery: Option<String>,
     },
     Reasoning {
         text: String,
@@ -352,6 +355,9 @@ pub enum TurnItemKind {
     UserInputRequest {
         request_id: String,
         questions: Vec<UserInputQuestion>,
+        /// `message`: the answer is sent as a new message and nothing waits for it.
+        #[serde(rename = "responseMode", skip_serializing_if = "Option::is_none")]
+        response_mode: Option<String>,
     },
     Error {
         failure: ProviderFailure,

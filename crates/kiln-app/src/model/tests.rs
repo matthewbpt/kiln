@@ -896,8 +896,67 @@ fn question_item(id: &str, request: &str) -> TranscriptItem {
             questions: vec![question("a", None), question("b", Some(false))],
             state: QuestionState::Pending,
             answers: Vec::new(),
+            by_message: false,
         },
     )
+}
+
+/// A question Codex asked without waiting: one question, or `count` of them.
+fn message_question(count: usize) -> Arc<TranscriptItem> {
+    let mut item = question_item("q", "req");
+    if let ItemKind::Question {
+        questions,
+        by_message,
+        ..
+    } = &mut item.kind
+    {
+        questions.truncate(count);
+        *by_message = true;
+    }
+    Arc::new(item)
+}
+
+fn with_message_question(count: usize) -> AppState {
+    let mut s = state();
+    s.select(&ThreadId::new("a1"));
+    s.apply(Update::TranscriptLoaded {
+        thread_id: ThreadId::new("a1"),
+        items: vec![message_question(count)],
+    });
+    s
+}
+
+#[test]
+fn a_question_asked_by_message_leaves_the_composer_to_the_user() {
+    let s = with_message_question(1);
+    assert!(s.pending_question().is_none());
+    assert_eq!(
+        s.thread_status(&ThreadId::new("a1")),
+        Some(ThreadStatus::Waiting)
+    );
+}
+
+#[test]
+fn picking_an_option_of_a_lone_question_asked_by_message_sends_it() {
+    let mut s = with_message_question(1);
+    let Some(Command::RespondToQuestion { answers, .. }) =
+        s.pick_question_option(&RequestId::new("req"), "a", "no")
+    else {
+        panic!("expected an answer");
+    };
+    assert_eq!(
+        answers,
+        vec![("a".to_owned(), question::Answer::Single("no".into()))]
+    );
+}
+
+#[test]
+fn picking_one_of_several_questions_waits_for_submit() {
+    let mut s = with_message_question(2);
+    let req = RequestId::new("req");
+    assert_eq!(s.pick_question_option(&req, "a", "no"), None);
+    assert!(s.question_ready(&req));
+    assert!(s.submit_question(&req).is_some());
 }
 
 #[test]

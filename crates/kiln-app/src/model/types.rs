@@ -601,6 +601,9 @@ pub enum ItemKind {
         state: QuestionState,
         /// `(question header, answer)` once answered.
         answers: Vec<(String, String)>,
+        /// The turn did not wait for the answer (`responseMode: "message"`): the choices sit
+        /// in the timeline and the composer stays the user's.
+        by_message: bool,
     },
     Plan {
         steps: Vec<PlanStep>,

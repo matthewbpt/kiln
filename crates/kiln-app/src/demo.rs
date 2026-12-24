@@ -2151,6 +2151,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
             ItemKind::Question {
                 request_id: RequestId::new("req-question"),
                 state: QuestionState::Pending,
+                by_message: false,
                 answers: Vec::new(),
                 questions: vec![
                     Question {

@@ -390,6 +390,11 @@ async fn cancel_orphaned_subagents(
         }
         for request in &projection.runtime_requests {
             if request.status == kiln_protocol::orchestration::RuntimeRequestStatus::Pending
+                // A question asked by message can still be answered after a restart.
+                && !matches!(
+                    request.response_capability,
+                    kiln_protocol::orchestration::ResponseCapability::Message
+                )
                 && projection.nodes.iter().any(|node| {
                     node.id == request.node_id
                         && kiln_domain::is_native_subagent_request(&projection, node)

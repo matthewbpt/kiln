@@ -4,6 +4,8 @@
 //! plan. The adapter reports facts (a turn started, an item changed, a request opened, the
 //! turn ended); this module owns every status transition they cause.
 
+use std::collections::HashSet;
+
 use kiln_protocol::ids::{
     CheckpointScopeId, CommandId, NodeId, ProviderTurnId, RunId, RuntimeRequestId,
     approval_turn_item, run_signal_turn_item, turn_item_from_provider_item,
@@ -12,9 +14,9 @@ use kiln_protocol::orchestration::{
     Checkpoint, CheckpointItem, ConversationMessage, ErrorItem, EventBody, ExecutionNode,
     ItemStatus, KnownTurnItem, NativeRefStrength, NodeKind, NodeStatus, ProviderFailure,
     ProviderFailureClass, ProviderRef, ProviderSession, ProviderThread, ProviderThreadStatus,
-    ProviderTurn, ProviderTurnStatus, ProviderTurnTokenUsage, Run, RunAttemptStatus,
-    RunInterruptResultItem, RunStatus, RuntimeRequest, RuntimeRequestStatus, StartedModes,
-    ThreadProjection, TurnItem, TurnItemBody,
+    ProviderTurn, ProviderTurnStatus, ProviderTurnTokenUsage, ResponseCapability, Run,
+    RunAttemptStatus, RunInterruptResultItem, RunStatus, RuntimeRequest, RuntimeRequestStatus,
+    StartedModes, ThreadProjection, TurnItem, TurnItemBody,
 };
 use kiln_protocol::time::Timestamp;
 
@@ -431,7 +433,8 @@ fn request_opened(
         root_node_id: root,
         kind,
         status: NodeStatus::Waiting,
-        counts_for_run: true,
+        // A question asked by message leaves the run free to finish.
+        counts_for_run: !matches!(request.response_capability, ResponseCapability::Message),
         provider_thread_id: run.provider_thread_id.clone(),
         provider_turn_id: request.provider_turn_id.clone(),
         native_item_ref: request.native_request_ref.clone(),
@@ -582,9 +585,19 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
         ctx.emit(meta.clone(), EventBody::ProviderTurnUpdated(Box::new(turn)));
     }
 
+    // A question asked by message is answered whenever the user likes, however the turn ends.
+    let asked_by_message: HashSet<NodeId> = ctx
+        .projection
+        .runtime_requests
+        .iter()
+        .filter(|request| request.status == RuntimeRequestStatus::Pending)
+        .filter(|request| matches!(request.response_capability, ResponseCapability::Message))
+        .map(|request| request.node_id.clone())
+        .collect();
     let keep_child_requests = matches!(outcome, TurnOutcome::Completed);
     let stays_open = |projection: &ThreadProjection, node: &ExecutionNode| {
-        keep_child_requests && crate::is_native_subagent_request(projection, node)
+        asked_by_message.contains(&node.id)
+            || keep_child_requests && crate::is_native_subagent_request(projection, node)
     };
     // A native child can keep working on its own turn after the root completes.
     let open_requests: Vec<RuntimeRequest> = ctx

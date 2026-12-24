@@ -1783,3 +1783,120 @@ async fn a_new_model_and_effort_ride_the_next_turn_start() {
     replay.script.finished().await.unwrap();
     session.close().await;
 }
+
+/// Codex's `delivery: "async"` question (T3 `CodexAdapterV2.test.ts`), spliced into a recorded
+/// turn as Codex would send it: started, streamed, then completed with its choices.
+#[tokio::test]
+async fn an_async_question_is_offered_as_choices_answered_by_message() {
+    let mut frames = native_fixture("simple");
+    let done = frames
+        .iter()
+        .position(|entry| entry["frame"]["method"] == "turn/completed")
+        .unwrap();
+    let thread = frames[done]["frame"]["params"]["threadId"].clone();
+    let turn_id = frames[done]["frame"]["params"]["turn"]["id"].clone();
+    let item = json!({
+        "type": "agentMessage",
+        "id": "async-question-item",
+        "text": "Which branch?",
+        "delivery": "async",
+        "questions": [{"title": "Which branch?", "options": ["main", "dev"]}],
+    });
+    let inbound = |method: &str, params: Value| json!({"type": "emit_inbound", "label": method, "frame": {"method": method, "params": params}});
+    let asked = [
+        inbound(
+            "item/started",
+            json!({"threadId": thread, "turnId": turn_id, "item": item}),
+        ),
+        inbound(
+            "item/agentMessage/delta",
+            json!({"threadId": thread, "turnId": turn_id,
+                "itemId": "async-question-item", "delta": "Which branch?"}),
+        ),
+        inbound(
+            "item/completed",
+            json!({"threadId": thread, "turnId": turn_id, "item": item}),
+        ),
+    ];
+    frames.splice(done..done, asked);
+
+    let replay = replay_frames(&frames);
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen: Vec<Value> = collect_turn(&mut events)
+        .await
+        .iter()
+        .map(json_of)
+        .collect();
+    replay.script.finished().await.unwrap();
+    session.close().await;
+
+    let requests: Vec<_> = seen
+        .iter()
+        .filter(|e| e["type"] == "runtime_request.updated")
+        .collect();
+    assert_eq!(requests.len(), 1, "{seen:?}");
+    assert_eq!(
+        requests[0]["runtimeRequest"]["id"],
+        "async:async-question-item"
+    );
+    assert_eq!(requests[0]["runtimeRequest"]["status"], "pending");
+
+    let asked: Vec<_> = seen
+        .iter()
+        .filter(|e| e["turnItem"]["type"] == "user_input_request")
+        .collect();
+    assert_eq!(asked.len(), 1, "{seen:?}");
+    let asked = &asked[0]["turnItem"];
+    assert_eq!(asked["responseMode"], "message");
+    assert_eq!(
+        asked["questions"],
+        json!([{"id": "0", "header": "Question", "question": "Which branch?",
+            "options": [{"label": "main", "description": ""}, {"label": "dev", "description": ""}],
+            "multiSelect": false}])
+    );
+    // The question is the item: its text is not also a reply.
+    assert!(
+        !seen
+            .iter()
+            .any(|e| e["turnItem"]["text"] == "Which branch?"),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_async_message_without_choices_streams_and_keeps_its_delivery() {
+    let mut frames = native_fixture("simple");
+    for entry in &mut frames {
+        if let Some(item) = entry.pointer_mut("/frame/params/item")
+            && item["type"] == "agentMessage"
+        {
+            item["delivery"] = json!("async");
+        }
+    }
+    let replay = replay_frames(&frames);
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+    let seen: Vec<Value> = collect_turn(&mut events)
+        .await
+        .iter()
+        .map(json_of)
+        .collect();
+    replay.script.finished().await.unwrap();
+    session.close().await;
+    let replies: Vec<_> = seen
+        .iter()
+        .filter(|e| e["turnItem"]["type"] == "assistant_message")
+        .collect();
+    assert!(replies.len() > 2, "{seen:?}");
+    assert!(
+        replies.iter().all(|e| e["turnItem"]["delivery"] == "async"),
+        "{replies:?}"
+    );
+}
