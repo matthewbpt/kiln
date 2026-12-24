@@ -675,9 +675,6 @@ impl Workspace {
             }
             other => other,
         };
-        if let Update::ProviderUpdateFinished { target, error } = &update {
-            self.provider_update_finished(target.clone(), error.clone());
-        }
         let is_snapshot = matches!(update, Update::Snapshot(_));
         if let Update::ProviderSettings { environment_id, .. } = &update
             && self

@@ -67,14 +67,14 @@ impl OrchestratorApi {
             .providers
             .usable(instance_id)
             .map_err(|_| McpFailure::orchestration_error(UNAVAILABLE))?;
-        let current = &projection.thread.provider_instance_id;
-        if &selection.instance_id != current {
-            return Err(McpFailure::invalid_request(format!(
-                "This server can't change a thread's provider yet: this thread runs on `{current}`. Choose one of that provider's models, or start a new thread with `t3_thread_launch`."
-            )));
-        }
+        // `modelSelectionCommandType`.
+        let kind = if selection.instance_id == projection.thread.provider_instance_id {
+            "thread.model-selection.set"
+        } else {
+            "provider.switch"
+        };
         let command: Command = serde_json::from_value(json!({
-            "type": "thread.model-selection.set",
+            "type": kind,
             "commandId": format!("mcp:{}", uuid::Uuid::new_v4()),
             "threadId": thread_id,
             "modelSelection": selection,

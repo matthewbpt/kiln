@@ -262,20 +262,22 @@ pub(crate) fn user_turn_item(
     item.into()
 }
 
-/// A provider thread nobody owns yet: it reserves the seat for `run`'s conversation.
+/// A provider thread nobody owns yet: it reserves the seat `pending:<seat>` (the run's id, for the
+/// run that asked for it) for a conversation on the picked instance.
 pub(crate) fn placeholder_provider_thread(
     ctx: &Ctx,
-    run_id: &RunId,
+    seat: &str,
     session: bool,
     ordinal: Option<u64>,
     model_selection: &ModelSelection,
 ) -> ProviderThread {
-    let id = derive::provider_thread(&ctx.caps.driver, None, &format!("pending:{run_id}"));
+    let instance = &model_selection.instance_id;
+    let driver = ctx.caps.driver_of(instance);
     ProviderThread {
-        id,
-        driver: ctx.caps.driver.clone(),
-        provider_instance_id: model_selection.instance_id.clone(),
-        provider_session_id: session.then(|| ctx.caps.provider_session_id.clone()),
+        id: derive::provider_thread(driver, None, &format!("pending:{seat}")),
+        driver: driver.clone(),
+        provider_instance_id: instance.clone(),
+        provider_session_id: session.then(|| ctx.caps.session_of(instance).clone()),
         app_thread_id: Some(ctx.projection.thread.id.clone()),
         owner_node_id: None,
         native_thread_ref: None,

@@ -22,8 +22,9 @@ use serde_json::{Value, json};
 use crate::session_harness::SessionHarness;
 use crate::session_harness::fake_provider::{Step, approval_then_reply, hold_at, reply};
 use crate::sessions::{
-    SessionError, Turn, await_background_tasks, end_all_sessions, end_session, interrupt_turn,
-    mcp_sign_in_complete, mcp_sign_in_start, respond_to_request, run_turn, steer_turn,
+    SessionError, Turn, await_background_tasks, detach_session, end_all_sessions, end_session,
+    interrupt_turn, mcp_sign_in_complete, mcp_sign_in_start, respond_to_request, run_turn,
+    steer_turn,
 };
 
 /// Asks the module to run `run_id`, as the effect handler does for a run that is starting.
@@ -64,6 +65,7 @@ async fn request_of(
             text: message.text.clone(),
             attachments: Vec::new(),
         },
+        attachments: &message.attachments,
         wake,
     };
     run_turn(&harness.orchestrator, turn, baseline).await
@@ -149,36 +151,29 @@ async fn a_changed_working_directory_ends_the_session_and_resumes_in_another() {
     assert!(resumed(&opened[1].native_thread));
     assert_eq!(opened[1].native_thread.id(), opened[0].native_thread.id());
     assert!(opened[1].append_system_prompt.is_none());
-    assert_eq!(harness.fake.closed(), [0]);
+    assert_eq!(harness.fake.closed_sessions(), [0]);
 }
 
 #[tokio::test]
 async fn a_changed_instance_ends_the_session_and_opens_another() {
     let harness = SessionHarness::new().await;
     thread_with_session(&harness, "t-1").await;
-    let second = harness.send("t-1", "second").await;
 
-    // No command moves a thread to another instance yet (#49): the run is given to one.
-    let mut projection = harness.projection("t-1").await;
-    let run = projection.runs.iter_mut().find(|r| r.id == second).unwrap();
-    run.provider_instance_id = "codex".into();
-    request_of(
-        &harness,
-        &projection,
-        &second,
-        harness.workspace(),
-        false,
-        async {},
-    )
-    .await
-    .unwrap();
-    harness
-        .wait_for_run("t-1", &second, RunStatus::Completed)
-        .await;
+    // The switch queued a detach as well, but the turn gets there first.
+    let selection = json!({"instanceId": "codex", "model": "fake-model"});
+    let second = send_with(&harness, "t-1", "second", selection).await;
+    let projection = finish(&harness, "t-1", &second).await;
 
     assert_eq!(harness.fake.opened().len(), 2);
-    assert_eq!(harness.fake.closed(), [0]);
+    assert_eq!(harness.fake.closed_sessions(), [0]);
     assert_eq!(harness.fake.opened()[1].resume_session_at, None);
+    // Only the new provider's session is on record.
+    let instances: Vec<&str> = projection
+        .provider_sessions
+        .iter()
+        .map(|session| session.provider_instance_id.as_str())
+        .collect();
+    assert_eq!(instances, ["codex"]);
 }
 
 #[tokio::test]
@@ -221,7 +216,7 @@ async fn an_unsupported_model_change_reopens_an_idle_session() {
     assert_eq!(opened.len(), 2);
     assert_eq!(opened[1].model_selection, wanted());
     assert!(resumed(&opened[1].native_thread));
-    assert_eq!(harness.fake.closed(), [0]);
+    assert_eq!(harness.fake.closed_sessions(), [0]);
 }
 
 #[tokio::test]
@@ -259,7 +254,7 @@ async fn an_unsupported_model_change_keeps_a_session_with_background_work() {
     finish(&harness, "t-1", &second).await;
 
     assert_eq!(harness.fake.opened().len(), 1);
-    assert!(harness.fake.closed().is_empty());
+    assert!(harness.fake.closed_sessions().is_empty());
     // The options stay; the model alone is taken.
     assert_eq!(
         harness.fake.applied(),
@@ -288,7 +283,7 @@ async fn a_model_change_that_fails_otherwise_reopens_the_session() {
 
     assert_eq!(harness.fake.opened().len(), 2);
     assert_eq!(harness.fake.opened()[1].model_selection, wanted());
-    assert_eq!(harness.fake.closed(), [0]);
+    assert_eq!(harness.fake.closed_sessions(), [0]);
 }
 
 #[tokio::test]
@@ -468,7 +463,7 @@ async fn a_failed_reopen_leaves_no_live_session() {
         .await
         .unwrap_err();
 
-    assert_eq!(harness.fake.closed(), [0]);
+    assert_eq!(harness.fake.closed_sessions(), [0]);
     let projection = harness.projection("t-1").await;
     assert_eq!(
         projection.provider_sessions[0].status,
@@ -520,7 +515,7 @@ async fn a_refused_prompt_fails_the_run_and_the_request_succeeds() {
     let harness = SessionHarness::new().await;
     harness.create_thread("t-1").await;
     let run_id = harness.send("t-1", "hello").await;
-    harness.fake.fail_turn_with("prompt refused");
+    harness.fake.fail_start_with("prompt refused");
 
     request(
         &harness,
@@ -824,7 +819,7 @@ async fn a_replaced_session_is_stopped_and_closed_and_its_run_left_alone() {
     });
 
     replaced.unwrap_err();
-    assert_eq!(harness.fake.closed(), [0]);
+    assert_eq!(harness.fake.closed_sessions(), [0]);
     let projection = harness.projection("t-1").await;
     assert_eq!(record(&projection), STOPPED);
     assert_eq!(projection.runs[0].status, RunStatus::Running);
@@ -842,12 +837,55 @@ async fn ending_a_session_for_a_rollback_stops_and_closes_it_and_leaves_its_run_
         harness.fake.release("closing");
     });
 
-    assert_eq!(harness.fake.closed(), [0]);
+    assert_eq!(harness.fake.closed_sessions(), [0]);
     let projection = harness.projection("t-1").await;
     assert_eq!(record(&projection), STOPPED);
     assert_eq!(projection.runs[0].status, RunStatus::Running);
     let answered = respond_to_request(&harness.orchestrator, &thread_id, accept("r")).await;
     assert!(matches!(answered, Err(SessionError::NoSession)));
+}
+
+#[tokio::test]
+async fn detaching_a_session_closes_it_and_removes_its_record_and_token() {
+    let harness = SessionHarness::new().await;
+    thread_with_open_turn(&harness, "t-1").await;
+    let thread_id = ThreadId::from("t-1");
+    let left = harness.projection("t-1").await.provider_sessions[0]
+        .id
+        .clone();
+    let mcp = harness.fake.opened()[0].mcp.clone().unwrap();
+    let token = mcp.authorization_header.strip_prefix("Bearer ").unwrap();
+    let tokens = harness.orchestrator.mcp_tokens();
+    assert!(tokens.resolve(token).is_some());
+    harness.fake.hold_closes("closing");
+
+    tokio::join!(
+        detach_session(&harness.orchestrator, &thread_id, &left, None),
+        async {
+            give_a_pump_time().await;
+            harness.fake.release("closing");
+        }
+    );
+
+    assert_eq!(harness.fake.closed_sessions(), [0]);
+    assert!(tokens.resolve(token).is_none());
+    let projection = harness.projection("t-1").await;
+    assert!(projection.provider_sessions.is_empty());
+    assert_eq!(projection.runs[0].status, RunStatus::Running);
+}
+
+#[tokio::test]
+async fn detaching_another_session_spares_the_live_one() {
+    let harness = SessionHarness::new().await;
+    thread_with_session(&harness, "t-1").await;
+    let other = ProviderSessionId::from("another-session");
+
+    detach_session(&harness.orchestrator, &"t-1".into(), &other, None).await;
+
+    assert!(harness.fake.closed_sessions().is_empty());
+    let second = harness.send("t-1", "second").await;
+    finish(&harness, "t-1", &second).await;
+    assert_eq!(harness.fake.opened().len(), 1);
 }
 
 #[tokio::test]
@@ -857,7 +895,7 @@ async fn ending_a_thread_with_no_session_does_nothing() {
 
     end_session(&harness.orchestrator, &"t-1".into()).await;
 
-    assert!(harness.fake.closed().is_empty());
+    assert!(harness.fake.closed_sessions().is_empty());
     assert!(harness.projection("t-1").await.provider_sessions.is_empty());
 }
 
@@ -871,7 +909,7 @@ async fn shutdown_ends_the_sessions_together_and_leaves_their_runs_alone() {
     let mut ending = end_all_sessions(&harness.orchestrator);
     // Both are told to close while neither has finished closing.
     let both = async {
-        while harness.fake.closed().len() < 2 {
+        while harness.fake.closed_sessions().len() < 2 {
             tokio::task::yield_now().await;
         }
     };
@@ -907,7 +945,7 @@ async fn a_provider_that_ends_mid_turn_fails_the_run() {
     let items = serde_json::to_string(&projection.turn_items).unwrap();
     assert!(items.contains(ENDED_MID_TURN), "{items}");
     // It is already over: nothing closes it.
-    assert!(harness.fake.closed().is_empty());
+    assert!(harness.fake.closed_sessions().is_empty());
 }
 
 #[tokio::test]
@@ -922,7 +960,7 @@ async fn a_provider_that_ends_between_turns_is_recorded_as_stopped() {
 
     assert_eq!(record(&projection), STOPPED);
     assert_eq!(projection.runs[0].status, RunStatus::Completed);
-    assert!(harness.fake.closed().is_empty());
+    assert!(harness.fake.closed_sessions().is_empty());
 }
 
 #[tokio::test]

@@ -76,6 +76,7 @@ mod thread_search;
 mod thread_titles;
 pub mod usage;
 mod vcs_rpc;
+mod wire;
 mod workspace;
 mod workspace_assets;
 mod worktrunk_terminal;

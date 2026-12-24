@@ -279,13 +279,13 @@ fn mode_and_model_changes_emit_their_own_events() {
     let shell = h.shell();
     assert_eq!(shell.model_selection.model, "gpt-5.5");
 
-    let switch = h
+    let plan = h
         .dispatch(cmd(
             "thread.model-selection.set",
             json!({"modelSelection": {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}}),
         ))
-        .unwrap_err();
-    assert!(matches!(switch, Rejection::Unsupported(_)));
+        .unwrap();
+    assert_eq!(event_types(&plan), ["thread.provider-switched"]);
 }
 
 #[test]

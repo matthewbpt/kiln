@@ -243,6 +243,14 @@ pub enum Update {
     ActionFailed {
         message: String,
     },
+    /// The server would not take a message, and why.
+    SendRefused {
+        thread_id: ThreadId,
+        message_id: ItemId,
+        /// What it said, to be sent again.
+        text: String,
+        message: String,
+    },
     /// The server's answer to a [`Command::BrowseDirectory`].
     DirectoryBrowsed {
         environment_id: EnvironmentId,
@@ -1115,6 +1123,8 @@ pub struct AppState {
     menu: Option<ComposerMenu>,
     /// The composer's text field must be set to this draft (a queued edit ended on its own).
     composer_reset: Option<String>,
+    /// Why each thread's last message was refused.
+    send_refusals: HashMap<ThreadId, String>,
     /// Thumbnails of the images messages carry, by attachment id.
     previews: HashMap<String, Preview>,
     /// The image open in the viewer (IMG1).
@@ -1187,6 +1197,9 @@ pub struct AppState {
     git: HashMap<ThreadId, ThreadGit>,
     /// Settings → Providers: the last provider snapshot from each environment.
     provider_settings: HashMap<EnvironmentId, providers::ProviderSettings>,
+    /// The provider updates asked for this session (see [`providers`]). They outlive snapshots and
+    /// their environment's connection, so a late result still finds its request.
+    provider_updates: HashMap<providers::ProviderUpdateTarget, providers::RequestedUpdate>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1354,6 +1367,17 @@ impl AppState {
             Update::LinkedRead { thread_id, read } => {
                 self.set_linked_read(&thread_id, read);
                 self.citation_read_changed(&thread_id);
+            }
+            Update::SendRefused {
+                thread_id,
+                message_id,
+                text,
+                message,
+            } => {
+                if self.refuse_send(&thread_id, &message_id, text, message) {
+                    out.transcript_changes
+                        .push((thread_id, TranscriptChange::Reset));
+                }
             }
             Update::ActionFailed { message } => {
                 // A refused delete leaves its thread where it was.
@@ -1608,7 +1632,9 @@ impl AppState {
             } => {
                 self.provider_settings.insert(environment_id, settings);
             }
-            Update::ProviderUpdateFinished { .. } => {}
+            Update::ProviderUpdateFinished { target, error } => {
+                self.finish_provider_update(&target, error);
+            }
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
             Update::MachinesDiscovered(machines) => {
                 self.available_machines = machines;
@@ -2520,6 +2546,7 @@ impl AppState {
         }
         let thread_id = self.selected.clone()?;
         self.menu = None;
+        self.send_refusals.remove(&thread_id);
         if self.editing_queued.contains_key(&thread_id) {
             // A queued message cannot be emptied: remove it instead.
             let original = self.editing_queued[&thread_id].original_context.clone();
@@ -3115,6 +3142,7 @@ impl AppState {
                     i.kind,
                     ItemKind::Question {
                         state: QuestionState::Pending,
+                        by_message: false,
                         ..
                     }
                 )
@@ -3149,6 +3177,29 @@ impl AppState {
         let drafts = self.question_drafts.entry(request.clone()).or_default();
         let next = question::toggle_option(&q, drafts.get(question_id), value);
         drafts.insert(question_id.to_owned(), next);
+    }
+
+    /// An option picked in the timeline. A lone single-choice question is answered at once;
+    /// anything else waits for Submit.
+    pub fn pick_question_option(
+        &mut self,
+        request: &RequestId,
+        question_id: &str,
+        value: &str,
+    ) -> Option<Command> {
+        let lone = self
+            .pending_question_questions(request)
+            .is_some_and(|questions| question::answered_by_one_pick(&questions));
+        if lone {
+            // A second click on the same option must send it, not clear it.
+            self.question_drafts.remove(request);
+        }
+        self.toggle_question_option(request, question_id, value);
+        if lone {
+            self.submit_question(request)
+        } else {
+            None
+        }
     }
 
     pub fn set_question_custom(&mut self, request: &RequestId, question_id: &str, text: &str) {

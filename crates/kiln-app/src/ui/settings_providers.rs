@@ -5,7 +5,6 @@
 //! computer's server at once as a `providerInstanceMutation` ([`crate::model::providers`]).
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::base::TestTextExt as _;
@@ -19,7 +18,7 @@ use gpui_kit::*;
 
 use super::Workspace;
 use crate::model::providers::{
-    self, DRIVERS, ProviderMaintenance, ProviderRow, ProviderSettings, ProviderUpdateTarget,
+    self, DRIVERS, ProviderRow, ProviderSettings, ProviderUpdateRequestState, ProviderUpdateTarget,
     StatusKey, derive_instance_id, looks_secret, runtime_fields,
 };
 use crate::model::{Command, ConnectionState, Environment, EnvironmentKind};
@@ -39,13 +38,7 @@ pub(super) struct ProvidersUi {
     confirm_delete: bool,
     error: Option<String>,
     refreshing: bool,
-    updates: HashMap<ProviderUpdateTarget, ProviderUpdateRequest>,
     _subscriptions: Vec<Subscription>,
-}
-
-struct ProviderUpdateRequest {
-    previous_state: serde_json::Value,
-    error: Option<String>,
 }
 
 struct AddForm {
@@ -69,7 +62,6 @@ impl ProvidersUi {
             confirm_delete: false,
             error: None,
             refreshing: false,
-            updates: HashMap::new(),
             _subscriptions: Vec::new(),
         }
     }
@@ -98,6 +90,20 @@ pub(super) fn checked_label(checked_at: Option<&str>) -> String {
         60..3600 => format!("Checked {}m ago", seconds / 60),
         3600..86400 => format!("Checked {}h ago", seconds / 3600),
         _ => format!("Checked {}d ago", seconds / 86400),
+    }
+}
+
+const REQUESTING: &str = "Requesting update";
+
+fn request_failed(error: &str) -> String {
+    format!("Update request failed · {error}")
+}
+
+fn update_target(environment: &Environment, row: &ProviderRow) -> ProviderUpdateTarget {
+    ProviderUpdateTarget {
+        environment_id: environment.id.clone(),
+        driver: row.driver.clone(),
+        instance_id: row.instance_id.clone(),
     }
 }
 
@@ -476,7 +482,7 @@ impl Workspace {
         tokens: &theme::Tokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let eligible = !self.eligible_provider_updates().is_empty();
+        let eligible = self.state.can_update_all_providers();
         gpui_kit::base::Button::new("providers-update-all")
             .accessibility_label("Update all")
             .disabled(!eligible)
@@ -492,58 +498,11 @@ impl Workspace {
             .child("Update all")
     }
 
-    fn eligible_provider_updates(&self) -> Vec<ProviderUpdateTarget> {
-        let mut targets = Vec::new();
-        for environment in self.state.environments() {
-            if self.providers_ui.as_ref().is_some_and(|ui| {
-                ui.updates.iter().any(|(target, request)| {
-                    target.environment_id == environment.id && request.error.is_none()
-                })
-            }) {
-                continue;
-            }
-            let Some(settings) = self.state.provider_settings_for(&environment.id) else {
-                continue;
-            };
-            let access = self.provider_update_access(environment);
-            targets.extend(settings.providers.iter().filter_map(|provider| {
-                let driver = provider["driver"].as_str()?;
-                let instance_id = provider["instanceId"].as_str()?;
-                ProviderMaintenance::new(provider)
-                    .update_blocker(environment.connection, access)
-                    .is_none()
-                    .then(|| ProviderUpdateTarget {
-                        environment_id: environment.id.clone(),
-                        driver: driver.into(),
-                        instance_id: instance_id.into(),
-                    })
-            }));
-        }
-        targets
-    }
-
     fn request_all_provider_updates(&mut self, cx: &mut Context<Self>) {
-        let targets = self.eligible_provider_updates();
-        if targets.is_empty() {
-            return;
+        if let Some(command) = self.state.request_all_provider_updates() {
+            self.backend.execute(command);
+            cx.notify();
         }
-        for target in &targets {
-            let previous_state = self
-                .state
-                .provider_settings_for(&target.environment_id)
-                .and_then(|settings| settings.provider(&target.instance_id))
-                .map(|provider| ProviderMaintenance::new(provider).update_state().clone())
-                .unwrap_or_default();
-            self.providers_ui().updates.insert(
-                target.clone(),
-                ProviderUpdateRequest {
-                    previous_state,
-                    error: None,
-                },
-            );
-        }
-        self.backend.execute(Command::UpdateAllProviders(targets));
-        cx.notify();
     }
 
     fn render_local_providers(
@@ -614,24 +573,21 @@ impl Workspace {
             .border_r_1()
             .border_color(tokens.border);
         for row in &rows {
-            let maintenance = settings
-                .provider(&row.instance_id)
-                .map(ProviderMaintenance::new);
+            let status = self
+                .state
+                .provider_update_status(&update_target(environment, row));
             let selected = !adding && selected.as_deref() == Some(&row.instance_id);
-            let progress = (!selected)
-                .then(|| {
-                    match self.provider_update_request(environment, row, maintenance.as_ref()) {
-                        Some(Some(error)) => Some(format!("Update request failed · {error}")),
-                        request => maintenance
-                            .as_ref()
-                            .and_then(ProviderMaintenance::update_status)
-                            .or_else(|| request.map(|_| "Requesting update".to_owned())),
-                    }
-                })
-                .flatten();
+            let progress = match status.request {
+                _ if selected => None,
+                ProviderUpdateRequestState::Failed(error) => Some(request_failed(&error)),
+                ProviderUpdateRequestState::Requesting => {
+                    status.outcome.or_else(|| Some(REQUESTING.to_owned()))
+                }
+                ProviderUpdateRequestState::None => status.outcome,
+            };
             list = list.child(self.render_provider_row(
                 row,
-                maintenance.as_ref().and_then(ProviderMaintenance::latest),
+                status.available,
                 progress,
                 selected,
                 &tokens,
@@ -665,8 +621,8 @@ impl Workspace {
                 .find(|row| row.instance_id == *id)
                 .expect("selected provider");
             div()
-                .children(settings.provider(id).map(|provider| {
-                    self.render_provider_maintenance(environment, row, provider, &tokens, cx)
+                .children(settings.provider(id).is_some().then(|| {
+                    self.render_provider_maintenance(environment, row, &tokens, cx)
                         .px_4()
                         .pt_3()
                 }))
@@ -763,14 +719,8 @@ impl Workspace {
                                         .child(detail)
                                 })),
                         )
-                        .children(settings.provider(&row.instance_id).map(|provider| {
-                            self.render_provider_maintenance(
-                                environment,
-                                &row,
-                                provider,
-                                tokens,
-                                cx,
-                            )
+                        .children(settings.provider(&row.instance_id).is_some().then(|| {
+                            self.render_provider_maintenance(environment, &row, tokens, cx)
                         })),
                 );
             }
@@ -782,24 +732,11 @@ impl Workspace {
         &self,
         environment: &Environment,
         row: &ProviderRow,
-        provider: &serde_json::Value,
         tokens: &theme::Tokens,
         cx: &mut Context<Self>,
     ) -> Div {
-        let target = ProviderUpdateTarget {
-            environment_id: environment.id.clone(),
-            driver: row.driver.clone(),
-            instance_id: row.instance_id.clone(),
-        };
-        let maintenance = ProviderMaintenance::new(provider);
-        let request = self.provider_update_request(environment, row, Some(&maintenance));
-        let pending = request.is_some_and(Option::is_none);
-        let blocker = maintenance.individual_update_blocker(
-            environment.connection,
-            self.provider_update_access(environment),
-        );
-        let status = maintenance.update_status();
-        let latest = maintenance.latest();
+        let target = update_target(environment, row);
+        let status = self.state.provider_update_status(&target);
         let id = format!(
             "provider-update-{}-{}",
             environment.id.as_str(),
@@ -811,27 +748,26 @@ impl Workspace {
             .gap_1()
             .text_xs()
             .text_color(tokens.muted_foreground);
-        let updating = maintenance.is_active();
-        if let Some(message) = latest.map(|v| format!("Available version {v}")) {
+        if let Some(message) = status.available.map(|v| format!("Available version {v}")) {
             controls = controls.child(maintenance_text("available", &id, message));
         }
-        if let Some(message) = status {
+        if let Some(message) = status.outcome {
             controls = controls.child(maintenance_text("outcome", &id, message));
         }
-        if let Some(Some(error)) = request {
-            let message = format!("Update request failed · {error}");
+        if let ProviderUpdateRequestState::Failed(error) = &status.request {
+            let message = request_failed(error);
             controls = controls.child(div().text_color(tokens.error).child(maintenance_text(
                 "request-error",
                 &id,
                 message,
             )));
         }
-        if pending {
-            controls = controls.when(!updating, |d| {
-                d.child(maintenance_text("requesting", &id, "Requesting update"))
+        if status.request == ProviderUpdateRequestState::Requesting {
+            controls = controls.when(!status.active, |d| {
+                d.child(maintenance_text("requesting", &id, REQUESTING))
             });
-        } else if let Some(reason) = blocker {
-            if !updating {
+        } else if let Some(reason) = status.blocker {
+            if !status.active {
                 controls = controls.child(maintenance_text("unavailable", &id, reason));
             }
         } else {
@@ -897,98 +833,10 @@ impl Workspace {
         controls
     }
 
-    fn provider_update_request(
-        &self,
-        environment: &Environment,
-        row: &ProviderRow,
-        maintenance: Option<&ProviderMaintenance<'_>>,
-    ) -> Option<&Option<String>> {
-        let request = self
-            .providers_ui
-            .as_ref()?
-            .updates
-            .get(&ProviderUpdateTarget {
-                environment_id: environment.id.clone(),
-                driver: row.driver.clone(),
-                instance_id: row.instance_id.clone(),
-            })?;
-        // A newer server state can arrive even if the request socket was lost.
-        if request.error.is_some()
-            && maintenance.is_some_and(|maintenance| {
-                maintenance.update_status().is_some()
-                    && maintenance.update_state() != &request.previous_state
-            })
-        {
-            return None;
-        }
-        Some(&request.error)
-    }
-
-    fn provider_update_access(&self, environment: &Environment) -> Option<bool> {
-        self.state
-            .environment_access(environment.id.as_str())?
-            .can_manage_providers()
-    }
-
     fn request_provider_update(&mut self, target: ProviderUpdateTarget, cx: &mut Context<Self>) {
-        let Some(environment) = self
-            .state
-            .environments()
-            .iter()
-            .find(|e| e.id == target.environment_id)
-        else {
-            return;
-        };
-        let Some(provider) = self
-            .state
-            .provider_settings_for(&environment.id)
-            .and_then(|settings| settings.provider(&target.instance_id))
-        else {
-            return;
-        };
-        let maintenance = ProviderMaintenance::new(provider);
-        if provider["driver"] != target.driver
-            || maintenance
-                .individual_update_blocker(
-                    environment.connection,
-                    self.provider_update_access(environment),
-                )
-                .is_some()
-        {
-            return;
-        }
-        let previous_state = maintenance.update_state().clone();
-        let updates = &mut self.providers_ui().updates;
-        if updates
-            .get(&target)
-            .is_some_and(|request| request.error.is_none())
-        {
-            return;
-        }
-        updates.insert(
-            target.clone(),
-            ProviderUpdateRequest {
-                previous_state,
-                error: None,
-            },
-        );
-        self.backend.execute(Command::UpdateProvider(target));
-        cx.notify();
-    }
-
-    pub(super) fn provider_update_finished(
-        &mut self,
-        target: ProviderUpdateTarget,
-        error: Option<String>,
-    ) {
-        if let Some(ui) = self.providers_ui.as_mut() {
-            if let Some(error) = error {
-                if let Some(request) = ui.updates.get_mut(&target) {
-                    request.error = Some(error);
-                }
-            } else {
-                ui.updates.remove(&target);
-            }
+        if let Some(command) = self.state.request_provider_update(target) {
+            self.backend.execute(command);
+            cx.notify();
         }
     }
 

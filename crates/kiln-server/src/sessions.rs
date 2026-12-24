@@ -6,18 +6,22 @@
 //! or reuses the session, and runs the pump that carries the session's events into the thread.
 //! [`steer_turn`], [`interrupt_turn`], [`respond_to_request`], [`await_background_tasks`] and
 //! the MCP sign-ins reach the open session, and say why they could not ([`SessionError`]).
-//! [`end_session`] (rollback) and [`end_all_sessions`] (shutdown) end them; every ending, a
-//! replaced session's and a provider's own included, goes through one routine.
+//! [`end_session`] (rollback), [`detach_session`] (the thread left the provider) and
+//! [`end_all_sessions`] (shutdown) end them; every ending, a replaced session's and a provider's
+//! own included, goes through one routine.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use kiln_domain::{ProviderInput, TurnStarted};
-use kiln_protocol::ids::{self, ProviderSessionId, ProviderTurnId, RuntimeRequestId, ThreadId};
+use kiln_domain::{ProviderInput, TurnStarted, handoff};
+use kiln_protocol::ids::{
+    self, ProviderInstanceId, ProviderSessionId, ProviderTurnId, RunId, RuntimeRequestId, ThreadId,
+};
 use kiln_protocol::orchestration::{
-    CreationSource, ProviderRef, ProviderSessionStatus, Run, ThreadProjection,
+    ChatAttachment, ContextHandoff, CreationSource, HandoffStrategy, ProviderRef,
+    ProviderSessionStatus, Run, ThreadProjection,
 };
 use kiln_providers::error::{ProviderError, Result};
 use kiln_providers::events::{CodexChildRequestEvent, PrivateDetails, ProviderEvent};
@@ -30,7 +34,7 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 
-use crate::orchestrator::{EventMapper, Orchestrator};
+use crate::orchestrator::{EventMapper, Orchestrator, failure};
 
 /// What the runs of a provider that ended by itself fail with.
 const ENDED_MID_TURN: &str = "The provider session ended before the turn finished.";
@@ -382,6 +386,8 @@ pub(crate) struct Turn<'a> {
     pub cwd: &'a Path,
     /// What the provider is sent.
     pub message: TurnMessage,
+    /// The message's attachments as stored: a context handoff leaves room for them.
+    pub attachments: &'a [ChatAttachment],
     /// The provider began this turn by itself: it is shown, not sent.
     pub wake: bool,
 }
@@ -403,7 +409,8 @@ pub(crate) async fn run_turn(
         projection,
         run,
         cwd,
-        message: turn_message,
+        message: mut turn_message,
+        attachments,
         wake,
     } = turn;
     let thread_id = &projection.thread.id;
@@ -427,6 +434,28 @@ pub(crate) async fn run_turn(
         projection
     };
     let live = session_for(orchestrator, for_session, run, cwd, wake).await?;
+    let handoffs = if wake {
+        None
+    } else {
+        match owed_handoffs(
+            for_session,
+            run,
+            &live.native_thread_id,
+            &turn_message.text,
+            attachments,
+        ) {
+            Ok(planned) => planned,
+            Err(error) => {
+                return orchestrator
+                    .fail_run(thread_id, run_id.clone(), &error.to_string())
+                    .await
+                    .map_err(|error| error.to_string());
+            }
+        }
+    };
+    if let Some(planned) = &handoffs {
+        turn_message.text = handoff::with_inline_context(&planned.context, &turn_message.text);
+    }
     let driver = orchestrator
         .inner
         .providers
@@ -482,6 +511,16 @@ pub(crate) async fn run_turn(
         say_session_gone(orchestrator, thread_id, run).await;
     }
 
+    // Written before the prompt goes out: whatever happens to this process then, a delivery
+    // that was never confirmed is made again.
+    let (unsent, delivered) = match handoffs {
+        Some(planned) => {
+            record_handoffs(orchestrator, thread_id, run_id, planned.offered).await;
+            (planned.unsent, planned.delivered)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+
     let input = TurnInput {
         provider_turn_id: provider_turn_id.to_string(),
         message: turn_message,
@@ -491,22 +530,107 @@ pub(crate) async fn run_turn(
     } else {
         live.start_turn(input).await
     };
-    // The run is already `running`. End it if sending the prompt failed.
-    if let Err(error) = started
-        && let Err(error) = orchestrator
-            .fail_run(thread_id, run_id.clone(), &error.to_string())
-            .await
-    {
-        tracing::warn!(%thread_id, %error, "could not fail the run");
+    match started {
+        Ok(()) if delivered.is_empty() => {}
+        Ok(()) => record_handoffs(orchestrator, thread_id, run_id, delivered).await,
+        // The run is already `running`. End it, as sending the prompt failed.
+        Err(error) => {
+            let input = ProviderInput::PromptRefused {
+                run_id: run_id.clone(),
+                handoffs: unsent,
+                failure: failure(&error.to_string()),
+            };
+            if let Err(error) = orchestrator.ingest(thread_id, input).await {
+                tracing::warn!(%thread_id, %error, "could not fail the run");
+            }
+        }
     }
     Ok(())
 }
 
+/// What the run's provider must be told ahead of its prompt, chosen for the room it has left.
+/// `None` when it is owed nothing, or when the prompt is a command it runs itself: that is sent
+/// alone, and the next prompt carries the history.
+fn owed_handoffs(
+    projection: &ThreadProjection,
+    run: &Run,
+    native_thread_id: &str,
+    prompt: &str,
+    attachments: &[ChatAttachment],
+) -> std::result::Result<Option<handoff::PlannedDelivery>, handoff::BudgetError> {
+    let pending = handoff::pending_handoffs(projection, run);
+    let Some(target) = projection
+        .provider_threads
+        .iter()
+        .find(|pt| Some(&pt.id) == run.provider_thread_id.as_ref())
+        .filter(|_| !pending.is_empty() && !handoff::is_delivery_slash_command(prompt))
+    else {
+        return Ok(None);
+    };
+    let resumed = target
+        .native_thread_ref
+        .as_ref()
+        .and_then(|native| native.native_id.as_deref())
+        == Some(native_thread_id);
+    let usage = projection
+        .provider_turns
+        .iter()
+        .filter(|turn| resumed && turn.provider_thread_id == target.id)
+        .filter_map(|turn| Some((turn.ordinal, turn.token_usage.as_ref()?)))
+        .max_by_key(|(ordinal, _)| *ordinal)
+        .map(|(_, usage)| usage);
+    let used = match usage {
+        Some(usage) => Some(usage.used_tokens),
+        // It holds a conversation nobody measured: its text is the best guess.
+        None if resumed => {
+            let runs: Vec<_> = projection
+                .runs
+                .iter()
+                .filter(|run| run.provider_thread_id.as_ref() == Some(&target.id))
+                .collect();
+            let history = handoff::build_history(
+                &handoff::items_of(projection, &runs),
+                &runs,
+                &run.thread_id,
+            );
+            let bytes = history.messages.iter().map(|m| m.text.len()).sum();
+            Some(handoff::estimate_text_tokens(bytes))
+        }
+        None => None,
+    };
+    let window = usage
+        .and_then(|usage| usage.max_tokens.flatten())
+        .filter(|window| *window > 0);
+    handoff::plan_delivery(
+        &pending,
+        &run.thread_id,
+        Some(native_thread_id),
+        &handoff::delivered_item_ids(projection, &target.id, Some(native_thread_id)),
+        handoff::delivery_budget(window, used, prompt, attachments),
+    )
+}
+
+async fn record_handoffs(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    run_id: &RunId,
+    handoffs: Vec<ContextHandoff>,
+) {
+    let input = ProviderInput::HandoffsUpdated {
+        run_id: run_id.clone(),
+        handoffs,
+    };
+    if let Err(error) = orchestrator.ingest(thread_id, input).await {
+        tracing::warn!(%thread_id, %error, "could not record a context handoff's delivery");
+    }
+}
+
 /// Why a session ends.
-#[derive(Clone, Copy)]
 enum Ending {
     /// Another session takes its place.
     Replaced,
+    /// The thread left its provider, for the reason given.
+    Detached(Option<String>),
     /// The conversation it holds is being rewound.
     Rollback,
     /// The server is stopping.
@@ -520,17 +644,26 @@ enum Ending {
 ///
 /// Only a provider that ended by itself took its turns with it, so only then are the open runs
 /// failed. Otherwise they are left alone (after a shutdown, the next startup interrupts them).
+///
+/// A detached session's MCP token ends with it, and its record is removed rather than updated.
+/// That comes last, once its pump can no longer report anything that brings the record back.
 async fn end(
     orchestrator: &Orchestrator,
     thread_id: &ThreadId,
     live: &Arc<LiveSession>,
     why: Ending,
 ) {
-    orchestrator
-        .inner
-        .sessions
-        .remove_if(thread_id.as_str(), live);
+    let inner = &orchestrator.inner;
+    let was_current = inner.sessions.remove_if(thread_id.as_str(), live);
     let open = match why {
+        Ending::Detached(reason) => {
+            if was_current {
+                inner.mcp_tokens.revoke_thread(thread_id);
+                live.close().await;
+                record_detached(orchestrator, thread_id, live, reason).await;
+            }
+            return;
+        }
         Ending::ProviderEnded => live.mapper.lock().unwrap().open_runs(),
         Ending::Replaced | Ending::Rollback | Ending::Shutdown => Vec::new(),
     };
@@ -548,7 +681,7 @@ async fn end(
         Ending::Replaced | Ending::Rollback | Ending::Shutdown => live.close().await,
         // Already over, and this is the pump's own task: aborting it would stop it here, with
         // the open runs never failed.
-        Ending::ProviderEnded => {}
+        Ending::ProviderEnded | Ending::Detached(_) => {}
     }
     for run_id in open {
         let _ = orchestrator
@@ -562,6 +695,28 @@ pub(crate) async fn end_session(orchestrator: &Orchestrator, thread_id: &ThreadI
     if let Some(live) = orchestrator.inner.sessions.get(thread_id.as_str()) {
         end(orchestrator, thread_id, &live, Ending::Rollback).await;
     }
+}
+
+/// Ends the session of a provider the thread has left. The provider it moved to may have a
+/// session by now: only the one that was let go of is closed.
+pub(crate) async fn detach_session(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    provider_session_id: &ProviderSessionId,
+    reason: Option<String>,
+) {
+    if let Ok(live) = expected_session(orchestrator, thread_id, provider_session_id) {
+        end(orchestrator, thread_id, &live, Ending::Detached(reason)).await;
+    }
+}
+
+/// Whether the thread has a live session on this provider instance.
+pub(crate) fn is_open_on(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    instance_id: &ProviderInstanceId,
+) -> bool {
+    live_session(orchestrator, thread_id).is_ok_and(|live| live.instance_id == instance_id.as_str())
 }
 
 /// Ends every session for a shutdown, each on a task of its own so that a slow one does not
@@ -596,6 +751,23 @@ async fn record_session_end(
         && let Err(error) = orchestrator.ingest(thread_id, input).await
     {
         tracing::debug!(%thread_id, %error, "could not record a provider session's end");
+    }
+}
+
+/// Removes a detached session's record. It went with the decision to leave, unless a last report
+/// brought it back.
+async fn record_detached(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    live: &LiveSession,
+    reason: Option<String>,
+) {
+    let input = ProviderInput::SessionDetached {
+        provider_session_id: live.provider_session_id.clone(),
+        reason,
+    };
+    if let Err(error) = orchestrator.ingest(thread_id, input).await {
+        tracing::debug!(%thread_id, %error, "could not record a detached session");
     }
 }
 
@@ -670,7 +842,12 @@ async fn session_for(
         {
             return Ok(live);
         }
-        end(orchestrator, &thread.id, &live, Ending::Replaced).await;
+        let why = if live.instance_id == instance_id {
+            Ending::Replaced
+        } else {
+            Ending::Detached(None)
+        };
+        end(orchestrator, &thread.id, &live, why).await;
     }
     let spec = orchestrator
         .inner
@@ -720,10 +897,16 @@ async fn session_for(
         }
     });
     // A new native session for a thread that already has turns knows none of them: it is given
-    // the transcript (T3 hands it a `full_thread_summary` context handoff).
+    // the transcript, unless a full context handoff brings it (if not with this prompt, a
+    // slash command, then with the next).
+    let handed_over = handoff::pending_handoffs(projection, run)
+        .iter()
+        .any(|handoff| handoff.strategy == HandoffStrategy::FullThreadSummary);
     let append_system_prompt = match native {
-        NativeThread::Start(_) => crate::import::transcript::preamble(projection, run),
-        NativeThread::Resume(_) => None,
+        NativeThread::Start(_) if !handed_over => {
+            crate::import::transcript::preamble(projection, run)
+        }
+        _ => None,
     };
     let selection = provider_model_selection(&run.model_selection);
     let input = OpenSessionInput {
@@ -787,6 +970,10 @@ async fn session_for(
                 if let kiln_providers::events::ProviderEvent::WakeRequested { notice, detail } =
                     &event
                 {
+                    // The turn lives in this session: one the thread has left has no more.
+                    if !is_current(&orchestrator, &thread_id, &live).await {
+                        continue;
+                    }
                     dispatch_wake(
                         &orchestrator,
                         &thread_id,
@@ -841,6 +1028,16 @@ async fn session_for(
     };
     live.set_pump(pump.abort_handle());
     Ok(live)
+}
+
+/// Whether the thread is still on the session's provider.
+async fn is_current(orchestrator: &Orchestrator, thread_id: &ThreadId, live: &LiveSession) -> bool {
+    orchestrator
+        .projection(thread_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|p| p.thread.provider_instance_id.as_str() == live.instance_id)
 }
 
 /// A provider session's record, as attached to a thread.

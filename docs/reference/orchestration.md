@@ -511,7 +511,7 @@ produces. Mapping simple thread mutations to events is mechanical
 | `thread.mark-unread` | — | `thread.marked-unread` |
 | `thread.metadata.update` | `title?`, `regenerateTitle?`, `branch?`, `worktreePath?`, `expectedWorktreePath?`, `expectedBranch?`, `continuation?{messageId,text}`, `expectedEmpty?`, `limitRecovery?`, `linkedPullRequest?` | `thread.metadata-updated`; `continuation` also dispatches a queued message in the same commit |
 | `thread.runtime-mode.set` / `thread.interaction-mode.set` / `thread.model-selection.set` | the mode or selection | `thread.runtime-mode-updated` / `thread.interaction-mode-updated` / `thread.model-selection-updated` |
-| `provider.switch` | `modelSelection` | `thread.provider-switched` and a detach of the old provider's sessions; rejected while a run is active or the session has background work (`Orchestrator.ts:4906-4995`). `thread.model-selection.set` with another instance does the same (checks at `:4890-5000`). `message.dispatch` with another instance emits `thread.provider-switched` itself and writes the handoff in the same command (`:8628-8655`, `:9880-10100`); during an active run it is queued, not refused. Specified in #49 (defer) |
+| `provider.switch` | `modelSelection` | `thread.provider-switched` and a detach of the old provider's sessions; rejected while a run is active or the session has background work (`Orchestrator.ts:4906-4995`). `thread.model-selection.set` with another instance does the same (checks at `:4890-5000`). `message.dispatch` with another instance emits `thread.provider-switched` itself and writes the handoff in the same command (`:8628-8655`, `:9880-10100`); during an active run it is queued, not refused. Built: "Changing provider" in §5.4 |
 | `thread.title.regeneration.complete` | `requestId`, `title?`, `outcome? {status, message?}` | `thread.metadata-updated` only for the current request. Clears `titleRegeneration`, records `lastTitleRegeneration` for explicit regeneration, and marks a generated title with `titleRenamed: false`. |
 | `provider-session.detach` | `providerSessionId`, `reason?` | `provider-session.detached` and a `provider-session.detach` effect |
 | `message.dispatch` | see §2.4 | `message.updated`, `turn-item.updated`, `run.created`/`run.updated`, `run-attempt.created`, `node.updated`, `provider-thread.updated`, `checkpoint-scope.created`, and effects such as `provider-turn.start` |
@@ -1329,7 +1329,7 @@ in `fixtures/ws/oracle/checkpoints.json`). Screenshots: `img/checkpoints-*.png`.
   kept turn (recorded as the provider turn's `nativeTurnRef`, and on every turn end as the thread's
   head). Verified with the real CLI (`live_claude.rs`). Turns recorded before this change have no
   cursor and cannot be rewound to. Codex and ACP/Antigravity report `false` (T3's ACP replays the kept
-  history into a fresh session; we have no handoff yet).
+  history into a fresh session).
 - File restore uses `kiln_git::checkpoint::restore_checkpoint` (`git restore --source` + `git clean -fd`)
   in the isolated checkout described above. Tracked repositories (`rollbackUnrestored`), task
   folders and the per-thread workspace lease remain deferred.
@@ -1343,6 +1343,40 @@ in `fixtures/ws/oracle/checkpoints.json`). Screenshots: `img/checkpoints-*.png`.
 rewind point; `ItemKind::TurnChanges` is the transcript card for a `checkpoint` turn item (files,
 `+/-`, *View diff* opens the Changes panel on that turn); the diff panel's scope menu lists the
 turns that exist. `Command::RevertToTurn` is `checkpoint.rollback`.
+
+### 5.4 Changing provider (#49)
+
+T3: `Orchestrator.ts` (`provider.switch`, `message.dispatch`), `ContextHandoffService.ts`,
+`handoffBudget.ts`, `ContextHandoffDelivery.ts`, `ProviderTurnStartService.ts`. Kiln:
+`kiln-domain/src/decide/switch.rs` (what is allowed and what is committed), `kiln-domain/src/handoff.rs`
+(which runs, their text, the budget), `kiln-server/src/sessions.rs` (delivery), `kiln-server/src/wire.rs`
+(what clients see). Real frames: `fixtures/ws/oracle/provider-switch.json`.
+
+- **When.** `provider.switch` and `thread.model-selection.set` are refused while a run is active
+  (`Thread <id> has an active turn. …`) or the old session still runs background work. A
+  `message.dispatch` naming another instance switches by itself; during an active run it queues, and
+  the queue holds while background work runs.
+- **What is committed** (message path): `thread.provider-switched`, the target's
+  `provider-thread.updated`, `context-transfer.created` (`provider_handoff`, `consumed`),
+  `context-handoff.updated` (`ready`), the run and its nodes, the `handoff` turn item, the message,
+  then `provider-session.detached` with a `provider-session.detach` effect.
+- **What is handed over.** The runs the target has not seen: all of them
+  (`full_thread_summary`) when it has no native conversation here, else those after its last delivered
+  run (`delta_since_target_last_seen`). An imported conversation, whose rows belong to no run, comes
+  before the first with the whole history. Items are kept whole or left out, never cut.
+- **Delivery.** The text goes ahead of the next prompt (`<context>\n\nUser message:\n<text>`); the
+  stored message is unchanged. A slash command goes alone and the following prompt carries the
+  handoff. A refused prompt leaves the handoff owed. A handoff stays `ready` once delivered; the
+  private `delivery` field says how far it got.
+- **Private.** `history`, `delivery` and the summary text are stored but stripped from everything a
+  client, a peer or an agent reads.
+- **"Context handoff pending"** is a client computation, not a status: the picked instance differs
+  from the last started run's, and the two do not share a `continuation.groupKey`
+  (`client-runtime/src/handoff.ts`).
+- **Different here:** one session per thread, so a busy old session holds the queue instead of living
+  on beside the new one; the context window comes from the target's last reported token usage, else
+  128,000; T3's `restart_and_resume` between instances that share a home, and Codex
+  `thread/inject_items`, are not built.
 
 ---
 
@@ -1447,7 +1481,7 @@ t3-rpc (ws)
    `t3.json` scripts.
 8. Checkpoint capture and diff (`getTurnDiff`). Rollback can come in phase 2.
 
-**Can be deferred:** forks and merge-back, context handoffs and transfers, provider switching,
+**Can be deferred:** forks and merge-back,
 delegated tasks, subagents and the completion-delivery machinery, remote and linked environments
 (`linkOrigin` fencing: store and echo the field, enforce nothing), workflows, guest share,
 pull-request and issue sync and watches, scheduled tasks, snooze and limit recovery, title
@@ -1504,9 +1538,11 @@ What runs today, and where it differs from upstream.
   after a restart. The T3 MCP token is minted per session and passed as `McpServerConfig`. A turn
   starts through `sessions::run_turn`, which also runs the session's event pump. Everything else
   asked of a live session (steer, interrupt, answer, awaited background work, MCP sign-in) goes
-  through the module by thread. Rollback and shutdown ask it to end one session or all of them.
-  Every ending (those two, replacement, and the provider ending by itself) is one routine: drop the
-  session if it is still the thread's, record its end, stop the pump and then close the provider.
+  through the module by thread. Rollback and shutdown ask it to end one session or all of them, and
+  the detach effect to end the one of a provider the thread left. Every ending (those three,
+  replacement, and the provider ending by itself) is one routine: drop the session if it is still
+  the thread's, record its end, stop the pump and then close the provider. A detached session's MCP
+  token is revoked at once and its record removed, after the close.
   A provider that ended by itself is not closed. With no open runs its record says `stopped`, as
   for the other endings; otherwise the record says `error` and those runs fail.
 - **Ingestion mapping** (`orchestrator/ingest_map.rs`): provider item ids become
@@ -1580,7 +1616,7 @@ What runs today, and where it differs from upstream.
   its first time. Rejections are not recorded as receipts (so a retry after the cause is fixed works).
 - **Thread locks** (`orchestrator/locks.rs`) are dropped when idle.
 
-**Deferred**: `prepared-run.retry`, steer-restart, `provider.switch`, forks, rollback,
+**Deferred**: `prepared-run.retry`, steer-restart, forks, rollback,
 `projects.listIgnoredFiles`, `workspace.*` task folders,
 `subscribeWorktreeSetup`, settled-row pruning of the outbox, and re-running a `preparing` run's workspace preparation after a restart (recovery interrupts
 it).

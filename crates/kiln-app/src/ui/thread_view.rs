@@ -1180,6 +1180,13 @@ impl Workspace {
                     .into_any_element()
             }
             ItemKind::Question {
+                request_id,
+                questions,
+                state: QuestionState::Pending,
+                by_message: true,
+                ..
+            } => self.render_message_question(request_id, questions, tokens, cx),
+            ItemKind::Question {
                 questions,
                 state,
                 answers,
@@ -1466,21 +1473,43 @@ impl Workspace {
                     NoticeTone::Info => tokens.muted_foreground,
                     NoticeTone::Error => tokens.error_foreground,
                 };
-                let rule = || div().flex_1().h(px(1.)).bg(tokens.border);
+                divider(text.clone(), color, tokens).into_any_element()
+            }
+            ItemKind::Handoff { endpoints, failed } => {
+                let color = if *failed {
+                    tokens.error_foreground
+                } else {
+                    tokens.muted_foreground
+                };
+                let label = format!(
+                    "Context handoff {}",
+                    self.state.composer_catalog().handoff_label(endpoints)
+                );
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(color)
-                    .child(rule())
-                    .child(div().flex_none().child(text.clone()))
-                    .child(rule())
+                    .id(SharedString::from(format!("handoff-{}", item.id.as_str())))
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(label.clone())
+                    .child(divider(label, color, tokens))
                     .into_any_element()
             }
         }
     }
+}
+
+/// A line of text between two rules (T3's `TimelineSystemDivider`).
+pub(super) fn divider(text: String, color: Hsla, tokens: &Tokens) -> Div {
+    let rule = || div().flex_1().h(px(1.)).bg(tokens.border);
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .py_1()
+        .text_xs()
+        .text_color(color)
+        .child(rule())
+        .child(div().min_w_0().child(text))
+        .child(rule())
 }
 
 pub(crate) use crate::theme::mono_font;

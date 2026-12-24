@@ -133,6 +133,7 @@ fn in_turn(item: &TranscriptItem) -> bool {
         ItemKind::Error { .. } => item.turn.run_id.is_some(),
         ItemKind::UserMessage { .. }
         | ItemKind::ProposedPlan { .. }
+        | ItemKind::Handoff { .. }
         | ItemKind::HtmlRender(_)
         | ItemKind::TurnChanges(_)
         | ItemKind::Notice {

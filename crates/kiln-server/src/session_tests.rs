@@ -54,7 +54,7 @@ async fn a_session_replaced_by_a_new_one_is_closed() {
         .await;
 
     assert_eq!(harness.fake.opened().len(), 2);
-    assert_eq!(harness.fake.closed(), [0]);
+    assert_eq!(harness.fake.closed_sessions(), [0]);
 }
 
 #[tokio::test]

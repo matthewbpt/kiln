@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use kiln_domain::{Effect, ProviderInput, TitleKind, TurnOutcome};
 use kiln_protocol::ids::{self, ProviderTurnId, RunId, ThreadId};
 use kiln_protocol::orchestration::{
-    Checkpoint, CheckpointFileSummary, CheckpointStatus, CreationSource, RunStatus,
+    Checkpoint, CheckpointFileSummary, CheckpointStatus, RunStatus,
 };
 use kiln_providers::provider::{RuntimeRequestResponse, TurnMessage};
 use kiln_store::{EffectClaim, EffectLane, EffectRecord, REPLAY_SAFE_EFFECT_TYPES, Store};
@@ -385,6 +385,11 @@ async fn cancel_orphaned_subagents(
         }
         for request in &projection.runtime_requests {
             if request.status == kiln_protocol::orchestration::RuntimeRequestStatus::Pending
+                // A question asked by message can still be answered after a restart.
+                && !matches!(
+                    request.response_capability,
+                    kiln_protocol::orchestration::ResponseCapability::Message
+                )
                 && projection.nodes.iter().any(|node| {
                     node.id == request.node_id
                         && kiln_domain::is_native_subagent_request(&projection, node)
@@ -488,6 +493,19 @@ impl EffectHandler for OrchestratorEffects {
                 )
                 .await
             }
+            Effect::ProviderSessionDetach {
+                provider_session_id,
+                detail,
+            } => {
+                sessions::detach_session(
+                    &self.orchestrator,
+                    thread_id,
+                    &provider_session_id,
+                    detail,
+                )
+                .await;
+                Ok(())
+            }
             Effect::ThreadTitleGenerate { kind } => {
                 self.titles.run(&self.orchestrator, record, kind).await
             }
@@ -505,7 +523,9 @@ impl EffectHandler for OrchestratorEffects {
                 {
                     Err(DispatchError::Internal(error)) => Err(error),
                     // A replay can find that the run was already settled or removed.
-                    Ok(()) | Err(DispatchError::Rejected(_)) => Ok(()),
+                    Ok(()) | Err(DispatchError::Rejected(_) | DispatchError::ProviderBusy(_)) => {
+                        Ok(())
+                    }
                 }
             }
             // The domain starts the next queued run once a checkpoint lands, so land a failed one.
@@ -586,13 +606,13 @@ impl OrchestratorEffects {
 
         // A message the provider made for a turn it began itself is not sent: the turn shows
         // what the provider already does.
-        let wake =
-            message.creation_source == CreationSource::Provider && message.notification.is_some();
+        let wake = kiln_domain::is_provider_wake(message);
         let turn = sessions::Turn {
             projection: &projection,
             run: &run,
             cwd: &cwd,
             message: turn_message,
+            attachments: &message.attachments,
             wake,
         };
         sessions::run_turn(orchestrator, turn, self.capture_baseline(&projection, &run)).await
@@ -1068,7 +1088,9 @@ impl OrchestratorEffects {
             .iter()
             .find(|p| &p.id == provider_thread_id)
             .ok_or_else(|| RollbackFailure::invalid("The provider thread is gone."))?;
-        if thread.active_provider_thread_id.as_ref() != Some(&provider_thread.id) {
+        if thread.active_provider_thread_id.as_ref() != Some(&provider_thread.id)
+            || provider_thread.provider_instance_id != thread.model_selection.instance_id
+        {
             return Err(RollbackFailure::invalid(
                 "The thread's provider changed before the rollback could run.",
             ));
@@ -1107,6 +1129,11 @@ impl OrchestratorEffects {
                     .iter()
                     .find(|run| run.ordinal == target && run.status != RunStatus::RolledBack)
                     .ok_or_else(|| RollbackFailure::invalid("The target turn is gone."))?;
+                if kept.provider_thread_id.as_ref() != Some(&provider_thread.id) {
+                    return Err(RollbackFailure::invalid(
+                        kiln_domain::OTHER_CONVERSATION_MESSAGE,
+                    ));
+                }
                 let cursor = projection
                     .provider_turns
                     .iter()

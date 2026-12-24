@@ -11,7 +11,9 @@ use super::composer_menu::{
 };
 use super::files::{EntryKind, FileEntry};
 use super::queue::{EditingQueued, FollowUp, ThreadQueue};
-use super::{AppState, Command, ComposerTarget, EnvironmentId, ThreadId, Update};
+use super::{
+    AppState, Command, ComposerTarget, EnvironmentId, Handoff, ItemId, ItemKind, ThreadId, Update,
+};
 
 /// How many files a `@` search asks for (T3's `COMPOSER_PATH_SEARCH_LIMIT`).
 pub const PATH_SEARCH_LIMIT: usize = 80;
@@ -110,6 +112,81 @@ impl AppState {
             }
         }
         self.queues.insert(thread_id, queue);
+    }
+
+    /// What sending now would hand the open thread's conversation over to.
+    pub fn pending_handoff(&self) -> Option<Handoff> {
+        if self.new_draft.is_some() {
+            return None;
+        }
+        let last_ran = self.queue().last_ran.as_ref()?;
+        self.composer_catalog()
+            .pending_handoff(last_ran, &self.composer_model()?)
+    }
+
+    /// Why the open thread's last message was refused, until it is sent again or dismissed.
+    pub fn send_refusal(&self) -> Option<&str> {
+        self.send_refusals
+            .get(
+                self.selected
+                    .as_ref()
+                    .filter(|_| self.new_draft.is_none())?,
+            )
+            .map(String::as_str)
+    }
+
+    pub fn dismiss_send_refusal(&mut self) {
+        if let Some(thread) = &self.selected {
+            self.send_refusals.remove(thread);
+        }
+    }
+
+    /// The server would not take a message. Its text goes back to the composer, so it can be sent
+    /// again. One shown in the conversation stays there when it cannot go back whole: with
+    /// attachments or quotes, or with a draft in its way. Whether the conversation changed.
+    pub(super) fn refuse_send(
+        &mut self,
+        thread_id: &ThreadId,
+        message_id: &ItemId,
+        text: String,
+        reason: String,
+    ) -> bool {
+        self.send_refusals.insert(thread_id.clone(), reason);
+        let editing = self.editing_queued.get_mut(thread_id);
+        let draft = match editing {
+            // The draft waits for the edit to end.
+            Some(editing) => &mut editing.stashed,
+            None => self.drafts.entry(thread_id.clone()).or_default(),
+        };
+        let shown = self
+            .transcripts
+            .get_mut(thread_id)
+            .filter(|transcript| transcript.get(message_id).is_some());
+        let changed = shown.is_some();
+        if let Some(transcript) = shown {
+            let whole = matches!(
+                transcript.get(message_id).map(|item| &item.kind),
+                Some(ItemKind::UserMessage { attachments, context, .. })
+                    if attachments.is_empty() && context.is_empty()
+            );
+            if !whole || !draft.is_empty() {
+                return false;
+            }
+            transcript.remove(message_id);
+        }
+        // A queued message is shown nowhere else, so it goes ahead of what was typed since.
+        *draft = if draft.is_empty() {
+            text
+        } else {
+            format!("{text}\n\n{draft}")
+        };
+        if self.selected.as_ref() == Some(thread_id)
+            && self.new_draft.is_none()
+            && !self.editing_queued.contains_key(thread_id)
+        {
+            self.composer_reset = self.drafts.get(thread_id).cloned();
+        }
+        changed
     }
 
     /// The draft the text field must show now, if a queued edit ended without the view's help.

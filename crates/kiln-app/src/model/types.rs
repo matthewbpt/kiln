@@ -601,6 +601,9 @@ pub enum ItemKind {
         state: QuestionState,
         /// `(question header, answer)` once answered.
         answers: Vec<(String, String)>,
+        /// The turn did not wait for the answer (`responseMode: "message"`): the choices sit
+        /// in the timeline and the composer stays the user's.
+        by_message: bool,
     },
     Plan {
         steps: Vec<PlanStep>,
@@ -621,6 +624,11 @@ pub enum ItemKind {
         /// A notification (background work reporting back), which starts a response of its own;
         /// otherwise a compaction.
         notification: bool,
+    },
+    /// The thread's history went to another provider here (T3's `HandoffRow`). Never folded.
+    Handoff {
+        endpoints: Handoff,
+        failed: bool,
     },
     /// A plan the agent proposes (`proposed_plan`). Never folded into its turn.
     ProposedPlan {
@@ -702,6 +710,19 @@ impl std::fmt::Debug for SecretAnswer {
             Self::Decline => write!(f, "Decline"),
         }
     }
+}
+
+/// Who worked on a thread before a change of provider, and who does after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handoff {
+    pub from: Vec<HandoffEndpoint>,
+    pub to: HandoffEndpoint,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffEndpoint {
+    pub instance_id: String,
+    pub model: Option<String>,
 }
 
 /// How a [`ItemKind::Notice`] reads.

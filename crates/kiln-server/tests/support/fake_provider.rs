@@ -52,6 +52,8 @@ struct State {
     responses: Vec<RuntimeRequestResponse>,
     released: HashMap<String, bool>,
     fail_open: VecDeque<String>,
+    /// Prompts the sessions refuse, with the error each gives.
+    fail_start: VecDeque<String>,
     /// What the next probes report about the account's allowance.
     usage: Option<kiln_providers::models::UsageProbe>,
     /// What the next probes report about the sign-in (`ServerProviderAuth`).
@@ -64,9 +66,8 @@ struct State {
     fixed_selection: bool,
     /// Open sessions can change their model but not its options.
     fixed_options: bool,
-    /// Errors the next selection changes and the next prompts fail with.
+    /// Errors the next selection changes fail with.
     fail_apply: VecDeque<String>,
-    fail_turn: VecDeque<String>,
     /// The open sessions, in step with `opened`. Weak: a dropped session's stream ends.
     sessions: Vec<Weak<Link>>,
     /// Sessions told to close (indices into `opened`), in the order they were.
@@ -158,7 +159,7 @@ impl FakeProvider {
     }
 
     /// Sessions told to close from now on finish only once `gate` is released. They are listed
-    /// in [`Self::closed`], and their streams end, at once.
+    /// in [`Self::closed_sessions`], and their streams end, at once.
     pub fn hold_closes(&self, gate: &str) {
         self.inner.state.lock().unwrap().hold_closes = Some(gate.to_owned());
     }
@@ -190,6 +191,23 @@ impl FakeProvider {
             .push_back(message.to_owned());
     }
 
+    /// The next prompt is refused with this error (and still shows in [`Self::turns`]).
+    pub fn fail_start_with(&self, message: &str) {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .fail_start
+            .push_back(message.to_owned());
+    }
+
+    /// The native threads whose session was closed, in order.
+    pub fn closed(&self) -> Vec<String> {
+        let state = self.inner.state.lock().unwrap();
+        let native = |n: &usize| state.opened[*n].native_thread.id().to_owned();
+        state.closed.iter().map(native).collect()
+    }
+
     /// Background shells the sessions run from now on: `t3_background_wait` can wait on them.
     pub fn set_background(&self, task_ids: &[&str]) {
         self.inner.state.lock().unwrap().background =
@@ -210,12 +228,6 @@ impl FakeProvider {
     pub fn fail_apply_with(&self, message: &str) {
         let mut state = self.inner.state.lock().unwrap();
         state.fail_apply.push_back(message.to_owned());
-    }
-
-    /// The next prompt (or wake turn) is refused.
-    pub fn fail_turn_with(&self, message: &str) {
-        let mut state = self.inner.state.lock().unwrap();
-        state.fail_turn.push_back(message.to_owned());
     }
 
     pub fn applied(&self) -> Vec<(usize, kiln_providers::models::ModelSelection)> {
@@ -241,7 +253,7 @@ impl FakeProvider {
     }
 
     /// The sessions that were closed (indices into [`Self::opened`]), in closing order.
-    pub fn closed(&self) -> Vec<usize> {
+    pub fn closed_sessions(&self) -> Vec<usize> {
         self.inner.state.lock().unwrap().closed.clone()
     }
 
@@ -477,17 +489,6 @@ impl FakeSession {
         if self.link.events.lock().unwrap().is_none() {
             return Err(ProviderError::SessionClosed);
         }
-        if let Some(message) = self
-            .provider
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .fail_turn
-            .pop_front()
-        {
-            return Err(ProviderError::Spawn(message));
-        }
         let ctx = TurnCtx {
             provider_turn_id: input.provider_turn_id.clone(),
             native_thread_id: self.native.clone(),
@@ -499,6 +500,9 @@ impl FakeSession {
         let script = {
             let mut state = self.provider.inner.state.lock().unwrap();
             state.turns.push(ctx.clone());
+            if let Some(message) = state.fail_start.pop_front() {
+                return Err(ProviderError::Spawn(message));
+            }
             (state.scripts.pop_front(), state.fallback.clone())
         };
         let steps = match script {
@@ -714,6 +718,7 @@ pub fn assistant(ctx: &TurnCtx, id: &str, text: &str, streaming: bool) -> Step {
             kind: TurnItemKind::AssistantMessage {
                 text: text.to_owned(),
                 streaming,
+                delivery: None,
             },
         },
     })
@@ -855,11 +860,31 @@ pub fn ask_question(ctx: &TurnCtx, request_id: &str) -> Vec<Step> {
                 kind: TurnItemKind::UserInputRequest {
                     request_id: request_id.to_owned(),
                     questions,
+                    response_mode: None,
                 },
             },
         }),
         Step::AwaitResponse(request_id.to_owned()),
     ]
+}
+
+/// A turn that asks a question by message (Codex's `delivery: "async"`) and ends without
+/// waiting for the answer.
+pub fn ask_by_message(ctx: &TurnCtx, request_id: &str) -> Vec<Step> {
+    let mut steps = ask_question(ctx, request_id);
+    let Some(Step::Emit(ProviderEvent::TurnItemUpdated { turn_item })) = steps
+        .iter_mut()
+        .find(|step| matches!(step, Step::Emit(ProviderEvent::TurnItemUpdated { .. })))
+    else {
+        unreachable!("a question has an item");
+    };
+    let TurnItemKind::UserInputRequest { response_mode, .. } = &mut turn_item.kind else {
+        unreachable!("a question item");
+    };
+    *response_mode = Some("message".into());
+    steps.retain(|step| !matches!(step, Step::AwaitResponse(_)));
+    steps.push(terminal(ctx, TurnStatus::Completed));
+    steps
 }
 
 /// A turn that asks one question and, once answered, replies.

@@ -75,6 +75,16 @@ impl Transcript {
         }
     }
 
+    /// Takes an item out.
+    pub fn remove(&mut self, id: &ItemId) -> Option<Arc<TranscriptItem>> {
+        let ix = self.index.remove(id)?;
+        let item = self.items.remove(ix);
+        for later in self.index.values_mut().filter(|later| **later > ix) {
+            *later -= 1;
+        }
+        Some(item)
+    }
+
     /// Appends streamed text to an assistant message. Unknown ids and
     /// non-assistant items are ignored.
     pub fn append_assistant_delta(&mut self, id: &ItemId, delta: &str) -> Option<TranscriptChange> {

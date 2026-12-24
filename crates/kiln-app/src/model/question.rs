@@ -44,6 +44,11 @@ impl Question {
     }
 }
 
+/// Whether picking an option is the whole answer, so a click in the timeline sends it.
+pub fn answered_by_one_pick(questions: &[Question]) -> bool {
+    matches!(questions, [only] if !only.multi_select)
+}
+
 /// What the user has entered for one question so far.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DraftAnswer {

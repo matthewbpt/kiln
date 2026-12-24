@@ -127,7 +127,15 @@ impl Harness {
         fake: &fake_provider::FakeProvider,
         instances: &[(&str, &str)],
     ) -> Self {
-        let home = tempfile::tempdir().unwrap();
+        Self::start_fakes_in(tempfile::tempdir().unwrap(), fake, instances).await
+    }
+
+    /// Like [`Self::start_fakes`] on an existing home (a restart).
+    pub async fn start_fakes_in(
+        home: tempfile::TempDir,
+        fake: &fake_provider::FakeProvider,
+        instances: &[(&str, &str)],
+    ) -> Self {
         let mut options = options(home.path());
         options.providers = kiln_server::providers::ProviderSetup::Explicit(
             instances
