@@ -344,6 +344,8 @@ impl App {
         if let Some(env) = &options.terminal_env {
             terminal_options.base_env = env.clone();
         }
+        let providers = ProviderRegistry::new(&options.providers, &options.home);
+        terminal_options.processes = providers.processes().clone();
         let terminals = terminal::TerminalManager::new(terminal_options);
         let orchestrator = Orchestrator::new(crate::orchestrator::OrchestratorParts {
             attachments: attachments.clone(),
@@ -353,7 +355,7 @@ impl App {
             worktrees_dir: options.home.join("worktrees"),
             home: options.home.clone(),
             descriptor: environment::descriptor(&environment_id, &label, &options.version),
-            providers: ProviderRegistry::new(&options.providers, &options.home),
+            providers,
             session_env: options.session_env.clone(),
             terminals: terminals.clone(),
             launch_pauses: options.telegram.pauses.clone(),
@@ -849,6 +851,11 @@ impl RunningServer {
 
     pub fn orchestrator(&self) -> &Orchestrator {
         &self.orchestrator
+    }
+
+    /// The terminals, for a test or tool that runs a program in one as the server does.
+    pub fn terminals(&self) -> &terminal::TerminalManager {
+        &self.terminals
     }
 
     /// The scheduler, for a test or tool that drives due work itself.

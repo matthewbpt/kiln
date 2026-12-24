@@ -9,6 +9,7 @@ mod os;
 mod tree;
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
@@ -95,7 +96,7 @@ struct Live {
     pid: i32,
     start: Option<u64>,
     record: Option<PathBuf>,
-    /// A dropped [`Supervised`] has a thread ending it.
+    /// A dropped [`Supervised`] or an ended [`Watched`] has a thread ending it.
     ending: bool,
 }
 
@@ -183,23 +184,74 @@ impl Supervisor {
         }
         let child = command.spawn()?;
         let pid = child.id().map_or(0, |pid| pid as i32);
-        let identity = Identity::of(pid);
+        let start = Identity::of(pid).map(|identity| identity.start);
+        let id = self.look_after(&mut state, pid, start, &program, &args);
+        drop(state);
+        Ok(Supervised {
+            child: Some(child),
+            id,
+            pid,
+            inner: self.inner.clone(),
+        })
+    }
+
+    /// Looks after a program that `start` starts by other means than a [`Command`], such as in
+    /// a PTY. The program must lead its own process group, and `start` returns its pid and
+    /// whatever else the caller keeps. The caller reaps the program. Fails once shut down.
+    pub fn watch<T>(
+        &self,
+        program: &OsStr,
+        args: &[String],
+        start: impl FnOnce() -> io::Result<(T, u32)>,
+    ) -> io::Result<(T, Watched)> {
+        // Held across the start, so that a shutdown cannot miss the new process.
+        let mut state = self.inner.state();
+        if state.closed {
+            return Err(io::Error::other("Kiln is shutting down"));
+        }
+        let (started, pid) = start()?;
+        let pid = pid as i32;
+        // One that has already been reaped started at no time that a later owner of its pid
+        // could match.
+        let start = Identity::of(pid).map_or(0, |identity| identity.start);
+        let args: Vec<Vec<u8>> = args.iter().map(|arg| arg.as_bytes().to_vec()).collect();
+        let id = self.look_after(&mut state, pid, Some(start), program, &args);
+        drop(state);
+        Ok((
+            started,
+            Watched {
+                id,
+                pid,
+                inner: self.inner.clone(),
+            },
+        ))
+    }
+
+    /// Records a process that has just started and counts it among the live ones.
+    fn look_after(
+        &self,
+        state: &mut State,
+        pid: i32,
+        start: Option<u64>,
+        program: &OsStr,
+        args: &[Vec<u8>],
+    ) -> u64 {
         state.next += 1;
         let id = state.next;
-        let record = identity.as_ref().and_then(|identity| {
+        let record = Identity::of(pid).and_then(|identity| {
             let exe = os::executable(pid).unwrap_or_else(|| program.to_string_lossy().into_owned());
             self.write(Recorded {
-                identity: identity.clone(),
+                identity,
                 exe,
                 args: args.len(),
-                args_hash: hash(&args),
+                args_hash: hash(args),
             })
         });
         state.live.insert(
             id,
             Live {
                 pid,
-                start: identity.map(|identity| identity.start),
+                start,
                 record,
                 ending: false,
             },
@@ -214,13 +266,7 @@ impl Supervisor {
                 }
             });
         }
-        drop(state);
-        Ok(Supervised {
-            child: Some(child),
-            id,
-            pid,
-            inner: self.inner.clone(),
-        })
+        id
     }
 
     /// Writes a process's record; `None` without a registry, or when it cannot be written.
@@ -418,42 +464,74 @@ fn refresh(inner: &Inner, id: u64) {
     }
 }
 
-impl Drop for Supervised {
-    /// Sends SIGTERM here; a thread of its own escalates, so no runtime shutting down or task
-    /// being cancelled can skip the SIGKILL. [`Supervisor::shutdown`] waits for stragglers.
-    fn drop(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
-        let entry = self.inner.state().live.get_mut(&self.id).map(|live| {
+/// Ends the tree of process `id`: SIGTERM here, and a thread of its own escalates, so no runtime
+/// shutting down or task being cancelled can skip the SIGKILL. [`Supervisor::shutdown`] waits for
+/// stragglers. `reaped` reaps the process if that is still to be done, and says whether it is.
+/// Does nothing when the process is already being ended.
+fn end(inner: &Arc<Inner>, id: u64, pid: i32, mut reaped: impl FnMut() -> bool + Send + 'static) {
+    let start = match inner.state().live.get_mut(&id) {
+        Some(live) if !live.ending => {
             live.ending = true;
-            live.start
-        });
-        // A shutdown already ended it, and its pid may be someone else's by now.
-        let Some(start) = entry else {
-            let _ = child.try_wait();
-            return;
-        };
-        // The child is not reaped yet (or its group still has members), so its pid is its own.
-        let tree = Tree::of(&[(self.pid, start)]);
-        tree.terminate();
-        if tree.is_empty() {
-            let _ = child.try_wait();
-            self.inner.forget(self.id);
-            return;
+            Some(live.start)
         }
-        let (inner, id) = (self.inner.clone(), self.id);
-        std::thread::spawn(move || {
-            let gone = tree.finish(|| {
-                let _ = child.try_wait();
-            });
-            if gone {
-                // Zombies are not members; wait out the reap before the handle goes.
-                while matches!(child.try_wait(), Ok(None)) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                inner.forget(id);
-            }
+        _ => None,
+    };
+    // A shutdown already ended it, and its pid may be someone else's by now.
+    let Some(start) = start else {
+        reaped();
+        return;
+    };
+    // The process is not reaped yet, or its group still has members, or its start time tells it
+    // from whoever has its pid now.
+    let tree = Tree::of(&[(pid, start)]);
+    tree.terminate();
+    if tree.is_empty() {
+        reaped();
+        inner.forget(id);
+        return;
+    }
+    let inner = inner.clone();
+    std::thread::spawn(move || {
+        let gone = tree.finish(|| {
+            reaped();
         });
+        if gone {
+            // Zombies are not members; wait out the reap before the handle goes.
+            while !reaped() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            inner.forget(id);
+        }
+    });
+}
+
+impl Drop for Supervised {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            end(&self.inner, self.id, self.pid, move || {
+                !matches!(child.try_wait(), Ok(None))
+            });
+        }
+    }
+}
+
+/// A program looked after for whoever started and reaps it ([`Supervisor::watch`]). Dropping it
+/// ends what is left of the program's tree.
+pub struct Watched {
+    id: u64,
+    pid: i32,
+    inner: Arc<Inner>,
+}
+
+impl Watched {
+    /// Starts to end the program's whole tree, and returns.
+    pub fn end(&self) {
+        end(&self.inner, self.id, self.pid, || true);
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.end();
     }
 }

@@ -14,7 +14,11 @@ use super::TerminalManager;
 use crate::rpc::{Registry, RpcContext, RpcError, RpcResult};
 
 fn fail(error: TerminalError) -> RpcError {
-    RpcError::Fail(serde_json::to_value(error).unwrap_or(Value::Null))
+    match serde_json::to_value(&error) {
+        Ok(encoded) => RpcError::Fail(encoded),
+        // `TerminalReserved`, which T3 has no error for.
+        Err(_) => RpcError::defect(error),
+    }
 }
 
 /// Anything the terminal methods accept as "any non-null" (`subscribeTerminalMetadata`).
