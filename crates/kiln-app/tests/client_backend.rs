@@ -184,6 +184,74 @@ async fn a_late_subscriber_receives_scheduled_tasks_and_access_requests() {
     launched.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_provider_refreshs_checked_time_does_not_go_back_when_the_watcher_wakes_again() {
+    // The newest `checkedAt` among the providers of an update.
+    fn checked(update: &Update) -> Option<String> {
+        let Update::ProviderSettings { settings, .. } = update else {
+            return None;
+        };
+        let times = settings.providers.iter();
+        times
+            .filter_map(|p| p["checkedAt"].as_str().map(str::to_owned))
+            .max()
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    stub_providers(home.path());
+    let launched = launch(
+        tokio::runtime::Handle::current(),
+        local_options(home.path()),
+    )
+    .await
+    .unwrap();
+    let rx = launched.backend.subscribe();
+    let before = next(&rx, checked).await;
+
+    launched.backend.execute(Command::RefreshProviders);
+    let first = next(&rx, |u| checked(u).filter(|at| at > &before)).await;
+    // The second refresh finds nothing new, so only its answer carries the new time.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    while rx.try_recv().is_ok() {}
+    launched.backend.execute(Command::RefreshProviders);
+    let refreshed = next(&rx, |u| checked(u).filter(|at| at > &first)).await;
+
+    // Another change to the config wakes the watcher, which derives the settings again.
+    let on = next(&launched.backend.subscribe(), |u| match u {
+        Update::LinkedEnvironmentsSetting(on) => Some(*on),
+        _ => None,
+    })
+    .await;
+    launched
+        .backend
+        .execute(Command::SetLinkedEnvironments { enabled: !on });
+    let went_back = within("the setting to change", async {
+        let mut went_back = None;
+        loop {
+            let update = rx.recv().await.expect("backend closed");
+            if let Some(at) = checked(&update).filter(|at| at < &refreshed) {
+                went_back = Some(at);
+            }
+            if matches!(update, Update::LinkedEnvironmentsSetting(now) if now != on) {
+                break went_back;
+            }
+        }
+    })
+    .await;
+    // The watcher publishes the providers after the switches: let that pass finish.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let went_back = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|u| checked(&u))
+        .find(|at| at < &refreshed)
+        .or(went_back);
+    assert_eq!(went_back, None, "refreshed at {refreshed}");
+
+    let held = next(&launched.backend.subscribe(), checked).await;
+    assert!(held >= refreshed, "replayed {held}, refreshed {refreshed}");
+
+    launched.shutdown().await;
+}
+
 /// The backend the app actually runs is a wrapper around `ClientBackend`: Settings must get a
 /// session through it, with the scope the Telegram methods need.
 #[tokio::test]

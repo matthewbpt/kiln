@@ -3,7 +3,7 @@
 use chrono::{TimeZone, Utc};
 
 use super::super::Hub;
-use super::{KINDS, Kind};
+use super::{KINDS, Kind, PER_ENVIRONMENT};
 use crate::model::editor::EditorConfig;
 use crate::model::providers::ProviderSettings;
 use crate::model::*;
@@ -305,13 +305,6 @@ fn thread(environment: &str, name: &str) -> ThreadShell {
     }
 }
 
-const PER_ENVIRONMENT: [Kind; 4] = [
-    Kind::EditorConfig,
-    Kind::ProviderSettings,
-    Kind::MachineAccess,
-    Kind::ScheduledTasks,
-];
-
 /// An environment with a project, a live thread, an archived thread, a catalog and every
 /// per-environment value.
 fn fill(hub: &mut Hub, id: &str) {
@@ -375,6 +368,35 @@ fn an_archived_thread_still_belongs_to_its_environment() {
     }
     hub.broadcast(Update::EnvironmentRemoved(env_id("box")));
     assert!(hub.thread_env.is_empty());
+}
+
+/// A thread of a project the hub was never told about.
+fn stray(environment: &str) -> ThreadShell {
+    ThreadShell {
+        project_id: ProjectId::new("unheard-of"),
+        ..thread(environment, "stray")
+    }
+}
+
+#[test]
+fn a_thread_whose_project_is_not_held_is_forwarded_and_forgotten_with_its_environment() {
+    let mut hub = hub_admitting(&["box"]);
+    let (_, current) = subscribe(&mut hub);
+    let update = Update::ThreadUpserted(stray("box"));
+    hub.broadcast_from(&env_id("box"), update.clone());
+    // Failure reporting sends it again.
+    hub.broadcast(update.clone());
+    assert_eq!(received(&current), text(&[update.clone(), update.clone()]));
+    let (snapshot, _) = subscribe(&mut hub);
+    assert_eq!(snapshot.threads, [stray("box")]);
+
+    hub.broadcast(Update::EnvironmentRemoved(env_id("box")));
+    received(&current);
+    hub.broadcast_from(&env_id("box"), update.clone());
+    hub.broadcast(update);
+    assert_eq!(received(&current), Vec::<String>::new());
+    let (snapshot, _) = subscribe(&mut hub);
+    assert!(snapshot.threads.is_empty());
 }
 
 // ---- admission ---------------------------------------------------------------------------

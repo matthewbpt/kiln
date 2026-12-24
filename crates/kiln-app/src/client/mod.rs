@@ -185,6 +185,14 @@ impl Hub {
         }
     }
 
+    /// Publishes what a watcher says of `environment`, unless that has been removed.
+    fn broadcast_from(&mut self, environment: &EnvironmentId, update: Update) {
+        self.locate_threads(&update);
+        if self.retained.publish_from(environment, &update) {
+            self.send(update);
+        }
+    }
+
     /// Sends a retained value even if it is the one held, to undo what the window shows.
     fn reassert(&mut self, update: Update) {
         if self.retained.reassert(&update) {
@@ -307,6 +315,18 @@ impl Shared {
 
     fn reassert(&self, update: Update) {
         self.hub.lock().unwrap().reassert(update);
+    }
+
+    /// Sends what the config says of `client`'s providers, even if unchanged. Read under the
+    /// hub's lock, so it cannot overtake a later value from the watcher.
+    fn reassert_provider_settings(&self, client: &EnvironmentClient) {
+        let mut hub = self.hub.lock().unwrap();
+        if let Some(settings) = provider_settings(client) {
+            hub.reassert(Update::ProviderSettings {
+                environment_id: EnvironmentId::new(client.environment_id()),
+                settings,
+            });
+        }
     }
 
     fn environment_of(&self, thread_id: &ThreadId) -> Option<Arc<EnvironmentClient>> {
@@ -577,8 +597,12 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
             let state = client.shell().read();
             mirror.sync(environment, &state)
         };
-        for update in updates {
-            shared.broadcast(update);
+        {
+            let environment_id = EnvironmentId::new(id.as_str());
+            let mut hub = shared.hub.lock().unwrap();
+            for update in updates {
+                hub.broadcast_from(&environment_id, update);
+            }
         }
         let next_editors = client
             .config()
@@ -1195,12 +1219,7 @@ impl ClientBackend {
                 shared.broadcast(Update::ActionFailed {
                     message: format!("Could not change the provider: {error}"),
                 });
-                if let Some(held) = provider_settings(&client) {
-                    shared.reassert(Update::ProviderSettings {
-                        environment_id: EnvironmentId::new(client.environment_id()),
-                        settings: held,
-                    });
-                }
+                shared.reassert_provider_settings(&client);
             }
         });
     }
@@ -1213,22 +1232,15 @@ impl ClientBackend {
             let Some(client) = client else {
                 return;
             };
-            match client
-                .call("server.refreshProviders", serde_json::json!({}))
-                .await
-            {
-                // The answer's statuses also arrive on the config stream; send them now so the
-                // page's "Checked" time moves even when nothing else changed. Its arrival is
-                // what ends the page's "refreshing" state.
+            // As the config stream is subscribed, so the answer's providers list the same
+            // commands.
+            let input = serde_json::json!({"usageLimitsCommand": true});
+            match client.call("server.refreshProviders", input).await {
+                // The answer's arrival is what ends the page's "refreshing" state.
                 Ok(answer) => {
-                    if let (Some(mut held), Some(providers)) =
-                        (provider_settings(&client), answer["providers"].as_array())
-                    {
-                        held.providers = providers.clone();
-                        shared.reassert(Update::ProviderSettings {
-                            environment_id: EnvironmentId::new(client.environment_id()),
-                            settings: held,
-                        });
+                    if let Some(providers) = answer["providers"].as_array() {
+                        client.apply_refreshed_providers(providers);
+                        shared.reassert_provider_settings(&client);
                     }
                 }
                 Err(error) => shared.broadcast(Update::ActionFailed {

@@ -1,44 +1,72 @@
 //! Retained state: the latest value of everything a late subscriber needs to see the same world
 //! as one that was there from the start.
 //!
-//! [`Retained::publish`] classifies every [`Update`]: part of the snapshot, retained under a
+//! [`classify`] sorts every [`Update`]: part of the snapshot, retained under a
 //! [`Key`], or one-off. A keyed value is stored as the update that carried it and replayed as
 //! stored, so recording and replay cannot disagree.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::model::editor::EditorConfig;
+use crate::model::providers::ProviderSettings;
 use crate::model::{
-    Environment, EnvironmentId, Project, ProjectId, Snapshot, ThreadId, ThreadShell, Update,
+    AccessRequests, Catalog, Environment, EnvironmentAccess, EnvironmentId, EnvironmentTasks,
+    LimitRecoverySettings, NetworkAccess, Project, ProjectId, Snapshot, TextGenerationSettings,
+    ThreadId, ThreadShell, Update,
 };
 
 #[cfg(test)]
 mod tests;
 
-/// Declares [`Kind`] with the list of its variants, so a test can require a case for each.
+/// Declares the retained kinds, each with the type of its value.
 macro_rules! kinds {
-    ($($kind:ident),* $(,)?) => {
+    (
+        computer { $($local:ident($local_value:ty)),* $(,)? }
+        environment { $($each:ident($each_value:ty)),* $(,)? }
+    ) => {
         /// The updates retained outside the snapshot, in replay order.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-        enum Kind { $($kind),* }
+        enum Kind { $($local,)* $($each),* }
+
+        /// What a retained update says, to tell a repeat of it. Comparison is derived, so a
+        /// kind whose value cannot be compared does not compile.
+        #[derive(PartialEq)]
+        enum Value<'a> { $($local(&'a $local_value),)* $($each(&'a $each_value)),* }
+
+        impl Value<'_> {
+            fn kind(&self) -> Kind {
+                match self {
+                    $(Value::$local(_) => Kind::$local,)*
+                    $(Value::$each(_) => Kind::$each,)*
+                }
+            }
+        }
 
         #[cfg(test)]
-        const KINDS: &[Kind] = &[$(Kind::$kind),*];
+        const KINDS: &[Kind] = &[$(Kind::$local,)* $(Kind::$each),*];
+
+        #[cfg(test)]
+        const PER_ENVIRONMENT: [Kind; [$(Kind::$each),*].len()] = [$(Kind::$each),*];
     };
 }
 
 kinds!(
     // This computer's server.
-    NetworkAccess,
-    LinkedEnvironments,
-    LimitRecovery,
-    Worktrunk,
-    TextGeneration,
-    AccessRequests,
+    computer {
+        NetworkAccess(NetworkAccess),
+        LinkedEnvironments(bool),
+        LimitRecovery(LimitRecoverySettings),
+        Worktrunk(bool),
+        TextGeneration(Option<TextGenerationSettings>),
+        AccessRequests(AccessRequests),
+    }
     // Each environment.
-    EditorConfig,
-    ProviderSettings,
-    MachineAccess,
-    ScheduledTasks,
+    environment {
+        EditorConfig(EditorConfig),
+        ProviderSettings(ProviderSettings),
+        MachineAccess(EnvironmentAccess),
+        ScheduledTasks(EnvironmentTasks),
+    }
 );
 
 /// What a retained value replaces: the earlier one of its kind, from the same environment.
@@ -50,17 +78,10 @@ struct Key {
 }
 
 impl Key {
-    fn local(kind: Kind) -> Self {
+    fn of(environment: Option<&EnvironmentId>, value: &Value<'_>) -> Self {
         Self {
-            kind,
-            environment: None,
-        }
-    }
-
-    fn of(kind: Kind, environment: &EnvironmentId) -> Self {
-        Self {
-            kind,
-            environment: Some(environment.clone()),
+            kind: value.kind(),
+            environment: environment.cloned(),
         }
     }
 }
@@ -74,6 +95,8 @@ pub(super) struct Retained {
     values: BTreeMap<Key, Update>,
     /// The environments whose values are accepted. Every held project belongs to one.
     admitted: HashSet<EnvironmentId>,
+    /// The environment of each thread a watcher sent: its project need not be held.
+    thread_environments: HashMap<ThreadId, EnvironmentId>,
 }
 
 impl Retained {
@@ -85,7 +108,26 @@ impl Retained {
     /// Keeps what a late subscriber needs of `update` and says whether to send it. A retained
     /// value equal to the one held is not sent, and see [`Retained::reassert`].
     pub fn publish(&mut self, update: &Update) -> bool {
-        !self.values.values().any(|held| same_value(held, update)) && self.reassert(update)
+        if let Class::Retained(environment, value) = classify(update)
+            && let Some(held) = self.values.get(&Key::of(environment, &value))
+            && matches!(classify(held), Class::Retained(_, held) if held == value)
+        {
+            return false;
+        }
+        self.reassert(update)
+    }
+
+    /// As [`Retained::publish`], for what a watcher says of `environment`: nothing once that is
+    /// not admitted. A thread sent this way is kept whether or not its project is held.
+    pub fn publish_from(&mut self, environment: &EnvironmentId, update: &Update) -> bool {
+        if !self.admitted.contains(environment) {
+            return false;
+        }
+        if let Update::ThreadUpserted(shell) = update {
+            self.thread_environments
+                .insert(shell.id.clone(), environment.clone());
+        }
+        self.publish(update)
     }
 
     /// As [`Retained::publish`], but sends a value that repeats the held one: the window shows a
@@ -93,140 +135,66 @@ impl Retained {
     /// `false` when `update` names an environment that is not admitted: it is not kept, and must
     /// not be sent either.
     pub fn reassert(&mut self, update: &Update) -> bool {
-        // No catch-all arm: a new update has to be classified here to compile.
-        let key = match update {
+        match classify(update) {
+            Class::Snapshot(change) => return self.apply(change),
+            Class::Retained(environment, value) => {
+                if environment.is_some_and(|id| !self.admitted.contains(id)) {
+                    return false;
+                }
+                let key = Key::of(environment, &value);
+                self.values.insert(key, update.clone());
+            }
+            Class::OneOff => {}
+        }
+        true
+    }
+
+    /// Makes a change to the snapshot, unless it is of an environment that is not admitted.
+    fn apply(&mut self, change: Change<'_>) -> bool {
+        match change {
             // From an environment that is not admitted.
-            Update::EnvironmentUpserted(Environment { id: environment_id, .. })
-            | Update::InitialProjects { environment_id, .. }
-            | Update::ProjectUpserted(Project { environment_id, .. })
-            | Update::ProvidersUpdated { environment_id, .. }
+            Change::Environment(Environment {
+                id: environment_id, ..
+            })
+            | Change::Projects(environment_id, _)
+            | Change::Project(Project { environment_id, .. })
+            | Change::Catalog(environment_id, _)
                 if !self.admitted.contains(environment_id) =>
             {
                 return false;
             }
-            // A thread names only its project, and only admitted environments' are held.
-            Update::ThreadUpserted(shell) if self.project(&shell.project_id).is_none() => {
+            // A thread names only its project. Without that, or a watcher's word for where it
+            // is, it could be a removed environment's.
+            Change::Thread(shell)
+                if self.project(&shell.project_id).is_none()
+                    && !self.thread_environments.contains_key(&shell.id) =>
+            {
                 return false;
             }
 
-            // In the snapshot.
-            Update::EnvironmentUpserted(environment) => {
+            Change::Environment(environment) => {
                 upsert(&mut self.snapshot.environments, environment, |e| &e.id);
-                return true;
             }
-            Update::EnvironmentRemoved(id) => {
-                self.forget_environment(id);
-                return true;
-            }
-            Update::InitialProjects { projects, .. } => {
+            Change::EnvironmentRemoved(id) => self.forget_environment(id),
+            Change::Projects(_, projects) => {
                 for project in projects {
                     upsert(&mut self.snapshot.projects, project, |p| &p.id);
                 }
-                return true;
             }
-            Update::ProjectUpserted(project) => {
+            Change::Project(project) => {
                 upsert(&mut self.snapshot.projects, project, |p| &p.id);
-                return true;
             }
-            Update::ProjectRemoved(id) => {
-                self.forget_projects(&HashSet::from([id.clone()]));
-                return true;
-            }
-            Update::ThreadUpserted(shell) => {
+            Change::ProjectRemoved(id) => self.forget_projects(&HashSet::from([id.clone()])),
+            Change::Thread(shell) => {
                 self.archived.remove(&shell.id);
                 upsert(&mut self.snapshot.threads, shell, |t| &t.id);
-                return true;
             }
-            Update::ThreadRemoved(id) => {
-                self.archive_thread(id);
-                return true;
-            }
-            Update::ProvidersUpdated {
-                environment_id,
-                catalog,
-            } => {
+            Change::ThreadRemoved(id) => self.archive_thread(id),
+            Change::Catalog(environment_id, catalog) => {
                 let entry = (environment_id.clone(), catalog.clone());
                 upsert(&mut self.snapshot.catalogs, &entry, |(id, _)| id);
-                return true;
             }
-
-            // Retained for each environment.
-            Update::EditorConfig { environment_id, .. } => {
-                Key::of(Kind::EditorConfig, environment_id)
-            }
-            Update::ProviderSettings { environment_id, .. } => {
-                Key::of(Kind::ProviderSettings, environment_id)
-            }
-            Update::MachineAccess { environment_id, .. } => {
-                Key::of(Kind::MachineAccess, environment_id)
-            }
-            Update::ScheduledTasksChanged { environment_id, .. } => {
-                Key::of(Kind::ScheduledTasks, environment_id)
-            }
-
-            // Retained for this computer's server.
-            Update::NetworkAccessChanged(_) => Key::local(Kind::NetworkAccess),
-            Update::LinkedEnvironmentsSetting(_) => Key::local(Kind::LinkedEnvironments),
-            Update::LimitRecoverySettings(_) => Key::local(Kind::LimitRecovery),
-            Update::WorktrunkSetting(_) => Key::local(Kind::Worktrunk),
-            Update::TextGenerationSettings(_) => Key::local(Kind::TextGeneration),
-            Update::AccessRequestsChanged(_) => Key::local(Kind::AccessRequests),
-
-            // One-off. The snapshot is what `replay` makes; nobody publishes one.
-            Update::Snapshot(_)
-            // The selected thread's details, streamed once the window selects it.
-            | Update::TranscriptLoaded { .. }
-            | Update::ItemUpserted { .. }
-            | Update::AssistantDelta { .. }
-            | Update::TasksLoaded { .. }
-            | Update::SubagentRunLoaded { .. }
-            | Update::ContextLoaded { .. }
-            | Update::BackgroundWorkLoaded { .. }
-            | Update::Checkpoints { .. }
-            | Update::QueueLoaded { .. }
-            | Update::LinkedRead { .. }
-            // Answers, errors, notices and progress.
-            | Update::EditorOpened { .. }
-            | Update::UsageRead { .. }
-            | Update::LimitsRead { .. }
-            | Update::IssueLoaded { .. }
-            | Update::DiffLoaded { .. }
-            | Update::Import(_)
-            | Update::AddEnvironmentFinished { .. }
-            | Update::ProjectCreateFailed { .. }
-            | Update::ActionFailed { .. }
-            | Update::DirectoryBrowsed { .. }
-            | Update::LinksLoaded(_)
-            | Update::TextGenerationModelSaveFailed(_)
-            | Update::TitleRegenerationNotice(_)
-            | Update::PairingLinkCreated(_)
-            | Update::MachinesDiscovered(_)
-            | Update::LinkEnvironmentFinished { .. }
-            | Update::DraftWorktreesRead { .. }
-            | Update::RefsLoaded { .. }
-            | Update::DirectoryListed { .. }
-            | Update::FileRead { .. }
-            | Update::ScheduledTaskActionDone { .. }
-            | Update::ArchivedLoaded { .. }
-            | Update::GitStatusLoaded { .. }
-            | Update::GitActionProgress { .. }
-            | Update::GitActionFinished { .. }
-            | Update::McpSignInStarted { .. }
-            | Update::McpSignInCompleted { .. }
-            | Update::OpenUrl(_)
-            | Update::AttachmentLoaded { .. }
-            | Update::EntriesSearched { .. }
-            | Update::PaletteFilesSearched { .. }
-            | Update::ThreadsSearched { .. }
-            | Update::LaunchFailed { .. }
-            | Update::ProviderUpdateFinished { .. } => return true,
-        };
-        if let Some(id) = &key.environment
-            && !self.admitted.contains(id)
-        {
-            return false;
         }
-        self.values.insert(key, update.clone());
         true
     }
 
@@ -284,10 +252,22 @@ impl Retained {
             .map(|p| p.id.clone())
             .collect();
         self.forget_projects(&gone);
+        // Threads whose project was never held.
+        let theirs = &self.thread_environments;
+        self.snapshot
+            .threads
+            .retain(|t| theirs.get(&t.id) != Some(id));
+        self.archived
+            .retain(|thread, _| theirs.get(thread) != Some(id));
+        self.thread_environments.retain(|_, env| env != id);
     }
 
     fn forget_projects(&mut self, gone: &HashSet<ProjectId>) {
         self.snapshot.projects.retain(|p| !gone.contains(&p.id));
+        let threads = self.snapshot.threads.iter().chain(self.archived.values());
+        for thread in threads.filter(|t| gone.contains(&t.project_id)) {
+            self.thread_environments.remove(&thread.id);
+        }
         self.snapshot
             .threads
             .retain(|t| !gone.contains(&t.project_id));
@@ -295,58 +275,128 @@ impl Retained {
     }
 }
 
-/// Whether two retained updates carry the same value for the same environment. Anything that
-/// cannot be compared is different.
-fn same_value(held: &Update, next: &Update) -> bool {
-    use Update::*;
-    match (held, next) {
-        (NetworkAccessChanged(x), NetworkAccessChanged(y)) => x == y,
-        (LinkedEnvironmentsSetting(x), LinkedEnvironmentsSetting(y)) => x == y,
-        (LimitRecoverySettings(x), LimitRecoverySettings(y)) => x == y,
-        (WorktrunkSetting(x), WorktrunkSetting(y)) => x == y,
-        (TextGenerationSettings(x), TextGenerationSettings(y)) => x == y,
-        (AccessRequestsChanged(x), AccessRequestsChanged(y)) => x == y,
-        (
-            EditorConfig {
-                environment_id: a,
-                config: x,
-            },
-            EditorConfig {
-                environment_id: b,
-                config: y,
-            },
-        ) => a == b && x == y,
-        (
-            ProviderSettings {
-                environment_id: a,
-                settings: x,
-            },
-            ProviderSettings {
-                environment_id: b,
-                settings: y,
-            },
-        ) => a == b && x == y,
-        (
-            MachineAccess {
-                environment_id: a,
-                access: x,
-            },
-            MachineAccess {
-                environment_id: b,
-                access: y,
-            },
-        ) => a == b && x == y,
-        (
-            ScheduledTasksChanged {
-                environment_id: a,
-                tasks: x,
-            },
-            ScheduledTasksChanged {
-                environment_id: b,
-                tasks: y,
-            },
-        ) => a == b && x == y,
-        _ => false,
+/// What [`Retained`] does with an update.
+enum Class<'a> {
+    Snapshot(Change<'a>),
+    /// Kept in place of the earlier value of its kind, from the same environment (`None` for
+    /// this computer's server).
+    Retained(Option<&'a EnvironmentId>, Value<'a>),
+    OneOff,
+}
+
+/// A change to the snapshot.
+enum Change<'a> {
+    Environment(&'a Environment),
+    EnvironmentRemoved(&'a EnvironmentId),
+    /// An environment's first set of projects.
+    Projects(&'a EnvironmentId, &'a [Project]),
+    Project(&'a Project),
+    ProjectRemoved(&'a ProjectId),
+    Thread(&'a ThreadShell),
+    ThreadRemoved(&'a ThreadId),
+    Catalog(&'a EnvironmentId, &'a Catalog),
+}
+
+fn classify(update: &Update) -> Class<'_> {
+    use Class::{OneOff, Retained, Snapshot};
+    // No catch-all arm: a new update has to be classified here to compile.
+    match update {
+        // In the snapshot.
+        Update::EnvironmentUpserted(environment) => Snapshot(Change::Environment(environment)),
+        Update::EnvironmentRemoved(id) => Snapshot(Change::EnvironmentRemoved(id)),
+        Update::InitialProjects {
+            environment_id,
+            projects,
+        } => Snapshot(Change::Projects(environment_id, projects)),
+        Update::ProjectUpserted(project) => Snapshot(Change::Project(project)),
+        Update::ProjectRemoved(id) => Snapshot(Change::ProjectRemoved(id)),
+        Update::ThreadUpserted(shell) => Snapshot(Change::Thread(shell)),
+        Update::ThreadRemoved(id) => Snapshot(Change::ThreadRemoved(id)),
+        Update::ProvidersUpdated {
+            environment_id,
+            catalog,
+        } => Snapshot(Change::Catalog(environment_id, catalog)),
+
+        // Retained for each environment.
+        Update::EditorConfig {
+            environment_id,
+            config,
+        } => Retained(Some(environment_id), Value::EditorConfig(config)),
+        Update::ProviderSettings {
+            environment_id,
+            settings,
+        } => Retained(Some(environment_id), Value::ProviderSettings(settings)),
+        Update::MachineAccess {
+            environment_id,
+            access,
+        } => Retained(Some(environment_id), Value::MachineAccess(access)),
+        Update::ScheduledTasksChanged {
+            environment_id,
+            tasks,
+        } => Retained(Some(environment_id), Value::ScheduledTasks(tasks)),
+
+        // Retained for this computer's server.
+        Update::NetworkAccessChanged(access) => Retained(None, Value::NetworkAccess(access)),
+        Update::LinkedEnvironmentsSetting(on) => Retained(None, Value::LinkedEnvironments(on)),
+        Update::LimitRecoverySettings(settings) => {
+            Retained(None, Value::LimitRecovery(settings))
+        }
+        Update::WorktrunkSetting(on) => Retained(None, Value::Worktrunk(on)),
+        Update::TextGenerationSettings(settings) => {
+            Retained(None, Value::TextGeneration(settings))
+        }
+        Update::AccessRequestsChanged(requests) => {
+            Retained(None, Value::AccessRequests(requests))
+        }
+
+        // One-off. The snapshot is what `replay` makes; nobody publishes one.
+        Update::Snapshot(_)
+        // The selected thread's details, streamed once the window selects it.
+        | Update::TranscriptLoaded { .. }
+        | Update::ItemUpserted { .. }
+        | Update::AssistantDelta { .. }
+        | Update::TasksLoaded { .. }
+        | Update::SubagentRunLoaded { .. }
+        | Update::ContextLoaded { .. }
+        | Update::BackgroundWorkLoaded { .. }
+        | Update::Checkpoints { .. }
+        | Update::QueueLoaded { .. }
+        | Update::LinkedRead { .. }
+        // Answers, errors, notices and progress.
+        | Update::EditorOpened { .. }
+        | Update::UsageRead { .. }
+        | Update::LimitsRead { .. }
+        | Update::IssueLoaded { .. }
+        | Update::DiffLoaded { .. }
+        | Update::Import(_)
+        | Update::AddEnvironmentFinished { .. }
+        | Update::ProjectCreateFailed { .. }
+        | Update::ActionFailed { .. }
+        | Update::DirectoryBrowsed { .. }
+        | Update::LinksLoaded(_)
+        | Update::TextGenerationModelSaveFailed(_)
+        | Update::TitleRegenerationNotice(_)
+        | Update::PairingLinkCreated(_)
+        | Update::MachinesDiscovered(_)
+        | Update::LinkEnvironmentFinished { .. }
+        | Update::DraftWorktreesRead { .. }
+        | Update::RefsLoaded { .. }
+        | Update::DirectoryListed { .. }
+        | Update::FileRead { .. }
+        | Update::ScheduledTaskActionDone { .. }
+        | Update::ArchivedLoaded { .. }
+        | Update::GitStatusLoaded { .. }
+        | Update::GitActionProgress { .. }
+        | Update::GitActionFinished { .. }
+        | Update::McpSignInStarted { .. }
+        | Update::McpSignInCompleted { .. }
+        | Update::OpenUrl(_)
+        | Update::AttachmentLoaded { .. }
+        | Update::EntriesSearched { .. }
+        | Update::PaletteFilesSearched { .. }
+        | Update::ThreadsSearched { .. }
+        | Update::LaunchFailed { .. }
+        | Update::ProviderUpdateFinished { .. } => OneOff,
     }
 }
 
