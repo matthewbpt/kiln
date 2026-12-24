@@ -390,3 +390,12 @@ fn the_palette_switches_views_for_the_keyboard(cx: &mut TestAppContext) {
         assert!(shown(cx, window, id), "{command}");
     }
 }
+
+#[gpui_kit::test]
+fn find_goes_to_the_conversation_which_is_what_it_searches(cx: &mut TestAppContext) {
+    let (window, _, _, _, _) = terminal_thread(cx);
+    running(cx, "> ");
+    step_in(cx, window, &|window, cx| window.press("secondary-f", cx));
+    assert!(shown(cx, window, "transcript"));
+    assert!(!shown(cx, window, "agent-terminal"));
+}

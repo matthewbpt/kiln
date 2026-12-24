@@ -1650,3 +1650,214 @@ async fn cli_sessions_are_listed_imported_and_shown_as_a_thread() {
     assert_eq!(shown.id.as_str(), "import:claudeAgent:sess-1");
     launched.shutdown().await;
 }
+
+/// Settings whose Claude is the server tests' stand-in CLI, which records each launch in a
+/// numbered folder of `launches`.
+fn stand_in_claude(home: &std::path::Path, launches: &std::path::Path) {
+    let program = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../kiln-server/tests/support/stand-in-claude"
+    );
+    let settings = serde_json::json!({"providerInstances": {
+        "claudeAgent": {
+            "driver": "claudeAgent",
+            "config": {"binaryPath": program},
+            "environment": [{"name": "KILN_STAND_IN", "sensitive": false,
+                             "value": launches.display().to_string()}],
+        },
+        "codex": {"driver": "codex", "config": {"binaryPath": "/usr/bin/false"}},
+    }});
+    std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+}
+
+/// How often the stand-in was started for the user, rather than to be probed.
+fn interactive_launches(launches: &std::path::Path) -> usize {
+    (1..)
+        .map(|n: u32| launches.join(n.to_string()))
+        .take_while(|dir| dir.exists())
+        .filter(|dir| {
+            let args = std::fs::read_to_string(dir.join("args")).unwrap_or_default();
+            !args.contains("stream-json")
+        })
+        .count()
+}
+
+async fn serve(home: &std::path::Path, label: &str) -> kiln_server::RunningServer {
+    let mut options = ServerOptions::new(home.to_path_buf());
+    options.host = "127.0.0.1".into();
+    options.port = 0;
+    options.label = Some(label.into());
+    let app = App::open(options).unwrap();
+    let registry = app.default_registry();
+    within("starting a server", app.serve(registry))
+        .await
+        .unwrap()
+}
+
+fn terminal_launch(thread: &str, environment: &Environment, model: ModelSelection) -> Command {
+    Command::LaunchThread {
+        thread_id: ThreadId::new(thread),
+        message_id: ItemId::new(format!("message-{thread}")),
+        environment_id: environment.id.clone(),
+        target: LaunchTarget::NoProject,
+        text: "look around".into(),
+        model,
+        runtime_mode: RuntimeMode::FullAccess,
+        workspace: WorkspacePlan::Root { branch: None },
+        attachments: Vec::new(),
+        surface: Surface::Terminal,
+    }
+}
+
+/// The app's machine and another one, with what each says of its Terminal threads.
+async fn both_machines(rx: &async_channel::Receiver<Update>) -> [Environment; 2] {
+    let mut found = [None, None];
+    next(rx, |update| {
+        for (slot, label) in found.iter_mut().zip(["Local", "Build box"]) {
+            if let Some(environment) = connected(update, label) {
+                *slot = environment
+                    .terminal_threads
+                    .is_some()
+                    .then_some(environment);
+            }
+        }
+        match &found {
+            [Some(local), Some(remote)] => Some([local.clone(), remote.clone()]),
+            _ => None,
+        }
+    })
+    .await
+}
+
+/// The process of the CLI a thread's pane shows. `missing`: whether the pane first heard that
+/// there is none yet.
+async fn attached_pid(link: &kiln_app::terminal::remote::RemoteLink) -> (i64, bool) {
+    use kiln_app::terminal::remote::RemoteEvent;
+    use kiln_protocol::terminal::TerminalAttachStreamEvent as Event;
+    let mut missing = false;
+    loop {
+        match within("the terminal", link.events.recv()).await.unwrap() {
+            RemoteEvent::Missing => missing = true,
+            RemoteEvent::Stream(Event::Snapshot { snapshot }) => {
+                return (snapshot.pid.expect("it runs").into(), missing);
+            }
+            RemoteEvent::Stream(_) => {}
+        }
+    }
+}
+
+/// The app beside a `kiln-server` of its own home, and a second machine. (A server inside the app
+/// stops with it, and its CLIs too.)
+#[tokio::test]
+async fn a_terminal_threads_cli_is_still_there_when_the_app_is_opened_again() {
+    let (local_home, remote_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let launches = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    stand_in_claude(local_home.path(), launches[0].path());
+    stand_in_claude(remote_home.path(), launches[1].path());
+    let local_server = serve(local_home.path(), "This Mac").await;
+    let remote_server = serve(remote_home.path(), "Build box").await;
+    let code = issue_pairing_credential(remote_home.path(), PairingOptions::default())
+        .unwrap()
+        .credential;
+    let open_app = || {
+        let mut options = local_options(local_home.path());
+        options.port = local_server.local_addr().port();
+        launch(tokio::runtime::Handle::current(), options)
+    };
+    let request = |environment: &Environment, thread: &str| kiln_app::backend::TerminalRequest {
+        environment_id: environment.id.clone(),
+        thread_id: ThreadId::new(thread),
+        terminal_id: kiln_protocol::terminal::AGENT_TERMINAL_ID.into(),
+        cwd: String::new(),
+        cols: 80,
+        rows: 24,
+    };
+    let threads = ["t-local", "t-remote"];
+
+    let app = within("opening the app", open_app()).await.unwrap();
+    let rx = app.backend.subscribe();
+    app.backend.execute(Command::AddEnvironment {
+        target: remote_server.local_addr().to_string(),
+        code: Some(code),
+    });
+    let machines = both_machines(&rx).await;
+    let mut pids = Vec::new();
+    for (machine, thread) in machines.iter().zip(threads) {
+        // The pane opens with the thread, before there is a CLI to attach to.
+        let link = app.backend.open_terminal(request(machine, thread)).unwrap();
+        let first = within("asking for the terminal", link.events.recv()).await;
+        assert!(matches!(
+            first.unwrap(),
+            kiln_app::terminal::remote::RemoteEvent::Missing
+        ));
+        app.backend
+            .execute(terminal_launch(thread, machine, claude()));
+        let start_error = next(&rx, |u| match u {
+            Update::CliLaunched {
+                thread_id,
+                start_error,
+            } if thread_id.as_str() == thread => Some(start_error.clone()),
+            Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
+            _ => None,
+        })
+        .await;
+        assert_eq!(start_error, None);
+        pids.push(attached_pid(&link).await.0);
+    }
+    within("closing the app", app.shutdown()).await;
+    drop(rx);
+
+    let app = within("opening the app again", open_app()).await.unwrap();
+    let rx = app.backend.subscribe();
+    let machines = both_machines(&rx).await;
+    for ((machine, thread), pid) in machines.iter().zip(threads).zip(pids) {
+        // A new subscriber hears of the threads known by now.
+        let rx = app.backend.subscribe();
+        next(&rx, |u| match u {
+            Update::ThreadUpserted(shell) => (shell.id.as_str() == thread).then_some(()),
+            Update::Snapshot(known) => known
+                .threads
+                .iter()
+                .any(|shell| shell.id.as_str() == thread)
+                .then_some(()),
+            _ => None,
+        })
+        .await;
+        app.backend.execute(Command::LoadSurface {
+            thread_id: ThreadId::new(thread),
+        });
+        let surface = next(&rx, |u| match u {
+            Update::SurfaceLoaded { thread_id, surface } if thread_id.as_str() == thread => {
+                Some(*surface)
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(surface, Some(Surface::Terminal));
+        let link = app.backend.open_terminal(request(machine, thread)).unwrap();
+        assert_eq!(attached_pid(&link).await, (pid, false));
+    }
+    for launches in &launches {
+        assert_eq!(interactive_launches(launches.path()), 1);
+    }
+
+    // What the server refuses is said in its own words.
+    let codex = ModelSelection::new(ProviderKind::Codex, "gpt-5.5-codex");
+    app.backend
+        .execute(terminal_launch("t-codex", &machines[0], codex));
+    let refusal = next(&rx, |u| match u {
+        Update::LaunchFailed { message, .. } => Some(message.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        refusal,
+        "Terminal threads are not available for this provider."
+    );
+
+    within("closing the app", app.shutdown()).await;
+    within("stopping the servers", async {
+        tokio::join!(local_server.shutdown(), remote_server.shutdown())
+    })
+    .await;
+}

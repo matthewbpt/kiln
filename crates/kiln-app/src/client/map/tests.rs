@@ -979,6 +979,46 @@ fn the_workspace_choices_map_to_the_three_launch_strategies() {
 }
 
 #[test]
+fn a_terminal_threads_first_send_becomes_kilns_own_launch_input() {
+    let mut command = launch(WorkspacePlan::Worktree {
+        base_ref: "main".into(),
+        branch: None,
+        start_from_origin: false,
+    });
+    let input = |command: &Command| {
+        serde_json::to_value(terminal_launch_input(command, &ProjectId::new("p1")).unwrap())
+            .unwrap()
+    };
+    let sent = input(&command);
+    assert_eq!(sent["threadId"], "t9");
+    assert_eq!(sent["title"], "fix the sidebar");
+    assert_eq!(sent["initialMessage"], "fix the sidebar\nplease");
+    assert_eq!(sent["runtimeMode"], "approval-required");
+    assert_eq!(
+        sent["workspaceStrategy"],
+        json!({"type": "worktree", "baseRef": "main"})
+    );
+
+    // The first message is optional.
+    if let Command::LaunchThread { text, .. } = &mut command {
+        text.clear();
+    }
+    assert_eq!(input(&command).get("initialMessage"), None);
+}
+
+#[test]
+fn a_servers_terminal_threads_are_read_from_its_capabilities() {
+    let support = |capabilities: serde_json::Value| {
+        terminal_threads(&serde_json::from_value(capabilities).unwrap())
+    };
+    let kiln = support(json!({"kilnTerminalThreads": {"drivers": ["claudeAgent"]}}));
+    assert_eq!(kiln.unwrap().drivers, ["claudeAgent"]);
+    // A real T3 server, and an older Kiln.
+    assert_eq!(support(json!({"repositoryIdentity": true})), None);
+    assert_eq!(support(json!({"kilnTerminalThreads": true})), None);
+}
+
+#[test]
 fn a_launch_goes_into_the_project_the_server_named_when_there_is_no_project() {
     let mut command = launch(WorkspacePlan::Root { branch: None });
     if let Command::LaunchThread { target, .. } = &mut command {

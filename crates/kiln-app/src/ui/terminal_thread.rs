@@ -78,15 +78,17 @@ fn choice(
                 .cursor_pointer()
                 .border_1()
                 .border_color(transparent_black())
-                .focus_visible(|s| s.border_color(tokens.primary))
                 .map(|d| {
                     if option.selected {
-                        d.bg(tokens.background).text_color(tokens.foreground)
+                        d.bg(tokens.background)
+                            .border_color(tokens.border)
+                            .text_color(tokens.foreground)
                     } else {
                         d.text_color(tokens.muted_foreground)
                             .hover(|s| s.text_color(tokens.foreground))
                     }
                 })
+                .focus_visible(|s| s.border_color(tokens.primary))
                 .on_click(cx.listener(move |this, _, window, cx| pick(this, ix, window, cx)))
                 .child(Icon::new(option.icon).xsmall())
                 .child(option.label)
