@@ -34,7 +34,7 @@ control, and there is no handover, proven exit or resume point to get right.
 | **Mistral Vibe** | Unknown | Signed out here; no hook or MCP flag in `--help` |
 
 **A separate hazard exists today** in Chat threads: if someone runs `claude --resume` on a Kiln thread's
-session, Kiln's next turn drops those terminal turns without a word (§3.1). It deserves its own fix.
+session, Kiln's next turn drops those terminal turns without a word (§3.1). Fixing it is part of this spec, as its own piece (§8).
 
 ## 2. How Orca does it
 
@@ -296,6 +296,7 @@ Only prompts reported by the CLI's own hooks may create runs.
   server-run thread terminal.
 - The desktop app runs *local* terminals in its own process (`TerminalTarget::Local`). The agent terminal must
   use the server path that remote threads use, which also covers remote machines and mobile.
+- `create_threads`, `delegate_task` and `t3_thread_launch` offer no surface choice and always start Chat threads.
 - Claude is launched with the instance's binary, environment and arguments, plus `--session-id`, `--model`,
   `--effort`, `--permission-mode`, `--mcp-config`, `--append-system-prompt` and `--settings` for the hooks.
 
@@ -321,23 +322,40 @@ Kiln is slow or gone, the hook gives up and the CLI carries on.
 | Situation | Behaviour |
 |---|---|
 | CLI exits | The thread stays, showing its last output and a **Resume** button (`claude --resume <id>`) |
-| Kiln restarts | The CLI ends with the server; an open run becomes interrupted. Resume as above |
+| Kiln restarts | The CLI ends with the server and **reopens by itself** when the server starts (below) |
 | Folder trust prompt | The user answers it in the terminal. Its preselected answer is "No, exit", so explain that exit |
 | `/clear` or `/resume` inside the CLI | The session id changes. Follow the new id, so Resume continues what the user last saw, and add a notice |
 | Hooks disabled by policy | The CLI works but Kiln sees nothing. Say so if no hook arrives after a prompt |
 | Archive or delete | Ends the CLI, after confirmation if it is working |
 
+### Reopening after a restart
+
+- The server stores whether each Terminal thread's CLI is *meant* to be running. A Kiln shutdown or crash
+  leaves that set; the user exiting the CLI, or archiving the thread, clears it.
+- On startup, after recovery has marked open runs as interrupted and leftover provider processes are gone,
+  the server starts `claude --resume <id>` for each such thread, a few at a time. No client needs to be
+  open. Each launch gets new hook and MCP tokens.
+- A thread with no prompt yet has no saved session to resume, so it starts again with `--session-id`.
+- A turn that was cut off is **not** continued: the CLI reopens at its prompt, with a notice in the thread.
+  Restarting work by itself could repeat a half-finished command. *How the TUI presents a session killed
+  mid-turn is not tested.*
+- If the CLI exits straight away (trust refused, session gone, signed out), do not retry. Show its output
+  and **Resume**.
+
 ## 8. Phases
 
+Each item is meant to become one or more subtickets.
+
+0. **Stop losing terminal turns in Chat threads (Claude).** Before a turn, compare the transcript's active
+   branch with Kiln's last known message. If a terminal added turns, continue from the newest one and add
+   a notice. Independent of the rest.
 1. **Claude Terminal threads.** The choice at start, the server-run terminal, MCP tools, runs from hooks,
-   status, alerts, checkpoints, subagents, refused messages, Resume.
+   status, alerts, checkpoints, subagents, refused messages, Resume, reopening after a restart.
 2. **Approvals and Stop** from other devices.
 3. **Codex Terminal threads.** The app-server moves to a Unix socket (its own change, tested first), and the
    TUI attaches with `--remote`. Root turns Kiln did not start open runs. Outside messages could be allowed
    here, since they reach the same conversation.
 4. **A default per provider** for new threads.
-
-The Chat-thread fix for lost terminal turns (§3.1) is independent and can ship first.
 
 **Dependencies.** Phase 1 does not need #83: a Terminal thread never has a live structured session. It does
 have to make sure none is ever opened for one.
@@ -373,12 +391,11 @@ Terminal threads already record their turns, so Terminal to Chat would be the ea
 
 ## 11. Decisions
 
-**Made by Matthew:** choose the surface when a thread starts; refuse messages from outside the terminal for
-now.
+Made by Matthew:
 
-**Still open:**
-
-1. **Fix lost terminal turns in Chat threads first?** Recommended: yes, as a separate small change.
-2. **Should an agent be able to start Terminal threads** through Kiln's MCP tools? Recommended: no. Nobody would
-   be at the terminal, and the agent could not send it follow-ups.
-3. **After Kiln restarts, reopen the CLI automatically?** Recommended: no, show Resume.
+1. The surface is chosen when a thread starts.
+2. Messages from outside the terminal are refused for now.
+3. The fix for lost terminal turns in Chat threads stays in this spec and becomes a subticket.
+4. Agents cannot start Terminal threads through Kiln's MCP tools. Nobody would be at the terminal, and the
+   agent could not send follow-ups.
+5. The CLI reopens by itself after Kiln restarts.
