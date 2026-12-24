@@ -59,6 +59,8 @@ mod session;
 #[cfg(test)]
 mod session_harness;
 #[cfg(test)]
+mod session_module_tests;
+#[cfg(test)]
 mod session_tests;
 mod sessions;
 pub mod settings_store;
@@ -837,14 +839,14 @@ impl RunningServer {
         for (thread_id, session) in self.orchestrator.inner.sessions.drain() {
             let orchestrator = self.orchestrator.clone();
             sessions.spawn(async move {
-                orchestrator
-                    .record_session_end(
-                        &kiln_protocol::ids::ThreadId::new(thread_id),
-                        &session,
-                        kiln_protocol::orchestration::ProviderSessionStatus::Stopped,
-                        None,
-                    )
-                    .await;
+                sessions::record_session_end(
+                    &orchestrator,
+                    &kiln_protocol::ids::ThreadId::new(thread_id),
+                    &session,
+                    kiln_protocol::orchestration::ProviderSessionStatus::Stopped,
+                    None,
+                )
+                .await;
                 session.close().await;
             });
         }

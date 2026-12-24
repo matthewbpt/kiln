@@ -1,19 +1,31 @@
 //! Live provider sessions: one per thread, opened by the first turn and reused until the thread's
 //! workspace or provider changes, a model change it cannot take, the session ends, or the server
 //! stops.
+//!
+//! [`run_turn`] is how a turn starts: it opens, resumes or reuses the session, and runs the
+//! pump that carries the session's events into the thread.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use kiln_protocol::ids::{ProviderSessionId, RuntimeRequestId};
+use kiln_domain::{ProviderInput, TurnOutcome, TurnStarted};
+use kiln_protocol::ids::{self, ProviderSessionId, RuntimeRequestId, ThreadId};
+use kiln_protocol::orchestration::{
+    CreationSource, ProviderRef, ProviderSessionStatus, Run, ThreadProjection,
+};
 use kiln_providers::error::{ProviderError, Result};
 use kiln_providers::events::{CodexChildRequestEvent, PrivateDetails, ProviderEvent};
 use kiln_providers::models::ModelSelection;
-use kiln_providers::provider::{ProviderSession, RuntimeRequestResponse, SteerInput, TurnInput};
+use kiln_providers::provider::{
+    McpServerConfig, NativeThread, OpenSessionInput, ProviderSession, RuntimePolicy,
+    RuntimeRequestResponse, SteerInput, TurnInput, TurnMessage,
+};
+use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
-use crate::orchestrator::EventMapper;
+use crate::orchestrator::{EventMapper, Orchestrator, failure};
 
 pub(crate) struct LiveSession {
     pub instance_id: String,
@@ -209,4 +221,659 @@ impl Sessions {
     pub fn drain(&self) -> Vec<(String, Arc<LiveSession>)> {
         self.live.lock().unwrap().drain().collect()
     }
+}
+
+/// One turn to run on a thread's session.
+pub(crate) struct Turn<'a> {
+    /// The thread as it stands, with `run` still starting.
+    pub projection: &'a ThreadProjection,
+    pub run: &'a Run,
+    /// Where the provider works.
+    pub cwd: &'a Path,
+    /// What the provider is sent.
+    pub message: TurnMessage,
+    /// The provider began this turn by itself: it is shown, not sent.
+    pub wake: bool,
+}
+
+/// Finds, opens, resumes or reuses the thread's session and carries the turn through to the
+/// prompt being sent; its events then arrive on the session's pump.
+///
+/// `baseline` is the caller's step between the session being ready and the turn being recorded
+/// as started. It is not run if the session cannot be opened.
+///
+/// An error means the turn never started. A prompt the provider refuses is not one: the run is
+/// failed and this succeeds.
+pub(crate) async fn run_turn(
+    orchestrator: &Orchestrator,
+    turn: Turn<'_>,
+    baseline: impl Future<Output = ()> + Send,
+) -> std::result::Result<(), String> {
+    let Turn {
+        projection,
+        run,
+        cwd,
+        message: turn_message,
+        wake,
+    } = turn;
+    let thread_id = &projection.thread.id;
+    let run_id = &run.id;
+
+    // An imported CLI session that has not run here resumes a transcript the provider may have
+    // deleted since (Claude Code does, after 30 days): then a fresh session is given the
+    // conversation instead.
+    let session_gone = imported_session_gone(orchestrator, projection, run).await;
+    let cleared;
+    let for_session = if session_gone {
+        let mut copy = (*projection).clone();
+        for provider_thread in &mut copy.provider_threads {
+            if Some(&provider_thread.id) == run.provider_thread_id.as_ref() {
+                provider_thread.native_thread_ref = None;
+            }
+        }
+        cleared = copy;
+        &cleared
+    } else {
+        projection
+    };
+    let live = session_for(orchestrator, for_session, run, cwd, wake).await?;
+    let driver = orchestrator
+        .inner
+        .providers
+        .get(&live.instance_id)
+        .map(|s| s.driver.clone())
+        .unwrap_or_default();
+    let provider_turn_id = ids::provider_turn(&driver.as_str().into(), run_id.as_str());
+    live.mapper
+        .lock()
+        .unwrap()
+        .register_turn(provider_turn_id.as_str(), run_id.clone());
+
+    baseline.await;
+
+    let now = orchestrator.now();
+    let session = orchestrator
+        .inner
+        .providers
+        .get(&live.instance_id)
+        .and_then(|spec| {
+            session_record(
+                spec.instance.as_ref(),
+                &spec.driver,
+                &live.provider_session_id,
+                &live.instance_id,
+                cwd,
+                &run.model_selection.model,
+                ProviderSessionStatus::Running,
+                now,
+            )
+        });
+    orchestrator
+        .ingest(
+            thread_id,
+            ProviderInput::TurnStarted(TurnStarted {
+                run_id: run_id.clone(),
+                provider_turn_id: provider_turn_id.clone(),
+                native_turn_ref: None,
+                native_thread_ref: Some(ProviderRef {
+                    driver: driver.as_str().into(),
+                    native_id: Some(live.native_thread_id.clone()),
+                    strength: kiln_protocol::orchestration::NativeRefStrength::Strong,
+                    fingerprint: None,
+                    ordinal: None,
+                }),
+                provider_session: session,
+            }),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+
+    if session_gone {
+        say_session_gone(orchestrator, thread_id, run).await;
+    }
+
+    let input = TurnInput {
+        provider_turn_id: provider_turn_id.to_string(),
+        message: turn_message,
+    };
+    let started = if wake {
+        live.start_wake_turn(input).await
+    } else {
+        live.start_turn(input).await
+    };
+    // The run is already `running`. End it if sending the prompt failed.
+    if let Err(error) = started {
+        let input = ProviderInput::TurnCompleted {
+            run_id: run_id.clone(),
+            outcome: TurnOutcome::Failed(failure(&error.to_string())),
+        };
+        if let Err(error) = orchestrator.ingest(thread_id, input).await {
+            tracing::warn!(%thread_id, %error, "could not fail the run");
+        }
+    }
+    Ok(())
+}
+
+/// Records that a provider session is over (or failed), so clients stop showing it running.
+pub(crate) async fn record_session_end(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    live: &LiveSession,
+    status: ProviderSessionStatus,
+    error: Option<String>,
+) {
+    let input = live
+        .mapper
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ended_session(status, error, orchestrator.now());
+    if let Some(input) = input
+        && let Err(error) = orchestrator.ingest(thread_id, input).await
+    {
+        tracing::debug!(%thread_id, %error, "could not record a provider session's end");
+    }
+}
+
+/// Whether `run` is the first of an imported CLI session whose transcript is gone.
+async fn imported_session_gone(
+    orchestrator: &Orchestrator,
+    projection: &kiln_protocol::orchestration::ThreadProjection,
+    run: &kiln_protocol::orchestration::Run,
+) -> bool {
+    if !projection.thread.id.as_str().starts_with("import:") {
+        return false;
+    }
+    let Some(session) = projection
+        .provider_threads
+        .iter()
+        .filter(|pt| Some(&pt.id) == run.provider_thread_id.as_ref())
+        .find_map(|pt| pt.native_thread_ref.as_ref()?.native_id.clone())
+    else {
+        return false;
+    };
+    !crate::import::sessions::transcript_exists(
+        orchestrator,
+        run.provider_instance_id.as_str(),
+        &session,
+    )
+    .await
+}
+
+/// A notice in the run that the session it continues is not on this computer any more.
+async fn say_session_gone(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    run: &kiln_protocol::orchestration::Run,
+) {
+    let now = orchestrator.now();
+    let item = serde_json::from_value(json!({
+        "id": format!("import:session-gone:{}", run.id),
+        "threadId": thread_id, "runId": run.id, "nodeId": run.root_node_id,
+        "providerThreadId": run.provider_thread_id, "providerTurnId": null,
+        "nativeItemRef": null, "parentItemId": null, "ordinal": 0,
+        "status": "completed", "title": null,
+        "startedAt": now, "completedAt": now, "updatedAt": now,
+        "type": "system_notice", "level": "warning",
+        "message": "The original session is no longer on this computer, so this message starts a new session. It was given the earlier conversation.",
+    }));
+    let Ok(item) = item else { return };
+    let input = ProviderInput::ItemUpdated {
+        run_id: run.id.clone(),
+        item,
+        message: None,
+    };
+    if let Err(error) = orchestrator.ingest(thread_id, input).await {
+        tracing::warn!(%thread_id, %error, "could not note that the session is gone");
+    }
+}
+
+/// The thread's live session, opening (or reopening) it when needed.
+async fn session_for(
+    orchestrator: &Orchestrator,
+    projection: &kiln_protocol::orchestration::ThreadProjection,
+    run: &kiln_protocol::orchestration::Run,
+    cwd: &std::path::Path,
+    wake: bool,
+) -> std::result::Result<Arc<LiveSession>, String> {
+    let thread = &projection.thread;
+    let instance_id = run.provider_instance_id.to_string();
+    if let Some(live) = orchestrator.inner.sessions.get(thread.id.as_str()) {
+        // A wake shows what the open session already did: reopening would lose it.
+        if live.instance_id == instance_id
+            && live.cwd == cwd
+            && (wake || follow_selection(&live, projection, &run.model_selection).await?)
+        {
+            return Ok(live);
+        }
+        orchestrator
+            .inner
+            .sessions
+            .remove_if(thread.id.as_str(), &live);
+        record_session_end(
+            orchestrator,
+            &thread.id,
+            &live,
+            ProviderSessionStatus::Stopped,
+            None,
+        )
+        .await;
+        live.close().await;
+    }
+    let spec = orchestrator
+        .inner
+        .providers
+        .get(&instance_id)
+        .ok_or_else(|| format!("Provider instance {instance_id} is not available."))?;
+    let provider_session_id = Orchestrator::provider_session_id(&thread.id, &instance_id);
+    let native = projection
+        .provider_threads
+        .iter()
+        .filter(|pt| Some(&pt.id) == run.provider_thread_id.as_ref())
+        .find_map(|pt| pt.native_thread_ref.as_ref()?.native_id.clone())
+        .map(NativeThread::Resume)
+        .unwrap_or_else(NativeThread::start_new);
+    // A rewound (or just finished) Claude thread resumes at its head, not at the newest
+    // message in its transcript, which a rollback may have discarded.
+    let resume_session_at = match (&native, spec.driver == "claudeAgent") {
+        (NativeThread::Resume(_), true) => projection
+            .provider_threads
+            .iter()
+            .filter(|pt| Some(&pt.id) == run.provider_thread_id.as_ref())
+            .find_map(|pt| pt.native_conversation_head_ref.as_ref()?.native_id.clone()),
+        _ => None,
+    };
+    let mcp = orchestrator.inner.mcp_endpoint.get().map(|endpoint| {
+        orchestrator.inner.mcp_tokens.revoke_thread(&thread.id);
+        let mut grant = kiln_mcp::TokenGrant::new(
+            orchestrator.environment_id(),
+            kiln_mcp::ThreadCaller {
+                thread_id: thread.id.clone(),
+                project_id: thread.project_id.clone(),
+                provider_session_id: provider_session_id.to_string(),
+            },
+            kiln_mcp::Modes {
+                runtime_mode: thread.runtime_mode,
+                interaction_mode: thread.interaction_mode,
+            },
+        );
+        // Claude can hold its thread in Working for background work (`t3_background_wait`).
+        if spec.driver == "claudeAgent" {
+            grant = grant.with_capability(kiln_mcp::Capability::BackgroundWait);
+        }
+        // An agent in a thread a peer link started stays within that link's fence.
+        if let Some(origin) = &thread.link_origin {
+            grant = grant.with_link_origin(origin.clone());
+        }
+        let issued = orchestrator.inner.mcp_tokens.issue(grant);
+        McpServerConfig {
+            endpoint: endpoint.clone(),
+            authorization_header: issued.authorization_header,
+        }
+    });
+    // A new native session for a thread that already has turns knows none of them: it is given
+    // the transcript (T3 hands it a `full_thread_summary` context handoff).
+    let append_system_prompt = match native {
+        NativeThread::Start(_) => crate::import::transcript::preamble(projection, run),
+        NativeThread::Resume(_) => None,
+    };
+    let selection = provider_model_selection(&run.model_selection);
+    let input = OpenSessionInput {
+        thread_id: thread.id.to_string(),
+        cwd: cwd.to_path_buf(),
+        model_selection: selection.clone(),
+        runtime_policy: RuntimePolicy {
+            runtime_mode: runtime_mode(thread.runtime_mode),
+            interaction_mode: interaction_mode(thread.interaction_mode),
+        },
+        native_thread: native,
+        mcp,
+        additional_directories: Vec::new(),
+        append_system_prompt,
+        title: Some(thread.title.clone()),
+        resume_session_at,
+    };
+    // Before a thread is resumed, nothing of an earlier run may still be working in it.
+    orchestrator.inner.providers.processes().recover().await;
+    let (session, mut events) = spec
+        .instance
+        .adapter()
+        .open_session(input)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mapper = EventMapper::new(
+        thread.id.clone(),
+        spec.driver.as_str().into(),
+        provider_session_id.clone(),
+    );
+    let mut mapper = mapper;
+    if let Some(record) = session_record(
+        spec.instance.as_ref(),
+        &spec.driver,
+        &provider_session_id,
+        &instance_id,
+        cwd,
+        &run.model_selection.model,
+        ProviderSessionStatus::Starting,
+        orchestrator.now(),
+    ) {
+        mapper.set_session(record);
+    }
+    let live = Arc::new(LiveSession::new(
+        instance_id,
+        provider_session_id,
+        cwd.to_path_buf(),
+        selection,
+        session,
+        mapper,
+    ));
+    orchestrator
+        .inner
+        .sessions
+        .insert(thread.id.as_str(), live.clone());
+    let pump = {
+        let (orchestrator, live, thread_id) =
+            (orchestrator.clone(), live.clone(), thread.id.clone());
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                let now = orchestrator.now();
+                if let kiln_providers::events::ProviderEvent::WakeRequested { notice, detail } =
+                    &event
+                {
+                    dispatch_wake(
+                        &orchestrator,
+                        &thread_id,
+                        serde_json::json!(notice),
+                        detail.as_deref(),
+                        CreationSource::Provider,
+                    )
+                    .await;
+                    continue;
+                }
+                if let kiln_providers::events::ProviderEvent::CodexSubagentWake { subagent } =
+                    &event
+                {
+                    let (notice, detail) = codex_subagent_wake(subagent);
+                    dispatch_wake(
+                        &orchestrator,
+                        &thread_id,
+                        notice,
+                        Some(&detail),
+                        CreationSource::Server,
+                    )
+                    .await;
+                    continue;
+                }
+                if let kiln_providers::events::ProviderEvent::UsageLimitsUpdated { windows } =
+                    &event
+                {
+                    orchestrator.inner.providers.record_usage(
+                        &live.instance_id,
+                        windows,
+                        &now.to_string(),
+                    );
+                }
+                if is_dismissed_sign_in_notice(&event, &orchestrator.inner.home) {
+                    continue;
+                }
+                // Before the request is published, so whoever sees it can ask.
+                orchestrator
+                    .inner
+                    .sessions
+                    .remember(&live.provider_session_id, &event);
+                let (target, inputs) = live.mapper.lock().unwrap().map_routed(event, now);
+                for input in inputs {
+                    if let Err(error) = orchestrator.ingest(&target, input).await {
+                        tracing::warn!(%thread_id, %error, "provider input rejected");
+                    }
+                }
+            }
+            // The session ended: whatever turn it was running ended with it.
+            orchestrator
+                .inner
+                .sessions
+                .remove_if(thread_id.as_str(), &live);
+            let open = live.mapper.lock().unwrap().open_runs();
+            let (status, last_error) = if open.is_empty() {
+                (ProviderSessionStatus::Stopped, None)
+            } else {
+                (
+                    ProviderSessionStatus::Error,
+                    Some("The provider session ended before the turn finished.".to_owned()),
+                )
+            };
+            record_session_end(&orchestrator, &thread_id, &live, status, last_error).await;
+            for run_id in open {
+                let input = ProviderInput::TurnCompleted {
+                    run_id,
+                    outcome: TurnOutcome::Failed(failure(
+                        "The provider session ended before the turn finished.",
+                    )),
+                };
+                let _ = orchestrator.ingest(&thread_id, input).await;
+            }
+        })
+    };
+    live.set_pump(pump.abort_handle());
+    Ok(live)
+}
+
+/// A provider session's record, as attached to a thread.
+#[allow(clippy::too_many_arguments)]
+fn session_record(
+    instance: &dyn kiln_providers::provider::ProviderInstance,
+    driver: &str,
+    id: &kiln_protocol::ids::ProviderSessionId,
+    instance_id: &str,
+    cwd: &std::path::Path,
+    model: &str,
+    status: ProviderSessionStatus,
+    now: kiln_protocol::time::Timestamp,
+) -> Option<kiln_protocol::orchestration::ProviderSession> {
+    let capabilities = serde_json::to_value(instance.adapter().capabilities())
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())?;
+    Some(kiln_protocol::orchestration::ProviderSession {
+        id: id.clone(),
+        driver: driver.into(),
+        provider_instance_id: instance_id.into(),
+        status,
+        cwd: cwd.display().to_string(),
+        model: Some(model.to_owned()),
+        capabilities,
+        extension_statuses: None,
+        startup_phase: None,
+        startup_phase_thread_id: None,
+        created_at: now,
+        updated_at: now,
+        last_error: None,
+    })
+}
+
+/// The notice and detail of the wake a finished Codex subagent causes.
+fn codex_subagent_wake(subagent: &kiln_providers::events::CodexSubagent) -> (Value, String) {
+    use kiln_providers::background::{BackgroundKind, BackgroundReport, NoticeOutcome, WakeNotice};
+    let (status, outcome) = if subagent.status == kiln_providers::events::ItemStatus::Failed {
+        ("failed", NoticeOutcome::Failed)
+    } else {
+        ("completed", NoticeOutcome::Completed)
+    };
+    let id = ids::node_from_provider_item(&"codex".into(), &subagent.native_item_id);
+    let label = [
+        subagent.title.as_deref().unwrap_or_default(),
+        &subagent.prompt,
+    ]
+    .into_iter()
+    .map(str::trim)
+    .find(|label| !label.is_empty())
+    .unwrap_or(id.as_str());
+    let mut detail = format!("Subagent {status}: {label}");
+    if let Some(result) = subagent
+        .result
+        .as_deref()
+        .map(str::trim)
+        .filter(|result| !result.is_empty())
+    {
+        detail.push_str("\n\nResult:\n");
+        detail.push_str(result);
+    }
+    let notice = WakeNotice::from_reports(&[BackgroundReport {
+        kind: BackgroundKind::Subagent,
+        label: Some(label.to_owned()),
+        outcome,
+        exit_code: None,
+    }]);
+    let mut notice = serde_json::json!(notice);
+    notice["source"]["childThreadId"] = serde_json::json!(ids::subagent_thread(
+        &"codex".into(),
+        &subagent.native_thread_id,
+    ));
+    (notice, detail)
+}
+
+/// The provider began a turn on its own (background work reported back): a message for it
+/// starts a run, at once on an idle thread or after the active one
+/// (`ProviderContinuationService.dispatchContinuation`). Its text is what the provider said
+/// about it; its notification is what the transcript shows.
+async fn dispatch_wake(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    notice: Value,
+    detail: Option<&str>,
+    source: CreationSource,
+) {
+    let message_id = format!("message:provider-continuation:{}", uuid::Uuid::new_v4());
+    let command = serde_json::from_value(serde_json::json!({
+        "type": "message.dispatch",
+        "commandId": format!("provider-continuation:{message_id}"),
+        "threadId": thread_id,
+        "messageId": message_id,
+        "text": detail.unwrap_or("Background task completed."),
+        "notification": notice,
+        "attachments": [],
+        "dispatchMode": {"type": "queue_after_active"},
+        "createdBy": "agent",
+        "creationSource": source,
+    }));
+    let command = match command {
+        Ok(command) => command,
+        Err(error) => {
+            tracing::warn!(%thread_id, %error, "wake message does not decode");
+            return;
+        }
+    };
+    if let Err(error) = orchestrator.dispatch(command).await {
+        tracing::warn!(%thread_id, %error, "could not start the provider's wake turn");
+    }
+}
+
+fn runtime_mode(
+    mode: kiln_protocol::orchestration::RuntimeMode,
+) -> kiln_providers::provider::RuntimeMode {
+    use kiln_protocol::orchestration::RuntimeMode as Wire;
+    use kiln_providers::provider::RuntimeMode as Provider;
+    match mode {
+        Wire::ApprovalRequired => Provider::ApprovalRequired,
+        Wire::AutoAcceptEdits => Provider::AutoAcceptEdits,
+        Wire::Auto => Provider::Auto,
+        Wire::FullAccess => Provider::FullAccess,
+    }
+}
+
+fn interaction_mode(
+    mode: kiln_protocol::orchestration::InteractionMode,
+) -> kiln_providers::provider::InteractionMode {
+    use kiln_protocol::orchestration::InteractionMode as Wire;
+    use kiln_providers::provider::InteractionMode as Provider;
+    match mode {
+        Wire::Default => Provider::Default,
+        Wire::Plan => Provider::Plan,
+    }
+}
+
+/// Brings the open session to the run's model and options. `false`: it must be reopened.
+async fn follow_selection(
+    live: &LiveSession,
+    projection: &kiln_protocol::orchestration::ThreadProjection,
+    selection: &kiln_protocol::orchestration::ModelSelection,
+) -> std::result::Result<bool, String> {
+    let wanted = provider_model_selection(selection);
+    let current = live.selection();
+    if wanted == current {
+        return Ok(true);
+    }
+    match live.apply_model_selection(wanted.clone()).await {
+        Ok(()) => Ok(true),
+        Err(ProviderError::Unsupported { .. }) => {
+            let working = projection.provider_threads.iter().any(|provider| {
+                provider.provider_instance_id.as_str() == live.instance_id
+                    && provider
+                        .pending_background_tasks
+                        .as_ref()
+                        .is_some_and(|tasks| !tasks.is_empty())
+            });
+            if !working {
+                return Ok(false);
+            }
+            // Reopening would end the background work: the old options stay for this turn, with
+            // the new model if the session takes that alone.
+            let model_only = kiln_providers::models::ModelSelection {
+                model: wanted.model,
+                options: current.options.clone(),
+            };
+            if model_only != current
+                && let Err(error) = live.apply_model_selection(model_only).await
+            {
+                tracing::debug!(%error, "the model changes once the background work ends");
+            }
+            Ok(true)
+        }
+        // The session may have taken part of the change, so what it runs with is unknown: a
+        // reopened one is not.
+        Err(error) => {
+            tracing::warn!(%error, "could not change the open session's model; reopening it");
+            Ok(false)
+        }
+    }
+}
+
+fn provider_model_selection(
+    selection: &kiln_protocol::orchestration::ModelSelection,
+) -> kiln_providers::models::ModelSelection {
+    let mut out = kiln_providers::models::ModelSelection::new(selection.model.clone());
+    if let Some(Value::Array(options)) = &selection.options {
+        for option in options {
+            let (Some(id), value) = (option["id"].as_str(), &option["value"]) else {
+                continue;
+            };
+            match value {
+                Value::String(v) => {
+                    out = out.with_option(id, kiln_providers::models::OptionValue::Text(v.clone()))
+                }
+                Value::Bool(v) => {
+                    out = out.with_option(id, kiln_providers::models::OptionValue::Flag(*v))
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// A sign-in notice for an MCP server whose notice the user turned off (`dismissedMcpSignIns`).
+fn is_dismissed_sign_in_notice(
+    event: &kiln_providers::events::ProviderEvent,
+    home: &std::path::Path,
+) -> bool {
+    use kiln_providers::events::{ProviderEvent, TurnItemKind};
+    let ProviderEvent::TurnItemUpdated { turn_item } = event else {
+        return false;
+    };
+    let TurnItemKind::SystemNotice {
+        mcp_sign_in: Some(sign_in),
+        ..
+    } = &turn_item.kind
+    else {
+        return false;
+    };
+    crate::server_settings::dismissed_mcp_sign_ins(home).contains(&sign_in.server)
 }

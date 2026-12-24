@@ -184,6 +184,17 @@ impl SessionHarness {
         }
     }
 
+    /// Settles what a finished turn queued (its checkpoint, say) without starting any turn: a
+    /// test calling the session module starts those itself.
+    pub async fn settle(&self) {
+        while let Some(record) = self.claim() {
+            if record.effect_type != "provider-turn.start" {
+                self.effects.run(&record).await.unwrap();
+            }
+            self.orchestrator.store().succeed_effect(&record).unwrap();
+        }
+    }
+
     pub async fn projection(&self, thread_id: &str) -> ThreadProjection {
         self.orchestrator
             .projection(&ThreadId::from(thread_id))

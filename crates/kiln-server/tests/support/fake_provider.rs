@@ -62,6 +62,11 @@ struct State {
     applied: Vec<(usize, kiln_providers::models::ModelSelection)>,
     /// Open sessions cannot change their selection.
     fixed_selection: bool,
+    /// Open sessions can change their model but not its options.
+    fixed_options: bool,
+    /// Errors the next selection changes and the next prompts fail with.
+    fail_apply: VecDeque<String>,
+    fail_turn: VecDeque<String>,
     /// The open sessions, in step with `opened`. Weak: a dropped session's stream ends.
     sessions: Vec<Weak<Link>>,
     /// Sessions told to close (indices into `opened`), in the order they were.
@@ -155,6 +160,23 @@ impl FakeProvider {
     /// Sessions refuse `apply_model_selection` from now on.
     pub fn fix_selection(&self) {
         self.inner.state.lock().unwrap().fixed_selection = true;
+    }
+
+    /// Sessions take a new model from now on, but refuse new options.
+    pub fn fix_options(&self) {
+        self.inner.state.lock().unwrap().fixed_options = true;
+    }
+
+    /// The next `apply_model_selection` fails, other than as unsupported.
+    pub fn fail_apply_with(&self, message: &str) {
+        let mut state = self.inner.state.lock().unwrap();
+        state.fail_apply.push_back(message.to_owned());
+    }
+
+    /// The next prompt (or wake turn) is refused.
+    pub fn fail_turn_with(&self, message: &str) {
+        let mut state = self.inner.state.lock().unwrap();
+        state.fail_turn.push_back(message.to_owned());
     }
 
     pub fn applied(&self) -> Vec<(usize, kiln_providers::models::ModelSelection)> {
@@ -404,6 +426,17 @@ impl FakeSession {
         if self.link.events.lock().unwrap().is_none() {
             return Err(ProviderError::SessionClosed);
         }
+        if let Some(message) = self
+            .provider
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .fail_turn
+            .pop_front()
+        {
+            return Err(ProviderError::Spawn(message));
+        }
         let ctx = TurnCtx {
             provider_turn_id: input.provider_turn_id.clone(),
             native_thread_id: self.native.clone(),
@@ -501,7 +534,15 @@ impl ProviderSession for FakeSession {
         selection: kiln_providers::models::ModelSelection,
     ) -> Result<()> {
         let mut state = self.provider.inner.state.lock().unwrap();
-        if state.fixed_selection {
+        if let Some(message) = state.fail_apply.pop_front() {
+            return Err(ProviderError::Spawn(message));
+        }
+        // What the session runs with: what it last took, or what it was opened with.
+        let current = state
+            .applied
+            .last()
+            .map_or(&state.opened[self.index].model_selection, |(_, s)| s);
+        if state.fixed_selection || (state.fixed_options && selection.options != current.options) {
             return Err(ProviderError::Unsupported {
                 driver: driver_kind::CLAUDE_AGENT,
                 operation: "apply_model_selection",
