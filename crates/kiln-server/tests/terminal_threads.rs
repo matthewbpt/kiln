@@ -273,6 +273,52 @@ async fn messages_from_elsewhere_are_refused_and_never_queued() {
     assert!(launch.alive());
 }
 
+#[tokio::test]
+async fn rewinding_and_picking_a_model_are_refused_with_what_to_do_instead() {
+    let cli = ClaudeCli::start().await;
+    let mut rpc = cli.harness.rpc().await;
+    let thread = id(&cli.create(&mut rpc, "c", json!({})).await);
+    let model = |instance: &str| json!({"instanceId": instance, "model": "claude-opus-5-5"});
+    for (n, (kind, fields, says)) in [
+        (
+            "checkpoint.rollback",
+            json!({"scopeId": "s", "checkpointId": "c"}),
+            "rewind",
+        ),
+        (
+            "thread.model-selection.set",
+            json!({"modelSelection": model("claudeAgent")}),
+            "change the model",
+        ),
+        (
+            "provider.switch",
+            json!({"modelSelection": model("codex")}),
+            "provider can't be changed",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut command = json!({"type": kind, "commandId": format!("x-{n}"), "threadId": thread});
+        command
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let error = dispatch(&mut rpc, command).await.unwrap_err();
+        let message = error["cause"][0]["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("This thread runs in the terminal.") && message.contains(says),
+            "{kind}: {message}"
+        );
+    }
+
+    let shown = projection(&mut rpc, &thread).await;
+    assert_eq!(
+        shown["thread"]["modelSelection"]["model"],
+        "claude-haiku-5-5"
+    );
+}
+
 /// An agent in a Chat thread beside `thread`, as its MCP client.
 async fn agent(harness: &Harness, thread: &str) -> Mcp {
     let grant = kiln_mcp::TokenGrant::new(

@@ -813,3 +813,46 @@ async fn pair_link_hands_out_only_the_access_the_caller_holds() {
         .await;
     assert_eq!(granted["type"], "credential", "{granted}");
 }
+
+#[tokio::test]
+async fn a_message_to_a_terminal_thread_there_is_refused_in_its_words_and_sent_once() {
+    let mut a = Env::start("project-a").await;
+    let mut b = Env::start("project-b").await;
+    let mut agent = a.agent("project-a", "full-access").await;
+    let linked = link(&mut a, &b, McpClientAccess::FullAccess).await;
+    let b_env = linked["environmentId"].as_str().unwrap().to_owned();
+    let terminal = b
+        .rpc
+        .ok(
+            "kiln.terminalThreads.launch",
+            json!({"commandId": "own", "projectId": "project-b", "title": "Mine",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+                   "runtimeMode": "full-access", "interactionMode": "default",
+                   "workspaceStrategy": {"type": "root"}}),
+        )
+        .await["threadId"]
+        .clone();
+    for mode in ["auto", "queue", "steer"] {
+        let refused = agent
+            .tool(
+                "t3_thread_send",
+                json!({"environmentId": b_env, "threadId": terminal, "message": "hi",
+                       "mode": mode}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused["code"], "orchestration_error");
+        assert_eq!(
+            refused["message"],
+            "This thread runs in the terminal. Open its terminal to reply."
+        );
+    }
+    // The link itself is fine, and nothing waits there to be sent later.
+    let links = agent.tool("t3_environment_links", json!({})).await.unwrap();
+    assert_eq!(links["links"][0]["lastError"], Value::Null);
+    let there = b.projection(terminal.as_str().unwrap()).await;
+    assert_eq!(
+        (&there["messages"], &there["runs"]),
+        (&json!([]), &json!([]))
+    );
+}

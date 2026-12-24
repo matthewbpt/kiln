@@ -35,6 +35,24 @@ pub struct Harness {
     pub http: reqwest::Client,
 }
 
+/// Makes a thread a Terminal thread behind its back, for what one cannot do yet by itself (a turn,
+/// a topic). No CLI runs.
+pub fn make_terminal(harness: &Harness, thread: &str) {
+    let commit = kiln_store::Commit {
+        terminal_thread: Some(kiln_store::TerminalThread {
+            thread_id: thread.into(),
+            native_session_id: "session-1".into(),
+        }),
+        ..Default::default()
+    };
+    harness
+        .server
+        .orchestrator()
+        .store()
+        .commit(commit)
+        .unwrap();
+}
+
 pub fn options(home: &std::path::Path) -> ServerOptions {
     let mut options = ServerOptions::new(home.to_path_buf());
     options.host = "127.0.0.1".into();

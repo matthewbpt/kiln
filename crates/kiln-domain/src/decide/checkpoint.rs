@@ -8,6 +8,7 @@ use kiln_protocol::orchestration::{
     CheckpointRollbackRequest, CheckpointScopeKind, CheckpointStatus, EventBody, RunStatus,
     ThreadChange,
 };
+use kiln_protocol::terminal_thread::REWIND_REFUSED;
 
 use crate::Rejection;
 use crate::ctx::{Ctx, Meta};
@@ -26,6 +27,7 @@ pub(super) fn rollback(
     checkpoint_id: &CheckpointId,
     restore_files: Option<bool>,
 ) -> Result<(), Rejection> {
+    super::refuse_in_terminal(ctx.caps, REWIND_REFUSED)?;
     let invalid = |message: String| Err(Rejection::Invalid(message));
     let thread = ctx.projection.thread.clone();
     let Some(provider_thread) = thread

@@ -13,6 +13,7 @@ use kiln_protocol::orchestration::{
     ProviderThread, ProviderThreadStatus, Run, RunStatus, ThreadChange, ThreadProjection,
     TurnItemBody,
 };
+use kiln_protocol::terminal_thread::MODEL_REFUSED;
 use serde_json::json;
 
 use crate::Rejection;
@@ -54,8 +55,10 @@ fn command_id(ctx: &Ctx) -> CommandId {
     ctx.command_id().expect("a command").clone()
 }
 
-/// A provider can only be left between turns, with nothing of it still running.
+/// A provider can only be left between turns, with nothing of it still running. A Terminal
+/// thread's CLI picks its own model.
 fn check_selection(ctx: &Ctx, selection: &ModelSelection) -> Result<(), Rejection> {
+    super::refuse_in_terminal(ctx.caps, MODEL_REFUSED)?;
     let thread = &ctx.projection.thread;
     if selection.instance_id == thread.provider_instance_id {
         return Ok(());

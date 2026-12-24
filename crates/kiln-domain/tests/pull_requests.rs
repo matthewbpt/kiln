@@ -753,3 +753,29 @@ fn a_start_that_looked_before_a_stop_does_not_undo_it() {
     .unwrap();
     assert!(watch_of(&h, 7).is_some());
 }
+
+/// Nothing wakes a Terminal thread, so the news is taken as told: the read is recorded, a watch
+/// that ended ends, and the same news does not come again.
+#[test]
+fn a_wake_for_a_terminal_thread_is_settled_without_a_message() {
+    let mut h = Harness::with_thread();
+    let started = start_watch(&mut h, 7);
+    h.caps.terminal = true;
+    for (watch, wake_text) in [
+        (read_watch(&started, "aaaaaaaaaa"), "Checks failed"),
+        (Value::Null, "It was merged"),
+    ] {
+        h.dispatch(with_key(
+            "thread.pull-request-watch.sync",
+            7,
+            json!({"startedAt": started, "watch": watch, "wake": wake(wake_text, "#7")}),
+        ))
+        .unwrap();
+        assert_eq!(
+            watch_of(&h, 7).map_or(Value::Null, |w| w["headSha"].clone()),
+            watch["headSha"]
+        );
+    }
+    assert!(h.projection().messages.is_empty());
+    assert!(h.projection().runs.is_empty());
+}

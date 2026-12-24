@@ -482,7 +482,8 @@ fn synced_watch(
 /// Refused when any watch was stopped or restarted while it was read, when a wake would reach a
 /// settled, archived or provider-native subagent thread, or when one of several pull requests in
 /// one wake already ended (the reactor then sends each on its own). A single pull request that
-/// merged or closed since its read keeps the bookkeeping but drops the stale wake.
+/// merged or closed since its read keeps the bookkeeping but drops the stale wake, and so does
+/// every wake for a Terminal thread.
 pub(super) fn watch_sync(ctx: &mut Ctx, command: &Command) -> Result<(), Rejection> {
     let Command::ThreadPullRequestWatchSync {
         command_id,
@@ -578,7 +579,9 @@ pub(super) fn watch_sync(ctx: &mut Ctx, command: &Command) -> Result<(), Rejecti
         );
     }
     let Some(wake) = wake else { return Ok(()) };
-    if outdated[0] {
+    // Nothing wakes a Terminal thread, so its news settles here. Refusing it would only have the
+    // reactor read the same news and send it again.
+    if outdated[0] || ctx.caps.terminal {
         return Ok(());
     }
     let stamps: Vec<Value> = entries

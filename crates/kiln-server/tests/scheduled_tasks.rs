@@ -848,3 +848,55 @@ async fn our_frames_have_the_shape_a_real_t3_server_sent() {
     );
     harness.stop().await;
 }
+
+#[tokio::test]
+async fn a_terminal_thread_takes_no_task_and_an_existing_one_fails_with_the_reason() {
+    let fake = FakeProvider::new();
+    let (clock, harness) = start(&fake);
+    let harness = harness.await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    rpc.ok(
+        "orchestration.dispatchCommand",
+        json!({"type": "thread.create", "createdBy": "user", "creationSource": "web",
+               "commandId": "create", "threadId": "t", "projectId": "project-1", "title": "t",
+               "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+               "runtimeMode": "full-access", "interactionMode": "default",
+               "branch": null, "worktreePath": null}),
+    )
+    .await;
+    let bound = |id: &str| {
+        let mut input = upsert(id, json!({"type": "interval", "everyMs": 900000}));
+        input["threadId"] = json!("t");
+        input["threadMode"] = json!("continue");
+        input
+    };
+    rpc.ok("scheduledTasks.upsert", bound("scheduled-task:old"))
+        .await;
+    support::make_terminal(&harness, "t");
+
+    let refused = rpc
+        .call("scheduledTasks.upsert", bound("scheduled-task:new"))
+        .await
+        .unwrap_err();
+    let error = &refused["cause"][0]["error"];
+    assert_eq!(error["_tag"], "ScheduledTaskError");
+    assert_eq!(
+        error["message"],
+        "That thread runs in the terminal, so scheduled tasks can't send to it. Pick another destination."
+    );
+    assert_eq!(task(&mut rpc, "scheduled-task:new").await, Value::Null);
+
+    clock.set(at("2030-01-01T10:15:00Z"));
+    harness.server.scheduled_tasks().run_due().await;
+    let failed = task(&mut rpc, "scheduled-task:old").await;
+    assert_eq!(failed["lastRunStatus"], "failed");
+    assert_eq!(
+        failed["lastRunError"],
+        "This thread runs in the terminal. Open its terminal to reply."
+    );
+    assert_eq!(failed["nextRunAt"], "2030-01-01T10:30:00.000Z");
+    assert!(fake.turns().is_empty());
+    harness.stop().await;
+}

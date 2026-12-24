@@ -541,3 +541,27 @@ fn a_late_reset_changes_nothing_for_a_failure_that_is_not_a_usage_limit() {
     assert!(plan.events.is_empty());
     assert_eq!(h.shell().usage_limit_reset_at.flatten(), None);
 }
+
+/// Kiln can send nothing to a Terminal thread, so no resume is armed. Snoozing it still works.
+#[test]
+fn a_terminal_thread_is_snoozed_until_the_reset_but_never_set_to_resume() {
+    let (mut h, reset) = limited_thread();
+    h.caps.terminal = true;
+    let mut recovery = |flag: &str| {
+        let run_id = h.projection().runs[0].id.clone();
+        h.dispatch(json!({
+            "type": "thread.metadata.update", "commandId": format!("recover-{flag}"),
+            "threadId": THREAD,
+            "limitRecovery": {"runId": run_id, "resetAt": reset.to_string(), flag: true},
+        }))
+        .map(|_| ())
+        .map_err(|refused| refused.to_string())
+    };
+    assert_eq!(
+        recovery("autoResume").unwrap_err(),
+        "This thread runs in the terminal. Open its terminal to continue after the limit resets."
+    );
+    recovery("snooze").unwrap();
+    assert!(!h.shell().limit_recovery.flatten().unwrap().auto_resume);
+    assert!(h.shell().snoozed_until.flatten().is_some());
+}

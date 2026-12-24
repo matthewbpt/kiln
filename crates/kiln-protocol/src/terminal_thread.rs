@@ -23,6 +23,16 @@ pub const ERROR_TAG: &str = "KilnTerminalThreadError";
 
 /// What a message to a Terminal thread is refused with, whoever sends it.
 pub const MESSAGE_REFUSED: &str = "This thread runs in the terminal. Open its terminal to reply.";
+/// What rewinding a Terminal thread is refused with.
+pub const REWIND_REFUSED: &str =
+    "This thread runs in the terminal. Open its terminal to rewind the conversation.";
+/// What another model or provider for a Terminal thread is refused with.
+pub const MODEL_REFUSED: &str = "This thread runs in the terminal. Open its terminal to change the model. The provider can't be changed.";
+/// What resuming a Terminal thread by itself after a usage limit is refused with.
+pub const RESUME_REFUSED: &str =
+    "This thread runs in the terminal. Open its terminal to continue after the limit resets.";
+/// Why a scheduled task can't be set up on a Terminal thread.
+pub const SCHEDULE_REFUSED: &str = "That thread runs in the terminal, so scheduled tasks can't send to it. Pick another destination.";
 
 /// Chosen when a thread is created and never changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

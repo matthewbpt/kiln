@@ -2,6 +2,8 @@
 //! written in the commit that creates its thread, so no thread is ever seen without its surface.
 //! A thread without a row is a Chat thread.
 
+use std::collections::HashSet;
+
 use kiln_protocol::ids::ThreadId;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -30,6 +32,15 @@ pub(crate) fn insert(conn: &Connection, thread: &TerminalThread) -> Result<()> {
 }
 
 impl Store {
+    /// Every Terminal thread.
+    pub fn terminal_ids(&self) -> Result<HashSet<ThreadId>> {
+        self.read(|conn| {
+            let mut found = conn.prepare("SELECT thread_id FROM terminal_threads")?;
+            let ids = found.query_map([], |row| Ok(ThreadId::new(row.get::<_, String>(0)?)))?;
+            Ok(ids.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// The thread's CLI, or `None` for a Chat thread (and one that does not exist).
     pub fn terminal_thread(&self, thread_id: &ThreadId) -> Result<Option<TerminalThread>> {
         self.read(|conn| {

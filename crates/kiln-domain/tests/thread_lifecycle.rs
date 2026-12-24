@@ -593,3 +593,28 @@ fn a_terminal_thread_takes_no_messages_and_is_never_unused() {
     h.dispatch(cmd("thread.delete", json!({}))).unwrap();
     assert!(h.shell().deleted_at.is_some());
 }
+
+/// The CLI holds the conversation, so Kiln can neither rewind it nor move it to another model.
+#[test]
+fn a_terminal_thread_is_rewound_and_configured_in_its_terminal_alone() {
+    let mut h = Harness::with_thread();
+    h.caps.terminal = true;
+    let model = json!({"modelSelection": {"instanceId": "codex", "model": "other"}});
+    let rewind = json!({"scopeId": "scope", "checkpointId": "checkpoint"});
+    for (command, why) in [
+        (
+            cmd("checkpoint.rollback", rewind),
+            "This thread runs in the terminal. Open its terminal to rewind the conversation.",
+        ),
+        (
+            cmd("thread.model-selection.set", model.clone()),
+            "This thread runs in the terminal. Open its terminal to change the model. The provider can't be changed.",
+        ),
+        (
+            cmd("provider.switch", model),
+            "This thread runs in the terminal. Open its terminal to change the model. The provider can't be changed.",
+        ),
+    ] {
+        assert_eq!(h.dispatch(command).unwrap_err().to_string(), why);
+    }
+}

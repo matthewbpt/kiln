@@ -266,8 +266,8 @@ pub fn decide(
     Ok(ctx.finish())
 }
 
-/// Refuses, with `why`, what a Terminal thread's user does in the CLI instead. Every way to a
-/// message passes here (`message::dispatch`), so none is queued for one either.
+/// Refuses, with `why`, what a Terminal thread's user does in the CLI instead: messages (every way
+/// to one passes `message::dispatch`, so none is queued either), rewinding, and picking a model.
 pub(crate) fn refuse_in_terminal(caps: &Caps, why: &'static str) -> Result<(), Rejection> {
     if caps.terminal {
         return Err(Rejection::TerminalThread(why));

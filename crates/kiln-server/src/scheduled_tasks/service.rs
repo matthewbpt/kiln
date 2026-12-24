@@ -34,6 +34,7 @@ use kiln_protocol::scheduled_task::{
     ScheduledTaskError, SetEnabledInput, ThreadMode, UpsertInput, UpsertSchedule, WebhookEndpoint,
     WebhookSignature,
 };
+use kiln_protocol::terminal_thread::SCHEDULE_REFUSED;
 use kiln_protocol::time::Timestamp;
 use kiln_store::{Clock, RunCompletion, SaveScheduledTask, StoredScheduledTask, WebhookWrite};
 use serde_json::json;
@@ -568,9 +569,9 @@ impl ScheduledTaskService {
         task: &ScheduledTaskId,
     ) -> Result<(), Failure> {
         let key = thread.clone();
-        let shell = self
+        let (shell, terminal) = self
             .store(Some(task), "read the destination thread", move |s| {
-                s.thread_shell(&key)
+                Ok((s.thread_shell(&key)?, s.terminal_thread(&key)?.is_some()))
             })
             .await?;
         let Some(shell) = shell else {
@@ -587,6 +588,9 @@ impl ScheduledTaskService {
                 "That thread belongs to a different project.",
                 Some(task),
             ));
+        }
+        if terminal {
+            return Err(fail(SCHEDULE_REFUSED, Some(task)));
         }
         Ok(())
     }

@@ -7,6 +7,7 @@ use kiln_protocol::orchestration::{
     ResponseCapability, RunStatus, RuntimeMode, RuntimeRequestKind, RuntimeRequestStatus,
     SettledOverride, ThreadChange, ThreadLineage, ThreadProjection, ThreadVisit, TitleRegeneration,
 };
+use kiln_protocol::terminal_thread::RESUME_REFUSED;
 use kiln_protocol::time::Timestamp;
 
 use crate::ctx::{Ctx, Meta, Origin};
@@ -702,6 +703,9 @@ pub(super) fn title_complete(ctx: &mut Ctx, command: &Command) {
 /// The checks T3 makes before a `limitRecovery` change: it must name the thread's current
 /// usage-limit failure and reset, on a thread that can still resume.
 fn check_limit_recovery(ctx: &Ctx, update: &LimitRecoveryUpdate) -> Result<(), Rejection> {
+    if update.auto_resume == Some(true) {
+        super::refuse_in_terminal(ctx.caps, RESUME_REFUSED)?;
+    }
     if update.auto_resume.is_none() && update.snooze.is_none() {
         return Err(Rejection::Invalid(
             "A recovery update must include autoResume or snooze.".into(),
