@@ -60,14 +60,6 @@ fn choice(
             div()
                 .id(option.id)
                 .test_support()
-                .role(Role::RadioButton)
-                .aria_label(option.label)
-                .aria_toggled(if option.selected {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                })
-                .tab_index(0)
                 .flex()
                 .items_center()
                 .gap_1()
@@ -89,6 +81,14 @@ fn choice(
                     }
                 })
                 .focus_visible(|s| s.border_color(tokens.primary))
+                .role(Role::RadioButton)
+                .aria_label(option.label)
+                .aria_toggled(if option.selected {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+                .tab_index(0)
                 .on_click(cx.listener(move |this, _, window, cx| pick(this, ix, window, cx)))
                 .child(Icon::new(option.icon).xsmall())
                 .child(option.label)
