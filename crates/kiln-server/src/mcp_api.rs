@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::orchestrator::{LaunchInput, Orchestrator};
 use crate::peer::RemoteDelegation;
+use crate::sessions::{self, SessionError};
 
 pub(crate) struct OrchestratorApi {
     pub(crate) orchestrator: Orchestrator,
@@ -1476,23 +1477,24 @@ impl T3Api for OrchestratorApi {
             .ok_or_else(|| McpFailure::target_required("Background work belongs to a thread."))?;
         let awaited = input.waiting.unwrap_or(true);
         // `ThreadManagementBackgroundWaitError` messages.
-        let Some(live) = self
-            .orchestrator
-            .inner
-            .sessions
-            .get(thread.thread_id.as_str())
-        else {
-            return Err(McpFailure::new(
-                FailureCode::OrchestrationError,
-                "This thread has no live provider session.",
-            ));
-        };
-        let matched = match live
-            .await_background_tasks(input.task_ids.clone(), awaited)
-            .await
+        let matched = match sessions::await_background_tasks(
+            &self.orchestrator,
+            &thread.thread_id,
+            input.task_ids.clone(),
+            awaited,
+        )
+        .await
         {
             Ok(matched) => matched,
-            Err(kiln_providers::error::ProviderError::Unsupported { .. }) => {
+            Err(SessionError::NoSession) => {
+                return Err(McpFailure::new(
+                    FailureCode::OrchestrationError,
+                    "This thread has no live provider session.",
+                ));
+            }
+            Err(SessionError::Provider(kiln_providers::error::ProviderError::Unsupported {
+                ..
+            })) => {
                 return Err(McpFailure::new(
                     FailureCode::InvalidRequest,
                     "This provider cannot mark background work as awaited.",

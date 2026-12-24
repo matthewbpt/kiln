@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use kiln_protocol::auth::AuthScope;
-use kiln_protocol::ids::{ProviderThreadId, ThreadId};
+use kiln_protocol::ids::{ProviderSessionId, ProviderThreadId, ThreadId};
 use kiln_protocol::time::Timestamp;
 use kiln_providers::error::ProviderError;
 use serde::Deserialize;
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::ServerState;
 use crate::rpc::{Registry, RpcError, RpcResult};
 use crate::server_settings::DISMISSED_MCP_SIGN_INS_KEY;
-use crate::sessions::LiveSession;
+use crate::sessions::{self, SessionError};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,16 +64,15 @@ fn now() -> String {
     Timestamp::from(chrono::Utc::now()).to_string()
 }
 
-/// The thread's live session, when `provider_thread_id` is the provider thread it serves.
-/// A thread the server does not know fails with `unknown` (T3 cannot look it up either); a
-/// known thread without a live session behind that provider thread has ended.
+/// The provider session behind `provider_thread_id`. A thread the server does not know fails
+/// with `unknown` (T3 cannot look it up either); a known thread with no session there has ended.
 async fn resolve(
     state: &ServerState,
     thread_id: &ThreadId,
     provider_thread_id: &ProviderThreadId,
     server: &str,
     unknown: &str,
-) -> RpcResult<Arc<LiveSession>> {
+) -> RpcResult<ProviderSessionId> {
     let projection = state
         .orchestrator
         .projection(thread_id)
@@ -83,24 +82,22 @@ async fn resolve(
             fail(server, unknown)
         })?
         .ok_or_else(|| fail(server, unknown))?;
-    let session_id = projection
+    projection
         .provider_threads
         .iter()
         .find(|provider_thread| &provider_thread.id == provider_thread_id)
         .and_then(|provider_thread| provider_thread.provider_session_id.clone())
-        .ok_or_else(|| stopped(server))?;
-    state
-        .orchestrator
-        .inner
-        .sessions
-        .get(thread_id.as_str())
-        .filter(|live| live.provider_session_id == session_id)
         .ok_or_else(|| stopped(server))
 }
 
 /// A provider's failure as the user may see it. Provider and lookup failures can echo URLs or
 /// tokens, so anything unexpected becomes `generic`.
-fn sign_in_failure(error: ProviderError, server: &str, generic: &str) -> RpcError {
+fn sign_in_failure(error: SessionError, server: &str, generic: &str) -> RpcError {
+    let error = match error {
+        SessionError::Provider(error) => error,
+        // No live session, or another has taken the expected one's place.
+        _ => return stopped(server),
+    };
     match error {
         ProviderError::McpSignIn(detail) => fail(server, &detail),
         ProviderError::SessionClosed => stopped(server),
@@ -141,7 +138,7 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
             let state = start_state.clone();
             async move {
                 check_text("server", &input.server, 256)?;
-                let live = resolve(
+                let session = resolve(
                     &state,
                     &input.thread_id,
                     &input.provider_thread_id,
@@ -149,16 +146,20 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
                     &format!("Couldn't start the sign-in to {}.", input.server),
                 )
                 .await?;
-                let url = live
-                    .mcp_sign_in_start(input.server.clone())
-                    .await
-                    .map_err(|error| {
-                        sign_in_failure(
-                            error,
-                            &input.server,
-                            &format!("Couldn't start the sign-in to {}.", input.server),
-                        )
-                    })?;
+                let url = sessions::mcp_sign_in_start(
+                    &state.orchestrator,
+                    &input.thread_id,
+                    &session,
+                    input.server.clone(),
+                )
+                .await
+                .map_err(|error| {
+                    sign_in_failure(
+                        error,
+                        &input.server,
+                        &format!("Couldn't start the sign-in to {}.", input.server),
+                    )
+                })?;
                 // No page: the server needs no sign-in any more.
                 let signed_in_at = url.is_none().then(now);
                 if signed_in_at.is_some() {
@@ -177,7 +178,7 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
             async move {
                 check_text("server", &input.server, 256)?;
                 check_text("callbackUrl", &input.callback_url, 16_384)?;
-                let live = resolve(
+                let session = resolve(
                     &state,
                     &input.thread_id,
                     &input.provider_thread_id,
@@ -185,15 +186,21 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
                     &format!("Couldn't finish the sign-in to {}.", input.server),
                 )
                 .await?;
-                live.mcp_sign_in_complete(input.server.clone(), input.callback_url.clone())
-                    .await
-                    .map_err(|error| {
-                        sign_in_failure(
-                            error,
-                            &input.server,
-                            &format!("Couldn't finish the sign-in to {}.", input.server),
-                        )
-                    })?;
+                sessions::mcp_sign_in_complete(
+                    &state.orchestrator,
+                    &input.thread_id,
+                    &session,
+                    input.server.clone(),
+                    input.callback_url.clone(),
+                )
+                .await
+                .map_err(|error| {
+                    sign_in_failure(
+                        error,
+                        &input.server,
+                        &format!("Couldn't finish the sign-in to {}.", input.server),
+                    )
+                })?;
                 restore_notice(&state, &input.server);
                 Ok::<Value, RpcError>(json!({"signedInAt": now()}))
             }

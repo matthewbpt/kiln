@@ -124,7 +124,7 @@ On the **same machine**, meaning a local install that was not marked as copied, 
 kept. Claude, Codex and ACP resume their own sessions from their CLI homes, so the thread
 continues as if nothing happened.
 
-Otherwise the next turn opens a **fresh native session**. `effects.rs` then passes it the earlier
+Otherwise the next turn opens a **fresh native session**. `sessions.rs` then passes it the earlier
 transcript through the provider's system-prompt channel (`OpenSessionInput.append_system_prompt`;
 all three adapters honour it). The transcript is built by `import/transcript.rs`:
 
@@ -259,7 +259,7 @@ keeps the thread's title, settled and archived state. A deleted thread is never 
 **Continuing it.** The thread's first run resumes the native id (`NativeThread::Resume`), pinned
 in `tests/import_sessions.rs`. `transcript::preamble` also carries messages that belong to no
 run, so a fresh session is told the whole conversation. Before the first run of an imported
-thread, `effects.rs` checks the transcript still exists; when it does not, the session starts
+thread, `sessions.rs` checks the transcript still exists; when it does not, the session starts
 fresh with the preamble and the run gets a notice. The wizard tells the user to close the session
 in the terminal first, as both programs would write to one session.
 

@@ -1349,7 +1349,7 @@ turns that exist. `Command::RevertToTurn` is `checkpoint.rollback`.
 T3: `Orchestrator.ts` (`provider.switch`, `message.dispatch`), `ContextHandoffService.ts`,
 `handoffBudget.ts`, `ContextHandoffDelivery.ts`, `ProviderTurnStartService.ts`. Kiln:
 `kiln-domain/src/decide/switch.rs` (what is allowed and what is committed), `kiln-domain/src/handoff.rs`
-(which runs, their text, the budget), `kiln-server/src/effects.rs` (delivery), `kiln-server/src/wire.rs`
+(which runs, their text, the budget), `kiln-server/src/sessions.rs` (delivery), `kiln-server/src/wire.rs`
 (what clients see). Real frames: `fixtures/ws/oracle/provider-switch.json`.
 
 - **When.** `provider.switch` and `thread.model-selection.set` are refused while a run is active
@@ -1535,7 +1535,16 @@ What runs today, and where it differs from upstream.
   are those ordinals.
 - **Sessions** (`sessions.rs`): one live provider session per thread, reopened when the working
   directory or instance changes, resumed (`NativeThread::Resume`) from the stored native thread
-  after a restart. The T3 MCP token is minted per session and passed as `McpServerConfig`.
+  after a restart. The T3 MCP token is minted per session and passed as `McpServerConfig`. A turn
+  starts through `sessions::run_turn`, which also runs the session's event pump. Everything else
+  asked of a live session (steer, interrupt, answer, awaited background work, MCP sign-in) goes
+  through the module by thread. Rollback and shutdown ask it to end one session or all of them, and
+  the detach effect to end the one of a provider the thread left. Every ending (those three,
+  replacement, and the provider ending by itself) is one routine: drop the session if it is still
+  the thread's, record its end, stop the pump and then close the provider. A detached session's MCP
+  token is revoked at once and its record removed, after the close.
+  A provider that ended by itself is not closed. With no open runs its record says `stopped`, as
+  for the other endings; otherwise the record says `error` and those runs fail.
 - **Ingestion mapping** (`orchestrator/ingest_map.rs`): provider item ids become
   `turn-item:provider:<driver>:native-item:<id>`; assistant items also write the
   `ConversationMessage`; a runtime request opens once both its record and its approval item have

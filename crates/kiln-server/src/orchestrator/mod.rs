@@ -28,9 +28,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use kiln_domain::{
     Caps, HandoffCaps, IdSource, InstanceCaps, PendingEffect, Plan, ProviderInput, TurnCaps,
+    TurnOutcome,
 };
 use kiln_mcp::McpTokens;
-use kiln_protocol::ids::{ProviderSessionId, ThreadId, encode_part};
+use kiln_protocol::ids::{ProviderSessionId, RunId, ThreadId, encode_part};
 use kiln_protocol::orchestration::{ChatAttachment, Command, ThreadProjection};
 use kiln_protocol::server_config::ExecutionEnvironmentDescriptor;
 use kiln_protocol::time::Timestamp;
@@ -300,10 +301,7 @@ impl Orchestrator {
     /// by a session that is gone does not count.
     fn session_busy(&self, projection: &ThreadProjection) -> bool {
         let thread = &projection.thread;
-        self.inner
-            .sessions
-            .get(thread.id.as_str())
-            .is_some_and(|live| live.instance_id == thread.provider_instance_id.as_str())
+        crate::sessions::is_open_on(self, &thread.id, &thread.provider_instance_id)
             && projection
                 .provider_threads
                 .iter()
@@ -522,26 +520,6 @@ impl Orchestrator {
                 projection.thread.provider_instance_id.as_str(),
                 root,
             )
-        }
-    }
-
-    /// Records that a provider session is over (or failed), so clients stop showing it running.
-    pub(crate) async fn record_session_end(
-        &self,
-        thread_id: &ThreadId,
-        live: &crate::sessions::LiveSession,
-        status: kiln_protocol::orchestration::ProviderSessionStatus,
-        error: Option<String>,
-    ) {
-        let input = live
-            .mapper
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ended_session(status, error, self.now());
-        if let Some(input) = input
-            && let Err(error) = self.ingest(thread_id, input).await
-        {
-            tracing::debug!(%thread_id, %error, "could not record a provider session's end");
         }
     }
 
@@ -950,6 +928,20 @@ impl Orchestrator {
         self.commit(Self::plan_commit(plan, thread_id, None))
             .await?;
         Ok(())
+    }
+
+    /// Ends a run as failed, with `message` as the provider's reason.
+    pub(crate) async fn fail_run(
+        &self,
+        thread_id: &ThreadId,
+        run_id: RunId,
+        message: &str,
+    ) -> Result<(), DispatchError> {
+        let input = ProviderInput::TurnCompleted {
+            run_id,
+            outcome: TurnOutcome::Failed(failure(message)),
+        };
+        self.ingest(thread_id, input).await
     }
 
     /// Commits what a provider reported about one of its own subagents: it writes the parent
