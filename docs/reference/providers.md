@@ -550,6 +550,21 @@ Verified live against `claude` 2.1.333 (Haiku) and T3's recordings
   `result` (`num_turns: 0`). Mapped to a `compaction` item (`Compacting context` → `Context
   compacted`, `beforeTokenCount` / `afterTokenCount`, item id = the status frame's uuid).
 
+### 2.8 Hooks of the interactive CLI (Kiln's Terminal threads, verified with 2.1.358)
+
+Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own `--settings` file.
+
+- They fire for `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `StopFailure`,
+  `SubagentStop`, `PreCompact`, `PostCompact` and `SessionEnd`. `SessionStart` never arrived over HTTP.
+- Of several `--settings`, the last replaces the others whole, so Kiln joins an instance's own with its hooks.
+- `prompt_id` names the turn. A prompt typed mid-turn has the running turn's id. If no tool result follows, Claude takes it
+  up after `Stop` as a new turn with a new id and no `UserPromptSubmit`; several are joined into one.
+- Another `Stop` hook can make Claude go on: same `prompt_id`, and the later `Stop` has `stop_hook_active: true`.
+- `/compact` fires only `PreCompact` and `PostCompact`, plus the `SubagentStop` of a hidden helper. `/clear` fires `SessionEnd` with reason
+  `clear`; the process stays and the next prompt has a new `session_id`.
+- A refused connection costs no time; a server that hangs costs each hook its `timeout`, then the CLI goes on.
+- The CLI shows a hook's response body after `/compact`, so answer without one.
+
 ## 3. Codex driver
 
 ### 3.1 Spawn

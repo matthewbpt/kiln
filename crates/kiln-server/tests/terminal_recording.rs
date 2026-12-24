@@ -525,18 +525,23 @@ async fn a_slow_server_does_not_hold_up_the_cli() {
     .unwrap();
     std::fs::write(cli.repo.path().join("a.slow"), "x").unwrap();
     let mut scene = Scene::on(cli).await;
-    let started = Instant::now();
-    scene.play(&[typed("p1", "one")]).await;
-    let waited = started.elapsed();
-    assert!(
-        waited < hold + Duration::from_secs(2),
-        "held for {waited:?}"
-    );
-    scene.play(&[stop("p1", "done")]).await;
+    // The first waits for its baseline, the second for the checkpoint of the turn before.
+    for prompt_id in ["p1", "p2"] {
+        let started = Instant::now();
+        scene.play(&[typed(prompt_id, "go on")]).await;
+        let waited = started.elapsed();
+        assert!(
+            waited < hold + Duration::from_secs(2),
+            "{prompt_id} was held for {waited:?}"
+        );
+        scene.play(&[stop(prompt_id, "done")]).await;
+    }
     let thread = scene
-        .when("completed", |thread| statuses(thread) == ["completed"])
+        .when("completed", |thread| {
+            statuses(thread) == ["completed", "completed"]
+        })
         .await;
-    assert_eq!(messages(&thread).len(), 2);
+    assert_eq!(messages(&thread).len(), 4);
 }
 
 #[tokio::test]
