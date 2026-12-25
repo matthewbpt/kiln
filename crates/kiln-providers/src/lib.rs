@@ -7,6 +7,7 @@ pub mod antigravity;
 pub mod background;
 pub mod capabilities;
 pub mod claude;
+pub mod cli;
 pub mod codex;
 pub mod error;
 pub mod events;

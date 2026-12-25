@@ -36,6 +36,9 @@ pub struct Transport {
     pub outbound: mpsc::Sender<Value>,
     /// Frames read. Ends (`None`) at EOF.
     pub inbound: mpsc::Receiver<Value>,
+    /// The Unix socket the process listens on, where others can connect too. `None` on standard
+    /// input and output.
+    pub socket: Option<PathBuf>,
     diagnostics: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     _guard: Box<dyn Send + Sync>,
 }
@@ -49,6 +52,7 @@ impl Transport {
         Self {
             outbound,
             inbound,
+            socket: None,
             diagnostics: Arc::new(|| None),
             _guard: guard,
         }

@@ -23,6 +23,7 @@ use super::subagents::{AGENT_TOOL, task_item_id};
 use super::transcript::{self, RowKind};
 use super::turn::{tool_item_kind, tool_result_text};
 use crate::background::WakeNotice;
+pub use crate::cli::{SessionChange, Step};
 use crate::events::{
     ChildRequestEvent, FailureClass, ItemStatus, PrivateDetails, ProviderEvent, ProviderFailure,
     RequestKind, RuntimeRequest, RuntimeRequestStatus, ThreadDisposition, TurnItem, TurnItemKind,
@@ -73,69 +74,6 @@ pub(super) fn settings(endpoint: &HookEndpoint) -> Map<String, Value> {
         .chain([asking])
         .map(|(event, timeout)| (event.to_owned(), hook(timeout)))
         .collect()
-}
-
-/// What a hook means for the thread, to be carried out in order.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Step {
-    /// The CLI begins a turn. Events that name `provider_turn_id` follow.
-    StartTurn {
-        provider_turn_id: String,
-        native_thread_id: String,
-        /// What the user typed, or what Claude was told if `wake` is there.
-        prompt: String,
-        /// Claude began the turn by itself, because of this.
-        wake: Option<WakeNotice>,
-    },
-    /// The running turn read another message.
-    Steer {
-        provider_turn_id: String,
-        text: String,
-    },
-    Event(Box<ProviderEvent>),
-    /// The CLI went on in another conversation, which steps after this one are about.
-    SessionChanged {
-        native_thread_id: String,
-        why: SessionChange,
-    },
-    /// A permission request or question the CLI raised (a pending request among the events) no
-    /// longer waits: it was `answered` in the terminal, Claude does not say how, or whoever asked
-    /// is gone. Those of a turn that ends go with it.
-    RequestOver {
-        request_id: String,
-        answered: bool,
-    },
-    /// The CLI is used, but its hooks do not reach Kiln: nothing of it can be recorded.
-    NotReporting,
-}
-
-impl Step {
-    /// The permission request or question this raises. Its hook can be answered with [`answer`].
-    pub fn request(&self) -> Option<&RuntimeRequest> {
-        let Step::Event(event) = self else {
-            return None;
-        };
-        let request = match &**event {
-            ProviderEvent::RuntimeRequestUpdated { runtime_request } => runtime_request,
-            ProviderEvent::SubagentRequest { event, .. } => match &**event {
-                ChildRequestEvent::Request(request) => request,
-                ChildRequestEvent::Item(_) => return None,
-            },
-            _ => return None,
-        };
-        (request.status == RuntimeRequestStatus::Pending).then_some(request)
-    }
-}
-
-/// Why the CLI is in another conversation than before.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionChange {
-    /// `/clear`: a new one, which knows nothing of the last.
-    Cleared,
-    /// `/resume`: one from before.
-    Resumed,
-    /// Claude did not say.
-    Other,
 }
 
 /// The transcript whose new rows [`HookReader::transcript`] has a use for.

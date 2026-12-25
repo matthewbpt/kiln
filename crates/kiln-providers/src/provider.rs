@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
 use crate::capabilities::ProviderCapabilities;
+use crate::cli::{AttachCli, AttachedCli};
 use crate::error::{ProviderError, Result};
 use crate::events::{ApprovalDecision, ProviderEvent};
 use crate::models::{ModelSelection, ProviderModel, ProviderProbe};
@@ -72,8 +73,27 @@ pub trait ProviderInstance: Send + Sync {
         Ok(self.probe(cwd).await?.usage)
     }
 
-    /// How to start the provider's own CLI for a Terminal thread. The drivers that can are
-    /// [`TERMINAL_THREAD_DRIVERS`].
+    /// Whether the provider's own CLI can run a Terminal thread. For one that attaches to the
+    /// provider's server, only once that is known to take it.
+    fn terminal_threads(&self) -> bool {
+        false
+    }
+
+    /// Whether the CLI attaches to the provider's server ([`Self::attach_cli`]), rather than
+    /// reporting through hooks ([`Self::terminal_launch`]).
+    fn cli_attaches(&self) -> bool {
+        false
+    }
+
+    /// Opens a Terminal thread's conversation and prepares the CLI that is to attach to it.
+    async fn attach_cli(&self, _input: AttachCli) -> Result<AttachedCli> {
+        Err(ProviderError::Unsupported {
+            driver: self.adapter().driver(),
+            operation: "terminal threads",
+        })
+    }
+
+    /// How to start the provider's own CLI for a Terminal thread, reporting through hooks.
     fn terminal_launch(&self, _input: &TerminalLaunch) -> Result<LaunchSpec> {
         Err(ProviderError::Unsupported {
             driver: self.adapter().driver(),
@@ -81,9 +101,6 @@ pub trait ProviderInstance: Send + Sync {
         })
     }
 }
-
-/// The drivers whose own CLI can run a thread ([`ProviderInstance::terminal_launch`]).
-pub const TERMINAL_THREAD_DRIVERS: &[&str] = &[driver_kind::CLAUDE_AGENT];
 
 /// One launch of a provider's own CLI.
 #[derive(Debug, Clone)]

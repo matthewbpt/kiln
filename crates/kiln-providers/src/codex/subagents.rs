@@ -211,6 +211,16 @@ impl Child {
 }
 
 impl Subagents {
+    /// The user changed what the thread may do, which holds for its subagents too.
+    pub fn run_in(&mut self, mode: RuntimeMode) {
+        for child in self.children.values_mut() {
+            child.runtime_mode = mode;
+            if let Some(turn) = child.active.as_mut() {
+                turn.runtime_mode = mode;
+            }
+        }
+    }
+
     pub fn active_ancestors(
         &self,
         parent: Option<&str>,

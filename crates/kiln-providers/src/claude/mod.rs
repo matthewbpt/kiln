@@ -267,6 +267,10 @@ impl ProviderInstance for ClaudeInstance {
         self.adapter.probe(cwd).await
     }
 
+    fn terminal_threads(&self) -> bool {
+        true
+    }
+
     fn terminal_launch(&self, input: &TerminalLaunch) -> Result<LaunchSpec> {
         terminal::launch_spec(&self.adapter.config, input)
     }

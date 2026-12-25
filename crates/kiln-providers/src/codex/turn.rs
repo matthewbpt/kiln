@@ -63,6 +63,9 @@ pub(crate) struct ActiveTurn {
     pub runtime_mode: RuntimeMode,
     pub(super) native_thread_id: String,
     mirror_user_messages: bool,
+    /// A question that doesn't hold up the turn is shown as what Codex says: it is answered by
+    /// the next message, which only the CLI takes.
+    asks_in_words: bool,
     model: Option<String>,
     items: HashMap<String, TurnItem>,
     /// Items in the order they first appeared, so settling is deterministic.
@@ -117,6 +120,7 @@ impl ActiveTurn {
             native_turn_id: native_turn_id.to_string(),
             native_thread_id: native_thread_id.to_string(),
             mirror_user_messages: false,
+            asks_in_words: false,
             runtime_mode,
             model,
             items: HashMap::new(),
@@ -134,6 +138,10 @@ impl ActiveTurn {
 
     pub(super) fn mirror_user_messages(&mut self, mirror: bool) {
         self.mirror_user_messages = mirror;
+    }
+
+    pub(super) fn ask_in_words(&mut self) {
+        self.asks_in_words = true;
     }
 
     pub(super) fn has_request(&self, id: &str) -> bool {
@@ -332,7 +340,7 @@ impl ActiveTurn {
         let status = item_status(item, completed);
         match item["type"].as_str().unwrap_or_default() {
             "agentMessage" => {
-                if item["delivery"] == "async" {
+                if item["delivery"] == "async" && !self.asks_in_words {
                     self.async_messages.insert(id.to_owned());
                     if let Some(questions) = item["questions"].as_array().filter(|q| !q.is_empty())
                     {

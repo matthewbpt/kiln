@@ -73,7 +73,9 @@ impl SocketLauncher {
                     .unwrap_or_else(|| "Codex exited before opening its socket".into()))
             }
         };
-        Ok(bridge(connected?, process))
+        let mut transport = bridge(connected?, process);
+        transport.socket = Some(path);
+        Ok(transport)
     }
 }
 
@@ -102,13 +104,15 @@ impl Launcher for SocketLauncher {
     }
 }
 
-fn socket_in(folder: &Path) -> PathBuf {
+pub(super) fn socket_in(folder: &Path) -> PathBuf {
     folder.join("codex.sock")
 }
 
 /// A new folder only this user can enter, in the first of `parents` that leaves the socket's
 /// path within the platform's limit (104 bytes on macOS, 108 on Linux).
-fn private_folder(parents: &[PathBuf]) -> std::result::Result<tempfile::TempDir, String> {
+pub(super) fn private_folder(
+    parents: &[PathBuf],
+) -> std::result::Result<tempfile::TempDir, String> {
     let mut problem = String::new();
     for parent in parents {
         let folder = tempfile::Builder::new()
@@ -132,8 +136,10 @@ async fn exited(process: &mut Transport) {
     while process.inbound.recv().await.is_some() {}
 }
 
+pub(super) type Socket = WebSocketStream<UnixStream>;
+
 /// Connects as soon as something listens at `path`.
-async fn connect(path: &Path) -> std::result::Result<WebSocketStream<UnixStream>, String> {
+pub(super) async fn connect(path: &Path) -> std::result::Result<Socket, String> {
     let stream = loop {
         match UnixStream::connect(path).await {
             Ok(stream) => break stream,
@@ -215,7 +221,7 @@ fn bridge(socket: WebSocketStream<UnixStream>, process: Transport) -> Transport 
 }
 
 /// `text` as one WebSocket message, in frames Codex accepts.
-fn fragments(text: String) -> impl Iterator<Item = Message> {
+pub(super) fn fragments(text: String) -> impl Iterator<Item = Message> {
     let mut rest = Bytes::from(text);
     let mut kind = Some(Data::Text);
     std::iter::from_fn(move || {

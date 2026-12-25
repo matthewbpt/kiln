@@ -2,6 +2,7 @@
 //! routes every notification and server request to the session that owns its thread.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,6 +56,8 @@ struct Routes {
     unclaimed: HashMap<String, Vec<Routed>>,
     /// Threads whose session closed; their late traffic is dropped, not buffered.
     released: HashSet<String>,
+    /// Threads that only Codex's CLI holds: what they ask is not Kiln's to refuse.
+    of_cli: HashSet<String>,
     /// The account's main allowance, merged from every `account/rateLimits/updated`.
     rate_limits: Option<Value>,
     rate_limit_revision: u64,
@@ -125,6 +128,8 @@ impl Routes {
 pub(crate) struct AppServer {
     pub peer: JsonRpcPeer,
     pub zone: Zone,
+    /// Where Codex's own CLI can attach. `None`: it runs on standard input and output.
+    pub socket: Option<PathBuf>,
     routes: Arc<Mutex<Routes>>,
     /// MCP sign-ins in flight, by server name: the app-server serves every thread.
     pub(super) sign_ins: Arc<SignIns>,
@@ -154,6 +159,7 @@ impl AppServer {
                 }
             });
         let transport = launcher.launch(spec).await?;
+        let socket = transport.socket.clone();
         let (peer, inbound) = JsonRpcPeer::start(transport);
         let routes = Arc::new(Mutex::new(Routes::default()));
         let sign_ins = Arc::new(SignIns::default());
@@ -166,6 +172,7 @@ impl AppServer {
         let server = Arc::new(Self {
             peer,
             zone: Zone::from_env(tz.as_deref()),
+            socket,
             routes,
             sign_ins,
             router,
@@ -284,6 +291,13 @@ impl AppServer {
         }
     }
 
+    /// The CLI alone deals with this thread, which is not kept.
+    pub fn leave_to_cli(&self, thread_id: &str) {
+        self.unregister(thread_id);
+        let mut routes = self.routes.lock().expect("routes");
+        routes.of_cli.insert(thread_id.to_owned());
+    }
+
     pub fn unregister(&self, thread_id: &str) {
         let mut routes = self.routes.lock().expect("routes");
         let children: Vec<_> = routes
@@ -362,6 +376,9 @@ async fn route(
             Inbound::Request { id, method, params } => {
                 let route = {
                     let routes = routes.lock().expect("routes");
+                    if thread_of(&method, &params).is_some_and(|id| routes.of_cli.contains(&id)) {
+                        continue;
+                    }
                     let by_turn = if method == elicitation::METHOD {
                         params["turnId"].as_str().and_then(|turn_id| {
                             routes
