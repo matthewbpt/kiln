@@ -1542,7 +1542,8 @@ async fn buttons(bot: &FakeTelegram, part: &str) -> Vec<(String, String)> {
 /// Taps a button and returns what Telegram shows the user.
 async fn tap(bot: &FakeTelegram, update: i64, button: &str) -> String {
     bot.push(press(update, OWNER, button));
-    let of_tap = |answer: &Value| answer["callback_query_id"] == update.to_string();
+    let id = update.to_string();
+    let of_tap = |answer: &Value| answer["callback_query_id"] == id;
     let answer = bot.wait_for("answerCallbackQuery", of_tap).await;
     answer["text"].as_str().unwrap().to_owned()
 }
