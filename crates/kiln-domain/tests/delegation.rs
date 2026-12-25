@@ -14,7 +14,7 @@ use kiln_domain::{
 use kiln_protocol::ids::{self, CommandId, NodeId, ThreadId};
 use kiln_protocol::orchestration::{
     Command, CompletionDeliveryState, CompletionWake, EventBody, ItemStatus, MessageRole,
-    RunStatus, ThreadProjection, ThreadRelationship, TurnItemBody,
+    NodeStatus, RunStatus, ThreadProjection, ThreadRelationship, TurnItemBody,
 };
 use kiln_protocol::time::Timestamp;
 use serde_json::{Value, json};
@@ -736,6 +736,56 @@ fn cancelling_stops_the_child_and_the_parent_is_not_woken() {
         CompletionDeliveryState::Disposed
     );
     assert_eq!(world.parent().runs.len(), 1, "no wake run");
+}
+
+/// T3 ends only provider-native subagents with the run (`cascadeTerminalizeRunOwnedSubagents`):
+/// a delegated task runs in its own thread, and the shell's tally keeps the parent in Working.
+#[test]
+fn a_delegated_task_stays_open_when_its_parents_run_ends() {
+    for outcome in [TurnOutcome::Completed, TurnOutcome::Interrupted] {
+        let mut world = World::with_running_parent();
+        world.dispatch(delegate_command(Some("always"))).unwrap();
+        child_started(&mut world);
+        let now = world.now();
+        let plan = ingest(
+            &ProviderInput::TurnCompleted {
+                run_id: parent_run(),
+                outcome,
+            },
+            &world.threads[&ThreadId::from(PARENT)],
+            &world.caps,
+            now,
+            &mut world.ids,
+        )
+        .unwrap();
+        world.commit(&plan);
+
+        let statuses = |world: &World| {
+            let parent = world.parent();
+            let node = parent.nodes.iter().find(|n| n.id == task_id()).unwrap();
+            let item = parent
+                .turn_items
+                .iter()
+                .filter_map(|item| item.known())
+                .find(|item| item.node_id.as_ref() == Some(&task_id()))
+                .unwrap();
+            (node.status, item.status)
+        };
+        assert_eq!(statuses(&world), (NodeStatus::Running, ItemStatus::Running));
+        let shell = kiln_domain::thread_shell(world.parent());
+        assert_eq!(shell.active_run_id, None);
+        assert_eq!(shell.running_subagent_count, Some(1));
+
+        child_says(&mut world, "Found it.");
+        child_finishes(&mut world, TurnOutcome::Completed);
+        world.settle_child().unwrap();
+        assert_eq!(
+            statuses(&world),
+            (NodeStatus::Completed, ItemStatus::Completed)
+        );
+        let shell = kiln_domain::thread_shell(world.parent());
+        assert_eq!(shell.running_subagent_count, None);
+    }
 }
 
 // --- slice 5: waiting_for_children ---------------------------------------------------------------
