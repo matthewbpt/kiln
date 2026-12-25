@@ -240,9 +240,14 @@ async fn a_real_claude_thread_forgets_a_reverted_turn() {
 
 /// A server whose provider is the real Claude CLI, with a git repo project `project-1`.
 async fn live_server() -> (Harness, support::rpc::Rpc, tempfile::TempDir) {
+    live_server_with(&[]).await
+}
+
+async fn live_server_with(launch_args: &[&str]) -> (Harness, support::rpc::Rpc, tempfile::TempDir) {
     let instance = kiln_providers::claude::ClaudeDriver
         .create(InstanceConfig {
             instance_id: "claudeAgent".into(),
+            launch_args: launch_args.iter().map(|arg| (*arg).into()).collect(),
             ..Default::default()
         })
         .await
@@ -523,5 +528,98 @@ async fn a_real_claude_thread_keeps_turns_added_outside_kiln() {
         let notices = notices.filter(|item| item["type"] == "system_notice");
         assert_eq!(notices.count(), 1);
     }
+    harness.stop().await;
+}
+
+/// Starts a Terminal thread, whose CLI runs once its folder is trusted.
+async fn launch_terminal(rpc: &mut support::rpc::Rpc) -> String {
+    let launched = rpc
+        .ok(
+            "kiln.terminalThreads.launch",
+            json!({"commandId": "l", "projectId": "project-1", "title": "Live",
+                   "modelSelection": {"instanceId": "claudeAgent", "model": "haiku"},
+                   "runtimeMode": "full-access", "interactionMode": "default",
+                   "workspaceStrategy": {"type": "root"}}),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    press(rpc, &thread, "\x1b[B").await;
+    press(rpc, &thread, "\r").await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    thread
+}
+
+/// Types in the thread's CLI, and gives it time to notice.
+async fn press(rpc: &mut support::rpc::Rpc, thread: &str, keys: &str) {
+    rpc.ok(
+        "terminal.write",
+        json!({"threadId": thread, "terminalId": kiln_protocol::terminal::AGENT_TERMINAL_ID,
+               "data": keys}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// Esc ends a Terminal thread's run in each of the ways Claude shows it.
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn esc_in_a_real_cli_interrupts_its_run() {
+    let (harness, mut rpc, _repo) = live_server().await;
+    let thread = launch_terminal(&mut rpc).await;
+    // While a tool runs, before Claude did anything, and once it has written some of its reply.
+    for (n, (prompt, wait)) in [
+        ("Run this in bash in the foreground: sleep 40", 5),
+        ("Write a 900 word story about a river. No tools.", 1),
+        ("Count from 1 to 3000, one number per line. No tools.", 4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        press(&mut rpc, &thread, prompt).await;
+        press(&mut rpc, &thread, "\r").await;
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        let before = wait_for(&mut rpc, &thread, 1, |_| true).await;
+        assert_eq!(before["runs"][n]["status"], "running", "{prompt}");
+        let pressed = std::time::Instant::now();
+        press(&mut rpc, &thread, "\x1b").await;
+        let after = wait_for(&mut rpc, &thread, 10, |p| {
+            !p["runs"][n]["completedAt"].is_null()
+        })
+        .await;
+        println!(
+            "{prompt} {} after {:?}",
+            after["runs"][n]["status"],
+            pressed.elapsed()
+        );
+        assert_eq!(after["runs"][n]["status"], "interrupted");
+        // Clears a prompt that Claude put back in its input.
+        press(&mut rpc, &thread, "\x15").await;
+    }
+    press(&mut rpc, &thread, "Reply with exactly: ok").await;
+    press(&mut rpc, &thread, "\r").await;
+    let after = wait_for(&mut rpc, &thread, 30, |p| {
+        !p["runs"][3]["completedAt"].is_null()
+    })
+    .await;
+    assert_eq!(after["runs"][3]["status"], "completed", "{after:#}");
+    harness.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn a_real_cli_with_its_hooks_off_gets_a_notice() {
+    let settings = ["--settings", r#"{"disableAllHooks":true}"#];
+    let (harness, mut rpc, _repo) = live_server_with(&settings).await;
+    let thread = launch_terminal(&mut rpc).await;
+    let notice = |p: &serde_json::Value| {
+        let mut items = p["turnItems"].as_array().unwrap().iter();
+        items.any(|item| item["type"] == "system_notice")
+    };
+    press(&mut rpc, &thread, "Reply with exactly: ok").await;
+    assert!(!notice(&wait_for(&mut rpc, &thread, 1, |_| true).await));
+    press(&mut rpc, &thread, "\r").await;
+    let told = wait_for(&mut rpc, &thread, 20, notice).await;
+    assert_eq!(told["runs"], json!([]));
     harness.stop().await;
 }

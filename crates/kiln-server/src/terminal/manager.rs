@@ -1116,6 +1116,9 @@ impl Inner {
         if session.generation != generation || session.status != TerminalSessionStatus::Running {
             return;
         }
+        if let Some(agent) = &mut session.agent {
+            agent.on_output(&text);
+        }
         let visible = session.sanitizer.push(&text);
         if !visible.is_empty() {
             session.history.append(&visible);

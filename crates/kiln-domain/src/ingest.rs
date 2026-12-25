@@ -8,16 +8,17 @@ use std::collections::HashSet;
 
 use kiln_protocol::ids::{
     CheckpointScopeId, CommandId, NodeId, ProviderSessionId, ProviderTurnId, RunId,
-    RuntimeRequestId, approval_turn_item, run_signal_turn_item, turn_item_from_provider_item,
+    RuntimeRequestId, TurnItemId, approval_turn_item, run_signal_turn_item,
+    turn_item_from_provider_item,
 };
 use kiln_protocol::orchestration::{
     Checkpoint, CheckpointItem, ContextHandoff, ConversationMessage, ErrorItem, EventBody,
     ExecutionNode, ItemStatus, KnownTurnItem, MessageDispatch, NativeRefStrength, NodeKind,
-    NodeStatus, ProviderFailure, ProviderFailureClass, ProviderRef, ProviderSession,
+    NodeStatus, NoticeLevel, ProviderFailure, ProviderFailureClass, ProviderRef, ProviderSession,
     ProviderSessionDetached, ProviderThread, ProviderThreadStatus, ProviderTurn,
     ProviderTurnStatus, ProviderTurnTokenUsage, ResponseCapability, Run, RunAttemptStatus,
     RunInterruptResultItem, RunStatus, RuntimeRequest, RuntimeRequestStatus, StartedModes,
-    ThreadProjection, TurnItem, TurnItemBody,
+    SystemNoticeItem, ThreadProjection, TurnItem, TurnItemBody,
 };
 use kiln_protocol::time::Timestamp;
 
@@ -41,6 +42,12 @@ pub enum ProviderInput {
         run_id: RunId,
         item: TurnItem,
         message: Option<ConversationMessage>,
+    },
+    /// A warning about the thread as a whole, which belongs to no run. Not repeated when it is
+    /// already the last thing in the thread.
+    ThreadNotice {
+        id: TurnItemId,
+        message: String,
     },
     /// The provider asks for an approval or an answer. `body` is the matching
     /// `approval_request` or `user_input_request` turn item body.
@@ -179,6 +186,7 @@ pub fn ingest(
             item,
             message,
         } => item_updated(&mut ctx, run_id, item, message.as_ref())?,
+        ProviderInput::ThreadNotice { id, message } => thread_notice(&mut ctx, id, message),
         ProviderInput::RuntimeRequestOpened {
             run_id,
             parent_node_id,
@@ -470,6 +478,50 @@ fn item_updated(
     }
     ctx.emit(meta, EventBody::TurnItemUpdated(known.into()));
     Ok(())
+}
+
+fn thread_notice(ctx: &mut Ctx, id: &TurnItemId, message: &str) {
+    let last = ctx
+        .projection
+        .turn_items
+        .iter()
+        .filter_map(TurnItem::known)
+        .max_by_key(|item| item.ordinal);
+    if let Some(TurnItemBody::SystemNotice(last)) = last.map(|item| &item.body)
+        && last.message == message
+    {
+        return;
+    }
+    let ordinal = last.map_or(0, |item| item.ordinal) + 1;
+    let now = ctx.now;
+    let item = KnownTurnItem {
+        deferred_work: None,
+        tool_non_execution_kind: None,
+        tool_surface: None,
+        tool_icon: None,
+        tool_source: None,
+        id: id.clone(),
+        thread_id: ctx.projection.thread.id.clone(),
+        run_id: None,
+        node_id: None,
+        provider_thread_id: None,
+        provider_turn_id: None,
+        native_item_ref: None,
+        parent_item_id: None,
+        ordinal,
+        status: ItemStatus::Completed,
+        title: None,
+        started_at: Some(now),
+        completed_at: Some(now),
+        updated_at: now,
+        body: TurnItemBody::SystemNotice(SystemNoticeItem {
+            message: message.to_owned(),
+            level: Some(NoticeLevel::Warning),
+            mcp_sign_in: None,
+        }),
+    };
+    let meta = Meta::thread(&ctx.projection.thread).driver(ctx.caps.driver.clone());
+    ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));
 }
 
 fn request_opened(
