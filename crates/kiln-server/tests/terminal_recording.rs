@@ -877,7 +877,7 @@ async fn telegram_tells_once_when_a_background_subagent_and_its_turn_are_done() 
     tokio::time::sleep(Duration::from_millis(500)).await;
     let report = at(&hooks, "UserPromptSubmit", None, 1);
     scene.play(&hooks[stop + 1..report]).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     scene.play(&hooks[report..]).await;
     until(|| said("In the terminal\nCompleted\n\nWOKE")).await;
     assert!(!said("LAUNCHED"), "{:?}", bot.sent());
