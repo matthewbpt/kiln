@@ -4,12 +4,9 @@
 //! No T3 record says what a thread runs in, so the server is asked once about a thread that is
 //! opened ([`Command::LoadSurface`]). It never changes, so the answer is kept.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::{
-    AppState, Command, ConnectionState, EnvironmentId, NewThreadDraft, ProviderKind, Surface,
-    ThreadId,
-};
+use super::{AppState, Command, ConnectionState, EnvironmentId, ProviderKind, Surface, ThreadId};
 
 /// What the app knows of the threads' surfaces.
 #[derive(Default)]
@@ -22,6 +19,8 @@ pub(super) struct TerminalThreads {
     /// Launched here, and the server has not said yet that the CLI was started.
     launching: HashSet<ThreadId>,
     start_errors: HashMap<ThreadId, String>,
+    /// What new threads start as, by provider driver (Settings). Chat where nothing is said.
+    defaults: BTreeMap<String, Surface>,
 }
 
 impl TerminalThreads {
@@ -94,18 +93,12 @@ impl ProviderKind {
     }
 }
 
-impl NewThreadDraft {
-    /// What the thread runs in where the choice is offered. Chat until the user picks.
-    fn picked_surface(&self) -> Surface {
-        self.surface.unwrap_or_default()
-    }
-}
-
 impl AppState {
     // ---- the new-thread page -----------------------------------------------------------
 
     /// What the draft's thread will run in, or `None` where there is no choice: the server or
-    /// the picked provider has no Terminal threads, so it is a Chat thread.
+    /// the picked provider has no Terminal threads, so it is a Chat thread. The provider's default
+    /// until the user picks.
     pub fn draft_surface(&self) -> Option<Surface> {
         let draft = self.new_draft.as_ref()?;
         let support = self
@@ -117,10 +110,11 @@ impl AppState {
         let instance = self
             .catalog_of_environment(&draft.environment_id)
             .instance(&draft.model.instance_id)?;
-        support
-            .drivers
-            .contains(&instance.driver)
-            .then(|| draft.picked_surface())
+        support.drivers.contains(&instance.driver).then(|| {
+            draft
+                .surface
+                .unwrap_or_else(|| self.default_surface(&instance.driver))
+        })
     }
 
     pub fn set_draft_surface(&mut self, surface: Surface) {
@@ -137,6 +131,44 @@ impl AppState {
         (attached && self.draft_surface() == Some(Surface::Terminal)).then_some(
             "A Terminal thread starts with text only. Remove the attached files, or choose Chat.",
         )
+    }
+
+    // ---- the default for each provider --------------------------------------------------
+
+    /// The providers whose CLI a machine of this app can run in a thread, so with a default to
+    /// set. Each server says which.
+    pub fn terminal_providers(&self) -> Vec<ProviderKind> {
+        let supported = |driver: &str| {
+            self.environments
+                .iter()
+                .filter_map(|e| e.terminal_threads.as_ref())
+                .any(|support| support.drivers.iter().any(|d| d == driver))
+        };
+        ProviderKind::ALL
+            .into_iter()
+            .filter(|provider| supported(provider.default_instance_id()))
+            .collect()
+    }
+
+    /// What this app starts a provider's new threads as. It belongs to the app: servers never hear
+    /// of it, so threads started by anything else stay Chat threads.
+    pub fn default_surface(&self, driver: &str) -> Surface {
+        let defaults = &self.terminal_threads.defaults;
+        defaults.get(driver).copied().unwrap_or_default()
+    }
+
+    pub fn set_default_surface(&mut self, driver: &str, surface: Surface) {
+        let defaults = &mut self.terminal_threads.defaults;
+        defaults.insert(driver.to_owned(), surface);
+    }
+
+    /// Every default the user has set, by provider driver.
+    pub fn default_surfaces(&self) -> &BTreeMap<String, Surface> {
+        &self.terminal_threads.defaults
+    }
+
+    pub fn restore_default_surfaces(&mut self, defaults: BTreeMap<String, Surface>) {
+        self.terminal_threads.defaults = defaults;
     }
 
     // ---- open threads ------------------------------------------------------------------
