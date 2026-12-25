@@ -7,6 +7,7 @@ use kiln_domain::{
     final_answer,
 };
 use kiln_protocol::telegram::Mode;
+use kiln_protocol::time::Timestamp;
 use kiln_protocol::{
     ids::{RunId, RuntimeRequestId, ThreadId, TurnItemId},
     orchestration::{
@@ -46,6 +47,12 @@ pub(super) enum What {
     Answer(RunId),
     Failure(RunId),
     Guest(String),
+    /// The provider goes on with the run, which was stopped. `at`: when Kiln gave up on it, as
+    /// each stop is told of.
+    NotStopped {
+        run: RunId,
+        at: Timestamp,
+    },
 }
 
 impl What {
@@ -75,6 +82,7 @@ impl What {
             Self::Completion(run) | Self::Answer(run) => format!("completion:{thread}:{run}"),
             Self::Failure(run) => format!("failure:{thread}:{run}"),
             Self::Guest(message) => format!("guest:{thread}:{message}"),
+            Self::NotStopped { run, at } => format!("not-stopped:{thread}:{run}:{at}"),
         }
     }
 }
@@ -106,6 +114,26 @@ pub(super) fn asks(projection: &ThreadProjection) -> Vec<Ask> {
         })
         .map(|item| Ask::Card(item.id.clone()));
     requests.chain(cards).collect()
+}
+
+/// The run that goes on although it was stopped, if any.
+pub(super) fn not_stopped(projection: &ThreadProjection) -> Option<What> {
+    let items = projection.turn_items.iter().filter_map(TurnItem::known);
+    items.rev().find_map(|item| {
+        let TurnItemBody::RunInterruptRequest(request) = &item.body else {
+            return None;
+        };
+        let run = item.run_id.as_ref()?;
+        let open = projection
+            .runs
+            .iter()
+            .any(|other| &other.id == run && crate::effects::run_is_open(other));
+        let at = request.unresponsive_at.filter(|_| open)?;
+        Some(What::NotStopped {
+            run: run.clone(),
+            at,
+        })
+    })
 }
 
 /// The newest guest message still waiting, if any.
@@ -215,6 +243,16 @@ pub(super) fn describe(
                     "Failed"
                 },
                 details,
+                offer: None,
+            })
+        }
+        What::NotStopped { .. } => {
+            let now = not_stopped(thread)?;
+            (now.key(&thread.thread.id) == what.key(&thread.thread.id)).then(|| Alert {
+                reason: "Did not stop",
+                details: vec![Block::Text(
+                    "The turn goes on. Open the thread's terminal to stop it there.".into(),
+                )],
                 offer: None,
             })
         }

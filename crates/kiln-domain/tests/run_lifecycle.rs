@@ -1036,3 +1036,51 @@ fn title_completion_only_applies_to_the_current_request() {
     assert_eq!(outcome["requestId"], "current");
     assert!(outcome["completedAt"].is_string());
 }
+
+/// The CLI has the prompt and takes the turn up whatever Kiln says.
+#[test]
+fn a_terminal_turn_that_has_not_begun_is_not_shown_as_stopped() {
+    let mut h = Harness::with_thread();
+    h.dispatch(dispatch_message(
+        "m1",
+        "build it",
+        json!({"type": "start_immediately"}),
+    ))
+    .unwrap();
+    h.caps.terminal = true;
+    let stop = json!({"type": "thread.stop", "commandId": "stop", "threadId": "thread-1"});
+    let refused = h.dispatch(serde_json::from_value(stop).unwrap());
+    assert!(matches!(refused, Err(Rejection::TerminalThread(_))));
+    assert_eq!(h.run(1).status, RunStatus::Starting);
+}
+
+#[test]
+fn a_stop_the_provider_ignores_is_told_of_while_the_run_goes_on() {
+    let unanswered = || ProviderInput::StopUnanswered {
+        run_id: run_id(1),
+        notice_id: "notice".into(),
+        message: "It goes on.".into(),
+    };
+    let mut h = Harness::with_thread();
+    h.dispatch(dispatch_message(
+        "m1",
+        "build it",
+        json!({"type": "start_immediately"}),
+    ))
+    .unwrap();
+    h.ingest(turn_started(1)).unwrap();
+    assert!(event_types(&h.ingest(unanswered()).unwrap()).is_empty());
+
+    let stop = json!({"type": "thread.stop", "commandId": "stop", "threadId": "thread-1"});
+    h.dispatch(serde_json::from_value(stop).unwrap()).unwrap();
+    let plan = h.ingest(unanswered()).unwrap();
+    assert_eq!(
+        event_types(&plan),
+        ["turn-item.updated", "turn-item.updated"]
+    );
+    assert_eq!(h.run(1).status, RunStatus::Running);
+
+    // Told too late: the run is over.
+    h.ingest(turn_ended(1, TurnOutcome::Interrupted)).unwrap();
+    assert!(event_types(&h.ingest(unanswered()).unwrap()).is_empty());
+}

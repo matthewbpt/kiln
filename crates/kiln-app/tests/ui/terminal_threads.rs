@@ -295,6 +295,28 @@ fn a_launched_terminal_thread_opens_at_its_terminal_ready_to_type(cx: &mut TestA
     assert_eq!(typed(), "hi");
 }
 
+/// At the terminal itself Esc does it.
+#[gpui_kit::test]
+fn a_running_turn_can_be_stopped_from_the_conversation(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = terminal_thread(cx);
+    let id = ThreadId::new("t-cli");
+    let set = |cx: &mut TestAppContext, status: SessionStatus| {
+        let mut shell = workspace.read_with(cx, |ws, _| ws.state().thread(&id).unwrap().clone());
+        shell.session = Some(status);
+        push(cx, &pushed, Update::ThreadUpserted(shell));
+    };
+    set(cx, SessionStatus::Ready);
+    click(cx, window, "thread-surface-conversation");
+    assert!(!shown(cx, window, "stop"));
+    set(cx, SessionStatus::Running);
+    step_in(cx, window, &|window, cx| {
+        click_label(window, "Stop response", cx)
+    });
+    let stopped = commands.borrow().last().cloned();
+    let thread_id = id.clone();
+    assert_eq!(stopped, Some(Command::Stop { thread_id }));
+}
+
 #[gpui_kit::test]
 fn a_terminal_thread_shows_its_cli_in_place_of_the_composer_and_switches_to_the_conversation(
     cx: &mut TestAppContext,

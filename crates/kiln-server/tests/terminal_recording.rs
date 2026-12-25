@@ -12,6 +12,8 @@ use support::claude_cli::{ClaudeCli, Launch};
 use support::fake_telegram::{FakeTelegram, TOKEN, message};
 use support::telegram::{OWNER, until};
 
+const ESC: &str = "\u{1b}";
+
 /// A recorded session's payloads, in order.
 fn recorded(name: &str) -> Vec<Value> {
     fixture("claude-hooks", name)
@@ -120,6 +122,16 @@ impl Scene {
             .open(self.transcript())
             .unwrap();
         file.write_all(lines.as_bytes()).unwrap();
+    }
+
+    /// Presses Stop on the running turn, as T3's clients and Kiln's do.
+    async fn stop(&mut self, command_id: &str) -> Result<Value, Value> {
+        let run = self.now().await["runs"].as_array().unwrap().last().unwrap()["id"].clone();
+        let command = json!({"type": "run.interrupt", "commandId": command_id,
+                             "threadId": self.thread, "runId": run});
+        self.rpc
+            .call("orchestration.dispatchCommand", command)
+            .await
     }
 
     /// Has the CLI set its terminal's title.
@@ -780,25 +792,147 @@ async fn a_slow_server_does_not_hold_up_the_cli() {
 }
 
 #[tokio::test]
-async fn the_turn_cannot_be_stopped_from_elsewhere_yet() {
+async fn stop_types_esc_and_the_run_ends_once_claude_says_so() {
     let mut scene = Scene::start().await;
+    let written = rows("esc-in-tool");
+    let interrupted = |row: &Value| row.to_string().contains("[Request interrupted by user");
+    let esc = written.iter().find(|row| interrupted(row)).unwrap();
+    let prompt = esc["promptId"].as_str().unwrap();
+    scene.title("◐ Work").await;
+    scene.play(&scene.here(&[typed(prompt, "one")])).await;
+
+    scene.stop("s1").await.unwrap();
+    assert_eq!(scene.launch.typed(50).await, ESC);
+    // Claude has not stopped yet, so the thread does not say it has.
+    let thread = scene.now().await;
+    assert_eq!(statuses(&thread), ["running"]);
+    assert_eq!(items(&thread, "run_interrupt_request").len(), 1);
+
+    scene.title("✳ Work").await;
+    scene.write_rows(std::slice::from_ref(esc));
+    let thread = scene.after(1).await;
+    assert_eq!(statuses(&thread), ["interrupted"]);
+    assert_eq!(items(&thread, "run_interrupt_result").len(), 1);
+    assert!(scene.launch.alive());
+    assert_eq!(scene.launch.typed(25).await, "", "one key was enough");
+}
+
+/// An open menu, a list of suggestions or vim's insert mode takes the first Esc.
+#[tokio::test]
+async fn esc_is_pressed_again_only_while_claude_works_on_the_turn() {
+    let mut scene = Scene::start().await;
+    scene.title("◐ Work").await;
+    scene.play(&scene.here(&[typed("p1", "one")])).await;
+    scene.stop("s1").await.unwrap();
+    // Pressing Stop again meanwhile adds no key of its own.
+    scene.stop("s2").await.unwrap();
+    assert_eq!(scene.launch.typed(50).await, ESC);
+    assert_eq!(scene.launch.typed(8).await, "");
+    assert_eq!(scene.launch.typed(30).await, ESC);
+    // It worked, and Claude at once took up a message that was queued: that turn is not stopped.
+    let mut esc = rows("esc-in-tool")
+        .into_iter()
+        .rfind(|row| row.to_string().contains("[Request interrupted by user"))
+        .unwrap();
+    esc["promptId"] = json!("p1");
+    scene.write_rows(&[esc]);
+    scene.play(&scene.here(&[typed("p2", "queued")])).await;
+    assert_eq!(scene.launch.typed(30).await, "");
+    scene.play(&[stop("p2", "done")]).await;
+    let thread = scene.after(2).await;
+    assert_eq!(statuses(&thread), ["interrupted", "completed"]);
+}
+
+/// At its prompt, Esc is a shortcut: two of them clear what is typed there, or rewind.
+#[tokio::test]
+async fn stop_types_nothing_when_no_turn_runs() {
+    let mut scene = Scene::start().await;
+    let all = |id: &str, thread: &str| json!({"type": "thread.stop", "commandId": id, "threadId": thread});
+    let thread = scene.thread.clone();
+    let dispatch = "orchestration.dispatchCommand";
+    scene.rpc.ok(dispatch, all("s1", &thread)).await;
+    scene.title("◐ Work").await;
+    scene.play(&[typed("p1", "one"), stop("p1", "done")]).await;
+    scene.title("✳ Work").await;
+    scene.after(1).await;
+    scene.rpc.ok(dispatch, all("s2", &thread)).await;
+    scene.stop("s3").await.unwrap_err();
+    assert_eq!(scene.launch.typed(20).await, "");
+
+    // The title shows the turn's end before its hook does.
+    scene.title("◐ Work").await;
+    scene.play(&[typed("p2", "two")]).await;
+    scene.title("✳ Work").await;
+    scene.stop("s4").await.unwrap();
+    scene.play(&[stop("p2", "done")]).await;
+    assert_eq!(scene.launch.typed(25).await, "");
+    assert_eq!(statuses(&scene.after(2).await), ["completed"; 2]);
+}
+
+#[tokio::test]
+async fn a_cli_that_goes_on_after_a_stop_is_not_shown_as_stopped() {
+    let limit = Duration::from_secs(2);
+    let cli = ClaudeCli::start_with(|options| options.terminal_stop_limit = limit).await;
+    let mut scene = Scene::on(cli).await;
+    scene.title("◐ Work").await;
     scene.play(&[typed("p1", "one")]).await;
-    let run = scene.now().await["runs"][0]["id"].clone();
-    for command in [
-        json!({"type": "run.interrupt", "commandId": "i", "threadId": scene.thread, "runId": run}),
-        json!({"type": "thread.stop", "commandId": "s", "threadId": scene.thread}),
-    ] {
-        let error = scene
-            .rpc
-            .call("orchestration.dispatchCommand", command)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error["cause"][0]["error"]["message"],
-            "This thread runs in the terminal. Press Esc there to stop it."
-        );
+    scene.stop("s1").await.unwrap();
+    let thread = scene
+        .when("told", |thread| !items(thread, "system_notice").is_empty())
+        .await;
+    assert_eq!(
+        items(&thread, "system_notice")[0]["message"],
+        "Claude Code did not stop within 2 seconds, and the turn goes on. Open this thread's \
+         terminal to stop it there with Esc."
+    );
+    // T3's clients show it by this.
+    let request = |thread: &Value| items(thread, "run_interrupt_request")[0].clone();
+    assert!(request(&thread)["unresponsiveAt"].is_string());
+    assert_eq!(statuses(&thread), ["running"]);
+    // What was pressed so far, and then nothing.
+    assert!(scene.launch.typed(10).await.starts_with(ESC));
+    assert_eq!(scene.launch.typed(20).await, "");
+
+    // It can be tried again.
+    scene.stop("s2").await.unwrap();
+    assert_eq!(scene.launch.typed(30).await, ESC);
+    assert!(request(&scene.now().await)["unresponsiveAt"].is_null());
+    scene.play(&[stop("p1", "done")]).await;
+    let thread = scene.after(1).await;
+    assert_eq!(statuses(&thread), ["completed"]);
+    assert_eq!(items(&thread, "system_notice").len(), 1);
+}
+
+#[tokio::test]
+async fn telegram_stops_a_turn_and_tells_when_the_cli_goes_on() {
+    let bot = FakeTelegram::start().await;
+    let base = bot.base.clone();
+    let cli = ClaudeCli::start_with(|options| {
+        options.telegram.api_base = base;
+        options.terminal_stop_limit = Duration::from_secs(2);
+    })
+    .await;
+    let mut scene = Scene::on(cli).await;
+    pair(&mut scene, &bot).await;
+    scene.play(&recorded("plain")).await;
+    let said = |part: &str| {
+        let sent = bot.sent().into_iter();
+        sent.filter(|(_, text)| text.contains(part)).count()
+    };
+    until(|| said("Completed") == 1).await;
+    let topic = bot.topics()[0].1;
+
+    for n in 1..=2 {
+        scene.title("◐ Work").await;
+        if n == 1 {
+            scene.play(&[typed("p1", "one")]).await;
+        }
+        bot.push(support::telegram::typed(1 + n, topic, "/stop"));
+        assert!(scene.launch.typed(100).await.starts_with(ESC));
+        until(|| said("Stopping the current run") == n as usize).await;
+        until(|| said("Did not stop") == n as usize).await;
     }
-    assert_eq!(statuses(&scene.now().await), ["running"]);
+    assert_eq!(statuses(&scene.now().await).last(), Some(&"running"));
 }
 
 #[tokio::test]
@@ -826,12 +960,8 @@ async fn an_untitled_thread_is_named_after_its_first_prompt() {
     assert_eq!(thread["thread"]["title"], "Fix the login page");
 }
 
-#[tokio::test]
-async fn telegram_tells_of_a_finished_turn_as_in_a_chat_thread() {
-    let bot = FakeTelegram::start().await;
-    let base = bot.base.clone();
-    let cli = ClaudeCli::start_with(|options| options.telegram.api_base = base).await;
-    let mut scene = Scene::on(cli).await;
+/// Connects the bot, and pairs it with [`OWNER`].
+async fn pair(scene: &mut Scene, bot: &FakeTelegram) {
     scene
         .rpc
         .ok("kiln.telegram.connect", json!({"token": TOKEN}))
@@ -844,8 +974,21 @@ async fn telegram_tells_of_a_finished_turn_as_in_a_chat_thread() {
         "private",
         status["pairingCode"].as_str().unwrap(),
     ));
+    until(|| {
+        let mut sent = bot.sent().into_iter();
+        sent.any(|(_, text)| text.contains("Telegram is paired"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn telegram_tells_of_a_finished_turn_as_in_a_chat_thread() {
+    let bot = FakeTelegram::start().await;
+    let base = bot.base.clone();
+    let cli = ClaudeCli::start_with(|options| options.telegram.api_base = base).await;
+    let mut scene = Scene::on(cli).await;
+    pair(&mut scene, &bot).await;
     let said = |part: &str| bot.sent().iter().any(|(_, text)| text.contains(part));
-    until(|| said("Telegram is paired")).await;
     scene.play(&recorded("plain")).await;
     until(|| said("In the terminal\nCompleted\n\none")).await;
 }
@@ -856,20 +999,8 @@ async fn telegram_tells_once_when_a_background_subagent_and_its_turn_are_done() 
     let base = bot.base.clone();
     let cli = ClaudeCli::start_with(|options| options.telegram.api_base = base).await;
     let mut scene = Scene::on(cli).await;
-    scene
-        .rpc
-        .ok("kiln.telegram.connect", json!({"token": TOKEN}))
-        .await;
-    let pairing = json!({"action": "beginPairing"});
-    let status = scene.rpc.ok("kiln.telegram.configure", pairing).await;
-    bot.push(message(
-        1,
-        OWNER,
-        "private",
-        status["pairingCode"].as_str().unwrap(),
-    ));
+    pair(&mut scene, &bot).await;
     let said = |part: &str| bot.sent().iter().any(|(_, text)| text.contains(part));
-    until(|| said("Telegram is paired")).await;
     let hooks = recorded("subagent");
     let stop = at(&hooks, "Stop", None, 0);
     // The report takes a moment to follow the subagent's stop.

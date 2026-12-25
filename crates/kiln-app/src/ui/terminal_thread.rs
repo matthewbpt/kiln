@@ -324,6 +324,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let text = format!("This thread runs in {}.", self.state.cli_name(thread));
+        let running = self.state.composer_running();
+        let stop = running.then(|| self.stop_button(cx).into_any_element());
         let parts = [
             Icon::new(IconName::SquareTerminal)
                 .small()
@@ -345,6 +347,6 @@ impl Workspace {
                 )
                 .into_any_element(),
         ];
-        read_only_composer_bar("terminal-thread-bar", tokens, parts)
+        read_only_composer_bar("terminal-thread-bar", tokens, parts.into_iter().chain(stop))
     }
 }

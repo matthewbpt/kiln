@@ -104,6 +104,7 @@ struct Known {
     answers: Vec<RunId>,
     asks: Vec<Ask>,
     guest: Option<String>,
+    not_stopped: Option<What>,
 }
 
 impl Known {
@@ -125,6 +126,7 @@ impl Known {
             state: ThreadState::from(projection),
             answers,
             asks: asks(projection),
+            not_stopped: describe::not_stopped(projection),
             guest: pending_guest_message(projection)
                 .map(|message| message["id"].as_str().unwrap_or_default().to_owned()),
         }
@@ -414,6 +416,9 @@ impl Service {
         for (id, known) in &observer.threads {
             if known.state.archived {
                 continue;
+            }
+            if let Some(what) = &known.not_stopped {
+                queue(id, what.clone());
             }
             for run in &known.answers {
                 let what = What::Answer(run.clone());

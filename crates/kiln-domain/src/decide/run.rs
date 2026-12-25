@@ -25,8 +25,9 @@ use crate::rejection::request_status_name;
 
 /// What the transcript says when a user stops a run.
 const USER_STOP_REASON: &str = "Stopped by user";
-/// Kiln cannot stop the CLI's turn yet, and must not show it as stopped while it goes on.
-const STOP_REFUSED: &str = "This thread runs in the terminal. Press Esc there to stop it.";
+/// The CLI has a prompt that Kiln is still recording. It takes the turn up whatever Kiln says, so
+/// the run must not be shown as stopped before it began.
+const NOT_YET_BEGUN: &str = "This turn is only just starting. Try again in a moment.";
 
 pub(super) fn interrupt(
     ctx: &mut Ctx,
@@ -34,7 +35,6 @@ pub(super) fn interrupt(
     reason: Option<&str>,
     hold_queue: bool,
 ) -> Result<(), Rejection> {
-    super::refuse_in_terminal(ctx.caps, STOP_REFUSED)?;
     // A stop that holds the queue also cancels a scheduled usage-limit resume.
     if hold_queue {
         super::thread::disarm_limit_recovery(ctx);
@@ -69,6 +69,10 @@ pub(super) fn interrupt(
                 && (run.status == RunStatus::Running || turn.status == ProviderTurnStatus::Running)
         })
         .cloned();
+
+    if provider_turn.is_none() && is_active(&run) {
+        super::refuse_in_terminal(ctx.caps, NOT_YET_BEGUN)?;
+    }
 
     let now = ctx.now;
     let meta = Meta::run(&run);
