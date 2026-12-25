@@ -1,10 +1,10 @@
 //! Terminal threads of Codex over a real server, with `stand-in-codex` in place of the binary. It
 //! runs as processes of their own: the app-server, which Kiln starts, and the CLI in the thread's
-//! terminal, which attaches to it and does what is typed (`kiln_providers::codex::stand_in`).
+//! terminal, which attaches to it and does what is typed (`codex_stand_in.rs` of
+//! kiln-providers' tests).
 //!
-//! The test binary has to have a test that runs [`stand_in`].
+//! The test binary has to have a test `stand_in_codex` that runs it, as `terminal_codex.rs` does.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,17 +18,6 @@ use super::fake_provider::FakeProvider;
 use super::{Harness, Rpc, init_repo};
 
 const DEADLINE: Duration = Duration::from_secs(20);
-
-pub async fn stand_in() {
-    let Some(run) = std::env::var_os("KILN_STAND_IN_RUN").map(PathBuf::from) else {
-        return;
-    };
-    let args = std::fs::read_to_string(run.join("args")).unwrap();
-    let args: Vec<_> = args.split_terminator('\0').map(str::to_owned).collect();
-    let home = std::env::var_os("CODEX_HOME").expect("a home of its own");
-    let old = std::env::var_os("KILN_STAND_IN_OLD").is_some();
-    std::process::exit(kiln_providers::codex::stand_in::main(&args, home.as_ref(), old).await);
-}
 
 /// A server whose Codex is the stand-in, with one project (`project-1`) in a git repository.
 pub struct CodexCli {

@@ -15,12 +15,13 @@ use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpStream, UnixListener};
+use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::error::{ProviderError, Result};
-use crate::transport::{LaunchSpec, Launcher, Transport};
+use kiln_providers::error::{ProviderError, Result};
+use kiln_providers::transport::{LaunchSpec, Launcher, Transport};
 
 /// The app-server. Threads are kept in `home`, so another one finds them.
 #[derive(Clone)]
@@ -790,11 +791,25 @@ pub async fn main(args: &[String], home: &Path, old: bool) -> i32 {
 /// `!COMMAND`, `/set KEY JSON` (a setting), `/raw METHOD JSON`, `yes` and `no` (to a prompt),
 /// `esc`. Anything else is a prompt, or joins the turn that runs.
 pub struct Cli {
-    socket: super::socket::Socket,
+    socket: WebSocketStream<UnixStream>,
     thread: String,
     turn: Option<String>,
     asked: Option<Value>,
     next: u64,
+}
+
+/// Connects as soon as something listens at `path`.
+async fn connect(path: &Path) -> std::result::Result<WebSocketStream<UnixStream>, String> {
+    let stream = loop {
+        match UnixStream::connect(path).await {
+            Ok(stream) => break stream,
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    };
+    let connecting = tokio_tungstenite::client_async("ws://localhost/", stream).await;
+    connecting
+        .map(|(socket, _)| socket)
+        .map_err(|e| e.to_string())
 }
 
 impl Cli {
@@ -814,7 +829,7 @@ impl Cli {
             return 2;
         };
         let path = PathBuf::from(remote.trim_start_matches("unix://"));
-        let connecting = super::socket::connect(&path);
+        let connecting = connect(&path);
         let Ok(Ok(socket)) = tokio::time::timeout(Duration::from_secs(10), connecting).await else {
             out("error: can't connect".into());
             return 1;

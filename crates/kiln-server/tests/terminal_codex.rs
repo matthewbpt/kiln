@@ -1,8 +1,12 @@
 //! Terminal threads of Codex: its CLI attaches to the app-server Kiln runs, so what is typed there
 //! is recorded from the conversation itself. A real server, with `support/stand-in-codex`.
 
+#[path = "../../kiln-providers/tests/support/codex_stand_in.rs"]
+#[allow(dead_code)]
+mod stand_in;
 mod support;
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -13,7 +17,14 @@ use support::{Rpc, notices, statuses};
 #[tokio::test]
 #[ignore = "run by the other tests as their codex"]
 async fn stand_in_codex() {
-    support::codex_cli::stand_in().await;
+    let Some(run) = std::env::var_os("KILN_STAND_IN_RUN").map(PathBuf::from) else {
+        return;
+    };
+    let args = std::fs::read_to_string(run.join("args")).unwrap();
+    let args: Vec<_> = args.split_terminator('\0').map(str::to_owned).collect();
+    let home = std::env::var_os("CODEX_HOME").expect("a home of its own");
+    let old = std::env::var_os("KILN_STAND_IN_OLD").is_some();
+    std::process::exit(stand_in::main(&args, home.as_ref(), old).await);
 }
 
 const DEADLINE: Duration = Duration::from_secs(20);

@@ -11,7 +11,6 @@ mod reset;
 mod server;
 mod session;
 pub mod socket;
-pub mod stand_in;
 mod subagents;
 mod turn;
 pub mod usage;

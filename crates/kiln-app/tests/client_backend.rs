@@ -1769,16 +1769,28 @@ fn stand_in_claude(home: &std::path::Path, launches: &std::path::Path) {
     std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
 }
 
-/// How often the stand-in was started for the user, rather than to be probed.
-fn interactive_launches(launches: &std::path::Path) -> usize {
-    (1..)
-        .map(|n: u32| launches.join(n.to_string()))
-        .take_while(|dir| dir.exists())
-        .filter(|dir| {
-            let args = std::fs::read_to_string(dir.join("args")).unwrap_or_default();
-            !args.contains("stream-json")
-        })
-        .count()
+/// How often the stand-in was started for the user, rather than to be probed, once that is at least
+/// `expected` times. Told by what only those are given: a launch exists, and its terminal shows
+/// it, before it has written its arguments.
+async fn interactive_launches(launches: &std::path::Path, expected: usize) -> usize {
+    let count = || {
+        (1..)
+            .map(|n: u32| launches.join(n.to_string()))
+            .take_while(|dir| dir.exists())
+            .filter(|dir| {
+                let args = std::fs::read_to_string(dir.join("args")).unwrap_or_default();
+                let opens = |arg| arg == "--session-id" || arg == "--resume";
+                args.split('\0').any(opens) && !args.contains("stream-json")
+            })
+            .count()
+    };
+    within("the CLI", async {
+        while count() < expected {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    count()
 }
 
 async fn serve(home: &std::path::Path, label: &str) -> kiln_server::RunningServer {
@@ -1961,7 +1973,7 @@ async fn a_terminal_threads_cli_comes_back_when_the_app_is_opened_again() {
         "a new CLI runs in the pane"
     );
     assert_eq!(session("--resume").await, conversation);
-    assert_eq!(interactive_launches(launches.path()), 2);
+    assert_eq!(interactive_launches(launches.path(), 2).await, 2);
     within("quitting the app", app.shutdown()).await;
 }
 
@@ -2048,7 +2060,7 @@ async fn a_terminal_threads_cli_is_still_there_when_the_app_is_opened_again() {
         assert_eq!(attached_pid(&link).await, (pid, false));
     }
     for launches in &launches {
-        assert_eq!(interactive_launches(launches.path()), 1);
+        assert_eq!(interactive_launches(launches.path(), 1).await, 1);
     }
 
     // One that ended is started again, and only once.
@@ -2074,15 +2086,11 @@ async fn a_terminal_threads_cli_is_still_there_when_the_app_is_opened_again() {
         })
         .await;
         assert_eq!(error, None);
-        within("the CLI", async {
-            while interactive_launches(launches[1].path()) < launches_now {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await;
+        let launched = interactive_launches(launches[1].path(), launches_now).await;
+        assert_eq!(launched, launches_now);
     }
     assert_ne!(attached_pid(&link).await.0, pid);
-    assert_eq!(interactive_launches(launches[1].path()), 2);
+    assert_eq!(interactive_launches(launches[1].path(), 2).await, 2);
 
     // What the server refuses is said in its own words.
     let codex = ModelSelection::new(ProviderKind::Codex, "gpt-5.5-codex");

@@ -1144,6 +1144,24 @@ Kiln runs the task in a worktree of its own when the other machine is a Kiln:
 
 ---
 
+### 3.12 Kiln-only extension: Terminal threads
+
+**None of this is T3 wire** (`kiln-protocol/src/terminal_thread.rs` has the types). A Terminal thread runs the provider's own CLI
+in its reserved terminal `agent`. To a T3 client it is an ordinary thread that refuses messages, rewinding and another model.
+
+- **Capability.** A Kiln that can run a CLI advertises `capabilities.kilnTerminalThreads: {drivers: [..], except?: [instance ids]}`.
+- **RPCs**, whose errors are `KilnTerminalThreadError {message}`:
+  - `kiln.terminalThreads.launch`: as `orchestration.launchThread`, with an optional `initialMessage`; answers
+    `{threadId, resumed, startError?}` once the CLI was started. It goes on when the client leaves. The same `commandId` again waits
+    for it and starts nothing: `resumed: true`, with the `startError` if the CLI did not start.
+  - `kiln.terminalThreads.surface`: `{threadId}` to `{surface: "chat" | "terminal"}`. No T3 record says what a thread runs in.
+  - `kiln.terminalThreads.resume`: starts a CLI that ended again, in its last conversation; answers `{alreadyRunning}`.
+- **Requests.** One that only the terminal can answer has `responseCapability: {type: "not_resumable", reason}`. For an approval, T3
+  web shows our reason, with its own "Provider process is gone. …" under it and no buttons. For a question it shows **no reason**:
+  the options are greyed and the button says "Submitting…" for as long as it waits.
+
+---
+
 ## 4. Delegation lifecycle in orchestration
 
 **Relationship.** A delegated child is a separate thread. Its parent is recorded through:

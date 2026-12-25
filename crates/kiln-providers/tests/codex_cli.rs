@@ -1,5 +1,9 @@
 //! A conversation that Codex's own CLI holds: what Kiln reports of it and does in it. The
-//! app-server and the CLI are stand-ins (`codex::stand_in`), on real sockets.
+//! app-server and the CLI are stand-ins (`support/codex_stand_in.rs`), on real sockets.
+
+#[path = "support/codex_stand_in.rs"]
+#[allow(dead_code)]
+mod stand_in;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -10,7 +14,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use kiln_providers::cli::{AttachCli, CliControl, Owner, Owners, Reported, SessionChange, Step};
 use kiln_providers::codex::socket::SocketLauncher;
-use kiln_providers::codex::stand_in::{Cli, Server};
 use kiln_providers::codex::{CodexAdapter, CodexAdapterConfig};
 use kiln_providers::events::{
     ApprovalDecision, ChildRequestEvent, ProviderEvent, RuntimeRequest, RuntimeRequestStatus,
@@ -23,6 +26,7 @@ use kiln_providers::provider::{
 };
 use kiln_providers::transport::Launcher;
 use serde_json::{Value, json};
+use stand_in::{Cli, Server};
 use tokio::sync::mpsc;
 
 const DEADLINE: Duration = Duration::from_secs(20);

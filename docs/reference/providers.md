@@ -470,6 +470,8 @@ before the first user message.
   - `entrypoint` says who wrote a row: `cli` for the terminal, `sdk-ts` for Kiln and T3.
   - `--resume-session-at` takes user, compaction-summary and assistant rows, also a `tool_use` with
     no result. An unknown uuid is an error ("No message found with message.uuid of").
+  - A session that Kiln had open can go on by itself (a wake) from where it was, which puts the turns typed elsewhere on a branch of
+    their own. Kiln says so once, on the thread's next turn (`TERMINAL_TURNS_LEFT_BEHIND`): Claude no longer sees them.
   - The CLI ignores a rewind, so rows up to the rollback's time that follow the head are undone, and
     so is all that descends from them.
   - Reopening ends background work. The first message then fails with a warning, and a person's
@@ -828,6 +830,11 @@ Kiln puts a relay between the two (`codex/session/relay.rs`), one per launch, an
   run's baseline is the folder as the prompt found it. A later run's is the checkpoint at the end of the run before. A turn
   that Codex starts by itself (a goal, a queued message) can't wait: if it is the first, its earliest changes may be missing.
 - `/quit` and Ctrl-C at an empty input exit 0. When the app-server dies the TUI stays at "Reconnecting to server…", so Kiln closes it.
+- **One conversation, one writer** (both CLIs, `terminal_threads/conversations.rs`). A conversation another Kiln thread owns stays that
+  thread's: a CLI that goes into it gets a notice and Kiln keeps the thread's own for resuming. While a CLI is in a conversation,
+  another thread's CLI doesn't open it and a Chat thread's message to it fails unsent, saying where it is open.
+- **The first message** is kept until the CLI's first prompt is reported, and goes with the next launch if the CLI closed before that
+  (at Claude's trust question, for one). Not if Claude's transcript exists: it took the message.
 - Kiln doesn't record `/side`, nor take runs back when a conversation is rolled back in the CLI.
 
 ---

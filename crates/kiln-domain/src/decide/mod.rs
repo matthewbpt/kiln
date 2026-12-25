@@ -266,8 +266,9 @@ pub fn decide(
     Ok(ctx.finish())
 }
 
-/// Refuses, with `why`, what a Terminal thread's user does in the CLI instead: messages (every way
-/// to one passes `message::dispatch`, so none is queued either), rewinding, and picking a model.
+/// Refuses, with `why`, a command that Kiln can't carry out in a Terminal thread's CLI: messages
+/// (every way to one passes `message::dispatch`, so none is queued either), rewinding, another
+/// model, going on by itself after a usage limit, and stopping a turn that has not begun.
 pub(crate) fn refuse_in_terminal(caps: &Caps, why: &'static str) -> Result<(), Rejection> {
     if caps.terminal {
         return Err(Rejection::TerminalThread(why));
