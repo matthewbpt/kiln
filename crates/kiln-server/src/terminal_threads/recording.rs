@@ -1,7 +1,8 @@
 //! Recording what a Terminal thread's CLI does, as ordinary runs.
 //!
 //! [`begin`] prepares one launch: a token of its own, and the [`HookEndpoint`] the CLI posts its
-//! hooks to. The provider's [`HookReader`] says what each hook means; the [`Recorder`] carries
+//! hooks to. [`Recording::watch`] adds what hooks don't say ([`Watch`]). The provider's
+//! [`HookReader`] says what each hook means; the [`Recorder`] carries
 //! that out in order, through the event mapper sessions use. [`Recording::finish`] closes the
 //! launch when the CLI is gone.
 //!
@@ -25,7 +26,7 @@ use kiln_protocol::orchestration::{
     AppThread, MessageDispatch, NativeRefStrength, ProviderRef, ProviderSessionStatus, Run,
     ThreadProjection,
 };
-use kiln_providers::claude::hooks::{HookReader, Step};
+use kiln_providers::claude::hooks::{HookReader, Step, Wanted};
 use kiln_providers::events::ProviderEvent;
 use kiln_providers::provider::{HookEndpoint, ProviderInstance};
 use kiln_store::NewEvent;
@@ -36,10 +37,17 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use super::watch::Watch;
 use crate::effects;
 use crate::orchestrator::{EventMapper, Orchestrator};
 use crate::sessions::session_record;
 use crate::terminal::AgentExit;
+
+/// Shown when the CLI is used but no hook arrives.
+const NOT_REPORTING: &str = "Kiln can't follow this thread: Claude Code is running, but its hooks \
+don't reach Kiln. The CLI works as usual, but its prompts, replies, status and changes aren't \
+recorded here. A setting may turn hooks off, such as disableAllHooks, allowManagedHooksOnly or \
+allowedHttpHookUrls, or --bare in the provider's launch arguments.";
 
 /// The longest a hook that begins a turn is kept waiting, by default.
 pub(crate) const HOLD: Duration = Duration::from_secs(8);
@@ -80,7 +88,7 @@ impl Unfinished {
 
 type TokenHash = [u8; 32];
 
-struct Launch {
+pub(super) struct Launch {
     reader: Mutex<HookReader>,
     work: mpsc::UnboundedSender<Work>,
 }
@@ -121,9 +129,9 @@ impl Recordings {
         launches.get(&hash(given)).cloned()
     }
 
-    fn revoke(&self, token: &TokenHash) -> Option<Arc<Launch>> {
+    fn revoke(&self, token: &TokenHash) {
         let mut launches = self.launches.lock().unwrap_or_else(|e| e.into_inner());
-        launches.remove(token)
+        launches.remove(token);
     }
 }
 
@@ -132,6 +140,24 @@ fn hash(authorization: &[u8]) -> TokenHash {
 }
 
 impl Launch {
+    fn reader(&self) -> MutexGuard<'_, HookReader> {
+        self.reader.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn wanted(&self) -> Wanted {
+        self.reader().wanted()
+    }
+
+    /// See [`HookReader::title`].
+    pub(super) fn title(&self, title: &str) -> bool {
+        self.reader().title(title)
+    }
+
+    /// Queues what `read` finds in something other than a hook, which nobody waits for.
+    pub(super) fn observe(&self, read: impl FnOnce(&mut HookReader) -> Vec<Step>) {
+        self.report(Duration::ZERO, read);
+    }
+
     /// Queues what `read` finds, in the order hooks are read. Returns when to go on, if the CLI
     /// should wait for it.
     fn report(
@@ -140,7 +166,7 @@ impl Launch {
         read: impl FnOnce(&mut HookReader) -> Vec<Step>,
     ) -> Option<oneshot::Receiver<()>> {
         // Held over the send as well: what is read first is recorded first.
-        let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reader = self.reader();
         let steps = read(&mut reader);
         if steps.is_empty() {
             return None;
@@ -206,10 +232,18 @@ async fn hook(
     StatusCode::NO_CONTENT
 }
 
-/// One launch being recorded. Dropping it refuses the launch's hooks from then on.
-pub(super) struct Recording {
+/// The launch's hooks are accepted for as long as this lives.
+struct Accepted {
     orchestrator: Orchestrator,
     token: TokenHash,
+}
+
+/// One launch being recorded. Dropping it refuses the launch's hooks from then on.
+pub(super) struct Recording {
+    accepted: Accepted,
+    launch: Arc<Launch>,
+    /// The [`Watch`], ended with this.
+    watch: JoinSet<()>,
     recorder: tokio::task::JoinHandle<()>,
 }
 
@@ -232,10 +266,10 @@ pub(super) fn begin(
     let authorization_header = format!("Bearer {secret}");
     let token = hash(authorization_header.as_bytes());
     let (work, queue) = mpsc::unbounded_channel();
-    let launch = Launch {
-        reader: Mutex::default(),
+    let launch = Arc::new(Launch {
+        reader: Mutex::new(HookReader::new(chrono::Utc::now())),
         work,
-    };
+    });
     let session_id =
         Orchestrator::provider_session_id(&thread.id, thread.provider_instance_id.as_str());
     let recorder = Recorder {
@@ -250,10 +284,14 @@ pub(super) fn begin(
         .launches
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(token, Arc::new(launch));
+        .insert(token, launch.clone());
     let recording = Recording {
-        orchestrator: orchestrator.clone(),
-        token,
+        accepted: Accepted {
+            orchestrator: orchestrator.clone(),
+            token,
+        },
+        launch,
+        watch: JoinSet::new(),
         recorder: tokio::spawn(recorder.run(queue)),
     };
     let endpoint = HookEndpoint {
@@ -265,21 +303,46 @@ pub(super) fn begin(
 }
 
 impl Recording {
+    /// Follows the CLI that runs now by the titles of its terminal and the transcript of the
+    /// session it was started with, or whichever its hooks name.
+    pub(super) fn watch(
+        &mut self,
+        titles: mpsc::UnboundedReceiver<String>,
+        instance_id: String,
+        session_id: String,
+    ) {
+        let watch = Watch {
+            orchestrator: self.accepted.orchestrator.clone(),
+            launch: self.launch.clone(),
+            titles,
+            instance_id,
+            session_id,
+        };
+        self.watch.spawn(watch.run());
+    }
+
     /// The CLI is gone: ends what it left open, and returns once that is stored.
-    pub(super) async fn finish(mut self, exit: AgentExit) {
+    pub(super) async fn finish(self, exit: AgentExit) {
         let crashed = !matches!(
             exit,
             AgentExit::Stopped | AgentExit::Exited { code: 0, signal: 0 }
         );
-        if let Some(launch) = self.orchestrator.inner.recordings.revoke(&self.token) {
-            launch.report(Duration::ZERO, |reader| reader.exited(crashed));
-        }
-        // The queue has no more senders, so the recorder ends once it is empty.
-        let _ = (&mut self.recorder).await;
+        let Recording {
+            accepted,
+            launch,
+            mut watch,
+            recorder,
+        } = self;
+        drop(accepted);
+        watch.shutdown().await;
+        launch.observe(|reader| reader.exited(crashed));
+        // The queue then has no more senders, so the recorder ends once it is empty.
+        drop(launch);
+        let _ = recorder.await;
     }
 }
 
-impl Drop for Recording {
+impl Drop for Accepted {
     fn drop(&mut self) {
         self.orchestrator.inner.recordings.revoke(&self.token);
     }
@@ -338,6 +401,13 @@ impl Recorder {
                 let run = self.mapper.run_of(&provider_turn_id);
                 let run = run.ok_or("the turn it joins was not recorded")?;
                 self.typed(&text, Some(run)).await.map(drop)
+            }
+            Step::NotReporting => {
+                self.ingest(ProviderInput::ThreadNotice {
+                    id: format!("cli-not-reporting:{}", uuid::Uuid::new_v4()).into(),
+                    message: NOT_REPORTING.into(),
+                })
+                .await
             }
             Step::Event(event) => {
                 let ended = match &*event {

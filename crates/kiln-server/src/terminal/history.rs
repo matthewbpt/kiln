@@ -316,6 +316,41 @@ impl Sanitizer {
     }
 }
 
+/// Finds the titles a program gives its terminal (OSC 0 and 2).
+#[derive(Debug, Default)]
+pub struct TitleScanner {
+    held: String,
+}
+
+impl TitleScanner {
+    pub fn push(&mut self, data: &str) -> Vec<String> {
+        let mut input = std::mem::take(&mut self.held);
+        input.push_str(data);
+        let mut titles = Vec::new();
+        let mut at = 0;
+        while let Some(next) = input[at..].find('\x1b').map(|offset| at + offset) {
+            match scan_sequence(&input, next) {
+                Scan::Complete(end) => {
+                    let sequence = &input[next..end];
+                    if sequence.starts_with("\x1b]") {
+                        let content = string_content(sequence);
+                        let title = ["0;", "2;"].iter().find_map(|p| content.strip_prefix(p));
+                        titles.extend(title.map(str::to_owned));
+                    }
+                    at = end;
+                }
+                Scan::Incomplete => {
+                    if input.len() - next <= MAX_HELD_SEQUENCE {
+                        self.held = input[next..].to_owned();
+                    }
+                    break;
+                }
+            }
+        }
+        titles
+    }
+}
+
 /// Decodes a byte stream as UTF-8, holding a split code point until its rest arrives.
 #[derive(Debug, Default)]
 pub struct Utf8Stream {
@@ -395,6 +430,17 @@ mod tests {
         // Setters are kept: DECSCUSR, a colour set, kitty keyboard push.
         let keep = "\x1b[2 q\x1b]11;rgb:1/2/3\x07\x1b[>1u";
         assert_eq!(sanitized(&[keep]), keep);
+    }
+
+    #[test]
+    fn titles_are_found_whole_however_the_output_is_cut() {
+        let output = "a\x1b]0;✳ One\x07b\x1b[1m\x1b]2;◐ Two\x1b\\\x1b]7;file://h/p\x07";
+        for cut in (0..=output.len()).filter(|cut| output.is_char_boundary(*cut)) {
+            let mut scanner = TitleScanner::default();
+            let mut titles = scanner.push(&output[..cut]);
+            titles.extend(scanner.push(&output[cut..]));
+            assert_eq!(titles, ["✳ One", "◐ Two"], "cut at {cut}");
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod replay;
 mod session;
 mod subagents;
 mod terminal;
+mod transcript;
 mod turn;
 mod usage;
 

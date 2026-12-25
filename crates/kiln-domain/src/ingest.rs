@@ -8,16 +8,17 @@ use std::collections::HashSet;
 
 use kiln_protocol::ids::{
     CheckpointScopeId, CommandId, NodeId, ProviderSessionId, ProviderTurnId, RunId,
-    RuntimeRequestId, approval_turn_item, run_signal_turn_item, turn_item_from_provider_item,
+    RuntimeRequestId, TurnItemId, approval_turn_item, run_signal_turn_item,
+    turn_item_from_provider_item,
 };
 use kiln_protocol::orchestration::{
     Checkpoint, CheckpointItem, ContextHandoff, ConversationMessage, ErrorItem, EventBody,
     ExecutionNode, ItemStatus, KnownTurnItem, MessageDispatch, NativeRefStrength, NodeKind,
-    NodeStatus, ProviderFailure, ProviderFailureClass, ProviderRef, ProviderSession,
+    NodeStatus, NoticeLevel, ProviderFailure, ProviderFailureClass, ProviderRef, ProviderSession,
     ProviderSessionDetached, ProviderThread, ProviderThreadStatus, ProviderTurn,
     ProviderTurnStatus, ProviderTurnTokenUsage, ResponseCapability, Run, RunAttemptStatus,
     RunInterruptResultItem, RunStatus, RuntimeRequest, RuntimeRequestStatus, StartedModes,
-    ThreadProjection, TurnItem, TurnItemBody,
+    SystemNoticeItem, ThreadProjection, TurnItem, TurnItemBody,
 };
 use kiln_protocol::time::Timestamp;
 
@@ -41,6 +42,12 @@ pub enum ProviderInput {
         run_id: RunId,
         item: TurnItem,
         message: Option<ConversationMessage>,
+    },
+    /// A warning about the thread as a whole, which belongs to no run. Not repeated when it is
+    /// already the last thing in the thread.
+    ThreadNotice {
+        id: TurnItemId,
+        message: String,
     },
     /// The provider asks for an approval or an answer. `body` is the matching
     /// `approval_request` or `user_input_request` turn item body.
@@ -179,6 +186,7 @@ pub fn ingest(
             item,
             message,
         } => item_updated(&mut ctx, run_id, item, message.as_ref())?,
+        ProviderInput::ThreadNotice { id, message } => thread_notice(&mut ctx, id, message),
         ProviderInput::RuntimeRequestOpened {
             run_id,
             parent_node_id,
@@ -472,6 +480,50 @@ fn item_updated(
     Ok(())
 }
 
+fn thread_notice(ctx: &mut Ctx, id: &TurnItemId, message: &str) {
+    let last = ctx
+        .projection
+        .turn_items
+        .iter()
+        .filter_map(TurnItem::known)
+        .max_by_key(|item| item.ordinal);
+    if let Some(TurnItemBody::SystemNotice(last)) = last.map(|item| &item.body)
+        && last.message == message
+    {
+        return;
+    }
+    let ordinal = last.map_or(0, |item| item.ordinal) + 1;
+    let now = ctx.now;
+    let item = KnownTurnItem {
+        deferred_work: None,
+        tool_non_execution_kind: None,
+        tool_surface: None,
+        tool_icon: None,
+        tool_source: None,
+        id: id.clone(),
+        thread_id: ctx.projection.thread.id.clone(),
+        run_id: None,
+        node_id: None,
+        provider_thread_id: None,
+        provider_turn_id: None,
+        native_item_ref: None,
+        parent_item_id: None,
+        ordinal,
+        status: ItemStatus::Completed,
+        title: None,
+        started_at: Some(now),
+        completed_at: Some(now),
+        updated_at: now,
+        body: TurnItemBody::SystemNotice(SystemNoticeItem {
+            message: message.to_owned(),
+            level: Some(NoticeLevel::Warning),
+            mcp_sign_in: None,
+        }),
+    };
+    let meta = Meta::thread(&ctx.projection.thread).driver(ctx.caps.driver.clone());
+    ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));
+}
+
 fn request_opened(
     ctx: &mut Ctx,
     run_id: &RunId,
@@ -704,19 +756,15 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
         request.resolved_at = Some(now);
         ctx.emit(meta.clone(), EventBody::RuntimeRequestUpdated(request));
     }
-    // Work still open under the root ends with it.
+    // Work still open under the root ends with it, except subagents: a native one settles by its
+    // own rules, and a delegated task runs in its own thread until `child_settled` records it.
     let open_nodes: Vec<ExecutionNode> = ctx
         .projection
         .nodes
         .iter()
         .filter(|node| node.run_id.as_ref() == Some(&run.id) && node.id != root_id)
         .filter(|node| !stays_open(&ctx.projection, node))
-        .filter(|node| {
-            !ctx.projection.subagents.iter().any(|row| {
-                row.id == node.id
-                    && row.origin == kiln_protocol::orchestration::SubagentOrigin::ProviderNative
-            })
-        })
+        .filter(|node| !ctx.projection.subagents.iter().any(|row| row.id == node.id))
         .filter(|node| {
             matches!(
                 node.status,
@@ -736,10 +784,12 @@ fn turn_completed(ctx: &mut Ctx, run_id: &RunId, outcome: &TurnOutcome) -> Resul
         .iter()
         .filter_map(TurnItem::known)
         .filter(|item| item.run_id.as_ref() == Some(&run.id) && is_open(item.status))
-        .filter(|item| !ctx.projection.nodes.iter().any(|node| {
-            Some(&node.id) == item.node_id.as_ref() && stays_open(&ctx.projection, node)
-        }))
-        .filter(|item| !matches!(&item.body, TurnItemBody::Subagent(row) if row.origin == kiln_protocol::orchestration::SubagentOrigin::ProviderNative))
+        .filter(|item| {
+            !ctx.projection.nodes.iter().any(|node| {
+                Some(&node.id) == item.node_id.as_ref() && stays_open(&ctx.projection, node)
+            })
+        })
+        .filter(|item| !matches!(item.body, TurnItemBody::Subagent(_)))
         .cloned()
         .collect();
     for mut item in open_items {

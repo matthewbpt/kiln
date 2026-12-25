@@ -564,6 +564,17 @@ Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own
   `clear`; the process stays and the next prompt has a new `session_id`.
 - A refused connection costs no time; a server that hangs costs each hook its `timeout`, then the CLI goes on.
 - The CLI shows a hook's response body after `/compact`, so answer without one.
+- Esc and Ctrl-C fire no hook, and nor does refusing a permission or a question. The transcript (`transcript_path` in each
+  payload) gets a `user` row with the turn's `promptId`, no `origin`, and one text block: `[Request interrupted by user]`,
+  or `[Request interrupted by user for tool use]`.
+- Esc before any reply text shows, with no tool called yet, leaves **neither hook nor row**: Claude puts the prompt back in its
+  input. The same goes for a `/compact` that is stopped. The `Notification` hook with `idle_prompt` did not come either
+  (75 s). Only the terminal's title (OSC 0) shows it: it begins with `◐` or `◑` while Claude works, `✳` when it is idle or
+  asks the user something.
+- A typed prompt's row has `origin.kind: "human"` and is written after its `UserPromptSubmit` hook is answered. `!command` and
+  commands like `/model` leave rows without an `origin`, and no prompt hook (`!command` can still start a turn, with a `Stop`).
+- With `disableAllHooks`, `allowedHttpHookUrls` or `--bare` no hook arrives, and the transcript is written as usual.
+- `/model <name>` typed in the CLI saves the user's default model in `settings.json`. Don't script it.
 
 ## 3. Codex driver
 

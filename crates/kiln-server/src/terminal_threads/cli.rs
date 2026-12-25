@@ -126,7 +126,9 @@ pub(super) async fn start(
     let native_thread = conversation(orchestrator, thread_id, instance_id).await?;
     let files = private_dir(&orchestrator.inner.home)
         .map_err(|error| format!("Could not make a folder for the launch: {error}"))?;
-    let (recording, hooks) = recording::begin(
+    let (NativeThread::Start(session_id) | NativeThread::Resume(session_id)) = &native_thread;
+    let session_id = session_id.clone();
+    let (mut recording, hooks) = recording::begin(
         orchestrator,
         &thread,
         &provider.driver,
@@ -151,7 +153,7 @@ pub(super) async fn start(
             hooks,
         })
         .map_err(|error| error.to_string())?;
-    let run = orchestrator
+    let mut run = orchestrator
         .inner
         .terminals
         .start_agent(AgentLaunch {
@@ -161,6 +163,9 @@ pub(super) async fn start(
             spec,
         })
         .map_err(|error| error.to_string())?;
+    if let Some(titles) = run.titles() {
+        recording.watch(titles, instance_id.to_owned(), session_id);
+    }
     let thread_id = thread_id.clone();
     let launch = recordings.launched(&thread_id);
     let mut running = recordings.running();

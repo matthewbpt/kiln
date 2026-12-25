@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use kiln_protocol::terminal::{AGENT_TERMINAL_ID, TerminalSessionStatus};
 use kiln_providers::transport::LaunchSpec;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
 use super::{
     DEFAULT_COLS, DEFAULT_ROWS, Grid, ManagerOptions, Session, TerminalManager, assert_valid_cwd,
     key, resolve_executable, shared_grid, spawn_env,
 };
+use crate::terminal::history::TitleScanner;
 use crate::terminal::pty::{Pty, PtyEvent, SpawnSpec};
 
 /// The program to run in a thread's agent terminal.
@@ -51,10 +52,17 @@ pub enum AgentStartError {
 #[derive(Debug)]
 pub struct AgentRun {
     pub pid: u32,
+    titles: Option<UnboundedReceiver<String>>,
     exit: oneshot::Receiver<AgentExit>,
 }
 
 impl AgentRun {
+    /// Each new title the program gives its terminal, for the first who asks. Ends once the
+    /// terminal is taken away or used again.
+    pub fn titles(&mut self) -> Option<UnboundedReceiver<String>> {
+        self.titles.take()
+    }
+
     /// Waits for the program to end. By then its terminal shows it as exited, and the thread's
     /// agent can be started again.
     pub async fn exited(self) -> AgentExit {
@@ -70,6 +78,14 @@ pub(super) struct Agent {
     stopped: Arc<AtomicBool>,
     /// Taken by the task that follows the program.
     pub(super) on_exit: Option<ExitNotice>,
+    titles: Titles,
+}
+
+/// Tells an [`AgentRun`] of the titles in the program's output.
+struct Titles {
+    to: UnboundedSender<String>,
+    scanner: TitleScanner,
+    last: String,
 }
 
 /// Tells an [`AgentRun`] of its end.
@@ -90,6 +106,16 @@ impl ExitNotice {
 }
 
 impl Agent {
+    pub(super) fn on_output(&mut self, text: &str) {
+        for title in self.titles.scanner.push(text) {
+            if title != self.titles.last {
+                self.titles.last.clone_from(&title);
+                // Nobody listening is fine.
+                let _ = self.titles.to.send(title);
+            }
+        }
+    }
+
     /// The end of the program, from here on, is Kiln's doing.
     pub(super) fn mark_stopped(&self) {
         self.stopped.store(true, Ordering::SeqCst);
@@ -162,6 +188,7 @@ impl TerminalManager {
         // Attached clients drop events they have already seen, so the count goes on.
         let sequence = before.map_or(0, |session| session.sequence);
         let (to, exit) = oneshot::channel();
+        let (titles_to, titles) = unbounded_channel();
         let stopped = Arc::new(AtomicBool::new(false));
         let session = Session {
             sequence,
@@ -170,6 +197,11 @@ impl TerminalManager {
                 spec,
                 stopped: stopped.clone(),
                 on_exit: Some(ExitNotice { to, stopped }),
+                titles: Titles {
+                    to: titles_to,
+                    scanner: TitleScanner::default(),
+                    last: String::new(),
+                },
             }),
             ..Session::new(&key, cwd, worktree_path, grid, &self.inner.options)
         };
@@ -178,7 +210,11 @@ impl TerminalManager {
         self.inner.start_session(&mut state, &key);
         let session = &state.sessions[&key];
         match session.pid {
-            Some(pid) => Ok(AgentRun { pid, exit }),
+            Some(pid) => Ok(AgentRun {
+                pid,
+                titles: Some(titles),
+                exit,
+            }),
             None => {
                 debug_assert_eq!(session.status, TerminalSessionStatus::Error);
                 let why = session.startup_error.clone().unwrap_or_default();

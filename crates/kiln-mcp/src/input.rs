@@ -705,57 +705,6 @@ pub struct IssueArguments {
     pub assignees: Option<Vec<String>>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn wait(timeout_ms: Option<f64>) -> Duration {
-        ThreadWaitInput::from(ThreadWaitWire {
-            thread_id: "t".into(),
-            run_id: None,
-            timeout_ms,
-            until_delegated_work_settled: None,
-            until_output: None,
-        })
-        .timeout
-    }
-
-    #[test]
-    fn wait_timeout_defaults_to_30s_and_clamps_to_1ms_and_45s() {
-        assert_eq!(wait(None), Duration::from_secs(30));
-        assert_eq!(wait(Some(5_000.0)), Duration::from_secs(5));
-        assert_eq!(wait(Some(600_000.0)), Duration::from_secs(45));
-        assert_eq!(wait(Some(0.0)), Duration::from_millis(1));
-        assert_eq!(wait(Some(-5.0)), Duration::from_millis(1));
-    }
-
-    #[test]
-    fn launch_input_reuses_protocol_types() {
-        let input: ThreadLaunchInput = serde_json::from_value(json!({
-            "title": "t",
-            "modelSelection": {"provider": "claudeAgent", "model": "claude-sonnet-5-5"},
-            "workspaceStrategy": {"type": "worktree", "baseRef": "origin/main", "startFromOrigin": true},
-            "runtimeMode": "auto",
-            "delegatedFrom": {"environmentId": "e", "threadId": "t", "title": "p"}
-        }))
-        .unwrap();
-        assert_eq!(
-            input.model_selection.unwrap().instance_id.as_str(),
-            "claudeAgent"
-        );
-        assert!(matches!(
-            input.workspace_strategy,
-            Some(WorkspaceStrategy::Worktree {
-                start_from_origin: Some(true),
-                ..
-            })
-        ));
-        assert_eq!(input.runtime_mode, Some(RuntimeMode::Auto));
-        assert_eq!(input.delegated_from.unwrap().title, "p");
-    }
-}
-
 /// `t3_background_wait`.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -807,4 +756,55 @@ pub struct SecretField {
     /// `false` shows what the user types (an email).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn wait(timeout_ms: Option<f64>) -> Duration {
+        ThreadWaitInput::from(ThreadWaitWire {
+            thread_id: "t".into(),
+            run_id: None,
+            timeout_ms,
+            until_delegated_work_settled: None,
+            until_output: None,
+        })
+        .timeout
+    }
+
+    #[test]
+    fn wait_timeout_defaults_to_30s_and_clamps_to_1ms_and_45s() {
+        assert_eq!(wait(None), Duration::from_secs(30));
+        assert_eq!(wait(Some(5_000.0)), Duration::from_secs(5));
+        assert_eq!(wait(Some(600_000.0)), Duration::from_secs(45));
+        assert_eq!(wait(Some(0.0)), Duration::from_millis(1));
+        assert_eq!(wait(Some(-5.0)), Duration::from_millis(1));
+    }
+
+    #[test]
+    fn launch_input_reuses_protocol_types() {
+        let input: ThreadLaunchInput = serde_json::from_value(json!({
+            "title": "t",
+            "modelSelection": {"provider": "claudeAgent", "model": "claude-sonnet-5-5"},
+            "workspaceStrategy": {"type": "worktree", "baseRef": "origin/main", "startFromOrigin": true},
+            "runtimeMode": "auto",
+            "delegatedFrom": {"environmentId": "e", "threadId": "t", "title": "p"}
+        }))
+        .unwrap();
+        assert_eq!(
+            input.model_selection.unwrap().instance_id.as_str(),
+            "claudeAgent"
+        );
+        assert!(matches!(
+            input.workspace_strategy,
+            Some(WorkspaceStrategy::Worktree {
+                start_from_origin: Some(true),
+                ..
+            })
+        ));
+        assert_eq!(input.runtime_mode, Some(RuntimeMode::Auto));
+        assert_eq!(input.delegated_from.unwrap().title, "p");
+    }
 }
