@@ -54,10 +54,27 @@ impl Workspace {
             } else {
                 "Ctrl+N"
             };
+            let unreported = self
+                .state
+                .environments()
+                .iter()
+                .any(|env| !self.state.projects_loaded(&env.id));
             let (message, button) = if has_projects {
                 (
                     format!("Select a thread, or press {key} to start one"),
                     "New thread",
+                )
+            } else if unreported {
+                // The button and the shortcut both run `new_thread`, which opens the chooser
+                // when a thread can start without a project, and otherwise adds a project.
+                let (action, button) = if self.state.new_thread_choices().is_empty() {
+                    ("add a folder", "Add project")
+                } else {
+                    ("start a thread", "New thread")
+                };
+                (
+                    format!("Waiting for projects, or press {key} to {action}"),
+                    button,
                 )
             } else {
                 (
@@ -74,7 +91,14 @@ impl Workspace {
                     .justify_center()
                     .gap_3()
                     .text_color(tokens.muted_foreground)
-                    .child(message)
+                    .child(
+                        div()
+                            .id("empty-state-message")
+                            .test_support()
+                            .role(gpui::Role::Label)
+                            .aria_label(message.clone())
+                            .child(message),
+                    )
                     .child(
                         Button::new("empty-state-action")
                             .primary()
