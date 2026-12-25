@@ -56,6 +56,26 @@ pub(crate) struct Recordings {
     endpoint: OnceLock<(String, Duration)>,
     /// One task for each CLI that runs, which ends once its exit is recorded.
     running: Mutex<JoinSet<()>>,
+    /// Each thread's latest launch.
+    latest: Mutex<HashMap<ThreadId, Unfinished>>,
+}
+
+/// A launch whose [`LaunchGuard`] may still be held.
+#[derive(Clone, Debug)]
+pub(super) struct Unfinished(watch::Receiver<()>);
+
+/// Held from the start of a CLI until all it did is recorded.
+pub(super) struct LaunchGuard(#[expect(dead_code)] watch::Sender<()>);
+
+impl Unfinished {
+    fn finished(&self) -> bool {
+        self.0.has_changed().is_err()
+    }
+
+    /// Waits until the CLI has ended and all it did is recorded.
+    pub(super) async fn recorded(mut self) {
+        while self.0.changed().await.is_ok() {}
+    }
 }
 
 type TokenHash = [u8; 32];
@@ -76,6 +96,23 @@ struct Work {
 impl Recordings {
     pub(super) fn running(&self) -> MutexGuard<'_, JoinSet<()>> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The thread's CLI was started. Called with the thread locked.
+    pub(super) fn launched(&self, thread_id: &ThreadId) -> LaunchGuard {
+        let (guard, launch) = watch::channel(());
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        latest.retain(|_, launch| !launch.finished());
+        latest.insert(thread_id.clone(), Unfinished(launch));
+        LaunchGuard(guard)
+    }
+
+    pub(super) fn unfinished(&self, thread_id: &ThreadId) -> Option<Unfinished> {
+        let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        latest
+            .get(thread_id)
+            .filter(|launch| !launch.finished())
+            .cloned()
     }
 
     fn of_token(&self, headers: &HeaderMap) -> Option<Arc<Launch>> {

@@ -18,6 +18,8 @@ pub const CAPABILITY: &str = "kilnTerminalThreads";
 pub const LAUNCH: &str = "kiln.terminalThreads.launch";
 /// [`SurfaceInput`] to [`SurfaceResult`].
 pub const SURFACE: &str = "kiln.terminalThreads.surface";
+/// [`ResumeInput`] to [`Resumed`].
+pub const RESUME: &str = "kiln.terminalThreads.resume";
 /// The `_tag` of these RPCs' errors, which carry a `message`.
 pub const ERROR_TAG: &str = "KilnTerminalThreadError";
 
@@ -95,4 +97,19 @@ pub struct SurfaceInput {
 #[serde(rename_all = "camelCase")]
 pub struct SurfaceResult {
     pub surface: Surface,
+}
+
+/// Starts the thread's CLI again after it ended, in the conversation it was last in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeInput {
+    pub thread_id: ThreadId,
+}
+
+/// The CLI runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resumed {
+    /// It ran before this was asked: another client may have been first.
+    pub already_running: bool,
 }

@@ -2,7 +2,7 @@
 //! server runs in the thread's reserved terminal.
 //!
 //! This module creates them, tells a client what surface a thread has, and ends the CLI with the
-//! thread; [`cli`] starts the CLI, and [`recording`] turns its hooks into runs. That a thread is one is a row in the store, written with the
+//! thread; [`cli`] starts the CLI, the first time and again ([`resume`]), and [`recording`] turns its hooks into runs. That a thread is one is a row in the store, written with the
 //! thread itself. What such a thread refuses, the domain decides
 //! (`kiln_domain::Caps::terminal`), and the session module opens no session for one.
 
@@ -13,15 +13,17 @@ use kiln_protocol::auth::AuthScope;
 use kiln_protocol::ids::ThreadId;
 use kiln_protocol::orchestration::{Actor, EventBody, ThreadChange};
 use kiln_protocol::terminal_thread::{
-    ERROR_TAG, LAUNCH, LaunchInput, Launched, SURFACE, Surface, SurfaceInput, SurfaceResult,
+    ERROR_TAG, LAUNCH, LaunchInput, Launched, RESUME, ResumeInput, Resumed, SURFACE, Surface,
+    SurfaceInput, SurfaceResult,
 };
-use kiln_providers::provider::{NativeThread, TERMINAL_THREAD_DRIVERS};
+use kiln_providers::provider::TERMINAL_THREAD_DRIVERS;
 use kiln_store::{LoggedEvent, NewEvent};
 use serde_json::json;
 
 use crate::orchestrator::{self, Orchestrator};
 use crate::rpc::{Registry, RpcError};
 
+use cli::StartError;
 pub(crate) use cli::{ending, remove_stale_files};
 pub(crate) use recording::{HOLD, Recordings, serve as listen_for_hooks};
 
@@ -36,6 +38,15 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
         move |_, input: LaunchInput| {
             let o = o.clone();
             async move { launch(&o, input).await.map_err(failed) }
+        },
+    );
+    let o = orchestrator.clone();
+    registry.register_unary(
+        RESUME,
+        AuthScope::OrchestrationOperate,
+        move |_, input: ResumeInput| {
+            let o = o.clone();
+            async move { resume(&o, &input.thread_id).await.map_err(failed) }
         },
     );
     let o = orchestrator.clone();
@@ -94,7 +105,6 @@ async fn launch(orchestrator: &Orchestrator, input: LaunchInput) -> Result<Launc
     if !TERMINAL_THREAD_DRIVERS.contains(&instance.driver.as_str()) {
         return Err(UNSUPPORTED.into());
     }
-    let session_id = uuid::Uuid::new_v4().to_string();
     let prompt = input.initial_message.filter(|text| !text.trim().is_empty());
     let outcome = orchestrator
         .launch(
@@ -114,7 +124,7 @@ async fn launch(orchestrator: &Orchestrator, input: LaunchInput) -> Result<Launc
                 initial_message: None,
                 link_origin: None,
                 delegated_from: None,
-                terminal_session: Some(session_id.clone()),
+                terminal_session: Some(uuid::Uuid::new_v4().to_string()),
             },
             Actor::User,
         )
@@ -132,13 +142,9 @@ async fn launch(orchestrator: &Orchestrator, input: LaunchInput) -> Result<Launc
             start_error: None,
         });
     }
-    let started = cli::start(
-        orchestrator,
-        &thread_id,
-        NativeThread::Start(session_id),
-        prompt,
-    )
-    .await;
+    let started = cli::start(orchestrator, &thread_id, prompt)
+        .await
+        .map_err(|error| error.to_string());
     if let Err(error) = &started {
         tracing::warn!(%thread_id, %error, "a Terminal thread's CLI did not start");
     }
@@ -147,6 +153,42 @@ async fn launch(orchestrator: &Orchestrator, input: LaunchInput) -> Result<Launc
         resumed: false,
         start_error: started.err(),
     })
+}
+
+/// Starts the thread's CLI again after it ended, in the conversation it was last in, and leaves
+/// one that runs alone. It is tried once: a CLI that ends straight away is for the user to see.
+pub(crate) async fn resume(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+) -> Result<Resumed, String> {
+    if surface(orchestrator, thread_id).await?.surface != Surface::Terminal {
+        return Err(format!("Thread {thread_id} is a Chat thread."));
+    }
+    loop {
+        match cli::start(orchestrator, thread_id, None).await {
+            Ok(()) => {
+                return Ok(Resumed {
+                    already_running: false,
+                });
+            }
+            Err(StartError::Busy(_))
+                if orchestrator
+                    .inner
+                    .terminals
+                    .agent_running(thread_id.as_str()) =>
+            {
+                return Ok(Resumed {
+                    already_running: true,
+                });
+            }
+            // It has ended, or is being ended. What it last said may name the conversation.
+            Err(StartError::Busy(launch)) => launch.recorded().await,
+            Err(StartError::Failed(error)) => {
+                tracing::warn!(%thread_id, %error, "a Terminal thread's CLI did not start again");
+                return Err(error);
+            }
+        }
+    }
 }
 
 /// Ends the CLI of a thread that was archived (its last output stays) or deleted. Called with the
