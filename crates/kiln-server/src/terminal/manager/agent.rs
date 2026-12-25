@@ -223,6 +223,16 @@ impl TerminalManager {
         }
     }
 
+    /// Whether the thread's program runs and nothing has started to end it.
+    pub fn agent_running(&self, thread_id: &str) -> bool {
+        let state = self.lock();
+        let session = state.sessions.get(&key(thread_id, AGENT_TERMINAL_ID));
+        session.is_some_and(|session| {
+            let stopped = |agent: &Agent| agent.stopped.load(Ordering::SeqCst);
+            session.process.is_some() && !session.agent.as_ref().is_some_and(stopped)
+        })
+    }
+
     /// Starts to end the thread's program, if it runs, and returns. Its terminal stays, showing
     /// the last output, and [`AgentRun::exited`] says when the program is gone.
     pub fn stop_agent(&self, thread_id: &str) {

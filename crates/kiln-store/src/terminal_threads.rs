@@ -41,6 +41,21 @@ impl Store {
         })
     }
 
+    /// The thread's CLI went on in another conversation.
+    pub fn set_terminal_session(
+        &self,
+        thread_id: &ThreadId,
+        native_session_id: &str,
+    ) -> Result<()> {
+        self.write(|conn| {
+            conn.execute(
+                "UPDATE terminal_threads SET native_session_id = ?2 WHERE thread_id = ?1",
+                params![thread_id.as_str(), native_session_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// The thread's CLI, or `None` for a Chat thread (and one that does not exist).
     pub fn terminal_thread(&self, thread_id: &ThreadId) -> Result<Option<TerminalThread>> {
         self.read(|conn| {

@@ -397,6 +397,7 @@ fn classify(update: &Update) -> Class<'_> {
         | Update::ThreadsSearched { .. }
         | Update::LaunchFailed { .. }
         | Update::CliLaunched { .. }
+        | Update::CliResumed { .. }
         | Update::SurfaceLoaded { .. }
         | Update::SendRefused { .. }
         | Update::ProviderUpdateFinished { .. } => OneOff,

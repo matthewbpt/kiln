@@ -150,21 +150,30 @@ impl AppState {
     /// What to ask before deleting a thread.
     pub fn thread_deletion_prompt(&self, id: &ThreadId) -> Option<Confirmation> {
         let thread = self.threads.get(id)?;
-        Some(thread_deletion_confirmation(
-            &thread.title,
-            ConfirmedAction::DeleteThread(id.clone()),
-        ))
+        let mut prompt =
+            thread_deletion_confirmation(&thread.title, ConfirmedAction::DeleteThread(id.clone()));
+        prompt.detail.extend(self.ends_working_cli(id, "Deleting"));
+        Some(prompt)
+    }
+
+    /// What a prompt adds for a thread whose CLI is in the middle of a turn.
+    fn ends_working_cli(&self, id: &ThreadId, doing: &str) -> Option<String> {
+        self.cli_is_working(id).then(|| {
+            let name = self.cli_name(id);
+            format!("{name} is still working in this thread. {doing} the thread stops it.")
+        })
     }
 
     /// What to ask before archiving a thread (T3: `Archive thread "title"?`).
     pub fn thread_archive_prompt(&self, id: &ThreadId) -> Option<Confirmation> {
         let thread = self.threads.get(id)?;
+        let detail = self.ends_working_cli(id, "Archiving");
         Some(Confirmation {
             title: format!("Archive thread \"{}\"?", thread.title),
-            detail: Vec::new(),
+            destructive: detail.is_some(),
+            detail: detail.into_iter().collect(),
             confirm_label: "Archive thread".into(),
             action: ConfirmedAction::ArchiveThread(id.clone()),
-            destructive: false,
         })
     }
 
@@ -181,9 +190,15 @@ impl AppState {
     }
 
     /// Whether `action` waits for a yes: removing projects and environments always does; the
-    /// thread actions follow the device's confirmation settings.
+    /// thread actions follow the device's confirmation settings, except that ending a CLI in the
+    /// middle of a turn always asks.
     pub fn requires_confirmation(&self, action: &ConfirmedAction) -> bool {
         match action {
+            ConfirmedAction::DeleteThread(id) | ConfirmedAction::ArchiveThread(id)
+                if self.cli_is_working(id) =>
+            {
+                true
+            }
             ConfirmedAction::DeleteThread(_) | ConfirmedAction::DeleteArchivedThread(_) => {
                 self.confirmations.thread_delete
             }

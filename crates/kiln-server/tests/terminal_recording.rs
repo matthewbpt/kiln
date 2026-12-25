@@ -630,7 +630,11 @@ async fn a_cli_that_is_unused_or_reports_gets_no_notice() {
     scene.title("✳ Claude Code").await;
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(notices(&scene.now().await), [""; 0]);
-    let plain = recorded("plain");
+    let session = scene.launch.option("--session-id").unwrap().to_owned();
+    let plain: Vec<Value> = recorded("plain")
+        .into_iter()
+        .map(|payload| in_session(&session, payload))
+        .collect();
     scene.play(&plain[..1]).await;
     scene.write_rows(&rows("hooks-off"));
     scene.play(&plain[1..]).await;
@@ -1105,8 +1109,11 @@ async fn a_cli_that_goes_on_after_a_stop_is_not_shown_as_stopped() {
     let limit = Duration::from_secs(2);
     let cli = ClaudeCli::start_with(|options| options.terminal_stop_limit = limit).await;
     let mut scene = Scene::on(cli).await;
+    let session = scene.launch.option("--session-id").unwrap().to_owned();
     scene.title("◐ Work").await;
-    scene.play(&[typed("p1", "one")]).await;
+    scene
+        .play(&[in_session(&session, typed("p1", "one"))])
+        .await;
     scene.stop("s1").await.unwrap();
     let thread = scene
         .when("told", |thread| !items(thread, "system_notice").is_empty())
@@ -1128,7 +1135,9 @@ async fn a_cli_that_goes_on_after_a_stop_is_not_shown_as_stopped() {
     scene.stop("s2").await.unwrap();
     assert_eq!(scene.launch.typed(30).await, ESC);
     assert!(request(&scene.now().await)["unresponsiveAt"].is_null());
-    scene.play(&[stop("p1", "done")]).await;
+    scene
+        .play(&[in_session(&session, stop("p1", "done"))])
+        .await;
     let thread = scene.after(1).await;
     assert_eq!(statuses(&thread), ["completed"]);
     assert_eq!(items(&thread, "system_notice").len(), 1);
@@ -1825,4 +1834,101 @@ fn the_fixtures_name_nobody() {
             assert!(!text.contains("/Users/") && !text.contains('@'), "{text}");
         }
     }
+}
+
+/// A payload of the session `session`.
+fn in_session(session: &str, mut payload: Value) -> Value {
+    payload["session_id"] = json!(session);
+    payload
+}
+
+fn session_ends(session: &str, reason: &str) -> Value {
+    in_session(
+        session,
+        payload("SessionEnd", "p0", json!({"reason": reason})),
+    )
+}
+
+impl Scene {
+    /// Has the CLI exit, and resumes it. Returns the arguments that say which session.
+    async fn resumed(&mut self) -> (Option<String>, Option<String>) {
+        let launches = self.cli.launches().len();
+        self.launch.tell("exit 0");
+        self.launch.gone().await;
+        let answer = loop {
+            // Until Kiln has seen it go too, it says that the CLI runs.
+            let input = json!({"threadId": self.thread});
+            let answer = self.rpc.ok("kiln.terminalThreads.resume", input).await;
+            if answer["alreadyRunning"] == false {
+                break answer;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(answer, json!({"alreadyRunning": false}));
+        self.launch = self.cli.launch(launches + 1).await;
+        let option = |flag: &str| self.launch.option(flag).map(str::to_owned);
+        (option("--resume"), option("--session-id"))
+    }
+}
+
+#[tokio::test]
+async fn after_clear_the_thread_follows_the_new_conversation_and_says_so() {
+    let mut scene = Scene::start().await;
+    let first = scene.launch.option("--session-id").unwrap().to_owned();
+    for hook in [typed("p1", "one"), stop("p1", "1")] {
+        scene.play(&[in_session(&first, hook)]).await;
+    }
+    scene.cli.save_session(&first);
+    assert_eq!(notices(&scene.after(1).await), [""; 0]);
+    let cleared = "00000000-0000-4000-8000-000000000002";
+    scene.cli.save_session(cleared);
+    scene
+        .play(&[
+            session_ends(&first, "clear"),
+            in_session(cleared, typed("p2", "two")),
+            in_session(cleared, stop("p2", "2")),
+        ])
+        .await;
+    let thread = scene.after(2).await;
+    let said = notices(&thread);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("/clear"), "{said:?}");
+    // It stands between the turns it separates.
+    let at = |text: &str| {
+        let items = thread["turnItems"].as_array().unwrap();
+        let item = items.iter().find(|item| {
+            item["text"] == text || item["message"].as_str().is_some_and(|m| m.contains(text))
+        });
+        item.unwrap()["ordinal"].as_i64().unwrap()
+    };
+    assert!(at("1") < at("/clear") && at("/clear") < at("two"));
+
+    assert_eq!(scene.resumed().await, (Some(cleared.to_owned()), None));
+    // Also after a restart, and nothing more is said of it.
+    let session = scene.launch.option("--resume").unwrap().to_owned();
+    scene
+        .play(&[in_session(&session, typed("p3", "three"))])
+        .await;
+    assert_eq!(notices(&scene.now().await).len(), 1);
+}
+
+#[tokio::test]
+async fn a_conversation_picked_with_resume_is_followed_without_a_prompt_in_it() {
+    let mut scene = Scene::start().await;
+    let first = scene.launch.option("--session-id").unwrap().to_owned();
+    let picked = "00000000-0000-4000-8000-000000000003";
+    scene.cli.save_session(picked);
+    // The last hook, as it exits, is the only one to name the conversation it was in.
+    scene
+        .play(&[
+            session_ends(&first, "resume"),
+            session_ends(picked, "prompt_input_exit"),
+        ])
+        .await;
+    assert_eq!(scene.resumed().await, (Some(picked.to_owned()), None));
+    let thread = scene.now().await;
+    let said = notices(&thread);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("/resume"), "{said:?}");
+    assert_eq!(thread["runs"], json!([]));
 }

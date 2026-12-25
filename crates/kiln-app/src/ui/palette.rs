@@ -550,9 +550,11 @@ impl Workspace {
                 PaletteAction::ImportFromT3 => self.open_import_wizard(window, cx),
                 PaletteAction::ArchiveThread => {
                     if let Some(id) = self.state.selected().cloned() {
-                        let command = self.state.archive_thread(&id);
-                        self.execute(command);
-                        self.selection_changed(window, cx);
+                        if self.state.cli_is_working(&id) {
+                            self.request_archive_thread(&id, window, cx);
+                        } else {
+                            self.archive_thread(&id, window, cx);
+                        }
                     }
                 }
                 PaletteAction::UnarchiveThread => {

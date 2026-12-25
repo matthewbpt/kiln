@@ -2,11 +2,14 @@
 //! run in their provider's own CLI, and what is said when that CLI is not running.
 //!
 //! No T3 record says what a thread runs in, so the server is asked once about a thread that is
-//! opened ([`Command::LoadSurface`]). It never changes, so the answer is kept.
+//! opened or working ([`Command::LoadSurface`]). It never changes, so the answer is kept.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::{AppState, Command, ConnectionState, EnvironmentId, ProviderKind, Surface, ThreadId};
+use super::{
+    AppState, Command, ConnectionState, EnvironmentId, ProviderKind, Surface, ThreadId,
+    ThreadStatus,
+};
 
 /// What the app knows of the threads' surfaces.
 #[derive(Default)]
@@ -16,7 +19,7 @@ pub(super) struct TerminalThreads {
     asked: HashSet<ThreadId>,
     /// Terminal threads showing their recorded conversation instead of the terminal.
     conversation: HashSet<ThreadId>,
-    /// Launched here, and the server has not said yet that the CLI was started.
+    /// Launched or resumed here, and the server has not said yet that the CLI was started.
     launching: HashSet<ThreadId>,
     start_errors: HashMap<ThreadId, String>,
     /// What new threads start as, by provider driver (Settings). Chat where nothing is said.
@@ -30,7 +33,7 @@ impl TerminalThreads {
         self.launching.insert(thread.clone());
     }
 
-    /// The launch of `thread` is over, with why its CLI did not start, if so.
+    /// The launch or resuming of `thread` is over, with why its CLI did not start, if so.
     pub(super) fn launched(&mut self, thread: &ThreadId, error: Option<String>) {
         if self.launching.remove(thread)
             && let Some(error) = error
@@ -205,20 +208,86 @@ impl AppState {
             .map_or("The CLI", |thread| thread.model.provider.cli_name())
     }
 
+    /// Whether **Resume** is offered: the CLI is not running, and nobody here is starting it.
+    pub fn can_resume_cli(&self, id: &ThreadId, status: CliStatus) -> bool {
+        let ended = match status {
+            CliStatus::Connecting | CliStatus::Running => false,
+            CliStatus::Exited { .. } | CliStatus::Failed | CliStatus::Missing => true,
+        };
+        ended
+            && self.runs_in_terminal(id)
+            && !self.terminal_threads.launching.contains(id)
+            && self.threads.get(id).is_some_and(|thread| !thread.archived)
+    }
+
+    /// Starts the thread's CLI again. Asking twice starts it once.
+    pub fn resume_cli(&mut self, id: &ThreadId) -> Option<Command> {
+        let known = &mut self.terminal_threads;
+        known.start_errors.remove(id);
+        known
+            .launching
+            .insert(id.clone())
+            .then(|| Command::ResumeCli {
+                thread_id: id.clone(),
+            })
+    }
+
+    /// The CLI runs, whoever started it: what went wrong before is over.
+    pub fn cli_runs(&mut self, id: &ThreadId) {
+        self.terminal_threads.start_errors.remove(id);
+    }
+
+    /// Whether ending the thread would end a CLI in the middle of a turn. A thread whose surface
+    /// is not known yet counts if it can be a Terminal thread.
+    pub fn cli_is_working(&self, id: &ThreadId) -> bool {
+        self.in_a_turn(id)
+            && match self.terminal_threads.surfaces.get(id) {
+                Some(surface) => *surface == Surface::Terminal,
+                None => self.may_run_in_terminal(id),
+            }
+    }
+
+    /// Also while the turn waits for the user or its subagents go on after it, unlike [`Self::is_working`].
+    fn in_a_turn(&self, id: &ThreadId) -> bool {
+        self.threads.get(id).is_some_and(|thread| {
+            thread.activity.run_active
+                || thread.activity.running_subagent_count.unwrap_or(0) > 0
+                || matches!(
+                    self.thread_status(id),
+                    Some(ThreadStatus::Running | ThreadStatus::Waiting)
+                )
+        })
+    }
+
+    /// Whether the thread's server can run its provider's CLI.
+    fn may_run_in_terminal(&self, id: &ThreadId) -> bool {
+        let (Some(thread), Some(environment)) = (self.threads.get(id), self.environment_of(id))
+        else {
+            return false;
+        };
+        let instance = self
+            .catalog_of_environment(&environment.id)
+            .instance(&thread.model.instance_id);
+        !self.is_linked(id)
+            && environment
+                .terminal_threads
+                .as_ref()
+                .zip(instance)
+                .is_some_and(|(support, instance)| support.drivers.contains(&instance.driver))
+    }
+
     /// What to say beside the terminal while its CLI is not running.
     pub fn cli_notice(&self, id: &ThreadId, status: CliStatus) -> Option<String> {
         let name = self.cli_name(id);
         let known = &self.terminal_threads;
         match status {
             CliStatus::Running => None,
-            CliStatus::Connecting | CliStatus::Missing if known.launching.contains(id) => {
-                Some(format!("Starting {name}…"))
-            }
+            _ if known.launching.contains(id) => Some(format!("Starting {name}…")),
             CliStatus::Connecting => None,
-            CliStatus::Missing => Some(match known.start_errors.get(id) {
-                Some(error) => format!("{name} did not start: {error}"),
-                None => format!("{name} is not running."),
-            }),
+            _ if known.start_errors.contains_key(id) => {
+                Some(format!("{name} did not start: {}", known.start_errors[id]))
+            }
+            CliStatus::Missing => Some(format!("{name} is not running.")),
             CliStatus::Failed => Some(format!("{name} did not start.")),
             CliStatus::Exited { failed: true } if self.closed_before_a_prompt(id) => Some(format!(
                 "{name} closed before its first prompt. If it asked whether you trust this \
@@ -237,22 +306,29 @@ impl AppState {
         })
     }
 
-    /// Asks what the open thread runs in, unless that is known, was asked, or its server has no
-    /// Terminal threads.
-    pub(super) fn want_surface(&mut self) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        let can_ask = !self.is_linked(&id)
-            && self.environment_of(&id).is_some_and(|e| {
-                e.terminal_threads.is_some() && e.connection == ConnectionState::Connected
-            });
-        if can_ask
-            && !self.terminal_threads.surfaces.contains_key(&id)
-            && self.terminal_threads.asked.insert(id.clone())
-        {
-            self.pending_loads
-                .push(Command::LoadSurface { thread_id: id });
+    /// Asks what the open thread and the working ones run in (archiving or deleting one of those
+    /// may need a yes first), unless that is known, was asked, or their servers have no Terminal
+    /// threads.
+    pub(super) fn want_surfaces(&mut self) {
+        let known = &self.terminal_threads;
+        let working = self
+            .threads
+            .keys()
+            .filter(|id| !known.surfaces.contains_key(*id) && !known.asked.contains(*id))
+            .filter(|id| self.in_a_turn(id) && self.may_run_in_terminal(id));
+        let wanted: Vec<ThreadId> = self.selected.iter().chain(working).cloned().collect();
+        for id in wanted {
+            let can_ask = !self.is_linked(&id)
+                && self.environment_of(&id).is_some_and(|e| {
+                    e.terminal_threads.is_some() && e.connection == ConnectionState::Connected
+                });
+            if can_ask
+                && !self.terminal_threads.surfaces.contains_key(&id)
+                && self.terminal_threads.asked.insert(id.clone())
+            {
+                self.pending_loads
+                    .push(Command::LoadSurface { thread_id: id });
+            }
         }
     }
 }
