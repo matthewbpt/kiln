@@ -1,5 +1,6 @@
 //! Terminal threads (#114): the choice of Chat or Terminal, and the CLI in place of the composer.
 
+use kiln_app::model::settings_nav::SettingsSection;
 use kiln_app::model::{
     ApprovalDecision, ApprovalState, Catalog, ConnectionState, Environment, EnvironmentId,
     EnvironmentKind, ItemId, ItemKind, Question, QuestionOption, QuestionState, RequestId,
@@ -246,6 +247,91 @@ fn a_new_thread_offers_chat_or_terminal_and_the_first_message_is_optional(cx: &m
         panic!("{launched:?}");
     };
     assert_eq!((surface, text.as_str()), (Surface::Terminal, ""));
+}
+
+fn open_thread_settings(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    workspace: &Entity<Workspace>,
+) {
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.open_settings_at(SettingsSection::Threads, window, cx)
+        });
+    });
+    draw(cx, window);
+}
+
+/// Whether the radio button with this accessible name is on.
+fn on(cx: &mut TestAppContext, window: WindowHandle<Root>, label: &'static str) -> bool {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let option = window.find_by_label(label);
+        assert_eq!(option.role(), Some(gpui_kit::Role::RadioButton), "{label}");
+        option.checked() == Some(true)
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn a_providers_default_is_set_in_settings_preselected_and_remembered(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-preferences.json");
+    let use_file = |cx: &mut TestAppContext, hooked: &Hooked| {
+        step_in(cx, hooked.0, &|window, cx| {
+            hooked.1.update(cx, |ws, cx| {
+                ws.set_preferences_file(path.clone(), window, cx)
+            });
+        });
+        draw(cx, hooked.0);
+    };
+    let hooked = draft(cx, Some(&["claudeAgent", "codex"]));
+    use_file(cx, &hooked);
+    let (window, workspace, commands, ..) = &hooked;
+    let window = *window;
+    assert!(on(cx, window, "Chat"), "Chat until changed");
+
+    open_thread_settings(cx, window, workspace);
+    assert!(on(cx, window, "Chat for Claude") && on(cx, window, "Chat for Codex"));
+    let sent = commands.borrow().len();
+    // The accessible Click is `on_click`.
+    step_in(cx, window, &|window, cx| {
+        click_label(window, "Terminal for Claude", cx)
+    });
+    assert!(on(cx, window, "Terminal for Claude") && !on(cx, window, "Chat for Claude"));
+    assert!(on(cx, window, "Chat for Codex"));
+    assert_eq!(commands.borrow().len(), sent, "no server is told");
+
+    // The new-thread page follows it with the provider, until the user picks.
+    click(cx, window, "settings-close");
+    assert!(on(cx, window, "Terminal"));
+    pick_model(cx, window, "Gpt");
+    assert!(on(cx, window, "Chat"));
+    click(cx, window, "draft-surface-chat");
+    pick_model(cx, window, "Opus");
+    assert!(on(cx, window, "Chat"), "the user's own choice stays");
+
+    // The app opened again.
+    let again = draft(cx, Some(&["claudeAgent", "codex"]));
+    use_file(cx, &again);
+    assert!(on(cx, again.0, "Terminal"));
+    open_thread_settings(cx, again.0, &again.1);
+    assert!(on(cx, again.0, "Terminal for Claude") && on(cx, again.0, "Chat for Codex"));
+}
+
+#[gpui_kit::test]
+fn the_default_is_offered_only_for_providers_with_terminal_threads(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = draft(cx, None);
+    open_thread_settings(cx, window, &workspace);
+    assert!(shown(cx, window, "default-model"), "on the Threads page");
+    assert!(!shown(cx, window, "default-surfaces"));
+    push(
+        cx,
+        &pushed,
+        Update::EnvironmentUpserted(local(Some(&["claudeAgent"]))),
+    );
+    assert!(shown(cx, window, "default-surface-claudeAgent"));
+    assert!(!shown(cx, window, "default-surface-codex"));
 }
 
 #[gpui_kit::test]
