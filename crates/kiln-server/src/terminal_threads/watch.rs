@@ -2,6 +2,9 @@
 //! of its session's transcript. The [`HookReader`] says when a transcript is wanted and what the
 //! rows mean, so nothing is read while the CLI sits unused.
 //!
+//! It also stops a turn for someone who is not at the terminal, with Esc ([`Stopping`]), as what
+//! it learns is what tells whether that worked.
+//!
 //! [`HookReader`]: kiln_providers::claude::hooks::HookReader
 
 use std::fs::File;
@@ -10,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use kiln_providers::claude::hooks::{SETTLE, Wanted};
+use kiln_protocol::terminal::{AGENT_TERMINAL_ID, TerminalWriteInput};
+use kiln_providers::claude::hooks::{SETTLE, TurnState, Wanted};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::Instant;
 
@@ -22,14 +26,48 @@ const POLL: Duration = Duration::from_millis(250);
 const LOOK: Duration = Duration::from_secs(3);
 /// The most read at once. Of more than that, only the end can matter.
 const MOST: u64 = 4 * 1024 * 1024;
+/// How long the CLI has to stop a turn before the user is told that it did not, by default.
+pub(crate) const STOP_LIMIT: Duration = Duration::from_secs(10);
+/// How long after an Esc the next one follows, if Claude still works on the turn. A stop shows in
+/// the title and the transcript well before.
+const PRESS_AGAIN: Duration = Duration::from_millis(1500);
 
 pub(super) struct Watch {
     pub orchestrator: Orchestrator,
     pub launch: Arc<Launch>,
     pub titles: UnboundedReceiver<String>,
+    /// The turns to stop.
+    pub stops: UnboundedReceiver<String>,
     pub instance_id: String,
     /// The session the CLI was started with.
     pub session_id: String,
+    pub stop_limit: Duration,
+}
+
+/// A turn that is being stopped.
+///
+/// Esc closes whatever is open in the CLI first (a menu, the suggestions for a command, vim's
+/// insert mode), and stops the turn only when nothing is. So it is pressed again, but only while
+/// the title shows Claude at work on that turn: at an idle prompt, a second Esc clears what the
+/// user has typed, or opens the menu that rewinds the conversation.
+struct Stopping {
+    turn: String,
+    since: Instant,
+    pressed: Option<Instant>,
+}
+
+impl Stopping {
+    /// Whether to press Esc now. The transcript has just been read.
+    fn presses(&self, state: TurnState, now: Instant) -> bool {
+        match (state, self.pressed) {
+            (TurnState::Over, _) => false,
+            // The turn may just have ended by itself, which its hook is about to say.
+            (TurnState::Idle, None) => now >= self.since + SETTLE,
+            (TurnState::Working | TurnState::Waiting | TurnState::Open, None) => true,
+            (TurnState::Working, Some(last)) => now >= last + PRESS_AGAIN,
+            (TurnState::Waiting | TurnState::Idle | TurnState::Open, Some(_)) => false,
+        }
+    }
 }
 
 impl Watch {
@@ -42,6 +80,7 @@ impl Watch {
         let mut found: Option<PathBuf> = None;
         let mut look = Instant::now();
         let mut tail = Tail::default();
+        let mut stopping: Option<Stopping> = None;
         loop {
             tokio::select! {
                 title = self.titles.recv(), if titled => match title {
@@ -51,6 +90,17 @@ impl Watch {
                     }
                     None => titled = false,
                 },
+                Some(turn) = self.stops.recv() => {
+                    // Asking again while it is being stopped changes nothing.
+                    if stopping.as_ref().is_none_or(|stopping| stopping.turn != turn) {
+                        stopping = Some(Stopping {
+                            turn,
+                            since: Instant::now(),
+                            pressed: None,
+                        });
+                        poll.reset_immediately();
+                    }
+                }
                 () = tokio::time::sleep_until(settles.unwrap_or_else(Instant::now)),
                     if settles.is_some() =>
                 {
@@ -77,9 +127,42 @@ impl Watch {
                             self.launch.observe(|reader| reader.transcript(&lines));
                         }
                     }
+                    if let Some(turn) = stopping.take() {
+                        stopping = self.stop(turn);
+                    }
                 }
             }
         }
+    }
+
+    /// Goes on stopping the turn. `None` once that is over, one way or the other.
+    fn stop(&self, mut stopping: Stopping) -> Option<Stopping> {
+        let now = Instant::now();
+        let state = self.launch.state_of(&stopping.turn);
+        if state == TurnState::Over {
+            return None;
+        }
+        if now >= stopping.since + self.stop_limit {
+            self.launch.not_stopped(stopping.turn, self.stop_limit);
+            return None;
+        }
+        if stopping.presses(state, now) {
+            stopping.pressed = Some(now);
+            let esc = TerminalWriteInput {
+                thread_id: self.launch.thread_id().to_string(),
+                terminal_id: AGENT_TERMINAL_ID.into(),
+                data: "\u{1b}".into(),
+                bracketed_paste: None,
+                plain_write: None,
+                binary: None,
+                reply: None,
+                expected_pid: None,
+            };
+            if let Err(error) = self.orchestrator.inner.terminals.write(&esc, None) {
+                tracing::warn!(thread_id = %self.launch.thread_id(), ?error, "could not press Esc");
+            }
+        }
+        Some(stopping)
     }
 
     async fn find(&self) -> Option<PathBuf> {

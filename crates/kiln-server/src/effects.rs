@@ -692,6 +692,12 @@ impl OrchestratorEffects {
         thread_id: &ThreadId,
         provider_turn_id: ProviderTurnId,
     ) -> Result<(), String> {
+        if crate::terminal_threads::is_terminal(&self.orchestrator, thread_id).await? {
+            // The CLI's turn: it ends the run, or its exit does. After a crash the recovery has.
+            let recordings = &self.orchestrator.inner.recordings;
+            recordings.stop(thread_id, provider_turn_id.as_str());
+            return Ok(());
+        }
         let interrupted =
             sessions::interrupt_turn(&self.orchestrator, thread_id, &provider_turn_id).await;
         match interrupted {

@@ -581,6 +581,11 @@ Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own
   input. The same goes for a `/compact` that is stopped. The `Notification` hook with `idle_prompt` did not come either
   (75 s). Only the terminal's title (OSC 0) shows it: it begins with `◐` or `◑` while Claude works, `✳` when it is idle or
   asks the user something.
+- **What Esc does, typed by Kiln** (`terminal_threads/watch.rs`). It stops a turn at once while a tool runs or text streams, and closes a
+  permission prompt or a question, which stops the turn too. The first Esc only closes the suggestions for `/` or `@`, `?`, Ctrl-R, Ctrl-O or a
+  dialog like `/help`, or leaves vim's insert mode; the second stops the turn. Typed text stays in the input in all of these. A
+  queued message starts at once as the next turn, so a second Esc would stop that. At an idle prompt one Esc does nothing;
+  two in quick succession are a shortcut: they clear the input, or with nothing in it open the rewind menu.
 - A typed prompt's row has `origin.kind: "human"` and is written after its `UserPromptSubmit` hook is answered. `!command` and
   commands like `/model` leave rows without an `origin`, and no prompt hook (`!command` can still start a turn, with a `Stop`).
 - With `disableAllHooks`, `allowedHttpHookUrls` or `--bare` no hook arrives, and the transcript is written as usual.

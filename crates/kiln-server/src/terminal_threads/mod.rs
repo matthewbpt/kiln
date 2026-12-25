@@ -28,6 +28,7 @@ use crate::rpc::{Registry, RpcError};
 use cli::StartError;
 pub(crate) use cli::{ending, remove_stale_files};
 pub(crate) use recording::{HOLD, Recordings, serve as listen_for_hooks};
+pub(crate) use watch::STOP_LIMIT;
 
 const UNSUPPORTED: &str = "Terminal threads are not available for this provider.";
 

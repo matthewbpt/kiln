@@ -653,6 +653,97 @@ async fn a_real_clis_requests_are_over_once_answered_there() {
     harness.stop().await;
 }
 
+/// Stop from elsewhere, whatever the CLI shows. What was typed there stays, and Enter then sends it.
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn stop_from_elsewhere_ends_a_real_clis_turn() {
+    let (harness, mut rpc, _repo) = live_server().await;
+    let thread = launch_terminal(&mut rpc, "approval-required").await;
+    // Asked for the same again, Claude looks into what became of it instead.
+    let sleep = |n: u8| format!("Run exactly this one shell command in the foreground: sleep {n}");
+    let (a, b, c, d) = (sleep(41), sleep(52), sleep(63), sleep(74));
+    let asks = "Run exactly this in bash, nothing else: python3 -c \"print(1)\" > out.txt";
+    let story = "Write a 900 word story about a river. No tools.";
+    let typed = "Reply with exactly: ok";
+    let mut run = 0;
+    for (what, prompt, shown, keys, sends) in [
+        ("a tool runs", a.as_str(), "command_execution", "", false),
+        (
+            "a tool runs, text typed",
+            b.as_str(),
+            "command_execution",
+            typed,
+            true,
+        ),
+        (
+            "a menu is open",
+            c.as_str(),
+            "command_execution",
+            "/he",
+            false,
+        ),
+        (
+            "a dialog is open",
+            d.as_str(),
+            "command_execution",
+            "/help",
+            false,
+        ),
+        (
+            "a request waits, text typed",
+            asks,
+            "approval_request",
+            typed,
+            true,
+        ),
+        ("nothing was said yet", story, "", "", false),
+    ] {
+        press(&mut rpc, &thread, prompt).await;
+        press(&mut rpc, &thread, "\r").await;
+        let begun = |p: &serde_json::Value| p["runs"][run]["status"] == "running";
+        let before = wait_for(&mut rpc, &thread, 10, begun).await;
+        if !keys.is_empty() {
+            press(&mut rpc, &thread, keys).await;
+        }
+        if what == "a dialog is open" {
+            press(&mut rpc, &thread, "\r").await;
+        }
+        // Its call, or its request, or nothing yet.
+        let shows = |p: &serde_json::Value| {
+            let mut items = p["turnItems"].as_array().unwrap().iter();
+            shown.is_empty()
+                || items
+                    .any(|item| item["runId"] == before["runs"][run]["id"] && item["type"] == shown)
+        };
+        wait_for(&mut rpc, &thread, 25, shows).await;
+        let stopped = std::time::Instant::now();
+        rpc.ok(
+            "orchestration.dispatchCommand",
+            json!({"type": "run.interrupt", "commandId": format!("stop-{run}"),
+                   "threadId": thread, "runId": before["runs"][run]["id"]}),
+        )
+        .await;
+        let over = |p: &serde_json::Value| !p["runs"][run]["completedAt"].is_null();
+        let after = wait_for(&mut rpc, &thread, 12, over).await;
+        let status = &after["runs"][run]["status"];
+        println!("{what}: {status} after {:?}", stopped.elapsed());
+        assert_eq!(status, "interrupted", "{what}");
+        run += 1;
+        if sends {
+            press(&mut rpc, &thread, "\r").await;
+            let over = |p: &serde_json::Value| !p["runs"][run]["completedAt"].is_null();
+            let after = wait_for(&mut rpc, &thread, 30, over).await;
+            assert_eq!(after["runs"][run]["status"], "completed", "{what}");
+            let id = &after["runs"][run]["userMessageId"];
+            let mut messages = after["messages"].as_array().unwrap().iter();
+            assert_eq!(messages.find(|m| m["id"] == *id).unwrap()["text"], typed);
+            run += 1;
+        }
+        press(&mut rpc, &thread, "\x15").await;
+    }
+    harness.stop().await;
+}
+
 /// A real background subagent's request waits on the parent, whose own turn is over.
 #[tokio::test]
 #[ignore = "needs the claude CLI, a login and network"]

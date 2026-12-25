@@ -316,6 +316,17 @@ impl Launch {
         n
     }
 
+    /// What is typed in the terminal next, or nothing if that takes longer than `tenths` of a
+    /// second.
+    pub async fn typed(&self, tenths: u8) -> String {
+        let keys = self.dir.join("typed").display().to_string();
+        let step = self.tell(&format!(
+            "stty raw -echo min 0 time {tenths}; dd bs=64 count=1 2>/dev/null > '{keys}'"
+        ));
+        self.finished(step).await;
+        std::fs::read_to_string(keys).unwrap()
+    }
+
     pub fn alive(&self) -> bool {
         let state = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", &self.pid.to_string()])

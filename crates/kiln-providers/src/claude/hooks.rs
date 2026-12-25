@@ -124,6 +124,22 @@ pub enum Wanted {
     Launched,
 }
 
+/// How a turn stands, for one who wants it stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnState {
+    /// It has ended, or never was.
+    Over,
+    /// The terminal's title shows Claude at work on it.
+    Working,
+    /// A permission request or question waits for the user.
+    Waiting,
+    /// The title shows Claude idle, and nothing is known to wait. What ended the turn may still be
+    /// on its way.
+    Idle,
+    /// The title does not say.
+    Open,
+}
+
 struct Turn {
     id: String,
     native_thread_id: String,
@@ -263,6 +279,19 @@ impl HookReader {
             self.stopped(&mut out);
         }
         out
+    }
+
+    /// How the turn that [`Step::StartTurn`] named stands.
+    pub fn state_of(&self, provider_turn_id: &str) -> TurnState {
+        match &self.turn {
+            Some(turn) if turn.id == provider_turn_id => match (self.working, turn.seen_working) {
+                (true, _) => TurnState::Working,
+                (false, _) if self.requests.any_wait() => TurnState::Waiting,
+                (false, true) => TurnState::Idle,
+                (false, false) => TurnState::Open,
+            },
+            _ => TurnState::Over,
+        }
     }
 
     /// Kiln looks in from time to time: something that should have come may not have.
