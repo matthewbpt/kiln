@@ -1,0 +1,180 @@
+//! The permission requests and questions Claude Code's CLI waits on in its terminal, followed
+//! through its hooks.
+//!
+//! `PermissionRequest` says that one is shown, but not which call it is for, and no hook says that
+//! it was answered. [`Requests`] finds the call among those `PreToolUse` announced, and takes the
+//! request for answered once the call has a result, the subagent that asked has stopped, or the
+//! terminal's title shows that Claude waits for nobody. The end of the turn withdraws the rest.
+
+use serde_json::Value;
+
+use super::turn::{ASK_USER_QUESTION, EXIT_PLAN_MODE, request_kind, user_input_questions};
+use crate::events::{RequestKind, TurnItemKind};
+
+#[derive(Default)]
+pub(super) struct Requests {
+    /// The calls announced that have no result yet. Of one that was refused none comes.
+    calls: Vec<Call>,
+    waiting: Vec<Waiting>,
+}
+
+struct Call {
+    id: String,
+    /// The subagent that makes it.
+    agent: Option<String>,
+    tool: String,
+    input: Value,
+}
+
+struct Waiting {
+    id: String,
+    agent: Option<String>,
+    tool: String,
+    /// Whether `id` is that of the call it is for.
+    of_call: bool,
+}
+
+/// A request as it is raised.
+pub(super) struct Asked {
+    pub id: String,
+    pub tool: String,
+    pub kind: RequestKind,
+    pub item: TurnItemKind,
+}
+
+fn text(payload: &Value, key: &str) -> Option<String> {
+    payload[key].as_str().map(str::to_owned)
+}
+
+impl Requests {
+    /// `PreToolUse`.
+    pub fn called(&mut self, payload: &Value) {
+        if let (Some(id), Some(tool)) = (text(payload, "tool_use_id"), text(payload, "tool_name")) {
+            self.calls.push(Call {
+                id,
+                agent: text(payload, "agent_id"),
+                tool,
+                input: payload["tool_input"].clone(),
+            });
+        }
+    }
+
+    /// `PermissionRequest`.
+    pub fn asked(&mut self, payload: &Value) -> Option<Asked> {
+        let tool = text(payload, "tool_name")?;
+        let agent = text(payload, "agent_id");
+        let input = &payload["tool_input"];
+        let mut calls: Vec<&Call> = self
+            .calls
+            .iter()
+            .filter(|call| call.agent == agent && call.tool == tool)
+            .filter(|call| !self.waiting.iter().any(|waiting| waiting.id == call.id))
+            .collect();
+        // Another program's hook may have changed the input since.
+        if calls.iter().any(|call| call.input == *input) {
+            calls.retain(|call| call.input == *input);
+        }
+        let call = calls.last().map(|call| call.id.clone());
+        let of_call = call.is_some();
+        let id = call.unwrap_or_else(|| format!("claude-request:{}", uuid::Uuid::new_v4()));
+        self.waiting.push(Waiting {
+            id: id.clone(),
+            agent,
+            tool: tool.clone(),
+            of_call,
+        });
+        let (kind, item) = if tool == ASK_USER_QUESTION {
+            let item = TurnItemKind::UserInputRequest {
+                request_id: id.clone(),
+                questions: user_input_questions(input),
+                response_mode: None,
+            };
+            (RequestKind::UserInput, item)
+        } else {
+            let (kind, prompt) = action(&tool, input);
+            let item = TurnItemKind::ApprovalRequest {
+                request_id: id.clone(),
+                request_kind: kind,
+                prompt: Some(prompt),
+                reason: None,
+                app_name: None,
+                options: None,
+            };
+            (kind, item)
+        };
+        Some(Asked {
+            id,
+            tool,
+            kind,
+            item,
+        })
+    }
+
+    /// `PostToolUse` or `PostToolUseFailure`. Returns the requests this answers, as do the
+    /// others below.
+    pub fn ran(&mut self, payload: &Value) -> Vec<String> {
+        let (id, agent) = (text(payload, "tool_use_id"), text(payload, "agent_id"));
+        let tool = text(payload, "tool_name");
+        self.calls.retain(|call| Some(&call.id) != id.as_ref());
+        self.answered(|waiting| {
+            if waiting.of_call {
+                Some(&waiting.id) == id.as_ref()
+            } else {
+                waiting.agent == agent && Some(&waiting.tool) == tool.as_ref()
+            }
+        })
+    }
+
+    /// `SubagentStop`.
+    pub fn agent_stopped(&mut self, agent: &str) -> Vec<String> {
+        self.calls
+            .retain(|call| call.agent.as_deref() != Some(agent));
+        self.answered(|waiting| waiting.agent.as_deref() == Some(agent))
+    }
+
+    /// Claude waits for nobody any more.
+    pub fn none_wait(&mut self) -> Vec<String> {
+        self.answered(|_| true)
+    }
+
+    /// The turn is over, and its requests with it. A subagent may still work.
+    pub fn turn_ended(&mut self) {
+        self.calls.retain(|call| call.agent.is_some());
+        self.waiting.clear();
+    }
+
+    fn answered(&mut self, of: impl Fn(&Waiting) -> bool) -> Vec<String> {
+        self.waiting
+            .extract_if(.., |waiting| of(waiting))
+            .map(|waiting| waiting.id)
+            .collect()
+    }
+}
+
+/// What the user is asked to allow. Claude's own wording isn't in the hook.
+fn action(tool: &str, input: &Value) -> (RequestKind, String) {
+    let first = |keys: &[&str]| {
+        keys.iter()
+            .filter_map(|key| input[key].as_str())
+            .find(|text| !text.trim().is_empty())
+    };
+    if tool == EXIT_PLAN_MODE {
+        return (RequestKind::Permission, "Start work on the plan".into());
+    }
+    let kind = request_kind(tool);
+    let whole = match kind {
+        RequestKind::FileRead | RequestKind::FileChange => {
+            first(&["file_path", "notebook_path", "path", "pattern"])
+        }
+        _ => first(&["command"]),
+    };
+    let prompt = match (whole, first(&["url", "query"])) {
+        (Some(whole), _) => whole.to_owned(),
+        (None, Some(subject)) => format!("{tool} {subject}"),
+        (None, None) if input.as_object().is_some_and(|input| !input.is_empty()) => {
+            format!("{tool} {input}")
+        }
+        (None, None) => tool.to_owned(),
+    };
+    (kind, prompt)
+}

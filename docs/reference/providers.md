@@ -562,6 +562,12 @@ Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own
 - Another `Stop` hook can make Claude go on: same `prompt_id`, and the later `Stop` has `stop_hook_active: true`.
 - `/compact` fires only `PreCompact` and `PostCompact`, plus the `SubagentStop` of a hidden helper. `/clear` fires `SessionEnd` with reason
   `clear`; the process stays and the next prompt has a new `session_id`.
+- `PermissionRequest` fires when the CLI shows a prompt, beside that prompt: for tools the permission mode doesn't allow, for
+  `AskUserQuestion` (with its questions) and for `ExitPlanMode`. It has no `tool_use_id`; the `PreToolUse` just before it has. What a mode
+  or auto's classifier allows fires none. A subagent's carries its `agent_id`, and can come after the parent's `Stop`.
+- No hook tells of the answer. Approved: `PostToolUse` once the tool is done. Refused with an instruction: only `PostToolBatch`. Refused
+  otherwise, also a question: an interrupt row, no hook; for a subagent, its `SubagentStop`.
+- The title is `✳` while any prompt waits, whatever else runs, and `◐`/`◑` again when the last one is answered.
 - A refused connection costs no time; a server that hangs costs each hook its `timeout`, then the CLI goes on.
 - The CLI shows a hook's response body after `/compact`, so answer without one.
 - Esc and Ctrl-C fire no hook, and nor does refusing a permission or a question. The transcript (`transcript_path` in each

@@ -60,6 +60,10 @@ pub enum ProviderInput {
     RuntimeRequestCancelled {
         request_id: RuntimeRequestId,
     },
+    /// The user answered in the provider's own interface, which does not say how.
+    RuntimeRequestAnswered {
+        request_id: RuntimeRequestId,
+    },
     /// The provider measured how full the run's context window is. Lands on the turn that is
     /// running (`OrchestrationV2ProviderTurn.tokenUsage`); a measurement with no turn is dropped.
     TokenUsage {
@@ -194,7 +198,10 @@ pub fn ingest(
             body,
         } => request_opened(&mut ctx, run_id, parent_node_id.as_ref(), request, body)?,
         ProviderInput::RuntimeRequestCancelled { request_id } => {
-            request_cancelled(&mut ctx, request_id)
+            request_closed(&mut ctx, request_id, false)
+        }
+        ProviderInput::RuntimeRequestAnswered { request_id } => {
+            request_closed(&mut ctx, request_id, true)
         }
         ProviderInput::TokenUsage { run_id, usage } => token_usage(&mut ctx, run_id, usage)?,
         ProviderInput::TurnTokenUsage { run_id, usage } => {
@@ -600,7 +607,8 @@ fn request_opened(
     Ok(())
 }
 
-fn request_cancelled(ctx: &mut Ctx, request_id: &RuntimeRequestId) {
+/// Closes a request that is still pending: `answered`, or withdrawn.
+fn request_closed(ctx: &mut Ctx, request_id: &RuntimeRequestId, answered: bool) {
     let Some(mut request) = ctx
         .projection
         .runtime_requests
@@ -633,16 +641,29 @@ fn request_cancelled(ctx: &mut Ctx, request_id: &RuntimeRequestId) {
             .node(request.node_id.clone())
             .driver(ctx.caps.driver.clone())
     };
-    request.status = RuntimeRequestStatus::Cancelled;
+    let (request_status, node_status, item_status) = if answered {
+        (
+            RuntimeRequestStatus::Resolved,
+            NodeStatus::Completed,
+            ItemStatus::Completed,
+        )
+    } else {
+        (
+            RuntimeRequestStatus::Cancelled,
+            NodeStatus::Cancelled,
+            ItemStatus::Cancelled,
+        )
+    };
+    request.status = request_status;
     request.resolved_at = Some(now);
     ctx.emit(meta.clone(), EventBody::RuntimeRequestUpdated(request));
     if let Some(mut node) = node {
-        node.status = NodeStatus::Cancelled;
+        node.status = node_status;
         node.completed_at = Some(now);
         ctx.emit(meta.clone(), EventBody::NodeUpdated(node));
     }
     if let Some(mut item) = item {
-        item.status = ItemStatus::Cancelled;
+        item.status = item_status;
         item.completed_at = Some(now);
         item.updated_at = now;
         ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));

@@ -7,6 +7,7 @@ pub mod hooks;
 mod mcp;
 pub mod models;
 pub mod replay;
+mod requests;
 mod session;
 mod subagents;
 mod terminal;

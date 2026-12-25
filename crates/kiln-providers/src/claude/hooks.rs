@@ -16,22 +16,25 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
+use super::requests::Requests;
 use super::transcript::{self, RowKind};
 use super::turn::{tool_item_kind, tool_result_text};
 use crate::events::{
-    FailureClass, ItemStatus, ProviderEvent, ProviderFailure, ThreadDisposition, TurnItem,
-    TurnItemKind, TurnStatus, TurnTerminal,
+    FailureClass, ItemStatus, ProviderEvent, ProviderFailure, RuntimeRequest, RuntimeRequestStatus,
+    ThreadDisposition, TurnItem, TurnItemKind, TurnStatus, TurnTerminal,
 };
 use crate::provider::HookEndpoint;
 
 /// The hooks that can begin a turn, so Kiln may hold their answer ([`HookEndpoint::hold`]).
 const HELD: [&str; 3] = ["UserPromptSubmit", "PreCompact", "PreToolUse"];
 /// The hooks that only report.
-const REPORTING: [&str; 6] = [
+const REPORTING: [&str; 8] = [
+    "PermissionRequest",
     "PostToolUse",
     "PostToolUseFailure",
     "Stop",
     "StopFailure",
+    "SubagentStop",
     "PostCompact",
     "SessionEnd",
 ];
@@ -78,6 +81,11 @@ pub enum Step {
         text: String,
     },
     Event(Box<ProviderEvent>),
+    /// A permission request or question the CLI raised (a pending request among the events) was
+    /// answered in the terminal. Claude does not say how.
+    Answered {
+        request_id: String,
+    },
     /// The CLI is used, but its hooks do not reach Kiln: nothing of it can be recorded.
     NotReporting,
 }
@@ -120,6 +128,7 @@ pub struct HookReader {
     transcript: Option<PathBuf>,
     /// Whether the terminal's title shows Claude at work.
     working: bool,
+    requests: Requests,
     turn: Option<Turn>,
     /// The turn that ended last. Another program's Stop hook can have Claude carry on with it.
     last: Option<Turn>,
@@ -151,6 +160,7 @@ impl HookReader {
             told: false,
             transcript: None,
             working: false,
+            requests: Requests::default(),
             turn: None,
             last: None,
             queued: Vec::new(),
@@ -195,16 +205,22 @@ impl HookReader {
         out
     }
 
-    /// The terminal's title changed. Returns whether the turn may be over, to be decided by
+    /// The terminal's title changed. Also returns whether the turn may be over, to be decided by
     /// [`Self::settled`] after [`SETTLE`].
-    pub fn title(&mut self, title: &str) -> bool {
+    pub fn title(&mut self, title: &str) -> (Vec<Step>, bool) {
+        let mut out = Vec::new();
         if let Some(working) = shows_working(title) {
+            // It shows idle for as long as anything waits for the user, whatever else goes on.
+            // Only the change counts: a title may come later than the hook sent after it.
+            if working && !self.working {
+                answered(self.requests.none_wait(), &mut out);
+            }
             self.working = working;
             if let Some(turn) = &mut self.turn {
                 turn.seen_working |= working;
             }
         }
-        self.withdrawn()
+        (out, self.withdrawn())
     }
 
     /// The title has stayed the same for [`SETTLE`].
@@ -228,15 +244,32 @@ impl HookReader {
     pub fn read(&mut self, payload: &Value) -> Vec<Step> {
         let mut out = Vec::new();
         self.heard = true;
-        // A subagent's own work, not the thread's turn.
-        if payload["agent_id"].is_string() {
+        let name = payload["hook_event_name"].as_str().unwrap_or_default();
+        if let Some(agent) = payload["agent_id"].as_str() {
+            // A subagent's own work, not the thread's turn, except that the user is asked.
+            match name {
+                "SubagentStop" => answered(self.requests.agent_stopped(agent), &mut out),
+                _ => self.follow_requests(name, payload, &mut out),
+            }
             return out;
         }
         if let Some(path) = payload["transcript_path"].as_str() {
             self.transcript = Some(path.into());
         }
         let manual = payload["trigger"] == "manual";
-        match payload["hook_event_name"].as_str().unwrap_or_default() {
+        if matches!(
+            name,
+            "PreToolUse"
+                | "PermissionRequest"
+                | "PostToolUse"
+                | "PostToolUseFailure"
+                | "Stop"
+                | "StopFailure"
+        ) {
+            self.follow_queue(payload, &mut out);
+        }
+        self.follow_requests(name, payload, &mut out);
+        match name {
             "UserPromptSubmit" => {
                 let Some(prompt) = text(payload, "prompt") else {
                     return out;
@@ -256,28 +289,23 @@ impl HookReader {
                 }
             }
             "PreToolUse" => {
-                self.follow_queue(payload, &mut out);
                 self.tool(payload, ItemStatus::Running, None, &mut out);
             }
             "PostToolUse" => {
-                self.follow_queue(payload, &mut out);
                 let output = &payload["tool_response"];
                 self.tool(payload, ItemStatus::Completed, Some(output), &mut out);
                 self.steer(&mut out);
             }
             "PostToolUseFailure" => {
-                self.follow_queue(payload, &mut out);
                 let output = &payload["error"];
                 self.tool(payload, ItemStatus::Failed, Some(output), &mut out);
                 self.steer(&mut out);
             }
             "Stop" => {
-                self.follow_queue(payload, &mut out);
                 self.reply(payload, &mut out);
                 self.end(TurnStatus::Completed, None, &mut out);
             }
             "StopFailure" => {
-                self.follow_queue(payload, &mut out);
                 let message = text(payload, "last_assistant_message")
                     .or_else(|| text(payload, "error_details"))
                     .unwrap_or_else(|| "Claude ended the turn with an error.".into());
@@ -416,6 +444,44 @@ impl HookReader {
         out.push(event(item));
     }
 
+    /// Keeps track of what waits for the user, in the turn itself or in a subagent of it.
+    fn follow_requests(&mut self, name: &str, payload: &Value, out: &mut Vec<Step>) {
+        match name {
+            "PreToolUse" => self.requests.called(payload),
+            "PostToolUse" | "PostToolUseFailure" => answered(self.requests.ran(payload), out),
+            "PermissionRequest" => {
+                // Without a turn there is no run to show it in: a subagent outlived its turn.
+                let Some(turn) = &mut self.turn else {
+                    return;
+                };
+                let Some(asked) = self.requests.asked(payload) else {
+                    return;
+                };
+                turn.used_tool = true;
+                out.push(Step::Event(Box::new(
+                    ProviderEvent::RuntimeRequestUpdated {
+                        runtime_request: RuntimeRequest {
+                            id: asked.id.clone(),
+                            provider_turn_id: turn.id.clone(),
+                            native_request_ref: Some(asked.id.clone()),
+                            kind: asked.kind,
+                            status: RuntimeRequestStatus::Pending,
+                            decision: None,
+                            answers: None,
+                            private: None,
+                        },
+                    },
+                )));
+                let id = format!("{}:request", asked.id);
+                let mut item = turn.item(id, ItemStatus::Waiting, asked.item);
+                item.native_item_ref = Some(asked.id);
+                item.title = Some(asked.tool);
+                out.push(event(item));
+            }
+            _ => {}
+        }
+    }
+
     fn steer(&mut self, out: &mut Vec<Step>) {
         if let Some(turn) = &self.turn {
             out.extend(self.queued.drain(..).map(|text| Step::Steer {
@@ -443,6 +509,7 @@ impl HookReader {
         let Some(turn) = self.turn.take() else {
             return;
         };
+        self.requests.turn_ended();
         out.push(Step::Event(Box::new(ProviderEvent::TurnTerminal(
             TurnTerminal {
                 provider_turn_id: turn.id.clone(),
@@ -470,6 +537,14 @@ impl Turn {
             kind,
         }
     }
+}
+
+fn answered(requests: Vec<String>, out: &mut Vec<Step>) {
+    out.extend(
+        requests
+            .into_iter()
+            .map(|request_id| Step::Answered { request_id }),
+    );
 }
 
 fn event(turn_item: TurnItem) -> Step {

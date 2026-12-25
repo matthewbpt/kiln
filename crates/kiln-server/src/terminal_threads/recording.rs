@@ -23,9 +23,10 @@ use axum::routing::post;
 use kiln_domain::{ProviderInput, TurnStarted};
 use kiln_protocol::ids::{RunId, ThreadId};
 use kiln_protocol::orchestration::{
-    AppThread, MessageDispatch, NativeRefStrength, ProviderRef, ProviderSessionStatus, Run,
-    ThreadProjection,
+    AppThread, MessageDispatch, NativeRefStrength, ProviderRef, ProviderSessionStatus,
+    ResponseCapability, Run, ThreadProjection, TurnItemBody,
 };
+use kiln_protocol::terminal_thread::ANSWER_REFUSED;
 use kiln_providers::claude::hooks::{HookReader, Step, Wanted};
 use kiln_providers::events::ProviderEvent;
 use kiln_providers::provider::{HookEndpoint, ProviderInstance};
@@ -113,7 +114,13 @@ impl Launch {
 
     /// See [`HookReader::title`].
     pub(super) fn title(&self, title: &str) -> bool {
-        self.reader().title(title)
+        let mut may_be_over = false;
+        self.observe(|reader| {
+            let steps;
+            (steps, may_be_over) = reader.title(title);
+            steps
+        });
+        may_be_over
     }
 
     /// Queues what `read` finds in something other than a hook, which nobody waits for.
@@ -311,6 +318,19 @@ impl Drop for Accepted {
     }
 }
 
+/// The CLI's prompt is what waits for the answer to a request, so nothing else can give one. The
+/// reason is in the approval as well: T3's clients say why with a text of their own.
+fn answer_in_terminal(input: &mut ProviderInput) {
+    if let ProviderInput::RuntimeRequestOpened { request, body, .. } = input {
+        request.response_capability = ResponseCapability::NotResumable {
+            reason: ANSWER_REFUSED.into(),
+        };
+        if let TurnItemBody::ApprovalRequest(asked) = body {
+            asked.reason = Some(ANSWER_REFUSED.into());
+        }
+    }
+}
+
 /// Carries out one launch's steps, one after another.
 struct Recorder {
     orchestrator: Orchestrator,
@@ -365,6 +385,12 @@ impl Recorder {
                 let run = run.ok_or("the turn it joins was not recorded")?;
                 self.typed(&text, Some(run)).await.map(drop)
             }
+            Step::Answered { request_id } => {
+                self.ingest(ProviderInput::RuntimeRequestAnswered {
+                    request_id: request_id.into(),
+                })
+                .await
+            }
             Step::NotReporting => {
                 self.ingest(ProviderInput::ThreadNotice {
                     id: format!("cli-not-reporting:{}", uuid::Uuid::new_v4()).into(),
@@ -380,7 +406,8 @@ impl Recorder {
                         .map(|run| (end.provider_turn_id.clone(), run)),
                     _ => None,
                 };
-                for input in self.mapper.map(*event, self.orchestrator.now()) {
+                for mut input in self.mapper.map(*event, self.orchestrator.now()) {
+                    answer_in_terminal(&mut input);
                     self.ingest(input).await?;
                 }
                 if let Some((turn, run)) = ended {

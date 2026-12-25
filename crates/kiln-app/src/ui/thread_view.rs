@@ -27,6 +27,19 @@ use crate::theme::{ActiveTokens as _, Tokens};
 /// Max width of transcript and composer content (T3's `--chat-content-max-width`).
 pub(crate) const CONTENT_MAX_WIDTH: f32 = 736.;
 
+/// Why the request above can't be answered in the app.
+fn no_answer_here(why: &str, tokens: &Tokens) -> impl IntoElement + use<> {
+    div()
+        .id("no-answer-here")
+        .test_support()
+        .role(Role::Status)
+        .aria_label(why.to_owned())
+        .pl_5()
+        .text_xs()
+        .text_color(tokens.muted_foreground)
+        .child(why.to_owned())
+}
+
 impl Workspace {
     pub(super) fn render_main(
         &mut self,
@@ -1169,7 +1182,12 @@ impl Workspace {
                 div().into_any_element()
             }
             ItemKind::Task(card) => self.render_task_card(card, tokens, cx),
-            ItemKind::Approval { summary, state, .. } => {
+            ItemKind::Approval {
+                summary,
+                state,
+                unanswerable,
+                ..
+            } => {
                 let (label, color) = match state {
                     ApprovalState::Pending => ("Waiting for approval", tokens.warning_foreground),
                     ApprovalState::Resolved(decision) if decision.is_approved() => {
@@ -1179,20 +1197,31 @@ impl Workspace {
                         ("Cancelled", tokens.muted_foreground)
                     }
                     ApprovalState::Resolved(_) => ("Denied", tokens.error_foreground),
+                    ApprovalState::Answered => ("Answered", tokens.muted_foreground),
                 };
+                let why = unanswerable
+                    .as_ref()
+                    .filter(|_| *state == ApprovalState::Pending);
                 div()
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(tokens.muted_foreground)
+                    .flex_col()
+                    .gap_1()
                     .child(
-                        Icon::new(IconName::TriangleAlert)
-                            .xsmall()
-                            .text_color(color),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(tokens.muted_foreground)
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .xsmall()
+                                    .text_color(color),
+                            )
+                            .child(div().truncate().child(summary.clone()))
+                            .child(div().text_xs().text_color(color).child(label)),
                     )
-                    .child(div().truncate().child(summary.clone()))
-                    .child(div().text_xs().text_color(color).child(label))
+                    .children(why.map(|why| no_answer_here(why, tokens)))
                     .into_any_element()
             }
             ItemKind::Question {
@@ -1206,8 +1235,12 @@ impl Workspace {
                 questions,
                 state,
                 answers,
+                unanswerable,
                 ..
             } => {
+                let why = unanswerable
+                    .as_ref()
+                    .filter(|_| *state == QuestionState::Pending);
                 let (label, color) = match state {
                     QuestionState::Pending => {
                         ("Waiting for your answer", tokens.warning_foreground)
@@ -1233,6 +1266,7 @@ impl Workspace {
                             .child(div().truncate().child(title))
                             .child(div().text_xs().text_color(color).child(label)),
                     )
+                    .children(why.map(|why| no_answer_here(why, tokens)))
                     .children(answers.iter().map(|(header, answer)| {
                         div().pl_6().text_sm().child(
                             div()
