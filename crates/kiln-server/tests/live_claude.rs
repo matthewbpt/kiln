@@ -722,7 +722,7 @@ async fn exit_and_resume(rpc: &mut support::rpc::Rpc, thread: &str) {
 #[ignore = "needs the claude CLI, a login and network"]
 async fn a_real_cli_resumes_its_conversation_and_after_clear_the_new_one() {
     let (harness, mut rpc, _repo) = live_server().await;
-    let thread = launch_terminal(&mut rpc).await;
+    let thread = launch_terminal(&mut rpc, "full-access").await;
     // One that has had no prompt yet starts again.
     exit_and_resume(&mut rpc, &thread).await;
     let ask = async |rpc: &mut support::rpc::Rpc, n: usize, prompt: &str| {
