@@ -604,12 +604,25 @@ async fn unknown_and_broken_transcript_rows_are_ignored() {
 
 #[tokio::test]
 async fn a_cli_that_is_used_but_reports_nothing_gets_one_notice() {
+    used_but_silent(true).await;
+}
+
+/// Claude Code 2.1.358 has written typed prompts both with and without an `origin`.
+#[tokio::test]
+async fn a_silent_cli_gets_its_notice_also_if_claude_does_not_say_who_typed() {
+    used_but_silent(false).await;
+}
+
+async fn used_but_silent(says_who_typed: bool) {
     let mut scene = Scene::start().await;
-    let written = rows("hooks-off");
+    let mut written = rows("hooks-off");
     let prompt = written
         .iter()
         .position(|row| !row["origin"].is_null())
         .unwrap();
+    if !says_who_typed {
+        written[prompt].as_object_mut().unwrap().remove("origin");
+    }
     // Left by an earlier launch of the session.
     let mut old = written[prompt].clone();
     old["timestamp"] = json!("2026-01-01T00:00:00.000Z");

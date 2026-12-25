@@ -742,6 +742,10 @@ async fn stop_from_elsewhere_ends_a_real_clis_turn() {
             assert_eq!(messages.find(|m| m["id"] == *id).unwrap()["text"], typed);
             run += 1;
         }
+        if what == "a dialog is open" {
+            // Claude may have queued the command, and opens the dialog only now.
+            press(&mut rpc, &thread, "\x1b").await;
+        }
         press(&mut rpc, &thread, "\x15").await;
     }
     harness.stop().await;

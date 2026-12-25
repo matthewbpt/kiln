@@ -608,8 +608,9 @@ Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own
   dialog like `/help`, or leaves vim's insert mode; the second stops the turn. Typed text stays in the input in all of these. A
   queued message starts at once as the next turn, so a second Esc would stop that. At an idle prompt one Esc does nothing;
   two in quick succession are a shortcut: they clear the input, or with nothing in it open the rewind menu.
-- A typed prompt's row has `origin.kind: "human"` and is written after its `UserPromptSubmit` hook is answered. `!command` and
-  commands like `/model` leave rows without an `origin`, and no prompt hook (`!command` can still start a turn, with a `Stop`).
+- A typed prompt's row is written after its `UserPromptSubmit` hook is answered. It has `origin.kind: "human"`, but not always: the same
+  2.1.358 stopped writing it on 2026-12-25. `!command` and commands like `/model` leave rows of tags (`<bash-input>`,
+  `<command-name>`) without an `origin`, and no prompt hook (`!command` can still start a turn, with a `Stop`).
 - With `disableAllHooks`, `allowedHttpHookUrls` or `--bare` no hook arrives, and the transcript is written as usual.
 - **Subagents** (`claude/hook_subagents.rs`). `PreToolUse` of `Agent` has the description, prompt and `subagent_type`;
   `SubagentStart` follows at once with only `agent_id` and `agent_type`; `PostToolUse` links them (`tool_response.agentId`,

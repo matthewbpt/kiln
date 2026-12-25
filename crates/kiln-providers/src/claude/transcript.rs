@@ -27,7 +27,7 @@ pub struct Row {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Prompt {
-        /// Claude says that a person typed it, and it went to Claude: its `UserPromptSubmit` hook
+        /// A person typed it, as far as Claude says, and it went to Claude: its `UserPromptSubmit` hook
         /// came before the row was written. Commands that run in the CLI have no hook.
         typed: bool,
     },
@@ -124,7 +124,8 @@ fn user_kind(content: &Value, origin: Option<&str>) -> Kind {
         return Kind::Other;
     }
     Kind::Prompt {
-        // `!ls` is a `<bash-input>`.
-        typed: origin == Some("human") && !text.starts_with('<'),
+        // Claude does not always say who typed it. `!ls` is a `<bash-input>`, and what Claude
+        // tells itself is in tags too.
+        typed: matches!(origin, None | Some("human")) && !text.starts_with('<'),
     }
 }
