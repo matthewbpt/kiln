@@ -15,6 +15,11 @@ use super::turn::{
 };
 use crate::events::{ItemStatus, NativeSubagent, ProviderEvent, TurnItem, TurnItemKind};
 
+/// The item of the thread that stands for a subagent. The domain derives its node from it.
+pub(super) fn task_item_id(task_id: &str) -> String {
+    format!("task:{task_id}")
+}
+
 /// The tool Claude launches a subagent with. T3 never matches `Task`.
 pub(super) const AGENT_TOOL: &str = "Agent";
 /// Launches and owners whose frames are held until their `task_started` (`CA:5877-5878`).
@@ -495,7 +500,7 @@ impl Subagents {
                 streaming: false,
                 delivery: None,
             };
-            let id = format!("task:{task_id}:result");
+            let id = format!("{}:result", task_item_id(task_id));
             emit_item(
                 task_id,
                 child_item(&id, &turn_id, ItemStatus::Completed, kind),

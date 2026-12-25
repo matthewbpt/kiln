@@ -562,6 +562,12 @@ Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own
 - Another `Stop` hook can make Claude go on: same `prompt_id`, and the later `Stop` has `stop_hook_active: true`.
 - `/compact` fires only `PreCompact` and `PostCompact`, plus the `SubagentStop` of a hidden helper. `/clear` fires `SessionEnd` with reason
   `clear`; the process stays and the next prompt has a new `session_id`.
+- `PermissionRequest` fires when the CLI shows a prompt, beside that prompt: for tools the permission mode doesn't allow, for
+  `AskUserQuestion` (with its questions) and for `ExitPlanMode`. It has no `tool_use_id`; the `PreToolUse` just before it has. What a mode
+  or auto's classifier allows fires none. A subagent's carries its `agent_id`, and can come after the parent's `Stop`.
+- No hook tells of the answer. Approved: `PostToolUse` once the tool is done. Refused with an instruction: only `PostToolBatch`. Refused
+  otherwise, also a question: an interrupt row, no hook; for a subagent, its `SubagentStop`. Web-fetch subagents fire no start or stop.
+- The title is `✳` while any prompt waits, whatever else runs, and `◐`/`◑` again when the last one is answered.
 - A refused connection costs no time; a server that hangs costs each hook its `timeout`, then the CLI goes on.
 - The CLI shows a hook's response body after `/compact`, so answer without one.
 - Esc and Ctrl-C fire no hook, and nor does refusing a permission or a question. The transcript (`transcript_path` in each
@@ -571,6 +577,11 @@ Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own
   input. The same goes for a `/compact` that is stopped. The `Notification` hook with `idle_prompt` did not come either
   (75 s). Only the terminal's title (OSC 0) shows it: it begins with `◐` or `◑` while Claude works, `✳` when it is idle or
   asks the user something.
+- **What Esc does, typed by Kiln** (`terminal_threads/watch.rs`). It stops a turn at once while a tool runs or text streams, and closes a
+  permission prompt or a question, which stops the turn too. The first Esc only closes the suggestions for `/` or `@`, `?`, Ctrl-R, Ctrl-O or a
+  dialog like `/help`, or leaves vim's insert mode; the second stops the turn. Typed text stays in the input in all of these. A
+  queued message starts at once as the next turn, so a second Esc would stop that. At an idle prompt one Esc does nothing;
+  two in quick succession are a shortcut: they clear the input, or with nothing in it open the rewind menu.
 - A typed prompt's row has `origin.kind: "human"` and is written after its `UserPromptSubmit` hook is answered. `!command` and
   commands like `/model` leave rows without an `origin`, and no prompt hook (`!command` can still start a turn, with a `Stop`).
 - With `disableAllHooks`, `allowedHttpHookUrls` or `--bare` no hook arrives, and the transcript is written as usual.

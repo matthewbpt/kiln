@@ -63,9 +63,9 @@ impl Stopping {
             (TurnState::Over, _) => false,
             // The turn may just have ended by itself, which its hook is about to say.
             (TurnState::Idle, None) => now >= self.since + SETTLE,
-            (TurnState::Working | TurnState::Open, None) => true,
+            (TurnState::Working | TurnState::Waiting | TurnState::Open, None) => true,
             (TurnState::Working, Some(last)) => now >= last + PRESS_AGAIN,
-            (TurnState::Idle | TurnState::Open, Some(_)) => false,
+            (TurnState::Waiting | TurnState::Idle | TurnState::Open, Some(_)) => false,
         }
     }
 }

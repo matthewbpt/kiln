@@ -1,7 +1,7 @@
 //! Terminal threads (#114): the choice of Chat or Terminal, and the CLI in place of the composer.
 
 use kiln_app::model::{
-    Catalog, ConnectionState, Environment, EnvironmentId, EnvironmentKind, Surface,
+    Catalog, ConnectionState, Environment, EnvironmentId, EnvironmentKind, SessionStatus, Surface,
 };
 use kiln_app::terminal::remote::{RemoteCommand, RemoteEvent};
 use kiln_protocol::terminal::{
@@ -303,6 +303,7 @@ fn a_running_turn_can_be_stopped_from_the_conversation(cx: &mut TestAppContext) 
     let set = |cx: &mut TestAppContext, status: SessionStatus| {
         let mut shell = workspace.read_with(cx, |ws, _| ws.state().thread(&id).unwrap().clone());
         shell.session = Some(status);
+        shell.has_pending_approval = false;
         push(cx, &pushed, Update::ThreadUpserted(shell));
     };
     set(cx, SessionStatus::Ready);
@@ -420,4 +421,74 @@ fn find_goes_to_the_conversation_which_is_what_it_searches(cx: &mut TestAppConte
     step_in(cx, window, &|window, cx| window.press("secondary-f", cx));
     assert!(shown(cx, window, "transcript"));
     assert!(!shown(cx, window, "agent-terminal"));
+}
+
+#[gpui_kit::test]
+fn a_request_of_the_cli_shows_where_to_answer_it_and_no_buttons(cx: &mut TestAppContext) {
+    use kiln_app::model::{
+        ApprovalState, ItemId, ItemKind, Question, QuestionState, RequestId, TranscriptItem,
+        TurnRef,
+    };
+    let why = "This thread runs in the terminal. Open its terminal to answer.";
+    let (window, workspace, _, _, pushed) = terminal_thread(cx);
+    let approval = ItemKind::Approval {
+        request_id: RequestId::new("r"),
+        summary: "touch a.txt".into(),
+        detail: why.into(),
+        app_name: None,
+        options: Vec::new(),
+        state: ApprovalState::Pending,
+        unanswerable: Some(why.into()),
+    };
+    let question = ItemKind::Question {
+        request_id: RequestId::new("r"),
+        questions: vec![Question {
+            id: "q".into(),
+            header: "Color".into(),
+            question: "Red or blue?".into(),
+            options: Vec::new(),
+            multi_select: false,
+            allow_custom_answer: None,
+            initial_answer: None,
+            required: None,
+        }],
+        state: QuestionState::Pending,
+        answers: Vec::new(),
+        by_message: false,
+        unanswerable: Some(why.into()),
+    };
+    click(cx, window, "thread-surface-conversation");
+    for kind in [approval, question] {
+        let item = TranscriptItem {
+            turn: TurnRef {
+                run_id: Some("run-1".into()),
+                updated_at: None,
+            },
+            id: ItemId::new("asked"),
+            created_at: Utc::now(),
+            kind,
+        };
+        push(
+            cx,
+            &pushed,
+            Update::ItemUpserted {
+                thread_id: ThreadId::new("t-cli"),
+                item: Arc::new(item),
+            },
+        );
+        draw(cx, window);
+        let label = cx
+            .update_window(window.into(), |_, window, _| {
+                let why = window.find("no-answer-here");
+                why.label().unwrap_or_default().to_string()
+            })
+            .unwrap();
+        assert_eq!(label, why);
+        assert!(!shown(cx, window, "approval-card"));
+        assert!(!shown(cx, window, "question-body"));
+        workspace.read_with(cx, |ws, _| {
+            assert!(ws.state().pending_approval().is_none());
+            assert!(ws.state().pending_question().is_none());
+        });
+    }
 }

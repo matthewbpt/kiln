@@ -90,18 +90,19 @@ pub enum ProviderEvent {
         native_thread_id: String,
         turn_item: TurnItem,
     },
-    /// A child's request takes effect on the owning root run.
-    #[serde(rename = "codex_subagent.request")]
-    CodexSubagentRequest {
+    /// A subagent's request, which waits on the thread itself. `parent_item_id` is the item that
+    /// stands for the subagent, `provider_turn_id` the turn that launched it, over or not.
+    #[serde(rename = "subagent.request")]
+    SubagentRequest {
         parent_item_id: String,
         provider_turn_id: String,
-        event: Box<CodexChildRequestEvent>,
+        event: Box<ChildRequestEvent>,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum CodexChildRequestEvent {
+pub enum ChildRequestEvent {
     Request(RuntimeRequest),
     Item(TurnItem),
 }

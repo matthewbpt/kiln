@@ -66,6 +66,18 @@ impl Subagents {
         self.known.iter().find(|s| s.snapshot.task_id == id)
     }
 
+    /// The turn that launched the subagent.
+    pub fn turn_of(&self, id: &str) -> Option<&str> {
+        let subagent = self.known(id)?;
+        Some(&subagent.snapshot.provider_turn_id)
+    }
+
+    /// Whether the subagent is known to have ended.
+    pub fn ended(&self, id: &str) -> bool {
+        self.known(id)
+            .is_some_and(|s| s.snapshot.status != ItemStatus::Running)
+    }
+
     /// Takes a hook about the `Agent` tool. `turn_id` is the turn a call outside any subagent
     /// belongs to.
     pub fn agent_tool(&mut self, payload: &Value, turn_id: Option<&str>, out: &mut Vec<Step>) {

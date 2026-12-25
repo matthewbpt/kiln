@@ -8491,6 +8491,7 @@ fn a_long_approval_request_scrolls_and_keeps_its_buttons_on_screen(cx: &mut Test
                     app_name: None,
                     options: Vec::new(),
                     state: ApprovalState::Pending,
+                    unanswerable: None,
                 },
             }),
         })
@@ -9965,6 +9966,7 @@ fn a_question_asked_by_message_is_answered_from_the_timeline(cx: &mut TestAppCon
                 state: QuestionState::Pending,
                 answers: Vec::new(),
                 by_message: true,
+                unanswerable: None,
             },
         })],
     })
