@@ -297,6 +297,8 @@ async fn tool_calls_show_their_input_and_result() {
     assert_eq!(commands[0]["status"], "failed");
     assert_eq!(commands[1]["input"], "sleep 6");
     assert_eq!(commands[1]["status"], "completed");
+    // The permission mode allowed them all.
+    assert_eq!(requests(&thread), []);
     // What was typed while the turn ran, and read by it, belongs to it.
     let said = messages(&thread);
     assert_eq!(said.len(), 3);
@@ -628,6 +630,222 @@ async fn a_cli_that_is_unused_or_reports_gets_no_notice() {
     assert_eq!(notices(&scene.after(1).await), [""; 0]);
 }
 
+/// Why a request of the CLI can't be answered from elsewhere.
+const ANSWER: &str = "This thread runs in the terminal. Open its terminal to answer.";
+
+/// The thread's requests as `(kind, status)`, in the order they were raised.
+fn requests(thread: &Value) -> Vec<(&str, &str)> {
+    let requests = thread["runtimeRequests"].as_array().unwrap();
+    requests
+        .iter()
+        .map(|request| {
+            (
+                request["kind"].as_str().unwrap(),
+                request["status"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_permission_request_waits_until_it_is_answered_in_the_terminal() {
+    let mut scene = Scene::start().await;
+    let hooks = scene.here(&recorded("permission"));
+    scene.play(&hooks[..3]).await;
+    let thread = scene
+        .when("asked", |thread| !requests(thread).is_empty())
+        .await;
+    assert_eq!(requests(&thread), [("command", "pending")]);
+    let request = &thread["runtimeRequests"][0];
+    assert_eq!(
+        request["responseCapability"],
+        json!({"type": "not_resumable", "reason": ANSWER})
+    );
+    let asked = items(&thread, "approval_request")[0];
+    assert_eq!(asked["prompt"], "touch a.txt && echo hi > b.txt");
+    // T3's clients show it beside the buttons they turn off.
+    assert_eq!(asked["reason"], ANSWER);
+    assert_eq!(asked["status"], "waiting");
+    let shell = scene.shell().await;
+    assert_eq!(shell["pendingRuntimeRequest"]["id"], request["id"]);
+
+    // Nobody can answer it from here.
+    for decision in ["accept", "decline"] {
+        let error = scene
+            .rpc
+            .call(
+                "orchestration.dispatchCommand",
+                json!({"type": "runtime-request.respond", "commandId": decision,
+                       "threadId": scene.thread, "requestId": request["id"],
+                       "decision": decision}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error["cause"][0]["error"]["message"], ANSWER);
+    }
+    assert_eq!(requests(&scene.now().await), [("command", "pending")]);
+
+    // Approved there: the command ran.
+    scene.play(&hooks[3..5]).await;
+    let thread = scene.after(1).await;
+    assert_eq!(requests(&thread), [("command", "resolved")]);
+    assert_eq!(items(&thread, "approval_request")[0]["status"], "completed");
+    assert_eq!(statuses(&thread), ["completed"]);
+    assert!(scene.shell().await["pendingRuntimeRequest"].is_null());
+
+    // Refused there with Esc, which stops the turn.
+    scene.play(&hooks[5..]).await;
+    scene
+        .when("asked again", |thread| requests(thread).len() == 2)
+        .await;
+    let mut refusal = rows("esc-in-tool")
+        .into_iter()
+        .rfind(|row| row.to_string().contains("[Request interrupted by user"))
+        .unwrap();
+    refusal["promptId"] = hooks[5]["prompt_id"].clone();
+    scene.write_rows(&[refusal]);
+    let thread = scene.after(2).await;
+    assert_eq!(statuses(&thread), ["completed", "interrupted"]);
+    assert_eq!(requests(&thread)[1], ("command", "cancelled"));
+    assert!(scene.shell().await["pendingRuntimeRequest"].is_null());
+}
+
+/// Allowing a long command, or refusing one and saying what to do instead: no hook tells of
+/// either, but Claude's title stops saying that it waits.
+#[tokio::test]
+async fn a_request_is_answered_once_claude_is_seen_working_again() {
+    let mut scene = Scene::start().await;
+    let hooks = scene.here(&recorded("permission"));
+    scene.title("◐ Working").await;
+    scene.play(&hooks[..3]).await;
+    // Still the spinner of before the request.
+    scene.title("◑ Working").await;
+    scene
+        .when("asked", |thread| !requests(thread).is_empty())
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(requests(&scene.now().await), [("command", "pending")]);
+
+    scene.title("✳ Waiting").await;
+    scene.title("◐ Working").await;
+    let thread = scene
+        .when("answered", |thread| {
+            requests(thread) == [("command", "resolved")]
+        })
+        .await;
+    assert_eq!(statuses(&thread), ["running"]);
+    // The command may still run, and how the request was answered is not known.
+    assert_eq!(items(&thread, "command_execution")[0]["status"], "running");
+    assert!(thread["runtimeRequests"][0].get("decision").is_none());
+}
+
+#[tokio::test]
+async fn claudes_questions_wait_for_the_terminal_too() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("question");
+    scene.play(&hooks[..3]).await;
+    let thread = scene
+        .when("asked", |thread| !requests(thread).is_empty())
+        .await;
+    assert_eq!(requests(&thread), [("user_input", "pending")]);
+    let question = &items(&thread, "user_input_request")[0]["questions"][0];
+    assert_eq!(question["question"], "Red or blue?");
+    assert_eq!(question["options"][1]["label"], "Blue");
+    let request = thread["runtimeRequests"][0]["id"].clone();
+    let shell = scene.shell().await;
+    assert_eq!(shell["pendingRuntimeRequest"]["kind"], "user_input");
+    let error = scene
+        .rpc
+        .call(
+            "orchestration.dispatchCommand",
+            json!({"type": "runtime-request.respond", "commandId": "answer",
+                   "threadId": scene.thread, "requestId": request,
+                   "answers": {"Red or blue?": "Blue"}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["cause"][0]["error"]["message"], ANSWER);
+
+    scene.play(&hooks[3..]).await;
+    let thread = scene.after(1).await;
+    assert_eq!(requests(&thread), [("user_input", "resolved")]);
+}
+
+/// Claude's web-fetch subagents fire no `SubagentStart` or `SubagentStop`.
+#[tokio::test]
+async fn an_unreported_subagents_requests_show_in_the_turn() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("subagent-permission");
+    let answers = hooks
+        .iter()
+        .position(|hook| hook["hook_event_name"] == "PostToolUse")
+        .unwrap();
+    scene.play(&hooks[..answers]).await;
+    let thread = scene
+        .when("asked twice", |thread| requests(thread).len() == 2)
+        .await;
+    assert_eq!(requests(&thread), [("command", "pending"); 2]);
+    let asked = items(&thread, "approval_request");
+    assert_eq!(asked[0]["prompt"], "WebFetch https://example.com");
+    assert_eq!(asked[1]["prompt"], "WebFetch https://example.org");
+    // Each is over with its own call.
+    scene.play(&hooks[answers..=answers]).await;
+    scene
+        .when("one answered", |thread| {
+            requests(thread) == [("command", "resolved"), ("command", "pending")]
+        })
+        .await;
+    // A refused one has no result, but the subagent goes on and stops.
+    let mut stopped = payload("SubagentStop", "p", json!({}));
+    stopped["agent_id"] = hooks[answers - 1]["agent_id"].clone();
+    scene.play(&[stopped]).await;
+    let thread = scene
+        .when("both answered", |thread| {
+            requests(thread) == [("command", "resolved"); 2]
+        })
+        .await;
+    assert_eq!(statuses(&thread), ["running"]);
+}
+
+#[tokio::test]
+async fn a_request_says_what_it_would_allow() {
+    let mut scene = Scene::start().await;
+    scene.play(&[typed("p1", "go")]).await;
+    let asks = [
+        ("Write", json!({"file_path": "/work/a", "content": "x"})),
+        ("Read", json!({"file_path": "/etc/hosts"})),
+        ("mcp__x__find", json!({"q": 1})),
+        ("ExitPlanMode", json!({"plan": "# Plan"})),
+    ];
+    for (tool, input) in &asks {
+        // Without its PreToolUse, which may be missed.
+        let call = json!({"tool_name": tool, "tool_input": input});
+        let ask = payload("PermissionRequest", "p1", call.clone());
+        let mut done = payload("PostToolUse", "p1", call);
+        done["tool_use_id"] = json!(format!("t-{tool}"));
+        done["tool_response"] = json!("ok");
+        scene.play(&[ask, done]).await;
+    }
+    scene.play(&[stop("p1", "ok")]).await;
+    let thread = scene.after(1).await;
+    let asked: Vec<_> = items(&thread, "approval_request")
+        .iter()
+        .map(|item| (item["requestKind"].clone(), item["prompt"].clone()))
+        .collect();
+    let expected = [
+        ("file-change", "/work/a"),
+        ("file-read", "/etc/hosts"),
+        ("command", "mcp__x__find {\"q\":1}"),
+        ("permission", "Start work on the plan"),
+    ];
+    assert_eq!(
+        asked,
+        expected.map(|(kind, prompt)| (json!(kind), json!(prompt)))
+    );
+    let resolved = |(_, status): &(&str, &str)| *status == "resolved";
+    assert!(requests(&thread).iter().all(resolved));
+}
+
 #[tokio::test]
 async fn when_the_cli_exits_its_open_run_ends_and_the_session_is_stopped() {
     for (exit, outcome) in [("exit 0", "interrupted"), ("kill -9 $$", "failed")] {
@@ -830,9 +1048,8 @@ async fn an_untitled_thread_is_named_after_its_first_prompt() {
     assert_eq!(thread["thread"]["title"], "Fix the login page");
 }
 
-#[tokio::test]
-async fn telegram_tells_of_a_finished_turn_as_in_a_chat_thread() {
-    let bot = FakeTelegram::start().await;
+/// A thread whose server has a bot, paired to [`OWNER`].
+async fn with_telegram(bot: &FakeTelegram) -> Scene {
     let base = bot.base.clone();
     let cli = ClaudeCli::start_with(|options| options.telegram.api_base = base).await;
     let mut scene = Scene::on(cli).await;
@@ -848,10 +1065,51 @@ async fn telegram_tells_of_a_finished_turn_as_in_a_chat_thread() {
         "private",
         status["pairingCode"].as_str().unwrap(),
     ));
-    let said = |part: &str| bot.sent().iter().any(|(_, text)| text.contains(part));
-    until(|| said("Telegram is paired")).await;
+    until(|| said(bot, "Telegram is paired")).await;
+    scene
+}
+
+fn said(bot: &FakeTelegram, part: &str) -> bool {
+    bot.sent().iter().any(|(_, text)| text.contains(part))
+}
+
+#[tokio::test]
+async fn telegram_tells_of_a_finished_turn_as_in_a_chat_thread() {
+    let bot = FakeTelegram::start().await;
+    let scene = with_telegram(&bot).await;
     scene.play(&recorded("plain")).await;
-    until(|| said("In the terminal\nCompleted\n\none")).await;
+    until(|| said(&bot, "In the terminal\nCompleted\n\none")).await;
+}
+
+#[tokio::test]
+async fn telegram_tells_of_a_request_but_offers_no_answer() {
+    let bot = FakeTelegram::start().await;
+    let mut scene = with_telegram(&bot).await;
+    let allow = json!({"action": "setRemoteApprovals", "enabled": true});
+    scene.rpc.ok("kiln.telegram.configure", allow).await;
+    let last = || bot.sent().pop().unwrap().1;
+
+    let hooks = recorded("permission");
+    scene.play(&hooks[..3]).await;
+    until(|| said(&bot, "Needs approval")).await;
+    assert_eq!(
+        last(),
+        format!(
+            "In the terminal\nNeeds approval\n\nRun this command:\n\n\
+             <pre>touch a.txt &amp;&amp; echo hi &gt; b.txt</pre>\n\n{ANSWER}"
+        )
+    );
+    scene.play(&hooks[3..5]).await;
+    until(|| said(&bot, "Completed")).await;
+
+    let question = recorded("question");
+    scene.play(&question[..3]).await;
+    until(|| said(&bot, "Has a question")).await;
+    assert!(last().contains("Red or blue?"), "{}", last());
+    assert!(last().ends_with(ANSWER), "{}", last());
+    for call in bot.calls("sendMessage") {
+        assert!(call.payload["reply_markup"].is_null(), "{call:?}");
+    }
 }
 
 #[tokio::test]
@@ -1054,6 +1312,120 @@ async fn a_background_subagent_has_a_thread_of_its_own_and_keeps_the_parent_work
     assert_eq!(messages(&thread).last(), Some(&("assistant", "WOKE", 2)));
     // The stops of hidden helpers, in this recording too, showed nothing.
     assert_eq!(subagents(&thread).len(), 1);
+}
+
+/// The `PermissionRequest` Claude sends right after `call`, which it does not name.
+fn asks_for(call: &Value) -> Value {
+    let mut asks = call.clone();
+    asks["hook_event_name"] = json!("PermissionRequest");
+    asks.as_object_mut().unwrap().remove("tool_use_id");
+    asks
+}
+
+#[tokio::test]
+async fn background_subagents_requests_wait_on_the_parent_after_its_turn() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("subagents-two");
+    let agent = |n| hooks[at(&hooks, "SubagentStart", None, n)]["agent_id"].clone();
+    let (first, second) = (agent(0), agent(1));
+    let calls = [&first, &second].map(|agent| at(&hooks, "PreToolUse", Some(agent), 0));
+    let stop = at(&hooks, "Stop", None, 0);
+    // One asks during the turn, the other after it.
+    scene.play(&hooks[..=calls[0]]).await;
+    scene.play(&[asks_for(&hooks[calls[0]])]).await;
+    scene.play(&hooks[calls[0] + 1..=stop]).await;
+    scene.after(1).await;
+    scene.play(&[asks_for(&hooks[calls[1]])]).await;
+    let thread = scene
+        .when("asked twice", |thread| requests(thread).len() == 2)
+        .await;
+    assert_eq!(statuses(&thread), ["completed"]);
+    assert_eq!(requests(&thread), [("command", "pending"); 2]);
+    for (n, call) in calls.into_iter().enumerate() {
+        let request = &thread["runtimeRequests"][n];
+        assert_eq!(request["responseCapability"]["reason"], ANSWER);
+        let node = thread["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == request["nodeId"])
+            .unwrap();
+        assert_eq!(node["parentNodeId"], thread["subagents"][n]["id"]);
+        assert_eq!(
+            items(&thread, "approval_request")[n]["prompt"],
+            hooks[call]["tool_input"]["command"]
+        );
+        // As in a Chat thread, it is the parent that asks.
+        let child = scene.child(n).await;
+        assert_eq!(child["runtimeRequests"], json!([]));
+    }
+    assert!(scene.shell().await["pendingRuntimeRequest"].is_object());
+
+    // Allowed: its call has a result. Refused: it goes on without, and stops.
+    scene
+        .play(&[hooks[at(&hooks, "PostToolUse", Some(&first), 0)].clone()])
+        .await;
+    scene
+        .when("one answered", |thread| {
+            requests(thread) == [("command", "resolved"), ("command", "pending")]
+        })
+        .await;
+    scene
+        .play(&[hooks[at(&hooks, "SubagentStop", Some(&second), 0)].clone()])
+        .await;
+    scene
+        .when("both answered", |thread| {
+            requests(thread) == [("command", "resolved"); 2]
+        })
+        .await;
+    assert!(scene.shell().await["pendingRuntimeRequest"].is_null());
+}
+
+#[tokio::test]
+async fn a_subagents_request_ends_with_the_cli() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("subagent");
+    let agent = &hooks[at(&hooks, "SubagentStart", None, 0)]["agent_id"];
+    let call = at(&hooks, "PreToolUse", Some(agent), 0);
+    scene.play(&hooks[..=call]).await;
+    scene.play(&[asks_for(&hooks[call])]).await;
+    scene
+        .when("asked", |thread| {
+            requests(thread) == [("command", "pending")]
+        })
+        .await;
+    scene.launch.tell("exit 0");
+    let thread = scene
+        .when("withdrawn", |thread| {
+            requests(thread) == [("command", "cancelled")]
+        })
+        .await;
+    assert_eq!(statuses(&thread), ["completed"]);
+}
+
+/// Claude's title says idle while a subagent waits, also when the thread's own turn works.
+#[tokio::test]
+async fn a_subagents_request_does_not_look_like_esc_in_the_turn() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("subagent");
+    let agent = &hooks[at(&hooks, "SubagentStart", None, 0)]["agent_id"];
+    let call = at(&hooks, "PreToolUse", Some(agent), 0);
+    scene.play(&hooks[..=call]).await;
+    scene.title("◐ Working").await;
+    scene.play(&[typed("p2", "meanwhile")]).await;
+    scene.play(&[asks_for(&hooks[call])]).await;
+    scene.title("✳ Waiting").await;
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let thread = scene.now().await;
+    assert_eq!(statuses(&thread), ["completed", "running"]);
+    assert_eq!(requests(&thread), [("command", "pending")]);
+    // Answered there: the title tells, though the request is of the turn before.
+    scene.title("◐ Working").await;
+    scene
+        .when("answered", |thread| {
+            requests(thread) == [("command", "resolved")]
+        })
+        .await;
 }
 
 #[tokio::test]

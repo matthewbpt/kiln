@@ -25,7 +25,7 @@ use kiln_protocol::orchestration::{
 };
 use kiln_protocol::time::Timestamp;
 use kiln_providers::error::{ProviderError, Result};
-use kiln_providers::events::{CodexChildRequestEvent, PrivateDetails, ProviderEvent};
+use kiln_providers::events::{ChildRequestEvent, PrivateDetails, ProviderEvent};
 use kiln_providers::models::ModelSelection;
 use kiln_providers::provider::{
     McpServerConfig, NativeThread, OpenSessionInput, ProviderSession, RuntimePolicy,
@@ -219,9 +219,9 @@ impl Sessions {
     fn remember(&self, session: &ProviderSessionId, event: &ProviderEvent) {
         let request = match event {
             ProviderEvent::RuntimeRequestUpdated { runtime_request } => runtime_request,
-            ProviderEvent::CodexSubagentRequest { event, .. } => match &**event {
-                CodexChildRequestEvent::Request(request) => request,
-                CodexChildRequestEvent::Item(_) => return,
+            ProviderEvent::SubagentRequest { event, .. } => match &**event {
+                ChildRequestEvent::Request(request) => request,
+                ChildRequestEvent::Item(_) => return,
             },
             _ => return,
         };

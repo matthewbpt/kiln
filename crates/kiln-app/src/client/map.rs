@@ -1534,6 +1534,7 @@ fn transcript_item(
                     questions,
                     state,
                     answers,
+                    unanswerable: request.and_then(unanswerable),
                     by_message: r.response_mode.as_deref() == Some("message")
                         || request.is_some_and(|req| {
                             matches!(req.response_capability, wire::ResponseCapability::Message)
@@ -1549,6 +1550,11 @@ fn transcript_item(
             let state = match request {
                 Some(r) if r.status == wire::RuntimeRequestStatus::Pending => {
                     ApprovalState::Pending
+                }
+                Some(r)
+                    if r.status == wire::RuntimeRequestStatus::Resolved && r.decision.is_none() =>
+                {
+                    ApprovalState::Answered
                 }
                 Some(r) => ApprovalState::Resolved(match r.decision {
                     Some(
@@ -1582,6 +1588,7 @@ fn transcript_item(
                     wire::ProviderRequestKind::McpElicitation => "MCP request".to_owned(),
                     wire::ProviderRequestKind::Permission => "Permission request".to_owned(),
                 });
+            let unanswerable = request.and_then(unanswerable);
             let is_mcp = a.request_kind == wire::ProviderRequestKind::McpElicitation;
             (
                 item.id.as_str(),
@@ -1589,6 +1596,7 @@ fn transcript_item(
                     request_id: RequestId::new(a.request_id.as_str()),
                     summary,
                     detail: a.reason.clone().unwrap_or_default(),
+                    unanswerable,
                     app_name: a.app_name.as_ref().filter(|_| is_mcp).cloned(),
                     options: a
                         .options
@@ -1920,6 +1928,14 @@ fn compaction_tokens(value: u64) -> String {
         unit += 1;
     }
     format!("{}{}", trim(scaled), suffixes[unit])
+}
+
+/// Why nobody can answer the request from a client, if so.
+fn unanswerable(request: &wire::RuntimeRequest) -> Option<String> {
+    match &request.response_capability {
+        wire::ResponseCapability::NotResumable { reason } => Some(reason.clone()),
+        _ => None,
+    }
 }
 
 fn question(q: &wire::UserInputQuestion) -> Question {

@@ -17,20 +17,22 @@ use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
 use super::hook_subagents::{Subagents, notifications};
-use super::subagents::AGENT_TOOL;
+use super::requests::Requests;
+use super::subagents::{AGENT_TOOL, task_item_id};
 use super::transcript::{self, RowKind};
 use super::turn::{tool_item_kind, tool_result_text};
 use crate::background::WakeNotice;
 use crate::events::{
-    FailureClass, ItemStatus, ProviderEvent, ProviderFailure, ThreadDisposition, TurnItem,
-    TurnItemKind, TurnStatus, TurnTerminal,
+    ChildRequestEvent, FailureClass, ItemStatus, ProviderEvent, ProviderFailure, RuntimeRequest,
+    RuntimeRequestStatus, ThreadDisposition, TurnItem, TurnItemKind, TurnStatus, TurnTerminal,
 };
 use crate::provider::HookEndpoint;
 
 /// The hooks that can begin a turn, so Kiln may hold their answer ([`HookEndpoint::hold`]).
 const HELD: [&str; 3] = ["UserPromptSubmit", "PreCompact", "PreToolUse"];
 /// The hooks that only report.
-const REPORTING: [&str; 8] = [
+const REPORTING: [&str; 9] = [
+    "PermissionRequest",
     "PostToolUse",
     "PostToolUseFailure",
     "SubagentStart",
@@ -90,6 +92,13 @@ pub enum Step {
         native_thread_id: String,
         why: SessionChange,
     },
+    /// A permission request or question the CLI raised (a pending request among the events) no
+    /// longer waits: it was `answered` in the terminal, Claude does not say how, or whoever asked
+    /// is gone. Those of a turn that ends go with it.
+    RequestOver {
+        request_id: String,
+        answered: bool,
+    },
     /// The CLI is used, but its hooks do not reach Kiln: nothing of it can be recorded.
     NotReporting,
 }
@@ -147,6 +156,7 @@ pub struct HookReader {
     transcript: Option<PathBuf>,
     /// Whether the terminal's title shows Claude at work.
     working: bool,
+    requests: Requests,
     turn: Option<Turn>,
     /// The turn that ended last. Another program's Stop hook can have Claude carry on with it.
     last: Option<Turn>,
@@ -182,6 +192,7 @@ impl HookReader {
             told: false,
             transcript: None,
             working: false,
+            requests: Requests::default(),
             turn: None,
             last: None,
             queued: Vec::new(),
@@ -227,16 +238,22 @@ impl HookReader {
         out
     }
 
-    /// The terminal's title changed. Returns whether the turn may be over, to be decided by
+    /// The terminal's title changed. Also returns whether the turn may be over, to be decided by
     /// [`Self::settled`] after [`SETTLE`].
-    pub fn title(&mut self, title: &str) -> bool {
+    pub fn title(&mut self, title: &str) -> (Vec<Step>, bool) {
+        let mut out = Vec::new();
         if let Some(working) = shows_working(title) {
+            // It shows idle for as long as anything waits for the user, whatever else goes on.
+            // Only the change counts: a title may come later than the hook sent after it.
+            if working && !self.working {
+                over(self.requests.none_wait(), true, &mut out);
+            }
             self.working = working;
             if let Some(turn) = &mut self.turn {
                 turn.seen_working |= working;
             }
         }
-        self.withdrawn()
+        (out, self.withdrawn())
     }
 
     /// The title has stayed the same for [`SETTLE`].
@@ -260,6 +277,7 @@ impl HookReader {
     /// The user stopped the turn.
     fn stopped(&mut self, out: &mut Vec<Step>) {
         self.subagents.turn_stopped(out);
+        self.withdraw_requests(out);
         self.subagents.report_roster(out);
         self.end(TurnStatus::Interrupted, None, out);
     }
@@ -269,7 +287,8 @@ impl HookReader {
     /// can be idle in a turn, waiting for the user, and a stop always leaves a row.
     fn withdrawn(&self) -> bool {
         let stopped = |turn: &Turn| turn.seen_working && !turn.used_tool;
-        !self.working && self.turn.as_ref().is_some_and(stopped)
+        // The title also shows idle while a subagent's request waits, whatever the turn does.
+        !self.working && !self.requests.any_wait() && self.turn.as_ref().is_some_and(stopped)
     }
 
     /// Reads one hook's payload. Payloads must come in the order the CLI sent them.
@@ -282,6 +301,9 @@ impl HookReader {
         } else {
             self.read_own(name, payload, &mut out);
         }
+        // Afterwards, as the hook may have been the first of a turn.
+        self.follow_requests(name, payload, &mut out);
+        self.withdraw_requests(&mut out);
         self.subagents.report_roster(&mut out);
         out
     }
@@ -453,6 +475,7 @@ impl HookReader {
             ItemStatus::Interrupted
         };
         self.subagents.end_all(ended, &mut out);
+        self.withdraw_requests(&mut out);
         self.subagents.report_roster(&mut out);
         self.end(status, failure, &mut out);
         out
@@ -532,6 +555,92 @@ impl HookReader {
         }
     }
 
+    /// Keeps track of what waits for the user, in the turn itself or in a subagent.
+    fn follow_requests(&mut self, name: &str, payload: &Value, out: &mut Vec<Step>) {
+        let agent = payload["agent_id"].as_str();
+        match name {
+            "PreToolUse" => self.requests.called(payload),
+            "PostToolUse" | "PostToolUseFailure" => over(self.requests.ran(payload), true, out),
+            // One that was refused goes on, and stops without a result of the call.
+            "SubagentStop" => over(
+                self.requests.agent_stopped(agent.unwrap_or_default()),
+                true,
+                out,
+            ),
+            "PermissionRequest" => {
+                if agent.is_none() {
+                    self.follow_queue(payload, out);
+                }
+                self.ask(agent, payload, out);
+            }
+            _ => {}
+        }
+    }
+
+    /// Raises a request on the thread. That of a subagent belongs to the turn that launched it,
+    /// over or not, and waits for as long as the subagent runs.
+    fn ask(&mut self, agent: Option<&str>, payload: &Value, out: &mut Vec<Step>) {
+        // Some subagents Claude starts by itself are not reported: theirs are the turn's own.
+        let agent = agent.and_then(|agent| Some((agent, self.subagents.turn_of(agent)?)));
+        let turn_id = match (&agent, &mut self.turn) {
+            (Some((_, turn_id)), _) => (*turn_id).to_owned(),
+            (None, Some(turn)) => {
+                turn.used_tool = true;
+                turn.id.clone()
+            }
+            (None, None) => return,
+        };
+        let agent = agent.map(|(agent, _)| agent.to_owned());
+        let Some(asked) = self.requests.asked(payload, &turn_id) else {
+            return;
+        };
+        let request = RuntimeRequest {
+            id: asked.id.clone(),
+            provider_turn_id: turn_id.clone(),
+            native_request_ref: Some(asked.id.clone()),
+            kind: asked.kind,
+            status: RuntimeRequestStatus::Pending,
+            decision: None,
+            answers: None,
+            private: None,
+        };
+        let item = TurnItem {
+            id: format!("{}:request", asked.id),
+            provider_turn_id: turn_id.clone(),
+            native_item_ref: Some(asked.id),
+            parent_item_id: None,
+            status: ItemStatus::Waiting,
+            title: Some(asked.tool),
+            kind: asked.item,
+        };
+        let Some(agent) = agent else {
+            out.push(Step::Event(Box::new(
+                ProviderEvent::RuntimeRequestUpdated {
+                    runtime_request: request,
+                },
+            )));
+            out.push(event(item));
+            return;
+        };
+        for part in [
+            ChildRequestEvent::Request(request),
+            ChildRequestEvent::Item(item),
+        ] {
+            out.push(Step::Event(Box::new(ProviderEvent::SubagentRequest {
+                parent_item_id: task_item_id(&agent),
+                provider_turn_id: turn_id.clone(),
+                event: Box::new(part),
+            })));
+        }
+    }
+
+    /// Withdraws what subagents that ended were waiting for.
+    fn withdraw_requests(&mut self, out: &mut Vec<Step>) {
+        let subagents = &self.subagents;
+        let gone = self.requests.withdrawn(|agent| subagents.ended(agent));
+        over(gone, false, out);
+    }
+
     fn steer(&mut self, out: &mut Vec<Step>) {
         if let Some(turn) = &self.turn {
             out.extend(self.queued.drain(..).map(|text| Step::Steer {
@@ -559,6 +668,8 @@ impl HookReader {
         let Some(turn) = self.turn.take() else {
             return;
         };
+        self.requests
+            .turn_ended(&turn.id, status == TurnStatus::Completed);
         out.push(Step::Event(Box::new(ProviderEvent::TurnTerminal(
             TurnTerminal {
                 provider_turn_id: turn.id.clone(),
@@ -586,6 +697,13 @@ impl Turn {
             kind,
         }
     }
+}
+
+fn over(requests: Vec<String>, answered: bool, out: &mut Vec<Step>) {
+    out.extend(requests.into_iter().map(|request_id| Step::RequestOver {
+        request_id,
+        answered,
+    }));
 }
 
 /// The tool call a hook is about, as an item of the turn.

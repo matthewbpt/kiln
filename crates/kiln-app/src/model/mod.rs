@@ -3209,6 +3209,7 @@ impl AppState {
                     ItemKind::Question {
                         state: QuestionState::Pending,
                         by_message: false,
+                        unanswerable: None,
                         ..
                     }
                 )
@@ -3378,7 +3379,16 @@ impl AppState {
             .items()
             .iter()
             .map(Arc::as_ref)
-            .find(|i| i.is_pending_approval())
+            .find(|i| {
+                matches!(
+                    i.kind,
+                    ItemKind::Approval {
+                        state: ApprovalState::Pending,
+                        unanswerable: None,
+                        ..
+                    }
+                )
+            })
     }
 
     /// Resolves a pending approval in the selected thread optimistically.

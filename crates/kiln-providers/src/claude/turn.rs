@@ -20,8 +20,8 @@ use crate::provider::{RuntimeRequestResponse, TurnMessage};
 pub(crate) type Events = Vec<ProviderEvent>;
 
 /// Tools T3 intercepts in `can_use_tool`; their runtime requests stand for the tool call.
-const ASK_USER_QUESTION: &str = "AskUserQuestion";
-const EXIT_PLAN_MODE: &str = "ExitPlanMode";
+pub(super) const ASK_USER_QUESTION: &str = "AskUserQuestion";
+pub(super) const EXIT_PLAN_MODE: &str = "ExitPlanMode";
 
 /// What T3 tells Claude when it captures an `ExitPlanMode` plan (`ClaudeAdapterV2.ts:13616`).
 pub const PLAN_CAPTURED_MESSAGE: &str = "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.";
@@ -848,7 +848,7 @@ impl ActiveTurn {
                 },
             )
         } else {
-            let kind = classify_tool(&tool_name).request_kind;
+            let kind = request_kind(&tool_name);
             let prompt = input["command"]
                 .as_str()
                 .filter(|c| !c.trim().is_empty())
@@ -1071,7 +1071,7 @@ fn sdk_answers(answers: &Map<String, Value>) -> Value {
 }
 
 /// `claudeUserInputQuestions`: AskUserQuestion input → questions keyed by their text.
-fn user_input_questions(input: &Value) -> Vec<UserInputQuestion> {
+pub(super) fn user_input_questions(input: &Value) -> Vec<UserInputQuestion> {
     let trimmed = |v: &Value| v.as_str().map(str::trim).unwrap_or_default().to_string();
     input["questions"]
         .as_array()
@@ -1152,6 +1152,11 @@ fn classify_tool(name: &str) -> ToolClassification {
         _ => (ToolItem::Dynamic, RequestKind::Command),
     };
     ToolClassification { item, request_kind }
+}
+
+/// What allowing a call of the tool would allow.
+pub(super) fn request_kind(tool: &str) -> RequestKind {
+    classify_tool(tool).request_kind
 }
 
 pub(super) fn tool_item_kind(name: &str, input: &Value) -> TurnItemKind {

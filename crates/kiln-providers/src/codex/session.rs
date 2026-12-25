@@ -1152,20 +1152,20 @@ fn wrap_child_requests(owner: Option<&(String, String)>, out: &mut Events) {
     let Some((owner, turn_id)) = owner else {
         return;
     };
-    use crate::events::CodexChildRequestEvent;
+    use crate::events::ChildRequestEvent;
     for event in out {
         let request = match event {
             ProviderEvent::RuntimeRequestUpdated { runtime_request } => {
-                CodexChildRequestEvent::Request(runtime_request.clone())
+                ChildRequestEvent::Request(runtime_request.clone())
             }
             ProviderEvent::TurnItemUpdated { turn_item }
                 if subagents::is_request_item(&turn_item.kind) =>
             {
-                CodexChildRequestEvent::Item(turn_item.clone())
+                ChildRequestEvent::Item(turn_item.clone())
             }
             _ => continue,
         };
-        *event = ProviderEvent::CodexSubagentRequest {
+        *event = ProviderEvent::SubagentRequest {
             parent_item_id: owner.clone(),
             provider_turn_id: turn_id.clone(),
             event: Box::new(request),

@@ -25,6 +25,8 @@ pub const ERROR_TAG: &str = "KilnTerminalThreadError";
 
 /// What a message to a Terminal thread is refused with, whoever sends it.
 pub const MESSAGE_REFUSED: &str = "This thread runs in the terminal. Open its terminal to reply.";
+/// Why a permission request or question of a Terminal thread can't be answered from elsewhere.
+pub const ANSWER_REFUSED: &str = "This thread runs in the terminal. Open its terminal to answer.";
 /// What rewinding a Terminal thread is refused with.
 pub const REWIND_REFUSED: &str =
     "This thread runs in the terminal. Open its terminal to rewind the conversation.";

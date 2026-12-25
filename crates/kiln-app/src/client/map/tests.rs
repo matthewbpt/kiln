@@ -787,6 +787,26 @@ fn a_resolved_runtime_request_shows_its_decision() {
         state("cancelled", None),
         ApprovalState::Resolved(ApprovalDecision::Deny)
     );
+    // Answered in a CLI, which does not say how.
+    assert_eq!(state("resolved", None), ApprovalState::Answered);
+}
+
+#[test]
+fn a_request_that_takes_no_answer_from_here_keeps_the_reason() {
+    let mut value = serde_json::to_value(approval_projection("pending", None)).unwrap();
+    value["runtimeRequests"][0]["responseCapability"] =
+        json!({"type": "not_resumable", "reason": "Answer it there."});
+    let items = transcript(&serde_json::from_value(value).unwrap());
+    let ItemKind::Approval {
+        unanswerable,
+        state,
+        ..
+    } = &items[0].kind
+    else {
+        panic!("{items:?}")
+    };
+    assert_eq!(*state, ApprovalState::Pending);
+    assert_eq!(unanswerable.as_deref(), Some("Answer it there."));
 }
 
 // ---- commands ----------------------------------------------------------------------------
@@ -1169,6 +1189,7 @@ fn a_pending_user_input_request_is_a_question_with_its_options() {
         state,
         answers,
         by_message,
+        unanswerable: None,
     } = &item.kind
     else {
         panic!("{item:?}")

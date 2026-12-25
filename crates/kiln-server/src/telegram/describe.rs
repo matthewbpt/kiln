@@ -21,7 +21,7 @@ use kiln_store::{TelegramChoice, TelegramQuestionChoice as Choice};
 
 use super::content::{Block, blocks};
 use super::native::shown_whole;
-use super::questions::pending_questions;
+use super::questions::{pending_questions, questions_of};
 
 /// What a thread can be waiting for the user to do. Each is announced once.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -292,6 +292,18 @@ fn card(source: &ThreadProjection, id: &TurnItemId) -> Alert {
     })
 }
 
+/// Why nobody can answer a request from here, for one that is answered elsewhere alone.
+fn only_elsewhere<'a>(source: &'a ThreadProjection, id: &RuntimeRequestId) -> Option<&'a str> {
+    let mut requests = source.runtime_requests.iter();
+    match &requests
+        .find(|request| &request.id == id)?
+        .response_capability
+    {
+        ResponseCapability::NotResumable { reason } => Some(reason),
+        _ => None,
+    }
+}
+
 fn question_request(
     source: &ThreadProjection,
     id: &RuntimeRequestId,
@@ -301,6 +313,16 @@ fn question_request(
         .runtime_requests
         .iter()
         .find(|request| &request.id == id)?;
+    if let Some(why) = only_elsewhere(source, id) {
+        let questions = questions_of(source, id)?;
+        let mut details: Vec<_> = questions.iter().flat_map(question).collect();
+        details.push(Block::Text(why.into()));
+        return Some(Alert {
+            reason: "Has a question",
+            details,
+            offer: None,
+        });
+    }
     if !matches!(runtime.response_capability, ResponseCapability::Live { .. }) {
         return Some(open_kiln("Has a question"));
     }
@@ -391,6 +413,27 @@ fn approval(
     asked: &ApprovalRequestItem,
     private: Option<&PrivateDetails>,
 ) -> Alert {
+    let prompt = asked.prompt.as_deref().filter(|p| !p.trim().is_empty());
+    let action = match asked.request_kind {
+        ProviderRequestKind::Command => Some("Run this command:"),
+        ProviderRequestKind::FileRead => Some("Read this file:"),
+        ProviderRequestKind::FileChange => Some("Change this file:"),
+        // What these would allow is not in the prompt.
+        _ => None,
+    };
+    if let Some(why) = only_elsewhere(source, &asked.request_id) {
+        let mut details: Vec<_> = action
+            .map(|text| Block::Text(text.into()))
+            .into_iter()
+            .collect();
+        details.extend(prompt.map(Block::code));
+        details.push(Block::Text(why.into()));
+        return Alert {
+            reason: "Needs approval",
+            details,
+            offer: None,
+        };
+    }
     let whole = private.and_then(|details| shown_whole(details, asked.request_kind));
     // Only a request a live session is waiting on can be answered. Declining one that cannot
     // be shown is safe; approving it is not.
@@ -424,27 +467,17 @@ fn approval(
             shown.extend(reason);
             shown
         }
-        None => {
-            let action = match asked.request_kind {
-                ProviderRequestKind::Command => Some("Run this command:"),
-                ProviderRequestKind::FileRead => Some("Read this file:"),
-                ProviderRequestKind::FileChange => Some("Change this file:"),
-                // What these would allow is not in the prompt.
-                _ => None,
-            };
-            let prompt = asked.prompt.as_deref().filter(|p| !p.trim().is_empty());
-            match action.zip(prompt) {
-                Some((action, prompt)) => {
-                    let mut details = vec![Block::Text(action.into()), Block::code(prompt)];
-                    details.extend(reason);
-                    details.push(Block::Text(
-                        "Open Kiln to see exactly what this does.".into(),
-                    ));
-                    details
-                }
-                None => vec![Block::Text(OPEN_KILN.into())],
+        None => match action.zip(prompt) {
+            Some((action, prompt)) => {
+                let mut details = vec![Block::Text(action.into()), Block::code(prompt)];
+                details.extend(reason);
+                details.push(Block::Text(
+                    "Open Kiln to see exactly what this does.".into(),
+                ));
+                details
             }
-        }
+            None => vec![Block::Text(OPEN_KILN.into())],
+        },
     };
     if declinable_only {
         // Say why there is no Approve, in place of the general pointer to Kiln.

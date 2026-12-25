@@ -532,13 +532,13 @@ async fn a_real_claude_thread_keeps_turns_added_outside_kiln() {
 }
 
 /// Starts a Terminal thread, whose CLI runs once its folder is trusted.
-async fn launch_terminal(rpc: &mut support::rpc::Rpc) -> String {
+async fn launch_terminal(rpc: &mut support::rpc::Rpc, mode: &str) -> String {
     let launched = rpc
         .ok(
             "kiln.terminalThreads.launch",
             json!({"commandId": "l", "projectId": "project-1", "title": "Live",
                    "modelSelection": {"instanceId": "claudeAgent", "model": "haiku"},
-                   "runtimeMode": "full-access", "interactionMode": "default",
+                   "runtimeMode": mode, "interactionMode": "default",
                    "workspaceStrategy": {"type": "root"}}),
         )
         .await;
@@ -566,7 +566,7 @@ async fn press(rpc: &mut support::rpc::Rpc, thread: &str, keys: &str) {
 #[ignore = "needs the claude CLI, a login and network"]
 async fn esc_in_a_real_cli_interrupts_its_run() {
     let (harness, mut rpc, _repo) = live_server().await;
-    let thread = launch_terminal(&mut rpc).await;
+    let thread = launch_terminal(&mut rpc, "full-access").await;
     // While a tool runs, before Claude did anything, and once it has written some of its reply.
     for (n, (prompt, wait)) in [
         ("Run this in bash in the foreground: sleep 40", 5),
@@ -606,12 +606,89 @@ async fn esc_in_a_real_cli_interrupts_its_run() {
     harness.stop().await;
 }
 
+/// What a real CLI asks shows as pending, and is over as soon as it is answered there.
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn a_real_clis_requests_are_over_once_answered_there() {
+    let (harness, mut rpc, _repo) = live_server().await;
+    let thread = launch_terminal(&mut rpc, "approval-required").await;
+    let long = "Run exactly this one shell command in the foreground: sleep 8 && touch a.txt";
+    let refused = "Run exactly this one shell command: chmod 700 a.txt";
+    let question = "Ask me with the AskUserQuestion tool: red or blue? Then reply with my answer.";
+    for (n, (prompt, key, outcome, run)) in [
+        (long, "\r", "resolved", "completed"),
+        (refused, "\x1b", "cancelled", "interrupted"),
+        (question, "\r", "resolved", "completed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        press(&mut rpc, &thread, prompt).await;
+        press(&mut rpc, &thread, "\r").await;
+        let asked = wait_for(&mut rpc, &thread, 40, |p| {
+            p["runtimeRequests"][n]["status"] == "pending"
+        })
+        .await;
+        println!("asked: {}", asked["runtimeRequests"][n]);
+        assert_eq!(
+            asked["runtimeRequests"][n]["responseCapability"]["type"],
+            "not_resumable"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let answered = std::time::Instant::now();
+        press(&mut rpc, &thread, key).await;
+        let after = wait_for(&mut rpc, &thread, 5, |p| {
+            p["runtimeRequests"][n]["status"] != "pending"
+        })
+        .await;
+        println!("{outcome} after {:?}", answered.elapsed());
+        assert_eq!(after["runtimeRequests"][n]["status"], outcome);
+        let over = wait_for(&mut rpc, &thread, 40, |p| {
+            !p["runs"][n]["completedAt"].is_null()
+        })
+        .await;
+        assert_eq!(over["runs"][n]["status"], run);
+        assert_eq!(over["runtimeRequests"].as_array().unwrap().len(), n + 1);
+    }
+    harness.stop().await;
+}
+
+/// A real background subagent's request waits on the parent, whose own turn is over.
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn a_real_subagents_request_waits_on_the_parent() {
+    let (harness, mut rpc, _repo) = live_server().await;
+    let thread = launch_terminal(&mut rpc, "approval-required").await;
+    let prompt = "Use the Agent tool (general-purpose) to run exactly this shell command: \
+                  sleep 1; mkdir sub. Then reply done.";
+    press(&mut rpc, &thread, prompt).await;
+    press(&mut rpc, &thread, "\r").await;
+    let asked = wait_for(&mut rpc, &thread, 40, |p| {
+        p["runtimeRequests"][0]["status"] == "pending" && p["runs"][0]["status"] == "completed"
+    })
+    .await;
+    let node = asked["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == asked["runtimeRequests"][0]["nodeId"])
+        .unwrap();
+    assert_eq!(node["parentNodeId"], asked["subagents"][0]["id"]);
+    press(&mut rpc, &thread, "\r").await;
+    let after = wait_for(&mut rpc, &thread, 5, |p| {
+        p["runtimeRequests"][0]["status"] != "pending"
+    })
+    .await;
+    assert_eq!(after["runtimeRequests"][0]["status"], "resolved");
+    harness.stop().await;
+}
+
 #[tokio::test]
 #[ignore = "needs the claude CLI, a login and network"]
 async fn a_real_cli_with_its_hooks_off_gets_a_notice() {
     let settings = ["--settings", r#"{"disableAllHooks":true}"#];
     let (harness, mut rpc, _repo) = live_server_with(&settings).await;
-    let thread = launch_terminal(&mut rpc).await;
+    let thread = launch_terminal(&mut rpc, "full-access").await;
     let notice = |p: &serde_json::Value| {
         let mut items = p["turnItems"].as_array().unwrap().iter();
         items.any(|item| item["type"] == "system_notice")
@@ -695,7 +772,7 @@ async fn a_real_cli_resumes_its_conversation_and_after_clear_the_new_one() {
 #[ignore = "needs the claude CLI, a login and network"]
 async fn a_real_clis_nested_subagents_get_threads_and_wake_it() {
     let (harness, mut rpc, _repo) = live_server().await;
-    let thread = launch_terminal(&mut rpc).await;
+    let thread = launch_terminal(&mut rpc, "full-access").await;
     let prompt = "Use the Agent tool (general-purpose, description Outer) with this prompt: \
                   Use the Agent tool (general-purpose, description Inner) with the prompt: run \
                   sleep 3 in bash, then reply INNER_DONE. Once it has reported, reply OUTER_DONE. \
