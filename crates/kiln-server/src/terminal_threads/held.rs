@@ -21,11 +21,8 @@ use tokio::sync::{Notify, oneshot, watch};
 use super::recording::Launch;
 use crate::orchestrator::Orchestrator;
 
-/// How long a request can be answered from elsewhere, by default. The longest Claude Code itself
-/// gives a hook that sets no limit of its own.
-pub(crate) const ANSWER_HOLD: Duration = Duration::from_secs(600);
 /// How long an accepted answer has to reach the hook that is about to be let go. Less than the CLI
-/// waits on after [`ANSWER_HOLD`].
+/// waits on after [`super::TerminalWaits::answer`].
 const ON_ITS_WAY: Duration = Duration::from_secs(8);
 
 /// One launch's hooks that wait for an answer, by request.

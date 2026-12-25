@@ -2,16 +2,21 @@
 //! server runs in the thread's reserved terminal.
 //!
 //! This module creates them, tells a client what surface a thread has, and ends the CLI with the
-//! thread; [`cli`] starts the CLI, the first time and again ([`resume`]), [`reopen`] does so after
+//! thread; [`launches`] carries that out for clients, who may leave meanwhile, [`cli`] starts the
+//! CLI, the first time and again ([`resume`]), [`reopen`] does so after
 //! the server restarted, [`recording`] turns its hooks into runs ([`attached`]: what its provider's
 //! server reports, for a CLI that attaches to that), [`held`] keeps those that can be
-//! answered from elsewhere, and [`watch`] finds out what the hooks don't say. That a thread is one
+//! answered from elsewhere, [`watch`] finds out what the hooks don't say, and [`conversations`]
+//! keeps two threads out of one conversation. That a thread is one
 //! is a row in the store, written with the thread itself. What such a thread refuses, the domain decides
 //! (`kiln_domain::Caps::terminal`), and the session module opens no session for one.
 
 mod attached;
 mod cli;
+mod conversations;
 mod held;
+mod launches;
+mod notices;
 mod recording;
 mod reopen;
 mod watch;
@@ -31,10 +36,10 @@ use crate::rpc::{Registry, RpcError};
 
 use cli::StartError;
 pub(crate) use cli::{ending, remove_stale_files};
-pub(crate) use held::ANSWER_HOLD;
-pub(crate) use recording::{HOLD, Recordings, serve as listen_for_hooks};
+pub(crate) use conversations::open_elsewhere;
+pub use recording::TerminalWaits;
+pub(crate) use recording::{Recordings, serve as listen_for_hooks};
 pub(crate) use reopen::{PAUSE as REOPEN_PAUSE, cut_short, spawn as reopen_clis};
-pub(crate) use watch::STOP_LIMIT;
 
 const UNSUPPORTED: &str = "Terminal threads are not available for this provider.";
 
@@ -46,7 +51,7 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
         AuthScope::OrchestrationOperate,
         move |_, input: LaunchInput| {
             let o = o.clone();
-            async move { launch(&o, input).await.map_err(failed) }
+            async move { launches::launch(&o, input).await.map_err(failed) }
         },
     );
     let o = orchestrator.clone();
@@ -55,7 +60,7 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
         AuthScope::OrchestrationOperate,
         move |_, input: ResumeInput| {
             let o = o.clone();
-            async move { resume(&o, &input.thread_id).await.map_err(failed) }
+            async move { launches::resume(&o, input).await.map_err(failed) }
         },
     );
     let o = orchestrator.clone();
@@ -129,15 +134,13 @@ async fn launch(orchestrator: &Orchestrator, input: LaunchInput) -> Result<Launc
                 runtime_mode: input.runtime_mode,
                 interaction_mode: input.interaction_mode,
                 workspace_strategy: input.workspace_strategy,
-                // The CLI is given it, not the thread: the thread records what the CLI reports.
                 initial_message: None,
                 link_origin: None,
                 delegated_from: None,
-                terminal_session: Some(if instance.instance.cli_attaches() {
-                    // The provider names it once the CLI starts.
-                    String::new()
-                } else {
-                    uuid::Uuid::new_v4().to_string()
+                terminal: Some(orchestrator::NewTerminal {
+                    native_session_id: (!instance.instance.cli_attaches())
+                        .then(|| uuid::Uuid::new_v4().to_string()),
+                    first_message: prompt,
                 }),
             },
             Actor::User,
@@ -150,23 +153,46 @@ async fn launch(orchestrator: &Orchestrator, input: LaunchInput) -> Result<Launc
         if !is_terminal(orchestrator, &thread_id).await? {
             return Err(format!("Thread {thread_id} is a Chat thread."));
         }
+        let start_error = not_started(orchestrator, &thread_id).await;
         return Ok(Launched {
             thread_id,
             resumed: true,
-            start_error: None,
+            start_error,
         });
     }
-    let started = cli::start(orchestrator, &thread_id, prompt)
-        .await
-        .map_err(|error| error.to_string());
-    if let Err(error) = &started {
-        tracing::warn!(%thread_id, %error, "a Terminal thread's CLI did not start");
-    }
+    let start_error = match cli::start(orchestrator, &thread_id).await {
+        // Someone resumed it first.
+        Ok(()) | Err(StartError::Busy(_)) => None,
+        Err(StartError::Failed(error)) => {
+            tracing::warn!(%thread_id, %error, "a Terminal thread's CLI did not start");
+            // It was from the moment the thread was there.
+            reopen::set_meant_to_run(orchestrator, &thread_id, false).await;
+            Some(error)
+        }
+    };
+    let recordings = &orchestrator.inner.recordings;
+    recordings.start_failed(&thread_id, start_error.clone());
     Ok(Launched {
         thread_id,
         resumed: false,
-        start_error: started.err(),
+        start_error,
     })
+}
+
+/// Why the CLI of a thread that an earlier attempt created did not start, if it didn't. One that
+/// Kiln's end kept from starting is started now.
+async fn not_started(orchestrator: &Orchestrator, thread_id: &ThreadId) -> Option<String> {
+    let recordings = &orchestrator.inner.recordings;
+    if recordings.unfinished(thread_id).is_some() {
+        return None;
+    }
+    if let Some(error) = recordings.start_error(thread_id) {
+        return Some(error);
+    }
+    if reopen::is_meant_to_run(orchestrator, thread_id).await {
+        return resume(orchestrator, thread_id).await.err();
+    }
+    None
 }
 
 /// Starts the thread's CLI again after it ended, in the conversation it was last in, and leaves
@@ -179,7 +205,7 @@ pub(crate) async fn resume(
         return Err(format!("Thread {thread_id} is a Chat thread."));
     }
     loop {
-        match cli::start(orchestrator, thread_id, None).await {
+        match cli::start(orchestrator, thread_id).await {
             Ok(()) => {
                 return Ok(Resumed {
                     already_running: false,

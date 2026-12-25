@@ -900,7 +900,7 @@ impl ScheduledTaskService {
                             }),
                             link_origin: None,
                             delegated_from: None,
-                            terminal_session: None,
+                            terminal: None,
                         },
                         task.created_by,
                     )

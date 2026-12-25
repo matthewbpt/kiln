@@ -9,6 +9,7 @@
 
 use serde_json::{Value, json};
 
+use super::text;
 use super::turn::{
     ASK_USER_QUESTION, EXIT_PLAN_MODE, permission_decision, question_answer, request_kind,
     user_input_questions,
@@ -102,10 +103,6 @@ pub(super) struct Asked {
     pub tool: String,
     pub kind: RequestKind,
     pub item: TurnItemKind,
-}
-
-fn text(payload: &Value, key: &str) -> Option<String> {
-    payload[key].as_str().map(str::to_owned)
 }
 
 impl Requests {

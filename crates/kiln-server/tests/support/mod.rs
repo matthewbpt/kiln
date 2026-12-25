@@ -42,7 +42,8 @@ pub fn make_terminal(harness: &Harness, thread: &str) {
     let commit = kiln_store::Commit {
         terminal_thread: Some(kiln_store::TerminalThread {
             thread_id: thread.into(),
-            native_session_id: "session-1".into(),
+            native_session_id: Some("session-1".into()),
+            first_message: None,
         }),
         ..Default::default()
     };
@@ -532,6 +533,21 @@ pub fn settled(projection: &Value) -> bool {
             _ => false,
         })
     })
+}
+
+/// The status of each of a thread's runs.
+pub fn statuses(thread: &Value) -> Vec<&str> {
+    let runs = thread["runs"].as_array().unwrap().iter();
+    runs.map(|run| run["status"].as_str().unwrap()).collect()
+}
+
+/// The text of each notice in a thread.
+pub fn notices(thread: &Value) -> Vec<&str> {
+    let items = thread["turnItems"].as_array().unwrap().iter();
+    items
+        .filter(|item| item["type"] == "system_notice")
+        .map(|item| item["message"].as_str().unwrap())
+        .collect()
 }
 
 /// A git repository with one commit, as a project workspace.

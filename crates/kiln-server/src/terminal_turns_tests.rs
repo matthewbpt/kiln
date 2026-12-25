@@ -413,6 +413,41 @@ async fn a_failed_turn_keeps_the_terminal_turns_it_was_given() {
     assert_eq!(notices(&projection), [INCLUDED]);
 }
 
+const LEFT_BEHIND: &str = "Turns added to this conversation outside Kiln, for example in a terminal, are not part of it any more";
+
+/// Claude is woken by its background work in the session Kiln has open, which knows nothing of the
+/// terminal's turns: it goes on from its own last message.
+#[tokio::test]
+async fn terminal_turns_a_wake_left_behind_are_told_of_once() {
+    let harness = SessionHarness::new().await;
+    let (transcript, first) = thread(&harness).await;
+    transcript.turn(TERMINAL, Some(&first), "t1");
+    let woken = harness.send(T, "a report").await;
+    request(&harness, T, &woken, harness.workspace(), true, async {})
+        .await
+        .unwrap();
+    let projection = harness.wait_for_run(T, &woken, RunStatus::Completed).await;
+    harness.settle().await;
+    assert!(notices(&projection).is_empty());
+    let wake = head(&harness, 1);
+    transcript.turn(KILN, Some(&first), &wake);
+
+    let projection = turn(&harness, "second").await;
+
+    // Claude goes on from where the wake left it.
+    assert_eq!(resumed_at(&harness), [None]);
+    let said = notices(&projection);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with(LEFT_BEHIND), "{said:?}");
+
+    let second = head(&harness, 2);
+    transcript.turn(KILN, Some(&wake), &second);
+    // What the terminal adds to Kiln's branch is included, as ever.
+    transcript.turn(TERMINAL, Some(&second), "t2");
+    let projection = turn(&harness, "third").await;
+    assert_eq!(notices(&projection)[1..], [INCLUDED]);
+}
+
 /// Sends a message, runs it, and returns why it failed.
 async fn refused(harness: &SessionHarness, message: Value) -> (RunId, String) {
     let run_id = harness.start(message).await;

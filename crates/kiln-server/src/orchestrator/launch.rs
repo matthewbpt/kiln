@@ -42,10 +42,19 @@ pub struct LaunchInput {
     /// `link_origin`, so a client cannot claim a remote parent.
     #[serde(default)]
     pub delegated_from: Option<LinkedThread>,
-    /// The CLI session of a new Terminal thread (see `crate::terminal_threads`). Not on the wire:
+    /// Makes the new thread a Terminal thread (see `crate::terminal_threads`). Not on the wire:
     /// neither T3's launch nor an agent's tools can ask for one.
     #[serde(skip)]
-    pub terminal_session: Option<String>,
+    pub terminal: Option<NewTerminal>,
+}
+
+/// What a new Terminal thread's CLI starts with.
+#[derive(Debug, Clone)]
+pub struct NewTerminal {
+    /// `None`: the provider names it once the CLI starts.
+    pub native_session_id: Option<String>,
+    /// The CLI is given it, not the thread: the thread records what the CLI reports.
+    pub first_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -252,7 +261,7 @@ impl Orchestrator {
         };
 
         // A Chat thread's worktree is set up before its first run; a CLI has no run to wait for.
-        if input.terminal_session.is_some()
+        if input.terminal.is_some()
             && matches!(strategy, WorkspaceStrategy::Worktree { .. })
             && let (Some(branch), Some(path)) = (&branch, &worktree_path)
         {
@@ -283,11 +292,7 @@ impl Orchestrator {
         }))
         .map_err(|e| fail(e.to_string()))?;
         let mut sequence = match self
-            .dispatch_creating(
-                created,
-                precondition.clone(),
-                input.terminal_session.clone(),
-            )
+            .dispatch_creating(created, precondition.clone(), input.terminal.clone())
             .await
         {
             Ok(done) => done.sequence,

@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::background::WakeNotice;
 use crate::error::Result;
-use crate::events::{ChildRequestEvent, ProviderEvent, RuntimeRequest, RuntimeRequestStatus};
+use crate::events::{ProviderEvent, RuntimeRequest, RuntimeRequestStatus};
 use crate::models::ModelSelection;
 use crate::provider::{McpServerConfig, NativeThread, RuntimePolicy, RuntimeRequestResponse};
 use crate::transport::LaunchSpec;
@@ -57,15 +57,9 @@ impl Step {
         let Step::Event(event) = self else {
             return None;
         };
-        let request = match &**event {
-            ProviderEvent::RuntimeRequestUpdated { runtime_request } => runtime_request,
-            ProviderEvent::SubagentRequest { event, .. } => match &**event {
-                ChildRequestEvent::Request(request) => request,
-                ChildRequestEvent::Item(_) => return None,
-            },
-            _ => return None,
-        };
-        (request.status == RuntimeRequestStatus::Pending).then_some(request)
+        event
+            .request()
+            .filter(|request| request.status == RuntimeRequestStatus::Pending)
     }
 }
 

@@ -12,7 +12,7 @@ mod requests;
 mod session;
 mod subagents;
 mod terminal;
-mod transcript;
+pub mod transcript;
 mod turn;
 mod usage;
 
@@ -34,6 +34,11 @@ use crate::provider::{
 };
 use crate::skills;
 use crate::transport::{LaunchSpec, Launcher, ProcessLauncher};
+
+/// The text under `key` of a hook's payload or a transcript's row.
+fn text(value: &serde_json::Value, key: &str) -> Option<String> {
+    value[key].as_str().map(str::to_owned)
+}
 
 pub use turn::{AUTH_FAILURE_MESSAGE, PLAN_CAPTURED_MESSAGE};
 

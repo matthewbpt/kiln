@@ -8,7 +8,7 @@
 //!
 //! The endpoint listens on loopback only, whatever address the server is on. Most hooks are
 //! answered at once, before their events are stored. One that begins a turn is held until the
-//! baseline checkpoint is taken, for [`crate::ServerOptions::terminal_hook_hold`] at most. One that
+//! baseline checkpoint is taken, for [`TerminalWaits::start`] at most. One that
 //! asks for permission is kept until someone answers ([`super::held`]).
 
 use std::collections::HashMap;
@@ -30,7 +30,7 @@ use kiln_protocol::orchestration::{
 };
 use kiln_protocol::terminal_thread::ANSWER_REFUSED;
 use kiln_providers::background::WakeNotice;
-use kiln_providers::claude::hooks::{self, HookReader, SessionChange, Step, TurnState, Wanted};
+use kiln_providers::claude::hooks::{self, HookReader, Step, TurnState, Wanted};
 use kiln_providers::events::{PrivateDetails, ProviderEvent};
 use kiln_providers::provider::{HookEndpoint, ProviderInstance, RuntimeRequestResponse};
 use kiln_store::NewEvent;
@@ -41,9 +41,11 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use super::attached::{self, Attached};
-use super::cli::cli_name;
+use super::attached::Attached;
+use super::conversations;
 use super::held::{self, Asked, Held};
+use super::launches::Launching;
+use super::notices;
 use super::reopen;
 use super::watch::Watch;
 use crate::effects;
@@ -51,31 +53,28 @@ use crate::orchestrator::{EventMapper, Orchestrator};
 use crate::sessions::session_record;
 use crate::terminal::{AgentExit, AgentNews};
 
-/// Shown when the CLI is used but no hook arrives.
-const NOT_REPORTING: &str = "Kiln can't follow this thread: Claude Code is running, but its hooks \
-don't reach Kiln. The CLI works as usual, but its prompts, replies, status and changes aren't \
-recorded here. A setting may turn hooks off, such as disableAllHooks, allowManagedHooksOnly or \
-allowedHttpHookUrls, or --bare in the provider's launch arguments.";
-
-/// Shown when the CLI goes on in another conversation.
-const CLEARED: &str = "The conversation was cleared in Claude Code (/clear). This thread goes on \
-with the new one: Claude no longer knows what is above.";
-const RESUMED: &str = "Another conversation was opened in Claude Code (/resume). This thread goes on \
-with that one, which may not include what is above. Turns it had elsewhere aren't shown here.";
-const MOVED: &str =
-    "Claude Code went on in another conversation. This thread goes on with that one.";
-
-/// Shown when the CLI goes on with a turn that was stopped from elsewhere.
-fn not_stopped(cli: &str, limit: Duration) -> String {
-    format!(
-        "{cli} did not stop within {} seconds, and the turn goes on. Open this thread's \
-         terminal to stop it there with Esc.",
-        limit.as_secs()
-    )
+/// How long Kiln and a CLI wait for each other.
+#[derive(Clone, Copy, Debug)]
+pub struct TerminalWaits {
+    /// The longest a CLI waits at the start of a turn for Kiln to record it.
+    pub start: Duration,
+    /// How long what a CLI asks can be answered from elsewhere.
+    pub answer: Duration,
+    /// How long a CLI has to stop a turn before the user is told that it did not.
+    pub stop: Duration,
 }
 
-/// The longest a hook that begins a turn is kept waiting, by default.
-pub(crate) const HOLD: Duration = Duration::from_secs(8);
+impl Default for TerminalWaits {
+    fn default() -> Self {
+        TerminalWaits {
+            start: Duration::from_secs(8),
+            // The longest Claude Code itself gives a hook that sets no limit of its own.
+            answer: Duration::from_secs(600),
+            stop: Duration::from_secs(10),
+        }
+    }
+}
+
 const PATH: &str = "/hooks";
 /// The largest payload taken: a tool's whole input and response are in it.
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
@@ -93,6 +92,10 @@ pub(crate) struct Recordings {
     attached: Mutex<HashMap<ThreadId, Arc<Attached>>>,
     /// Each thread's latest launch.
     latest: Mutex<HashMap<ThreadId, Unfinished>>,
+    /// Why the first start of a thread's CLI failed, until one succeeds.
+    start_errors: Mutex<HashMap<ThreadId, String>>,
+    /// The launches being carried out for clients.
+    pub(super) launching: Launching,
 }
 
 /// A launch whose [`LaunchGuard`] may still be held.
@@ -117,9 +120,7 @@ impl Unfinished {
 #[derive(Clone)]
 struct Endpoint {
     url: String,
-    hold: Duration,
-    answer_hold: Duration,
-    stop_limit: Duration,
+    waits: TerminalWaits,
     /// The server's shutdown.
     stopping: watch::Receiver<bool>,
 }
@@ -171,13 +172,36 @@ impl Recordings {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// How the thread's first start went.
+    pub(super) fn start_failed(&self, thread_id: &ThreadId, error: Option<String>) {
+        let mut errors = self.start_errors.lock().unwrap_or_else(|e| e.into_inner());
+        match error {
+            Some(error) => errors.insert(thread_id.clone(), error),
+            None => errors.remove(thread_id),
+        };
+    }
+
+    pub(super) fn start_error(&self, thread_id: &ThreadId) -> Option<String> {
+        let errors = self.start_errors.lock().unwrap_or_else(|e| e.into_inner());
+        errors.get(thread_id).cloned()
+    }
+
     /// The thread's CLI was started. Called with the thread locked.
     pub(super) fn launched(&self, thread_id: &ThreadId) -> LaunchGuard {
+        self.start_failed(thread_id, None);
         let (guard, launch) = watch::channel(());
         let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         latest.retain(|_, launch| !launch.finished());
         latest.insert(thread_id.clone(), Unfinished(launch));
         LaunchGuard(guard)
+    }
+
+    /// A thread, other than `thread_id`, whose CLI is in this conversation.
+    pub(super) fn others_in(&self, native_id: &str, thread_id: &ThreadId) -> Option<ThreadId> {
+        let launches = self.launches.lock().unwrap_or_else(|e| e.into_inner());
+        let mut others = launches.values().filter(|l| l.thread_id != *thread_id);
+        let there = others.find(|launch| launch.reader().session() == Some(native_id))?;
+        Some(there.thread_id.clone())
     }
 
     pub(super) fn unfinished(&self, thread_id: &ThreadId) -> Option<Unfinished> {
@@ -204,14 +228,9 @@ impl Recordings {
         attached.find(|cli| cli.waits_for(request_id)).cloned()
     }
 
-    /// The longest a turn is held back until its start is recorded.
-    pub(super) fn hold(&self) -> Duration {
-        self.endpoint.get().map_or(HOLD, |endpoint| endpoint.hold)
-    }
-
-    pub(super) fn stop_limit(&self) -> Duration {
+    pub(super) fn waits(&self) -> TerminalWaits {
         let endpoint = self.endpoint.get();
-        endpoint.map_or(super::STOP_LIMIT, |endpoint| endpoint.stop_limit)
+        endpoint.map(|endpoint| endpoint.waits).unwrap_or_default()
     }
 
     /// Whether the server is shutting down.
@@ -388,18 +407,14 @@ enum WaitFor {
 /// Listens for hooks until the server stops.
 pub(crate) async fn serve(
     orchestrator: &Orchestrator,
-    hold: Duration,
-    answer_hold: Duration,
-    stop_limit: Duration,
+    waits: TerminalWaits,
     mut stopping: watch::Receiver<bool>,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let url = format!("http://{}{PATH}", listener.local_addr()?);
     let endpoint = Endpoint {
         url,
-        hold,
-        answer_hold,
-        stop_limit,
+        waits,
         stopping: stopping.clone(),
     };
     let _ = orchestrator.inner.recordings.endpoint.set(endpoint.clone());
@@ -440,12 +455,10 @@ async fn hook(State(hooks): State<Hooks>, headers: HeaderMap, body: Body) -> Res
     let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Endpoint {
-        hold, answer_hold, ..
-    } = hooks.endpoint;
-    match launch.report(hold, |reader| reader.read(&payload)) {
+    let waits = hooks.endpoint.waits;
+    match launch.report(waits.start, |reader| reader.read(&payload)) {
         Some(WaitFor::Start(recorded)) => {
-            if tokio::time::timeout(hold, recorded).await.is_err() {
+            if tokio::time::timeout(waits.start, recorded).await.is_err() {
                 tracing::warn!("a Terminal thread's turn goes on before its start is recorded");
             }
         }
@@ -457,7 +470,7 @@ async fn hook(State(hooks): State<Hooks>, headers: HeaderMap, body: Body) -> Res
                 launch,
                 asked,
                 of_subagent,
-                answer_hold,
+                waits.answer,
                 stopping,
             )
             .await;
@@ -482,7 +495,7 @@ pub(super) struct Recording {
     launch: Arc<Launch>,
     /// For the [`Watch`].
     stops: Option<mpsc::UnboundedReceiver<String>>,
-    stop_limit: Duration,
+    waits: TerminalWaits,
     /// The [`Watch`], ended with this.
     watch: JoinSet<()>,
     recorder: tokio::task::JoinHandle<()>,
@@ -500,9 +513,7 @@ pub(super) fn begin(
     let recordings = &orchestrator.inner.recordings;
     let Endpoint {
         url,
-        hold,
-        answer_hold,
-        stop_limit,
+        waits,
         stopping: _,
     } = recordings
         .endpoint
@@ -538,15 +549,15 @@ pub(super) fn begin(
         },
         launch,
         stops: Some(stopped),
-        stop_limit,
+        waits,
         watch: JoinSet::new(),
         recorder: tokio::spawn(recorder.run(queue)),
     };
     let endpoint = HookEndpoint {
         url,
         authorization_header,
-        hold,
-        answer_hold,
+        hold: waits.start,
+        answer_hold: waits.answer,
     };
     Ok((recording, endpoint))
 }
@@ -570,7 +581,7 @@ impl Recording {
             stops,
             instance_id,
             session_id,
-            stop_limit: self.stop_limit,
+            stop_limit: self.waits.stop,
         };
         self.watch.spawn(watch.run());
     }
@@ -586,7 +597,7 @@ impl Recording {
             accepted,
             launch,
             stops: _,
-            stop_limit: _,
+            waits: _,
             mut watch,
             recorder,
         } = self;
@@ -634,6 +645,10 @@ pub(super) struct Recorder {
     instance: Arc<dyn ProviderInstance>,
     cwd: PathBuf,
     mapper: EventMapper,
+    /// The CLI is in a conversation of another thread.
+    elsewhere: bool,
+    /// The CLI may not have taken the thread's first message yet.
+    first_message: bool,
 }
 
 impl Recorder {
@@ -654,6 +669,8 @@ impl Recorder {
             instance,
             cwd,
             mapper: EventMapper::new(thread.id.clone(), driver.into(), session_id),
+            elsewhere: false,
+            first_message: true,
         }
     }
 
@@ -715,6 +732,9 @@ impl Recorder {
                 prompt,
                 wake,
             } => {
+                if wake.is_none() {
+                    self.first_message_taken().await;
+                }
                 let run = self.typed(&prompt, None, wake).await?;
                 self.mapper.register_turn(&provider_turn_id, run.id.clone());
                 let started = self
@@ -749,24 +769,24 @@ impl Recorder {
                 })
                 .await
             }
-            Step::NotReporting => self.notice(NOT_REPORTING).await,
+            Step::NotReporting => self.notice(notices::NOT_REPORTING).await,
             Step::SessionChanged {
                 native_thread_id,
                 why,
             } => {
-                // First, as it is what a later launch resumes.
-                let id = self.thread_id.clone();
-                self.orchestrator
-                    .blocking(move |store| store.set_terminal_session(&id, &native_thread_id))
-                    .await
-                    .map_err(|error| error.to_string())?;
-                self.notice(match why {
-                    _ if self.instance.cli_attaches() => attached::changed(why),
-                    SessionChange::Cleared => CLEARED,
-                    SessionChange::Resumed => RESUMED,
-                    SessionChange::Lost | SessionChange::Other => MOVED,
-                })
-                .await
+                // First, as it is what a later launch resumes. Until it is known to be the
+                // thread's, it is not.
+                self.elsewhere = true;
+                let (ours, notice) = conversations::claim(
+                    &self.orchestrator,
+                    &self.thread_id,
+                    &self.driver,
+                    native_thread_id,
+                    why,
+                )
+                .await?;
+                self.elsewhere = !ours;
+                self.notice(&notice).await
             }
             Step::Event(event) => {
                 let ended = match &*event {
@@ -801,6 +821,21 @@ impl Recorder {
         }
     }
 
+    /// The CLI has a prompt, so it is not given the thread's first message again. Stored before
+    /// anything else: that message must never be sent twice.
+    async fn first_message_taken(&mut self) {
+        if !std::mem::take(&mut self.first_message) {
+            return;
+        }
+        let id = self.thread_id.clone();
+        let stored = self
+            .orchestrator
+            .blocking(move |store| store.first_message_taken(&id));
+        if let Err(error) = stored.await {
+            tracing::warn!(thread_id = %self.thread_id, %error, "the CLI may be given its first message again");
+        }
+    }
+
     /// Warns about the thread as a whole.
     async fn notice(&self, message: &str) -> Result<(), String> {
         self.ingest(ProviderInput::ThreadNotice {
@@ -817,7 +852,7 @@ impl Recorder {
         self.ingest(ProviderInput::StopUnanswered {
             run_id,
             notice_id: format!("cli-not-stopped:{}", uuid::Uuid::new_v4()).into(),
-            message: not_stopped(cli_name(&self.driver), limit),
+            message: notices::not_stopped(&self.driver, limit),
         })
         .await
     }
@@ -932,7 +967,8 @@ impl Recorder {
             run_id: run.id.clone(),
             provider_turn_id: provider_turn_id.into(),
             native_turn_ref: None,
-            native_thread_ref: Some(ProviderRef {
+            // What names a conversation holds it.
+            native_thread_ref: (!self.elsewhere).then(|| ProviderRef {
                 driver: self.driver.as_str().into(),
                 native_id: Some(native_thread_id),
                 strength: NativeRefStrength::Strong,

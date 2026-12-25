@@ -126,7 +126,7 @@ async fn reopen(
     }
 }
 
-async fn is_meant_to_run(orchestrator: &Orchestrator, thread_id: &ThreadId) -> bool {
+pub(super) async fn is_meant_to_run(orchestrator: &Orchestrator, thread_id: &ThreadId) -> bool {
     let id = thread_id.clone();
     let threads = orchestrator.blocking(|store| store.terminals_meant_to_run());
     threads.await.is_ok_and(|threads| threads.contains(&id))

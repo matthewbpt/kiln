@@ -17,6 +17,7 @@ mod restore_safety;
 mod streams;
 
 pub(crate) use ingest_map::{EventMapper, failure};
+pub(crate) use launch::NewTerminal;
 pub use launch::{InitialMessage, LaunchError, LaunchInput, LaunchOutcome};
 pub(crate) use prepare::{settle_script, setup_script};
 pub use projects::ProjectError;
@@ -609,13 +610,13 @@ impl Orchestrator {
         self.dispatch_creating(command, precondition, None).await
     }
 
-    /// [`Self::dispatch_if`]; with `terminal_session`, the thread this creates is a Terminal
-    /// thread (see `crate::terminal_threads`) from the start, whose CLI has that session.
+    /// [`Self::dispatch_if`]; with `terminal`, the thread this creates is a Terminal
+    /// thread (see `crate::terminal_threads`) from the start.
     async fn dispatch_creating(
         &self,
         mut command: Command,
         precondition: Option<CommitPrecondition>,
-        terminal_session: Option<String>,
+        terminal: Option<NewTerminal>,
     ) -> Result<Dispatched, DispatchError> {
         let wire = serde_json::to_value(&command).unwrap_or(Value::Null);
         let command_id = wire["commandId"].as_str().unwrap_or_default().to_owned();
@@ -798,9 +799,10 @@ impl Orchestrator {
         };
         let guarded = precondition.is_some();
         let commit = Commit {
-            terminal_thread: terminal_session.map(|native_session_id| TerminalThread {
+            terminal_thread: terminal.map(|terminal| TerminalThread {
                 thread_id: thread_id.clone(),
-                native_session_id,
+                native_session_id: terminal.native_session_id,
+                first_message: terminal.first_message,
             }),
             ..Self::plan_commit(plan, &thread_id, Some(receipt))
         };

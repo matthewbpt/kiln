@@ -22,7 +22,7 @@ use crate::cli::{Reported, Step};
 use crate::error::{ProviderError, Result};
 use crate::events::{
     ApprovalDecision, FailureClass, ProviderEvent, ProviderFailure, ProviderSessionState,
-    RequestKind, SessionStatus, SteerStatus,
+    RequestKind, SessionStatus, SteerStatus, TurnStatus,
 };
 use crate::jsonrpc::CallError;
 use crate::models::{ModelSelection, ProviderModel};
@@ -436,6 +436,7 @@ impl Actor {
             out.push(ProviderEvent::TurnTerminal(terminal));
             self.emit(out);
         }
+        self.never_began(TurnStatus::Interrupted, None);
         self.session_status(SessionStatus::Stopped, None);
     }
 
@@ -604,7 +605,7 @@ impl Actor {
         let native_turn_id = self.active_turn(turn_id)?.native_turn_id.clone();
         self.subagents
             .non_completed_turns
-            .insert(turn_id.into(), crate::events::TurnStatus::Interrupted);
+            .insert(turn_id.into(), TurnStatus::Interrupted);
         self.interrupt_lineage(Some(&native_turn_id), Some(turn_id))
             .await?;
         let processes = match self.turn.as_mut() {
@@ -813,12 +814,12 @@ impl Actor {
                         .filter(|f| f.class == FailureClass::UsageLimit && f.reset_at.is_none())
                         .filter(|f| !is_sharing_cap_code(f.code.as_deref()))
                         .map(|_| terminal.provider_turn_id.clone());
-                    if terminal.status != crate::events::TurnStatus::Completed {
+                    if terminal.status != TurnStatus::Completed {
                         self.subagents
                             .non_completed_turns
                             .insert(terminal.provider_turn_id.clone(), terminal.status);
                     }
-                    if terminal.status == crate::events::TurnStatus::Interrupted {
+                    if terminal.status == TurnStatus::Interrupted {
                         self.finish_children(
                             Some(&terminal.provider_turn_id),
                             crate::events::ItemStatus::Interrupted,
@@ -951,7 +952,7 @@ impl Actor {
                         self.server.set_active_turn(thread, None);
                     }
                     if let Some((native_turn, status)) = ended {
-                        if status != crate::events::TurnStatus::Completed {
+                        if status != TurnStatus::Completed {
                             self.subagents
                                 .non_completed_turns
                                 .insert(native_turn, status);
@@ -1137,6 +1138,9 @@ impl Actor {
     fn on_exit(&mut self) {
         self.finish_children(None, crate::events::ItemStatus::Cancelled);
         let diagnostics = self.server.peer.diagnostics();
+        let why = diagnostics.clone();
+        let why = why.unwrap_or_else(|| "Codex's app-server exited before the turn began.".into());
+        self.never_began(TurnStatus::Failed, Some(why));
         let Some(mut turn) = self.turn.take() else {
             self.session_status(SessionStatus::Stopped, None);
             return;

@@ -156,6 +156,11 @@ pub(super) async fn connect(path: &Path) -> std::result::Result<Socket, String> 
         .map_err(|error| format!("Codex's socket did not answer as a WebSocket: {error}"))
 }
 
+/// Answers the request `id` in Codex's place.
+pub(super) fn refusal(id: &Value, message: &str) -> Value {
+    json!({"id": id, "error": {"code": -32600, "message": message}})
+}
+
 /// The connection as a [`Transport`]. Losing it ends the process, as nothing else would.
 fn bridge(socket: WebSocketStream<UnixStream>, process: Transport) -> Transport {
     let diagnostics = process.diagnostics_source();
@@ -171,9 +176,7 @@ fn bridge(socket: WebSocketStream<UnixStream>, process: Transport) -> Transport 
             if text.len() > MESSAGE_BYTES {
                 tracing::warn!(bytes = text.len(), "refusing a message too large for Codex");
                 if let Some(refusals) = refusals.upgrade() {
-                    let refusal =
-                        json!({"id": frame["id"], "error": {"code": -32600, "message": TOO_LARGE}});
-                    let _ = refusals.send(refusal.to_string().into());
+                    let _ = refusals.send(refusal(&frame["id"], TOO_LARGE).to_string().into());
                 }
                 continue;
             }

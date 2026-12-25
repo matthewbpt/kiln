@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::hooks::{Step, text, tool_item};
+use super::hooks::{Step, tool_item};
 use super::subagents::{AGENT_TOOL, canonical_model, child_item, subagent_result_text};
+use super::text;
 use crate::background::{BackgroundKind, BackgroundReport, BackgroundTask, NoticeOutcome};
 use crate::events::{ItemStatus, NativeSubagent, ProviderEvent, TurnItem, TurnItemKind};
 

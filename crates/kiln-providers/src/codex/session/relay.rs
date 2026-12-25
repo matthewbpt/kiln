@@ -22,7 +22,7 @@ use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
-use super::super::socket::{connect, fragments};
+use super::super::socket::{connect, fragments, refusal};
 use super::cli::{Session, user_text};
 use crate::cli::{Owner, SessionChange};
 
@@ -329,8 +329,4 @@ fn only_reads(method: &str) -> bool {
             method.rsplit('/').next(),
             Some("read" | "list" | "get" | "search" | "searchOccurrences")
         )
-}
-
-fn refusal(id: &Value, message: &str) -> Value {
-    json!({"id": id, "error": {"code": -32600, "message": message}})
 }

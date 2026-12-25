@@ -6,8 +6,8 @@ mod support;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use support::Rpc;
 use support::codex_cli::CodexCli;
+use support::{Rpc, notices, statuses};
 
 /// Not a test: what `stand-in-codex` runs.
 #[tokio::test]
@@ -171,11 +171,6 @@ impl Scene {
     }
 }
 
-fn statuses(thread: &Value) -> Vec<&str> {
-    let runs = thread["runs"].as_array().unwrap().iter();
-    runs.map(|run| run["status"].as_str().unwrap()).collect()
-}
-
 fn messages(thread: &Value) -> Vec<(&str, &str)> {
     let messages = thread["messages"].as_array().unwrap().iter();
     messages
@@ -186,11 +181,6 @@ fn messages(thread: &Value) -> Vec<(&str, &str)> {
 fn items<'a>(thread: &'a Value, kind: &str) -> Vec<&'a Value> {
     let items = thread["turnItems"].as_array().unwrap();
     items.iter().filter(|item| item["type"] == kind).collect()
-}
-
-fn notices(thread: &Value) -> Vec<&str> {
-    let notices = items(thread, "system_notice").into_iter();
-    notices.map(|n| n["message"].as_str().unwrap()).collect()
 }
 
 /// The files the `n`th run changed.
@@ -287,6 +277,38 @@ async fn the_first_message_goes_to_the_cli_and_kilns_tools_answer_it() {
     assert_eq!(
         launch.args[4..],
         ["-c", "check_for_update_on_startup=false", "--", "mcp"]
+    );
+}
+
+#[tokio::test]
+async fn a_first_message_codex_never_got_goes_with_the_next_launch() {
+    let moved = |scene: &CodexCli| scene.machine.repo.path().with_extension("moved");
+    let cli = CodexCli::start().await;
+    let mut rpc = cli.harness.rpc().await;
+    cli.offered(&mut rpc).await;
+    std::fs::rename(cli.machine.repo.path(), moved(&cli)).unwrap();
+    let input = support::claude_cli::launch_input(
+        "c",
+        json!({"modelSelection": {"instanceId": "codex", "model": "gpt-6-luna"},
+               "initialMessage": "say hello"}),
+    );
+    let launched = rpc.ok("kiln.terminalThreads.launch", input).await;
+    assert!(launched["startError"].is_string(), "{launched}");
+    std::fs::rename(moved(&cli), cli.machine.repo.path()).unwrap();
+    let thread = launched["threadId"].as_str().unwrap().into();
+    let mut scene = Scene { cli, rpc, thread };
+
+    scene.resume().await;
+    let thread = scene.after(1).await;
+    assert_eq!(messages(&thread)[0], ("user", "say hello"));
+    scene.types("/quit").await;
+    scene.exited().await;
+    scene.resume().await;
+    let launch = scene.cli.launch(2).await;
+    assert!(
+        !launch.args.iter().any(|arg| arg == "--"),
+        "{:?}",
+        launch.args
     );
 }
 

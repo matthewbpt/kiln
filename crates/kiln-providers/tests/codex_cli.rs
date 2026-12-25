@@ -885,6 +885,51 @@ async fn closing_ends_the_turn_that_runs() {
     assert_eq!(codex.all("turn/interrupt").len(), 1);
 }
 
+/// The user typed a prompt, whose start is still being recorded: Codex has not been given it.
+async fn not_begun(codex: &Codex) -> (Terminal, String, Reported) {
+    let mut terminal = codex.open().await;
+    terminal.types("wait");
+    let reported = soon("the start", terminal.steps.recv()).await.unwrap();
+    let Step::StartTurn {
+        provider_turn_id, ..
+    } = &reported.step
+    else {
+        panic!("a start, not {:?}", reported.step);
+    };
+    let turn = provider_turn_id.clone();
+    (terminal, turn, reported)
+}
+
+#[tokio::test]
+async fn closing_ends_a_turn_codex_has_not_begun() {
+    let codex = Codex::new();
+    let (mut terminal, turn, _recording) = not_begun(&codex).await;
+
+    soon("the close", terminal.control.close()).await;
+
+    let end = terminal.reported_over().await;
+    assert_eq!(
+        (end.provider_turn_id, end.status),
+        (turn, TurnStatus::Interrupted)
+    );
+    assert!(codex.all("turn/start").is_empty());
+}
+
+#[tokio::test]
+async fn a_turn_codex_has_not_begun_fails_with_the_app_server() {
+    let codex = Codex::new();
+    let (mut terminal, turn, _recording) = not_begun(&codex).await;
+
+    codex.server.end();
+
+    let end = terminal.reported_over().await;
+    assert_eq!(
+        (end.provider_turn_id, end.status),
+        (turn, TurnStatus::Failed)
+    );
+    assert!(end.failure.is_some());
+}
+
 #[tokio::test]
 async fn the_reports_end_with_the_app_server() {
     let codex = Codex::new();

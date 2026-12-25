@@ -42,7 +42,7 @@ pub use search::{
 };
 pub use shell::SHELL_SCHEMA_VERSION;
 
-pub use terminal_threads::TerminalThread;
+pub use terminal_threads::{SessionClaim, TerminalThread};
 
 pub use telegram::{
     TelegramAccount, TelegramBot, TelegramButton, TelegramChoice, TelegramConfiguration,

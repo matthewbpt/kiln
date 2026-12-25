@@ -17,30 +17,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use kiln_protocol::ids::ThreadId;
 use kiln_protocol::orchestration::AppThread;
-use kiln_providers::cli::{
-    AttachCli, AttachedCli, CliControl, Owner, Owners, Reported, SessionChange, Step,
-};
-use kiln_providers::events::{
-    ChildRequestEvent, PrivateDetails, ProviderEvent, RuntimeRequest, RuntimeRequestStatus,
-};
+use kiln_providers::cli::{AttachCli, AttachedCli, CliControl, Reported, Step};
+use kiln_providers::events::{PrivateDetails, ProviderEvent, RuntimeRequestStatus};
 use kiln_providers::provider::RuntimeRequestResponse;
 use kiln_providers::transport::LaunchSpec;
+use kiln_store::SessionClaim;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::notices;
 use super::recording::{Recorder, Steps, Work};
 use crate::orchestrator::Orchestrator;
 use crate::providers::ProviderInstanceSpec;
 
 /// How often a stop is asked for until the provider takes it. It can't before the turn began.
 const ASK_AGAIN: Duration = Duration::from_millis(250);
-
-const SERVER_GONE: &str = "Codex's app-server stopped, so its CLI was closed. Resume this thread \
-to go on.";
 
 /// A CLI that runs, for what happens to its thread elsewhere.
 pub(super) struct Attached {
@@ -57,18 +51,6 @@ pub(super) struct Attached {
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The request an event is about.
-fn request_of(event: &ProviderEvent) -> Option<&RuntimeRequest> {
-    match event {
-        ProviderEvent::RuntimeRequestUpdated { runtime_request } => Some(runtime_request),
-        ProviderEvent::SubagentRequest { event, .. } => match &**event {
-            ChildRequestEvent::Request(request) => Some(request),
-            ChildRequestEvent::Item(_) => None,
-        },
-        _ => None,
-    }
 }
 
 impl Attached {
@@ -140,7 +122,7 @@ impl Attached {
                         over
                     });
                 }
-                if let Some(request) = request_of(event) {
+                if let Some(request) = event.request() {
                     let mut requests = locked(&self.requests);
                     if request.status == RuntimeRequestStatus::Pending {
                         requests.insert(request.id.clone(), request.private.clone());
@@ -187,18 +169,25 @@ pub(super) async fn begin(
     // Now, as nothing says so later: the provider named it.
     let thread_id = thread.id.clone();
     let stored = orchestrator
-        .blocking(move |store| store.set_terminal_session(&thread_id, &native_thread_id))
+        .blocking(move |store| store.claim_terminal_session(&thread_id, &native_thread_id))
         .await;
-    if let Err(error) = stored {
+    let refused = match stored {
+        Ok(SessionClaim::Claimed | SessionClaim::Kept) => None,
+        Ok(SessionClaim::Refused(owner)) => {
+            Some(format!("its conversation belongs to the thread {owner}"))
+        }
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(why) = refused {
         control.close().await;
-        return Err(error.to_string());
+        return Err(why);
     }
     let recordings = &orchestrator.inner.recordings;
     let (work, queue) = mpsc::unbounded_channel();
     let attached = Arc::new(Attached {
         control,
         work,
-        stop_limit: recordings.stop_limit(),
+        stop_limit: recordings.waits().stop,
         requests: Mutex::default(),
         turn: watch::Sender::new(None),
         stopping: Mutex::default(),
@@ -251,7 +240,9 @@ async fn pump(
         return;
     }
     // The CLI would wait for the server for ever.
-    let _ = attached.work.send(Work::Notice(SERVER_GONE.into()));
+    let _ = attached
+        .work
+        .send(Work::Notice(notices::SERVER_GONE.into()));
     orchestrator.inner.terminals.stop_agent(thread_id.as_str());
 }
 
@@ -271,66 +262,5 @@ impl Recording {
         recordings.attached(&self.thread_id, None);
         let _ = self.attached.work.send(Work::Over);
         let _ = self.recorder.await;
-    }
-}
-
-/// Whose conversations the native ids are, for a thread's CLI.
-pub(super) struct Conversations {
-    pub orchestrator: Orchestrator,
-    pub thread_id: ThreadId,
-}
-
-#[async_trait]
-impl Owners for Conversations {
-    async fn owner(&self, native_thread_id: &str) -> Owner {
-        let (id, ours) = (native_thread_id.to_owned(), self.thread_id.clone());
-        let owner = self
-            .orchestrator
-            .blocking(move |store| {
-                let threads = store.threads_in_conversation(&id)?;
-                if threads.is_empty() {
-                    return Ok(Owner::Nobody);
-                }
-                if threads.contains(&ours) {
-                    return Ok(Owner::ThisThread);
-                }
-                for thread in &threads {
-                    if thread.as_str().starts_with("thread:subagent:")
-                        && store
-                            .thread_shell(thread)?
-                            .is_some_and(|shell| shell.lineage.root_thread_id == ours)
-                    {
-                        return Ok(Owner::Subagent);
-                    }
-                }
-                Ok(Owner::AnotherThread)
-            })
-            .await;
-        owner.unwrap_or_else(|error| {
-            // Better than two threads in one conversation.
-            tracing::warn!(%error, "can't tell whose conversation the CLI wants to open");
-            Owner::AnotherThread
-        })
-    }
-}
-
-/// Shown when Codex goes on in another conversation.
-pub(super) fn changed(why: SessionChange) -> &'static str {
-    match why {
-        SessionChange::Cleared => {
-            "A new conversation was started in Codex (/new). This thread goes on with it: Codex \
-             no longer knows what is above."
-        }
-        SessionChange::Resumed => {
-            "Another conversation was opened in Codex (/resume). This thread goes on with that \
-             one, which may not include what is above. Turns it had elsewhere aren't shown here."
-        }
-        SessionChange::Lost => {
-            "Codex no longer has this thread's conversation, so it started a new one. It doesn't \
-             know what is above."
-        }
-        SessionChange::Other => {
-            "Codex went on in another conversation. This thread goes on with that one."
-        }
     }
 }

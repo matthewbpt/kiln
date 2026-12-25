@@ -28,8 +28,8 @@ use crate::background::WakeNotice;
 use crate::cli::{AttachCli, CliControl, Reported, SessionChange, Step};
 use crate::error::{ProviderError, Result};
 use crate::events::{
-    ChildRequestEvent, FailureClass, ProviderEvent, ProviderFailure, RuntimeRequestStatus,
-    ThreadDisposition, TurnStatus, TurnTerminal,
+    ChildRequestEvent, FailureClass, ProviderEvent, ProviderFailure, RuntimeRequest,
+    RuntimeRequestStatus, ThreadDisposition, TurnStatus, TurnTerminal,
 };
 use crate::provider::{NativeThread, RuntimeMode, RuntimeRequestResponse};
 
@@ -140,31 +140,36 @@ impl Actor {
                 }));
             }
             CliCommand::Refused(message) => {
-                let Some(asked) = following.asked.take() else {
-                    return;
-                };
-                self.instructions = asked.instructions;
-                self.emit(vec![ProviderEvent::TurnTerminal(TurnTerminal {
-                    provider_turn_id: asked.provider_turn_id,
-                    native_thread_id,
-                    status: TurnStatus::Failed,
-                    failure: Some(ProviderFailure {
-                        class: FailureClass::ProviderError,
-                        message,
-                        code: None,
-                        retryable: None,
-                        reset_at: None,
-                    }),
-                    thread_disposition: ThreadDisposition::Reusable,
-                    usage: None,
-                    native_turn_id: None,
-                })]);
+                self.never_began(TurnStatus::Failed, Some(message));
             }
             CliCommand::State(reply) => {
                 let busy = self.turn.is_some() || following.asked.is_some();
                 let _ = reply.send((busy, following.settings.clone()));
             }
         }
+    }
+
+    /// Ends the turn the CLI asked for, if Codex has not begun it: its start has been reported.
+    pub(super) fn never_began(&mut self, status: TurnStatus, why: Option<String>) {
+        let Some(asked) = self.cli.as_mut().and_then(|cli| cli.asked.take()) else {
+            return;
+        };
+        self.instructions = asked.instructions;
+        self.emit(vec![ProviderEvent::TurnTerminal(TurnTerminal {
+            provider_turn_id: asked.provider_turn_id,
+            native_thread_id: self.native_thread_id.clone(),
+            status,
+            failure: why.map(|message| ProviderFailure {
+                class: FailureClass::ProviderError,
+                message,
+                code: None,
+                retryable: None,
+                reset_at: None,
+            }),
+            thread_disposition: ThreadDisposition::Reusable,
+            usage: None,
+            native_turn_id: None,
+        })]);
     }
 
     /// Looks at a notification about the conversation itself before the turn does.
@@ -309,20 +314,19 @@ impl Actor {
                 .interrupted(std::slice::from_ref(&turn.turn_id))
         });
         for event in out {
-            let request = match &event {
-                ProviderEvent::RuntimeRequestUpdated { runtime_request } => Some(runtime_request),
-                ProviderEvent::TurnItemUpdated { turn_item }
-                    if is_request_item(&turn_item.kind) =>
-                {
-                    continue;
+            let its_item = match &event {
+                ProviderEvent::TurnItemUpdated { turn_item } => is_request_item(&turn_item.kind),
+                ProviderEvent::SubagentRequest { event, .. } => {
+                    matches!(&**event, ChildRequestEvent::Item(_))
                 }
-                ProviderEvent::SubagentRequest { event, .. } => match &**event {
-                    ChildRequestEvent::Request(request) => Some(request),
-                    ChildRequestEvent::Item(_) => continue,
-                },
-                _ => None,
+                _ => false,
             };
-            match request.filter(|request| request.status == RuntimeRequestStatus::Cancelled) {
+            if its_item {
+                continue;
+            }
+            let cancelled =
+                |request: &&RuntimeRequest| request.status == RuntimeRequestStatus::Cancelled;
+            match event.request().filter(cancelled) {
                 Some(request) => self.events.report(Reported {
                     step: Step::RequestOver {
                         request_id: request.id.clone(),

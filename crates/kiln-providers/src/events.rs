@@ -503,6 +503,18 @@ pub enum PrivateDetails {
 }
 
 impl ProviderEvent {
+    /// The permission request or question this is about, the thread's own or a subagent's.
+    pub fn request(&self) -> Option<&RuntimeRequest> {
+        match self {
+            Self::RuntimeRequestUpdated { runtime_request } => Some(runtime_request),
+            Self::SubagentRequest { event, .. } => match &**event {
+                ChildRequestEvent::Request(request) => Some(request),
+                ChildRequestEvent::Item(_) => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Attaches `details` to a request this event opens.
     pub(crate) fn telling(mut self, details: PrivateDetails) -> Self {
         if let Self::RuntimeRequestUpdated { runtime_request } = &mut self {

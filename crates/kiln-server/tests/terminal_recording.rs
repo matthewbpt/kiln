@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use kiln_server::ServerOptions;
 use serde_json::{Value, json};
-use support::Rpc;
 use support::claude_cli::{Asked, ClaudeCli, Launch};
 use support::fake_telegram::{FakeTelegram, TOKEN, message, press};
 use support::telegram::{OWNER, data, keyboard, labels, until};
+use support::{Rpc, notices, statuses};
 
 const ESC: &str = "\u{1b}";
 
@@ -81,7 +81,7 @@ impl Scene {
 
     /// [`Self::start`], where requests can be answered from elsewhere for this long.
     async fn answerable_for(hold: Duration) -> Self {
-        let tweak = |options: &mut ServerOptions| options.terminal_answer_hold = hold;
+        let tweak = |options: &mut ServerOptions| options.terminal_waits.answer = hold;
         Self::on(ClaudeCli::start_with(tweak).await).await
     }
 
@@ -218,13 +218,6 @@ impl Scene {
     fn write(&self, name: &str, text: &str) {
         std::fs::write(self.cli.repo.path().join(name), text).unwrap();
     }
-}
-
-fn statuses(thread: &Value) -> Vec<&str> {
-    let runs = thread["runs"].as_array().unwrap();
-    runs.iter()
-        .map(|run| run["status"].as_str().unwrap())
-        .collect()
 }
 
 /// Role, text and run of each message.
@@ -607,13 +600,6 @@ async fn unknown_and_broken_transcript_rows_are_ignored() {
     assert_eq!(statuses(&scene.now().await), ["running"]);
     add(format!("{end}\n").as_bytes());
     assert_eq!(statuses(&scene.after(1).await), ["interrupted"]);
-}
-
-fn notices(thread: &Value) -> Vec<&str> {
-    items(thread, "system_notice")
-        .iter()
-        .map(|notice| notice["message"].as_str().unwrap())
-        .collect()
 }
 
 #[tokio::test]
@@ -1264,7 +1250,7 @@ async fn unknown_fields_and_events_are_ignored() {
 #[tokio::test]
 async fn a_slow_server_does_not_hold_up_the_cli() {
     let hold = Duration::from_millis(700);
-    let cli = ClaudeCli::start_with(|options| options.terminal_hook_hold = hold).await;
+    let cli = ClaudeCli::start_with(|options| options.terminal_waits.start = hold).await;
     let git = |args: &[&str]| {
         let status = std::process::Command::new("git")
             .args(args)
@@ -1393,7 +1379,7 @@ async fn stop_types_nothing_when_no_turn_runs() {
 #[tokio::test]
 async fn a_cli_that_goes_on_after_a_stop_is_not_shown_as_stopped() {
     let limit = Duration::from_secs(2);
-    let cli = ClaudeCli::start_with(|options| options.terminal_stop_limit = limit).await;
+    let cli = ClaudeCli::start_with(|options| options.terminal_waits.stop = limit).await;
     let mut scene = Scene::on(cli).await;
     let session = scene.launch.option("--session-id").unwrap().to_owned();
     scene.title("◐ Work").await;
@@ -1484,7 +1470,7 @@ async fn with_telegram(bot: &FakeTelegram) -> Scene {
     let base = bot.base.clone();
     with_telegram_on(bot, |options| {
         options.telegram.api_base = base;
-        options.terminal_stop_limit = Duration::from_secs(2);
+        options.terminal_waits.stop = Duration::from_secs(2);
     })
     .await
 }
@@ -1618,7 +1604,7 @@ async fn telegram_takes_its_buttons_back_when_the_time_to_answer_runs_out() {
     let base = bot.base.clone();
     let mut scene = with_telegram_on(&bot, |options| {
         options.telegram.api_base = base;
-        options.terminal_answer_hold = Duration::from_secs(2);
+        options.terminal_waits.answer = Duration::from_secs(2);
     })
     .await;
     allow_approvals(&mut scene).await;
@@ -1652,7 +1638,7 @@ async fn telegram_tells_of_a_request_but_offers_no_answer() {
     let base = bot.base.clone();
     let cli = ClaudeCli::start_with(|options| {
         options.telegram.api_base = base;
-        options.terminal_answer_hold = Duration::ZERO;
+        options.terminal_waits.answer = Duration::ZERO;
     });
     let mut scene = Scene::on(cli.await).await;
     let last = || bot.sent().pop().unwrap().1;

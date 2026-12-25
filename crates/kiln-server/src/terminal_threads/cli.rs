@@ -13,9 +13,7 @@ use std::sync::Arc;
 use kiln_protocol::ids::ThreadId;
 use kiln_protocol::orchestration::AppThread;
 use kiln_providers::cli::AttachCli;
-use kiln_providers::provider::{
-    McpServerConfig, NativeThread, RuntimePolicy, TerminalLaunch, driver_kind,
-};
+use kiln_providers::provider::{McpServerConfig, NativeThread, RuntimePolicy, TerminalLaunch};
 use tokio::task::JoinSet;
 
 use crate::import::sessions::claude_transcript;
@@ -24,16 +22,10 @@ use crate::sessions::{interaction_mode, mcp_grant, provider_model_selection, run
 use crate::terminal::{AgentExit, AgentLaunch};
 
 use super::attached;
+use super::conversations::{self, Conversations};
+use super::notices::{self, cli_name};
 use super::recording::{self, Unfinished};
 use super::reopen;
-
-/// What the user knows the driver's CLI as. Clients call the terminal that too.
-pub(super) fn cli_name(driver: &str) -> &'static str {
-    match driver {
-        driver_kind::CODEX => "Codex",
-        _ => "Claude Code",
-    }
-}
 
 /// [`cli_name`] for a thread.
 pub(super) async fn cli_of(orchestrator: &Orchestrator, thread_id: &ThreadId) -> &'static str {
@@ -131,11 +123,11 @@ impl From<String> for StartError {
     }
 }
 
-/// Starts the thread's CLI in its reserved terminal, in the conversation the thread is in.
+/// Starts the thread's CLI in its reserved terminal, in the conversation the thread is in. It is
+/// given the thread's first message until it has taken it.
 pub(super) async fn start(
     orchestrator: &Orchestrator,
     thread_id: &ThreadId,
-    first_prompt: Option<String>,
 ) -> Result<(), StartError> {
     // Held until the CLI runs, so that archiving or deleting the thread cannot miss it, and two
     // clients cannot start two.
@@ -165,7 +157,14 @@ pub(super) async fn start(
             .map_err(|error| error.to_string())?,
     };
     let attaches = provider.instance.cli_attaches();
-    let native_thread = conversation(orchestrator, thread_id, instance_id, attaches).await?;
+    let (native_thread, first_prompt) =
+        conversation(orchestrator, thread_id, instance_id, attaches).await?;
+    let (NativeThread::Start(session_id) | NativeThread::Resume(session_id)) = &native_thread;
+    let session_id = session_id.clone();
+    if let Some(visitor) = conversations::open_elsewhere(orchestrator, thread_id, &session_id).await
+    {
+        return Err(notices::occupied(&visitor).into());
+    }
     let files = private_dir(&orchestrator.inner.home)
         .map_err(|error| format!("Could not make a folder for the launch: {error}"))?;
     let (mcp, token) = mcp_server(orchestrator, &thread).unzip();
@@ -175,8 +174,6 @@ pub(super) async fn start(
         runtime_mode: runtime_mode(thread.runtime_mode),
         interaction_mode: interaction_mode(thread.interaction_mode),
     };
-    let (NativeThread::Start(session_id) | NativeThread::Resume(session_id)) = &native_thread;
-    let session_id = session_id.clone();
     let (mut recording, spec) = if attaches {
         let input = AttachCli {
             thread_id: thread.id.to_string(),
@@ -189,8 +186,8 @@ pub(super) async fn start(
             mcp,
             instructions,
             private_dir: files.path().to_owned(),
-            hold: recordings.hold(),
-            owners: Arc::new(attached::Conversations {
+            hold: recordings.waits().start,
+            owners: Arc::new(Conversations {
                 orchestrator: orchestrator.clone(),
                 thread_id: thread.id.clone(),
             }),
@@ -261,34 +258,39 @@ pub(super) async fn start(
     Ok(())
 }
 
-/// The conversation the thread is in. Claude keeps one from its first prompt on: before that there
-/// is nothing to resume, and after it the id cannot be used for a new one. A provider whose CLI
-/// `attaches` names its conversations itself: there is none before the first launch.
+/// The conversation the thread is in, and the first message if the CLI is still to be given it.
+/// Claude keeps a conversation from its first prompt on: before that there is nothing to resume, and
+/// after it the id cannot be used for a new one. A provider whose CLI `attaches` names its
+/// conversations itself: there is none before the first launch.
 async fn conversation(
     orchestrator: &Orchestrator,
     thread_id: &ThreadId,
     instance_id: &str,
     attaches: bool,
-) -> Result<NativeThread, String> {
+) -> Result<(NativeThread, Option<String>), String> {
     let id = thread_id.clone();
-    let session = orchestrator
+    let thread = orchestrator
         .blocking(move |store| store.terminal_thread(&id))
         .await
         .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("Thread {thread_id} is a Chat thread."))?
-        .native_session_id;
+        .ok_or_else(|| format!("Thread {thread_id} is a Chat thread."))?;
+    let first_message = thread.first_message;
     if attaches {
-        return Ok(if session.is_empty() {
-            NativeThread::Start(session)
-        } else {
-            NativeThread::Resume(session)
-        });
+        let native_thread = match thread.native_session_id {
+            Some(session) => NativeThread::Resume(session),
+            None => NativeThread::start_new(),
+        };
+        return Ok((native_thread, first_message));
     }
+    let session = thread
+        .native_session_id
+        .ok_or_else(|| format!("Thread {thread_id} has no conversation."))?;
     let saved = claude_transcript(orchestrator, instance_id, &session).await;
     Ok(if saved.is_some() {
-        NativeThread::Resume(session)
+        // It took the message, even if no hook said so.
+        (NativeThread::Resume(session), None)
     } else {
-        NativeThread::Start(session)
+        (NativeThread::Start(session), first_message)
     })
 }
 

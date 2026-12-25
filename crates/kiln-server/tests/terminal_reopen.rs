@@ -8,8 +8,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use support::Rpc;
 use support::claude_cli::{ClaudeCli, Launch, Machine};
+use support::{Rpc, notices, statuses};
 
 /// Long enough for a CLI that should not have come back to have done so.
 const QUIET: Duration = Duration::from_millis(700);
@@ -63,19 +63,6 @@ async fn when(cli: &ClaudeCli, thread: &str, ready: impl Fn(&Value) -> bool) -> 
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-}
-
-fn notices(thread: &Value) -> Vec<&str> {
-    let items = thread["turnItems"].as_array().unwrap().iter();
-    items
-        .filter(|item| item["type"] == "system_notice")
-        .map(|item| item["message"].as_str().unwrap())
-        .collect()
-}
-
-fn statuses(thread: &Value) -> Vec<&str> {
-    let runs = thread["runs"].as_array().unwrap().iter();
-    runs.map(|run| run["status"].as_str().unwrap()).collect()
 }
 
 /// Waits until the thread's CLI has ended, and returns its terminal.

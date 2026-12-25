@@ -25,7 +25,7 @@ use kiln_protocol::orchestration::{
 };
 use kiln_protocol::time::Timestamp;
 use kiln_providers::error::{ProviderError, Result};
-use kiln_providers::events::{ChildRequestEvent, PrivateDetails, ProviderEvent};
+use kiln_providers::events::{PrivateDetails, ProviderEvent};
 use kiln_providers::models::ModelSelection;
 use kiln_providers::provider::{
     McpServerConfig, NativeThread, OpenSessionInput, ProviderSession, RuntimePolicy,
@@ -36,12 +36,15 @@ use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 
 use crate::orchestrator::{EventMapper, Orchestrator, failure};
+use crate::terminal_turns::Outside;
 use crate::{terminal_threads, terminal_turns};
 
 /// What the runs of a provider that ended by itself fail with.
 const ENDED_MID_TURN: &str = "The provider session ended before the turn finished.";
 
 const TERMINAL_TURNS_INCLUDED: &str = "Turns added to this conversation outside Kiln, for example in a terminal, were included. They are not shown in this thread.";
+
+const TERMINAL_TURNS_LEFT_BEHIND: &str = "Turns added to this conversation outside Kiln, for example in a terminal, are not part of it any more: Claude went on here without them, for example when background work reported back. It does not know what was said in them.";
 
 /// What a message fails with when the reopen it needs would end background work.
 const TERMINAL_TURNS_WOULD_END_WORK: &str = "This was not sent. Turns were added to this conversation outside Kiln, for example in a terminal, and including them would end the background work still running here. Send your message again to end it and carry on with those turns.";
@@ -217,13 +220,8 @@ impl Sessions {
 
     /// Keeps what `event` says privately about a request, if anything.
     fn remember(&self, session: &ProviderSessionId, event: &ProviderEvent) {
-        let request = match event {
-            ProviderEvent::RuntimeRequestUpdated { runtime_request } => runtime_request,
-            ProviderEvent::SubagentRequest { event, .. } => match &**event {
-                ChildRequestEvent::Request(request) => request,
-                ChildRequestEvent::Item(_) => return,
-            },
-            _ => return,
+        let Some(request) = event.request() else {
+            return;
         };
         if let Some(details) = &request.private {
             self.private.lock().unwrap().insert(
@@ -444,11 +442,29 @@ pub(crate) async fn run_turn(
         projection
     };
     // A wake shows what the open session already did, so it stays as it is.
-    let terminal_head = if wake {
-        None
+    let Outside {
+        resume_at: terminal_head,
+        left_behind,
+    } = if wake {
+        Outside::default()
     } else {
-        terminal_turns::resume_point(orchestrator, for_session, run).await
+        terminal_turns::find(orchestrator, for_session, run).await
     };
+    if !wake
+        && let Some(session) = native_session_id(for_session, run)
+        && let Some(visitor) =
+            terminal_threads::open_elsewhere(orchestrator, thread_id, &session).await
+    {
+        let why = format!(
+            "This was not sent. This conversation is open in the terminal of the thread \
+             “{visitor}”, and what it does there would be lost. Exit the CLI there, or open \
+             another conversation in it, then send your message again."
+        );
+        return orchestrator
+            .fail_run(thread_id, run_id.clone(), &why)
+            .await
+            .map_err(|error| error.to_string());
+    }
     let ends_work = terminal_head.is_some() && open_session_works(orchestrator, for_session, run);
     if ends_work && !warned(orchestrator, for_session, run) {
         return orchestrator
@@ -549,6 +565,17 @@ pub(crate) async fn run_turn(
         )
         .await;
     }
+    if left_behind {
+        notice(
+            orchestrator,
+            thread_id,
+            run,
+            terminal_turns::LEFT_BEHIND_NOTICE,
+            "warning",
+            TERMINAL_TURNS_LEFT_BEHIND,
+        )
+        .await;
+    }
     if let Some(head) = terminal_head {
         // The conversation stands there from now on, even if this turn adds nothing to it.
         let input = ProviderInput::TurnCursor {
@@ -573,7 +600,7 @@ pub(crate) async fn run_turn(
             orchestrator,
             thread_id,
             run,
-            "terminal-turns",
+            terminal_turns::INCLUDED_NOTICE,
             "info",
             &message,
         )

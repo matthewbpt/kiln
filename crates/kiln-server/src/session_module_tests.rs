@@ -1017,7 +1017,8 @@ async fn no_session_is_opened_for_a_terminal_thread() {
         .commit(kiln_store::Commit {
             terminal_thread: Some(kiln_store::TerminalThread {
                 thread_id: "thread-1".into(),
-                native_session_id: "session-1".into(),
+                native_session_id: Some("session-1".into()),
+                first_message: None,
             }),
             ..Default::default()
         })

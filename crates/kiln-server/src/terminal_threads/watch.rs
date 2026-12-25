@@ -27,8 +27,6 @@ const POLL: Duration = Duration::from_millis(250);
 const LOOK: Duration = Duration::from_secs(3);
 /// The most read at once. Of more than that, only the end can matter.
 const MOST: u64 = 4 * 1024 * 1024;
-/// How long the CLI has to stop a turn before the user is told that it did not, by default.
-pub(crate) const STOP_LIMIT: Duration = Duration::from_secs(10);
 /// How long after an Esc the next one follows, if Claude still works on the turn. A stop shows in
 /// the title and the transcript well before.
 const PRESS_AGAIN: Duration = Duration::from_millis(1500);

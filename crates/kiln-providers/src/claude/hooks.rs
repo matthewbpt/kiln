@@ -20,7 +20,8 @@ use super::hook_subagents::{Subagents, notifications};
 use super::requests::Requests;
 pub use super::requests::answer;
 use super::subagents::{AGENT_TOOL, task_item_id};
-use super::transcript::{self, RowKind};
+use super::text;
+use super::transcript::{self, Kind};
 use super::turn::{tool_item_kind, tool_result_text};
 use crate::background::WakeNotice;
 pub use crate::cli::{SessionChange, Step};
@@ -124,6 +125,8 @@ pub struct HookReader {
     launched: DateTime<Utc>,
     /// The conversation the CLI is in.
     session_id: String,
+    /// It has left that one, for another that no hook has named yet.
+    between: bool,
     /// Why it last left one, as its `SessionEnd` hook says.
     left: SessionChange,
     /// A hook has arrived.
@@ -144,10 +147,6 @@ pub struct HookReader {
     subagents: Subagents,
 }
 
-pub(super) fn text(payload: &Value, key: &str) -> Option<String> {
-    payload[key].as_str().map(str::to_owned)
-}
-
 /// Whether the title shows Claude at work, or idle: finished, or waiting for the user. `None`:
 /// it does not say.
 fn shows_working(title: &str) -> Option<bool> {
@@ -165,6 +164,7 @@ impl HookReader {
         HookReader {
             launched,
             session_id,
+            between: false,
             left: SessionChange::Other,
             heard: false,
             told: false,
@@ -176,6 +176,11 @@ impl HookReader {
             queued: Vec::new(),
             subagents: Subagents::default(),
         }
+    }
+
+    /// The conversation the CLI is in, as far as its hooks have told.
+    pub fn session(&self) -> Option<&str> {
+        (!self.between).then_some(&self.session_id)
     }
 
     /// Where a row that matters now would be written.
@@ -200,12 +205,9 @@ impl HookReader {
     /// Reads new lines of the transcript. A line may be given twice.
     pub fn transcript(&mut self, lines: &[u8]) -> Vec<Step> {
         let mut out = Vec::new();
-        for row in lines
-            .split(|byte| *byte == b'\n')
-            .filter_map(transcript::read)
-        {
+        for row in transcript::rows(lines) {
             match row.kind {
-                RowKind::Interrupted => {
+                Kind::Stopped { .. } => {
                     let of_turn =
                         |turn: &Turn| turn.prompt_id.is_some() && turn.prompt_id == row.prompt_id;
                     if self.turn.as_ref().is_some_and(of_turn) {
@@ -214,13 +216,14 @@ impl HookReader {
                 }
                 // Claude waits for the prompt's hook before it writes the row. An older one is
                 // from an earlier launch of the session.
-                RowKind::Prompt => {
+                Kind::Prompt { typed: true } => {
                     let new = row.written.is_some_and(|written| written >= self.launched);
                     if new && !self.heard && !self.told {
                         self.told = true;
                         out.push(Step::NotReporting);
                     }
                 }
+                _ => {}
             }
         }
         out
@@ -347,6 +350,7 @@ impl HookReader {
             self.transcript = Some(path.into());
         }
         self.follow_session(payload, out);
+        self.between = name == "SessionEnd";
         let manual = payload["trigger"] == "manual";
         match name {
             "UserPromptSubmit" => {

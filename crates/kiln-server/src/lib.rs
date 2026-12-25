@@ -108,6 +108,7 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 pub const DEFAULT_PORT: u16 = 3774;
 pub use home::{HOME_ENV, default_home, env_var};
 pub use tailnet::TailscaleOptions;
+pub use terminal_threads::TerminalWaits;
 
 /// The log filter for Kiln's binaries: `RUST_LOG`, else `default`.
 pub fn log_filter(default: &str) -> tracing_subscriber::EnvFilter {
@@ -197,12 +198,8 @@ pub struct ServerOptions {
     pub telegram: telegram::Options,
     /// How long one settle script holds the server-wide settle slot before the next may start.
     pub settle_script_slot_timeout: Duration,
-    /// The longest a Terminal thread's CLI waits for Kiln at the start of a turn.
-    pub terminal_hook_hold: Duration,
-    /// How long a request of a Terminal thread's CLI can be answered from elsewhere.
-    pub terminal_answer_hold: Duration,
-    /// How long a Terminal thread's CLI has to stop a turn before the user is told it did not.
-    pub terminal_stop_limit: Duration,
+    /// How long Kiln and the CLIs of Terminal threads wait for each other.
+    pub terminal_waits: TerminalWaits,
     /// After a restart, how long the CLI of a Terminal thread is taken to be starting: only a few
     /// start at the same time.
     pub terminal_reopen_pause: Duration,
@@ -246,9 +243,7 @@ impl ServerOptions {
             scheduler: None,
             telegram: telegram::Options::default(),
             settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
-            terminal_hook_hold: terminal_threads::HOLD,
-            terminal_answer_hold: terminal_threads::ANSWER_HOLD,
-            terminal_stop_limit: terminal_threads::STOP_LIMIT,
+            terminal_waits: TerminalWaits::default(),
             terminal_reopen_pause: terminal_threads::REOPEN_PAUSE,
             terminal_env: None,
             usage_roots: None,
@@ -585,9 +580,7 @@ impl App {
         terminal_threads::remove_stale_files(&self.state.home);
         let hooks = terminal_threads::listen_for_hooks(
             &orchestrator,
-            self.options.terminal_hook_hold,
-            self.options.terminal_answer_hold,
-            self.options.terminal_stop_limit,
+            self.options.terminal_waits,
             self.state.shutdown.clone(),
         )
         .await
