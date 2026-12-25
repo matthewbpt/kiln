@@ -809,6 +809,36 @@ fn a_request_that_takes_no_answer_from_here_keeps_the_reason() {
     assert_eq!(unanswerable.as_deref(), Some("Answer it there."));
 }
 
+#[test]
+fn a_request_tells_whether_a_subagent_asks() {
+    let asked_under = |parent: &str| {
+        let mut value = serde_json::to_value(approval_projection("pending", None)).unwrap();
+        let thread = value["thread"]["id"].clone();
+        value["nodes"] = json!([{
+            "id": "node-1", "threadId": thread, "runId": null, "parentNodeId": parent,
+            "rootNodeId": "root", "kind": "approval_request", "status": "waiting",
+            "countsForRun": false, "providerThreadId": null, "providerTurnId": null,
+            "nativeItemRef": null, "runtimeRequestId": "req-1", "checkpointScopeId": null,
+            "startedAt": null, "completedAt": null,
+        }]);
+        value["subagents"] = json!([{
+            "id": "helper", "threadId": thread, "runId": null, "parentNodeId": "root",
+            "origin": "provider_native", "createdBy": "agent", "driver": "claudeAgent",
+            "providerInstanceId": "claudeAgent", "providerThreadId": null, "childThreadId": null,
+            "nativeTaskRef": null, "prompt": "", "title": null, "model": null,
+            "status": "running", "result": null, "startedAt": null, "completedAt": null,
+            "updatedAt": "2026-11-28T20:37:23.185Z",
+        }]);
+        let items = transcript(&serde_json::from_value(value).unwrap());
+        match &items[0].kind {
+            ItemKind::Approval { by_subagent, .. } => *by_subagent,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(asked_under("helper"));
+    assert!(!asked_under("root"));
+}
+
 // ---- commands ----------------------------------------------------------------------------
 
 fn codex(model: &str) -> ModelSelection {
@@ -1190,6 +1220,7 @@ fn a_pending_user_input_request_is_a_question_with_its_options() {
         answers,
         by_message,
         unanswerable: None,
+        by_subagent: false,
     } = &item.kind
     else {
         panic!("{item:?}")

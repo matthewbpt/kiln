@@ -120,7 +120,7 @@ pub use tasks::{
     RemoteTask, Task, TaskCounts, TaskDetail, TaskStatus, TaskTreeInfo, compact_duration,
     detail_preview, display_title, elapsed_label, summarize_tasks,
 };
-pub use terminal_threads::CliStatus;
+pub use terminal_threads::ProgramStatus;
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
 

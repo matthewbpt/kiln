@@ -696,6 +696,7 @@ fn asked(unanswerable: Option<&str>) -> [ItemKind; 2] {
         options: Vec::new(),
         state: ApprovalState::Pending,
         unanswerable: unanswerable.map(str::to_owned),
+        by_subagent: false,
     };
     let option = |label: &str| QuestionOption {
         label: label.into(),
@@ -718,6 +719,7 @@ fn asked(unanswerable: Option<&str>) -> [ItemKind; 2] {
         answers: Vec::new(),
         by_message: false,
         unanswerable: unanswerable.map(str::to_owned),
+        by_subagent: false,
     };
     [approval, question]
 }
@@ -799,6 +801,41 @@ fn a_request_of_the_cli_shows_where_to_answer_it_and_no_buttons(cx: &mut TestApp
             assert!(ws.state().pending_question().is_none());
         });
     }
+}
+
+/// Claude draws a subagent's prompt only after a key press, so the row under the terminal tells.
+#[gpui_kit::test]
+fn the_terminal_says_that_a_subagent_waits(cx: &mut TestAppContext) {
+    let (window, _, _, _, pushed) = terminal_thread(cx);
+    running(cx, "> ");
+    let by = |mut kind: ItemKind, subagent: bool| {
+        if let ItemKind::Approval { by_subagent, .. } | ItemKind::Question { by_subagent, .. } =
+            &mut kind
+        {
+            *by_subagent = subagent;
+        }
+        kind
+    };
+    // The thread's own prompt is in the terminal already.
+    let [approval, question] = asked(None);
+    ask(cx, window, &pushed, by(approval.clone(), false));
+    assert!(!shown(cx, window, "cli-notice"));
+
+    ask(cx, window, &pushed, by(approval, true));
+    assert!(says(
+        cx,
+        window,
+        "A subagent is waiting for approval. Press a key in the terminal to see it, or answer in \
+         Conversation."
+    ));
+    assert!(!shown(cx, window, "resume-cli"));
+    ask(cx, window, &pushed, by(question, true));
+    assert!(says(cx, window, "A subagent is waiting for an answer."));
+
+    // After the key press it is in the terminal, and only there.
+    let [shown_there, _] = asked(Some("Open its terminal to answer."));
+    ask(cx, window, &pushed, by(shown_there, true));
+    assert!(!shown(cx, window, "cli-notice"));
 }
 
 #[gpui_kit::test]

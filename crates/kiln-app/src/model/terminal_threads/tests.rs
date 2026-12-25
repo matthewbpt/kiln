@@ -2,7 +2,7 @@ use kiln_protocol::terminal_thread::Support;
 use serde_json::json;
 
 use super::super::*;
-use super::CliStatus;
+use super::ProgramStatus;
 
 fn env(id: &str, drivers: Option<&[&str]>) -> Environment {
     Environment {
@@ -251,13 +251,13 @@ fn a_thread_launched_here_is_known_to_run_in_the_terminal_without_asking() {
     assert!(s.shows_terminal(&thread_id));
     assert_eq!(surface_reads(&mut s), 0);
     // Making the worktree can take a while: no "isn't running" meanwhile.
-    let starting = s.cli_notice(&thread_id, CliStatus::Missing).unwrap();
+    let starting = s.cli_notice(&thread_id, ProgramStatus::Missing).unwrap();
     assert!(starting.contains("Starting Claude Code"), "{starting}");
     s.apply(Update::CliLaunched {
         thread_id: thread_id.clone(),
         start_error: Some("no such folder".into()),
     });
-    let failed = s.cli_notice(&thread_id, CliStatus::Missing).unwrap();
+    let failed = s.cli_notice(&thread_id, ProgramStatus::Missing).unwrap();
     assert!(failed.contains("did not start: no such folder"), "{failed}");
 }
 
@@ -333,13 +333,13 @@ fn an_exit_before_the_first_prompt_explains_the_trust_question() {
         thread_id: id.clone(),
         surface: Some(Surface::Terminal),
     });
-    assert_eq!(s.cli_notice(&id, CliStatus::Running), None);
-    let refused = CliStatus::Exited { failed: true };
+    assert_eq!(s.cli_notice(&id, ProgramStatus::Running), None);
+    let refused = ProgramStatus::Exited { failed: true };
     let notice = s.cli_notice(&id, refused).unwrap();
     assert!(notice.contains("“No, exit”"), "{notice}");
     assert!(notice.contains("trust"), "{notice}");
     // "No, exit" is a failure to Claude; leaving with `/exit` is not.
-    let left = s.cli_notice(&id, CliStatus::Exited { failed: false });
+    let left = s.cli_notice(&id, ProgramStatus::Exited { failed: false });
     assert_eq!(left.unwrap(), "Claude Code has exited.");
     // Once it has taken a prompt, the question was answered.
     let mut prompted = shell(&id, "p");
@@ -396,7 +396,7 @@ fn an_archived_threads_cli_is_not_offered_to_be_resumed() {
         thread_id: id.clone(),
         surface: Some(Surface::Terminal),
     });
-    let exited = CliStatus::Exited { failed: false };
+    let exited = ProgramStatus::Exited { failed: false };
     assert!(s.can_resume_cli(&id, exited));
     s.archive_thread(&id);
     assert!(!s.can_resume_cli(&id, exited));

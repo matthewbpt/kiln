@@ -17,7 +17,7 @@ use super::linked::read_only_composer_bar;
 use super::settings::{heading, hint};
 use super::terminal_pane::{PaneEvent, TerminalPane};
 use crate::backend::TerminalRequest;
-use crate::model::{CliStatus, Surface, ThreadId};
+use crate::model::{ProgramStatus, Surface, ThreadId};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 /// A Terminal thread's CLI, as this window shows it.
@@ -346,7 +346,7 @@ impl Workspace {
         // Ended or not, it stays: its last output and why it ended are worth reading.
         let id = thread.clone();
         let subscription = cx.subscribe(&pane, move |this, pane, _: &PaneEvent, cx| {
-            if pane.read(cx).status() == CliStatus::Running {
+            if pane.read(cx).status() == ProgramStatus::Running {
                 this.state.cli_runs(&id);
             }
             cx.notify();

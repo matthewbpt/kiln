@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
-    AppState, Command, ConnectionState, EnvironmentId, ProviderKind, Surface, ThreadId,
-    ThreadStatus,
+    AppState, ApprovalState, Command, ConnectionState, EnvironmentId, ItemKind, ProviderKind,
+    QuestionState, Surface, ThreadId, ThreadStatus,
 };
 
 /// What the app knows of the threads' surfaces.
@@ -69,9 +69,9 @@ impl TerminalThreads {
     }
 }
 
-/// How the CLI in a Terminal thread's terminal is doing, as its stream tells.
+/// How the program in a terminal is doing, as its stream tells: a Terminal thread's CLI or a shell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CliStatus {
+pub enum ProgramStatus {
     /// The server has not answered yet.
     #[default]
     Connecting,
@@ -210,10 +210,10 @@ impl AppState {
     }
 
     /// Whether **Resume** is offered: the CLI is not running, and nobody here is starting it.
-    pub fn can_resume_cli(&self, id: &ThreadId, status: CliStatus) -> bool {
+    pub fn can_resume_cli(&self, id: &ThreadId, status: ProgramStatus) -> bool {
         let ended = match status {
-            CliStatus::Connecting | CliStatus::Running => false,
-            CliStatus::Exited { .. } | CliStatus::Failed | CliStatus::Missing => true,
+            ProgramStatus::Connecting | ProgramStatus::Running => false,
+            ProgramStatus::Exited { .. } | ProgramStatus::Failed | ProgramStatus::Missing => true,
         };
         ended
             && self.runs_in_terminal(id)
@@ -277,26 +277,57 @@ impl AppState {
                 .is_some_and(|(support, instance)| support.drivers.contains(&instance.driver))
     }
 
-    /// What to say beside the terminal while its CLI is not running.
-    pub fn cli_notice(&self, id: &ThreadId, status: CliStatus) -> Option<String> {
+    /// What to say beside the terminal: why its CLI is not running, or what it does not show.
+    pub fn cli_notice(&self, id: &ThreadId, status: ProgramStatus) -> Option<String> {
         let name = self.cli_name(id);
         let known = &self.terminal_threads;
         match status {
-            CliStatus::Running => None,
+            ProgramStatus::Running => self.subagent_waits(id),
             _ if known.launching.contains(id) => Some(format!("Starting {name}…")),
-            CliStatus::Connecting => None,
+            ProgramStatus::Connecting => None,
             _ if known.start_errors.contains_key(id) => {
                 Some(format!("{name} did not start: {}", known.start_errors[id]))
             }
-            CliStatus::Missing => Some(format!("{name} is not running.")),
-            CliStatus::Failed => Some(format!("{name} did not start.")),
-            CliStatus::Exited { failed: true } if self.closed_before_a_prompt(id) => Some(format!(
-                "{name} closed before its first prompt. If it asked whether you trust this \
+            ProgramStatus::Missing => Some(format!("{name} is not running.")),
+            ProgramStatus::Failed => Some(format!("{name} did not start.")),
+            ProgramStatus::Exited { failed: true } if self.closed_before_a_prompt(id) => {
+                Some(format!(
+                    "{name} closed before its first prompt. If it asked whether you trust this \
                  folder, “No, exit” was preselected: choose “Yes, I trust this folder” before \
                  you press Enter."
-            )),
-            CliStatus::Exited { .. } => Some(format!("{name} has exited.")),
+                ))
+            }
+            ProgramStatus::Exited { .. } => Some(format!("{name} has exited.")),
         }
+    }
+
+    /// That a subagent of Claude's asks something its CLI does not show: it draws that prompt only
+    /// once the server lets go of the request, which a key press in the terminal makes it do.
+    fn subagent_waits(&self, id: &ThreadId) -> Option<String> {
+        let thread = self.threads.get(id)?;
+        if thread.model.provider != ProviderKind::ClaudeAgent {
+            return None;
+        }
+        let items = self.transcripts.get(id)?.items();
+        let wanted = items.iter().find_map(|item| match &item.kind {
+            ItemKind::Approval {
+                state: ApprovalState::Pending,
+                unanswerable: None,
+                by_subagent: true,
+                ..
+            } => Some("approval"),
+            ItemKind::Question {
+                state: QuestionState::Pending,
+                unanswerable: None,
+                by_subagent: true,
+                ..
+            } => Some("an answer"),
+            _ => None,
+        })?;
+        Some(format!(
+            "A subagent is waiting for {wanted}. Press a key in the terminal to see it, or answer \
+             in Conversation."
+        ))
     }
 
     /// Whether Claude's CLI, now closed, never took a prompt. Each prompt is recorded as a run.

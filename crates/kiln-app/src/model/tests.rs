@@ -88,6 +88,7 @@ fn approval(id: &str, request: &str) -> TranscriptItem {
             options: Vec::new(),
             state: ApprovalState::Pending,
             unanswerable: None,
+            by_subagent: false,
         },
     )
 }
@@ -900,6 +901,7 @@ fn question_item(id: &str, request: &str) -> TranscriptItem {
             answers: Vec::new(),
             by_message: false,
             unanswerable: None,
+            by_subagent: false,
         },
     )
 }

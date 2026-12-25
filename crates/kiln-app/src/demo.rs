@@ -1698,6 +1698,7 @@ async fn fake_turn(
                     options: Vec::new(),
                     state: ApprovalState::Pending,
                     unanswerable: None,
+                    by_subagent: false,
                 },
             }),
         });
@@ -2127,7 +2128,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 app_name: None,
                 options: Vec::new(),
                 state: ApprovalState::Pending,
- unanswerable: None,
+                unanswerable: None,
+                by_subagent: false,
             },
         ),
     ];
@@ -2157,7 +2159,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 request_id: RequestId::new("req-question"),
                 state: QuestionState::Pending,
                 by_message: false,
-unanswerable: None,
+                unanswerable: None,
+                by_subagent: false,
                 answers: Vec::new(),
                 questions: vec![
                     Question {

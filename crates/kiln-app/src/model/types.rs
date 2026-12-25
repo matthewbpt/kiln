@@ -600,6 +600,8 @@ pub enum ItemKind {
         state: ApprovalState,
         /// Why it can't be answered from here.
         unanswerable: Option<String>,
+        /// A subagent asks, not the thread's own agent.
+        by_subagent: bool,
     },
     /// The agent asks the user one or more questions (`user_input_request`).
     Question {
@@ -613,6 +615,8 @@ pub enum ItemKind {
         by_message: bool,
         /// Why it can't be answered from here.
         unanswerable: Option<String>,
+        /// A subagent asks, not the thread's own agent.
+        by_subagent: bool,
     },
     Plan {
         steps: Vec<PlanStep>,

@@ -16,7 +16,7 @@ use kiln_terminal::{
     SpawnOptions, Terminal, TerminalEvent, Underline as CellUnderline,
 };
 
-use crate::model::CliStatus;
+use crate::model::ProgramStatus;
 use crate::terminal::boxdraw;
 use crate::terminal::keys::{KeyAction, classify};
 use crate::terminal::paint::{RenderCache, RowPaint};
@@ -74,7 +74,7 @@ pub struct TerminalPane {
     scroll_remainder: f32,
     /// Set for a terminal whose process runs on a server.
     remote: Option<RemoteSide>,
-    status: CliStatus,
+    status: ProgramStatus,
     add_to_chat: bool,
     _reader: Task<()>,
     _input: Option<Task<()>>,
@@ -151,7 +151,7 @@ impl TerminalPane {
             bounds: Rc::default(),
             scroll_remainder: 0.,
             remote: None,
-            status: CliStatus::default(),
+            status: ProgramStatus::default(),
             add_to_chat: true,
             _reader: reader,
             _input: None,
@@ -226,7 +226,7 @@ impl TerminalPane {
                 RemoteEvent::Stream(event) => apply_remote(&mut self.term, event),
             };
             if let Some(status) = status_after(event) {
-                if status == CliStatus::Running {
+                if status == ProgramStatus::Running {
                     self.exited = None;
                 }
                 self.status = status;
@@ -237,7 +237,7 @@ impl TerminalPane {
     }
 
     /// How the program of a server-side terminal is doing.
-    pub fn status(&self) -> CliStatus {
+    pub fn status(&self) -> ProgramStatus {
         self.status
     }
 
@@ -535,22 +535,22 @@ impl Focusable for TerminalPane {
 }
 
 /// What an event says of the program, if anything.
-fn status_after(event: &RemoteEvent) -> Option<CliStatus> {
+fn status_after(event: &RemoteEvent) -> Option<ProgramStatus> {
     use kiln_protocol::terminal::{
         TerminalAttachStreamEvent as Event, TerminalSessionStatus as Status,
     };
-    let ended = |code: Option<i32>, signal: Option<i32>| CliStatus::Exited {
+    let ended = |code: Option<i32>, signal: Option<i32>| ProgramStatus::Exited {
         failed: code.unwrap_or(0) != 0 || signal.unwrap_or(0) != 0,
     };
     let RemoteEvent::Stream(event) = event else {
-        return Some(CliStatus::Missing);
+        return Some(ProgramStatus::Missing);
     };
     match &**event {
         Event::Snapshot { snapshot } | Event::Restarted { snapshot } => {
             Some(match snapshot.status {
-                Status::Starting | Status::Running => CliStatus::Running,
+                Status::Starting | Status::Running => ProgramStatus::Running,
                 Status::Exited => ended(snapshot.exit_code, snapshot.exit_signal),
-                Status::Error => CliStatus::Failed,
+                Status::Error => ProgramStatus::Failed,
             })
         }
         Event::Exited {
@@ -558,8 +558,8 @@ fn status_after(event: &RemoteEvent) -> Option<CliStatus> {
             exit_signal,
             ..
         } => Some(ended(*exit_code, *exit_signal)),
-        Event::Closed { .. } => Some(CliStatus::Exited { failed: false }),
-        Event::Error { .. } => Some(CliStatus::Failed),
+        Event::Closed { .. } => Some(ProgramStatus::Exited { failed: false }),
+        Event::Error { .. } => Some(ProgramStatus::Failed),
         Event::Output { .. } | Event::Cleared { .. } | Event::Activity { .. } => None,
     }
 }

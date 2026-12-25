@@ -1535,6 +1535,7 @@ fn transcript_item(
                     state,
                     answers,
                     unanswerable: request.and_then(unanswerable),
+                    by_subagent: request.is_some_and(|r| by_subagent(projection, r)),
                     by_message: r.response_mode.as_deref() == Some("message")
                         || request.is_some_and(|req| {
                             matches!(req.response_capability, wire::ResponseCapability::Message)
@@ -1597,6 +1598,7 @@ fn transcript_item(
                     summary,
                     detail: a.reason.clone().unwrap_or_default(),
                     unanswerable,
+                    by_subagent: request.is_some_and(|r| by_subagent(projection, r)),
                     app_name: a.app_name.as_ref().filter(|_| is_mcp).cloned(),
                     options: a
                         .options
@@ -1936,6 +1938,13 @@ fn unanswerable(request: &wire::RuntimeRequest) -> Option<String> {
         wire::ResponseCapability::NotResumable { reason } => Some(reason.clone()),
         _ => None,
     }
+}
+
+/// Whether a subagent asks. The request is the thread's all the same; its node is the subagent's.
+fn by_subagent(projection: &wire::ThreadProjection, request: &wire::RuntimeRequest) -> bool {
+    let node = projection.nodes.iter().find(|n| n.id == request.node_id);
+    node.and_then(|node| node.parent_node_id.as_ref())
+        .is_some_and(|parent| projection.subagents.iter().any(|s| s.id == *parent))
 }
 
 fn question(q: &wire::UserInputQuestion) -> Question {
