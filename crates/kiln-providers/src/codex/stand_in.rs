@@ -50,6 +50,13 @@ struct Thread {
     active: Option<(String, Arc<Notify>)>,
 }
 
+impl Thread {
+    /// Codex unloads a thread that nobody holds and that does nothing, however its last client left.
+    fn is_done_with(&self) -> bool {
+        self.subscribers.is_empty() && self.active.is_none()
+    }
+}
+
 impl Server {
     pub fn new(home: &Path) -> Self {
         let _ = std::fs::create_dir_all(home.join("threads"));
@@ -142,9 +149,10 @@ impl Server {
         }
         let mut inner = self.inner();
         inner.clients.remove(&client);
-        for thread in inner.threads.values_mut() {
-            thread.subscribers.remove(&client);
-        }
+        inner.threads.retain(|_, thread| {
+            let held = thread.subscribers.remove(&client);
+            !(held && thread.is_done_with())
+        });
     }
 
     fn on_frame(&self, client: u64, frame: Value) {
@@ -291,7 +299,7 @@ impl Server {
                 let mut inner = self.inner();
                 if let Some(of) = inner.threads.get_mut(&thread) {
                     of.subscribers.remove(&client);
-                    if of.subscribers.is_empty() && of.active.is_none() {
+                    if of.is_done_with() {
                         inner.threads.remove(&thread);
                     }
                 }
@@ -451,6 +459,10 @@ impl Server {
             "turn/completed",
             json!({"threadId": thread, "turn": {"id": turn, "status": status, "items": []}}),
         );
+        let mut inner = self.inner();
+        if inner.threads.get(&thread).is_some_and(Thread::is_done_with) {
+            inner.threads.remove(&thread);
+        }
     }
 
     async fn play(&self, thread: &str, turn: &str, prompt: &str) {

@@ -366,6 +366,9 @@ impl ProviderInstance for FakeInstance {
             config: self.config.clone(),
         })
     }
+    fn terminal_threads(&self) -> bool {
+        self.id == "claudeAgent"
+    }
     async fn list_models(&self, _cwd: PathBuf) -> Result<Vec<ProviderModel>> {
         Ok(FakeProvider::models())
     }
