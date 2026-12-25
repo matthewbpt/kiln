@@ -290,6 +290,17 @@ pub(crate) struct ServerState {
 }
 
 impl ServerState {
+    /// [`Self::descriptor`] with what has been learnt of the providers since the start.
+    pub fn current_descriptor(&self) -> ExecutionEnvironmentDescriptor {
+        let mut descriptor = self.descriptor.clone();
+        let support = self.orchestrator.inner.providers.terminal_support();
+        descriptor.capabilities.other.insert(
+            kiln_protocol::terminal_thread::CAPABILITY.to_owned(),
+            serde_json::json!(support),
+        );
+        descriptor
+    }
+
     /// Writes `server-runtime.json` after `change`, and has the auth policy follow: other
     /// machines can reach the server through a host that is not loopback, or the tailnet device.
     fn update_runtime(

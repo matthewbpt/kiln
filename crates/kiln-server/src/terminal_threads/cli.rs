@@ -1,27 +1,67 @@
 //! Starting a Terminal thread's CLI. Every launch comes through [`start`], which gathers what the
 //! provider needs to know of it; the provider turns that into arguments and private files
-//! ([`ProviderInstance::terminal_launch`]).
+//! ([`ProviderInstance::terminal_launch`]), or opens the conversation on its server for the CLI to
+//! attach to ([`ProviderInstance::attach_cli`]).
 //!
 //! [`ProviderInstance::terminal_launch`]: kiln_providers::provider::ProviderInstance::terminal_launch
+//! [`ProviderInstance::attach_cli`]: kiln_providers::provider::ProviderInstance::attach_cli
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use kiln_protocol::ids::ThreadId;
 use kiln_protocol::orchestration::AppThread;
-use kiln_providers::provider::{McpServerConfig, NativeThread, RuntimePolicy, TerminalLaunch};
+use kiln_providers::cli::AttachCli;
+use kiln_providers::provider::{
+    McpServerConfig, NativeThread, RuntimePolicy, TerminalLaunch, driver_kind,
+};
 use tokio::task::JoinSet;
 
 use crate::import::sessions::claude_transcript;
 use crate::orchestrator::Orchestrator;
 use crate::sessions::{interaction_mode, mcp_grant, provider_model_selection, runtime_mode};
-use crate::terminal::AgentLaunch;
+use crate::terminal::{AgentExit, AgentLaunch};
 
+use super::attached;
 use super::recording::{self, Unfinished};
 use super::reopen;
 
-/// What clients call the terminal.
-const LABEL: &str = "Claude Code";
+/// What the user knows the driver's CLI as. Clients call the terminal that too.
+pub(super) fn cli_name(driver: &str) -> &'static str {
+    match driver {
+        driver_kind::CODEX => "Codex",
+        _ => "Claude Code",
+    }
+}
+
+/// [`cli_name`] for a thread.
+pub(super) async fn cli_of(orchestrator: &Orchestrator, thread_id: &ThreadId) -> &'static str {
+    let id = thread_id.clone();
+    let shell = orchestrator
+        .blocking(move |store| store.thread_shell(&id))
+        .await;
+    let provider = shell.ok().flatten().and_then(|shell| {
+        let instance = shell.provider_instance_id;
+        orchestrator.inner.providers.get(instance.as_str())
+    });
+    cli_name(provider.as_ref().map_or("", |provider| &provider.driver))
+}
+
+/// How a CLI's doings reach Kiln.
+enum Recording {
+    Hooks(recording::Recording),
+    Attached(attached::Recording),
+}
+
+impl Recording {
+    async fn finish(self, exit: AgentExit, stopping: bool) {
+        match self {
+            Recording::Hooks(recording) => recording.finish(exit, stopping).await,
+            Recording::Attached(recording) => recording.finish(stopping).await,
+        }
+    }
+}
 
 /// Appended to the CLI's system prompt. Tools describe results as arriving by message, which a
 /// Terminal thread refuses.
@@ -124,48 +164,80 @@ pub(super) async fn start(
             .await
             .map_err(|error| error.to_string())?,
     };
-    let native_thread = conversation(orchestrator, thread_id, instance_id).await?;
+    let attaches = provider.instance.cli_attaches();
+    let native_thread = conversation(orchestrator, thread_id, instance_id, attaches).await?;
     let files = private_dir(&orchestrator.inner.home)
         .map_err(|error| format!("Could not make a folder for the launch: {error}"))?;
+    let (mcp, token) = mcp_server(orchestrator, &thread).unzip();
+    let instructions = mcp.is_some().then(|| COLLECT_RESULTS.to_owned());
+    let model_selection = provider_model_selection(&thread.model_selection);
+    let runtime_policy = RuntimePolicy {
+        runtime_mode: runtime_mode(thread.runtime_mode),
+        interaction_mode: interaction_mode(thread.interaction_mode),
+    };
     let (NativeThread::Start(session_id) | NativeThread::Resume(session_id)) = &native_thread;
     let session_id = session_id.clone();
-    let (mut recording, hooks) = recording::begin(
-        orchestrator,
-        &thread,
-        &provider.driver,
-        provider.instance.clone(),
-        cwd.clone().into(),
-        &session_id,
-    )?;
-    let (mcp, token) = mcp_server(orchestrator, &thread).unzip();
-    let spec = provider
-        .instance
-        .terminal_launch(&TerminalLaunch {
-            cwd: cwd.into(),
-            model_selection: provider_model_selection(&thread.model_selection),
-            runtime_policy: RuntimePolicy {
-                runtime_mode: runtime_mode(thread.runtime_mode),
-                interaction_mode: interaction_mode(thread.interaction_mode),
-            },
+    let (mut recording, spec) = if attaches {
+        let input = AttachCli {
+            thread_id: thread.id.to_string(),
+            title: thread.title.clone(),
+            cwd: cwd.clone().into(),
+            model_selection,
+            runtime_policy,
             native_thread,
             first_prompt,
-            append_system_prompt: mcp.is_some().then(|| COLLECT_RESULTS.to_owned()),
+            mcp,
+            instructions,
+            private_dir: files.path().to_owned(),
+            hold: recordings.hold(),
+            owners: Arc::new(attached::Conversations {
+                orchestrator: orchestrator.clone(),
+                thread_id: thread.id.clone(),
+            }),
+        };
+        let (recording, spec) =
+            attached::begin(orchestrator, &thread, &provider, cwd.into(), input).await?;
+        (Recording::Attached(recording), spec)
+    } else {
+        let (recording, hooks) = recording::begin(
+            orchestrator,
+            &thread,
+            &provider.driver,
+            provider.instance.clone(),
+            cwd.clone().into(),
+            &session_id,
+        )?;
+        let launch = TerminalLaunch {
+            cwd: cwd.into(),
+            model_selection,
+            runtime_policy,
+            native_thread,
+            first_prompt,
+            append_system_prompt: instructions,
             mcp,
             private_dir: files.path().to_owned(),
             hooks,
-        })
-        .map_err(|error| error.to_string())?;
-    let mut run = orchestrator
-        .inner
-        .terminals
-        .start_agent(AgentLaunch {
-            thread_id: thread_id.to_string(),
-            label: LABEL.into(),
-            worktree_path: thread.worktree_path,
-            spec,
-        })
-        .map_err(|error| error.to_string())?;
-    if let Some(news) = run.news() {
+        };
+        let spec = provider.instance.terminal_launch(&launch);
+        let spec = spec.map_err(|error| error.to_string())?;
+        (Recording::Hooks(recording), spec)
+    };
+    let started = orchestrator.inner.terminals.start_agent(AgentLaunch {
+        thread_id: thread_id.to_string(),
+        label: cli_name(&provider.driver).into(),
+        worktree_path: thread.worktree_path,
+        spec,
+    });
+    let mut run = match started {
+        Ok(run) => run,
+        Err(error) => {
+            recording.finish(AgentExit::Stopped, false).await;
+            return Err(error.to_string().into());
+        }
+    };
+    if let Recording::Hooks(recording) = &mut recording
+        && let Some(news) = run.news()
+    {
         recording.watch(news, instance_id.to_owned(), session_id);
     }
     reopen::set_meant_to_run(orchestrator, thread_id, true).await;
@@ -190,11 +262,13 @@ pub(super) async fn start(
 }
 
 /// The conversation the thread is in. Claude keeps one from its first prompt on: before that there
-/// is nothing to resume, and after it the id cannot be used for a new one.
+/// is nothing to resume, and after it the id cannot be used for a new one. A provider whose CLI
+/// `attaches` names its conversations itself: there is none before the first launch.
 async fn conversation(
     orchestrator: &Orchestrator,
     thread_id: &ThreadId,
     instance_id: &str,
+    attaches: bool,
 ) -> Result<NativeThread, String> {
     let id = thread_id.clone();
     let session = orchestrator
@@ -203,6 +277,13 @@ async fn conversation(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Thread {thread_id} is a Chat thread."))?
         .native_session_id;
+    if attaches {
+        return Ok(if session.is_empty() {
+            NativeThread::Start(session)
+        } else {
+            NativeThread::Resume(session)
+        });
+    }
     let saved = claude_transcript(orchestrator, instance_id, &session).await;
     Ok(if saved.is_some() {
         NativeThread::Resume(session)

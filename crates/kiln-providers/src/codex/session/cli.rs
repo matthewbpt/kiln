@@ -229,11 +229,9 @@ impl Actor {
             return;
         }
         let Some(turn) = &self.turn else { return };
-        let mut out = vec![ProviderEvent::TurnUpdated {
+        self.emit(vec![ProviderEvent::TurnUpdated {
             turn: turn.provider_turn(TurnStatus::Running),
-        }];
-        self.announce_mcp_sign_ins(&mut out);
-        self.emit(out);
+        }]);
     }
 
     /// Reports the turn if it has not been, begun by `prompt` or by Codex itself.

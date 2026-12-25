@@ -3,11 +3,13 @@
 //!
 //! This module creates them, tells a client what surface a thread has, and ends the CLI with the
 //! thread; [`cli`] starts the CLI, the first time and again ([`resume`]), [`reopen`] does so after
-//! the server restarted, [`recording`] turns its hooks into runs, [`held`] keeps those that can be
+//! the server restarted, [`recording`] turns its hooks into runs ([`attached`]: what its provider's
+//! server reports, for a CLI that attaches to that), [`held`] keeps those that can be
 //! answered from elsewhere, and [`watch`] finds out what the hooks don't say. That a thread is one
 //! is a row in the store, written with the thread itself. What such a thread refuses, the domain decides
 //! (`kiln_domain::Caps::terminal`), and the session module opens no session for one.
 
+mod attached;
 mod cli;
 mod held;
 mod recording;
@@ -21,7 +23,6 @@ use kiln_protocol::terminal_thread::{
     ERROR_TAG, LAUNCH, LaunchInput, Launched, RESUME, ResumeInput, Resumed, SURFACE, Surface,
     SurfaceInput, SurfaceResult,
 };
-use kiln_providers::provider::TERMINAL_THREAD_DRIVERS;
 use kiln_store::{LoggedEvent, NewEvent};
 use serde_json::json;
 
@@ -110,7 +111,7 @@ async fn launch(orchestrator: &Orchestrator, input: LaunchInput) -> Result<Launc
         .providers
         .usable(instance_id)
         .map_err(|unavailable| unavailable.message(instance_id))?;
-    if !TERMINAL_THREAD_DRIVERS.contains(&instance.driver.as_str()) {
+    if !instance.instance.terminal_threads() {
         return Err(UNSUPPORTED.into());
     }
     let prompt = input.initial_message.filter(|text| !text.trim().is_empty());
@@ -132,7 +133,12 @@ async fn launch(orchestrator: &Orchestrator, input: LaunchInput) -> Result<Launc
                 initial_message: None,
                 link_origin: None,
                 delegated_from: None,
-                terminal_session: Some(uuid::Uuid::new_v4().to_string()),
+                terminal_session: Some(if instance.instance.cli_attaches() {
+                    // The provider names it once the CLI starts.
+                    String::new()
+                } else {
+                    uuid::Uuid::new_v4().to_string()
+                }),
             },
             Actor::User,
         )

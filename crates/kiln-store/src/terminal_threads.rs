@@ -103,6 +103,25 @@ impl Store {
         })
     }
 
+    /// The live threads that are, or have been, in the native conversation.
+    pub fn threads_in_conversation(&self, native_id: &str) -> Result<Vec<ThreadId>> {
+        self.read(|conn| {
+            let mut found = conn.prepare(
+                "SELECT t.thread_id FROM projection_threads AS t
+                  WHERE t.deleted_at IS NULL
+                    AND (EXISTS (SELECT 1 FROM terminal_threads AS tt
+                                  WHERE tt.thread_id = t.thread_id AND tt.native_session_id = ?1)
+                      OR EXISTS (SELECT 1 FROM projection_provider_threads AS pt
+                                  WHERE pt.thread_id = t.thread_id
+                                    AND json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') = ?1))",
+            )?;
+            let ids = found.query_map(params![native_id], |row| {
+                Ok(ThreadId::new(row.get::<_, String>(0)?))
+            })?;
+            Ok(ids.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// The thread's CLI, or `None` for a Chat thread (and one that does not exist).
     pub fn terminal_thread(&self, thread_id: &ThreadId) -> Result<Option<TerminalThread>> {
         self.read(|conn| {

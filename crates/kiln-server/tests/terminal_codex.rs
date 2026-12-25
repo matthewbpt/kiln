@@ -1,0 +1,480 @@
+//! Terminal threads of Codex: its CLI attaches to the app-server Kiln runs, so what is typed there
+//! is recorded from the conversation itself. A real server, with `support/stand-in-codex`.
+
+mod support;
+
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use support::Rpc;
+use support::codex_cli::CodexCli;
+
+/// Not a test: what `stand-in-codex` runs.
+#[tokio::test]
+#[ignore = "run by the other tests as their codex"]
+async fn stand_in_codex() {
+    support::codex_cli::stand_in().await;
+}
+
+const DEADLINE: Duration = Duration::from_secs(20);
+const REFUSAL: &str = "This thread runs in the terminal. Open its terminal to reply.";
+
+struct Scene {
+    cli: CodexCli,
+    rpc: Rpc,
+    thread: String,
+}
+
+impl Scene {
+    async fn start() -> Self {
+        Self::with(json!({})).await
+    }
+
+    async fn with(extra: Value) -> Self {
+        let cli = CodexCli::start().await;
+        let mut rpc = cli.harness.rpc().await;
+        let thread = cli.create(&mut rpc, "c", extra).await;
+        let mut scene = Scene { cli, rpc, thread };
+        scene.shows("resumed ").await;
+        scene
+    }
+
+    /// Restarts the server, with the CLI running or not.
+    async fn restart(self) -> Self {
+        let cli = self.cli.restart().await;
+        let rpc = cli.harness.rpc().await;
+        Scene {
+            cli,
+            rpc,
+            thread: self.thread,
+        }
+    }
+
+    /// Types a line in the thread's terminal, as a client does.
+    async fn types(&mut self, line: &str) {
+        let write = json!({"threadId": self.thread, "terminalId": "agent",
+                           "data": format!("{line}\r")});
+        self.rpc.ok("terminal.write", write).await;
+    }
+
+    async fn terminal(&mut self) -> Value {
+        let attach = json!({"threadId": self.thread, "terminalId": "agent", "cwd": "/",
+                            "restartIfNotRunning": false});
+        let stream = self.rpc.subscribe("terminal.attach", attach).await;
+        self.rpc.next(stream).await["snapshot"].clone()
+    }
+
+    /// Waits for the CLI to show this.
+    async fn shows(&mut self, text: &str) {
+        let started = Instant::now();
+        loop {
+            let terminal = self.terminal().await;
+            if terminal["history"].as_str().unwrap().contains(text) {
+                return;
+            }
+            assert!(
+                started.elapsed() < DEADLINE,
+                "never showed {text}: {terminal:#}"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    async fn exited(&mut self) -> Value {
+        let started = Instant::now();
+        loop {
+            let terminal = self.terminal().await;
+            if terminal["status"] != "running" {
+                return terminal;
+            }
+            assert!(started.elapsed() < DEADLINE, "never exited");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    async fn now(&mut self) -> Value {
+        let input = json!({"threadId": self.thread});
+        self.rpc
+            .ok("orchestration.getThreadProjection", input)
+            .await
+    }
+
+    async fn when(&mut self, what: &str, ready: impl Fn(&Value) -> bool) -> Value {
+        let started = Instant::now();
+        loop {
+            let thread = self.now().await;
+            if ready(&thread) {
+                return thread;
+            }
+            assert!(started.elapsed() < DEADLINE, "never {what}: {thread:#}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The thread once it has `count` runs, all over, with their checkpoints.
+    async fn after(&mut self, count: usize) -> Value {
+        self.when(&format!("{count} finished runs"), |thread| {
+            let runs = thread["runs"].as_array().unwrap();
+            runs.len() == count
+                && runs.iter().all(|run| {
+                    !run["completedAt"].is_null()
+                        && (run["status"] == "failed" || !run["checkpointId"].is_null())
+                })
+        })
+        .await
+    }
+
+    async fn dispatch(&mut self, command: Value) -> Result<Value, String> {
+        let done = self.rpc.call("orchestration.dispatchCommand", command);
+        done.await.map_err(|error| {
+            let message = &error["cause"][0]["error"]["message"];
+            message.as_str().unwrap().to_owned()
+        })
+    }
+
+    async fn asked(&mut self, n: usize) -> Value {
+        let thread = self
+            .when("asked", |thread| {
+                let requests = thread["runtimeRequests"].as_array().unwrap();
+                requests.len() == n && requests[n - 1]["status"] == "pending"
+            })
+            .await;
+        thread["runtimeRequests"][n - 1].clone()
+    }
+
+    async fn respond(&mut self, id: &str, request: &Value) -> Result<Value, String> {
+        let thread = self.thread.clone();
+        self.dispatch(json!({"type": "runtime-request.respond", "commandId": id,
+                             "threadId": thread, "requestId": request["id"],
+                             "decision": "accept"}))
+            .await
+    }
+
+    fn write(&self, name: &str) {
+        std::fs::write(self.cli.machine.repo.path().join(name), "text\n").unwrap();
+    }
+
+    async fn resume(&mut self) {
+        let input = json!({"threadId": self.thread});
+        self.rpc.ok("kiln.terminalThreads.resume", input).await;
+    }
+}
+
+fn statuses(thread: &Value) -> Vec<&str> {
+    let runs = thread["runs"].as_array().unwrap().iter();
+    runs.map(|run| run["status"].as_str().unwrap()).collect()
+}
+
+fn messages(thread: &Value) -> Vec<(&str, &str)> {
+    let messages = thread["messages"].as_array().unwrap().iter();
+    messages
+        .map(|m| (m["role"].as_str().unwrap(), m["text"].as_str().unwrap()))
+        .collect()
+}
+
+fn items<'a>(thread: &'a Value, kind: &str) -> Vec<&'a Value> {
+    let items = thread["turnItems"].as_array().unwrap();
+    items.iter().filter(|item| item["type"] == kind).collect()
+}
+
+fn notices(thread: &Value) -> Vec<&str> {
+    let notices = items(thread, "system_notice").into_iter();
+    notices.map(|n| n["message"].as_str().unwrap()).collect()
+}
+
+/// The files the `n`th run changed.
+fn changed(thread: &Value, n: usize) -> Vec<&str> {
+    let id = &thread["runs"][n - 1]["checkpointId"];
+    let checkpoints = thread["checkpoints"].as_array().unwrap();
+    let checkpoint = checkpoints.iter().find(|c| &c["id"] == id).unwrap();
+    assert_eq!(checkpoint["status"], "ready");
+    let files = checkpoint["files"].as_array().unwrap().iter();
+    files.map(|file| file["path"].as_str().unwrap()).collect()
+}
+
+fn native(thread: &Value) -> Vec<&str> {
+    let threads = thread["providerThreads"].as_array().unwrap().iter();
+    threads
+        .map(|t| t["nativeThreadRef"]["nativeId"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_terminal_is_offered_for_an_instance_whose_app_server_runs_over_the_socket() {
+    let cli = CodexCli::start_with(true, |_| {}).await;
+    let mut rpc = cli.harness.rpc().await;
+    let input = json!({});
+    let stream = rpc.subscribe("subscribeServerConfig", input).await;
+    // A client that was there first hears of it.
+    rpc.next_matching(stream, |event| {
+        event["type"] == "snapshot"
+            && event["config"]["environment"]["capabilities"]["kilnTerminalThreads"]
+                == json!({"drivers": ["claudeAgent", "codex"], "except": ["codex-old"]})
+    })
+    .await;
+    let well_known = cli.harness.url("/.well-known/t3/environment");
+    let descriptor = cli.harness.http.get(well_known).send().await.unwrap();
+    let descriptor: Value = descriptor.json().await.unwrap();
+    assert_eq!(
+        descriptor["capabilities"]["kilnTerminalThreads"]["drivers"],
+        json!(["claudeAgent", "codex"])
+    );
+
+    let refused = support::claude_cli::launch_input(
+        "old",
+        json!({"modelSelection": {"instanceId": "codex-old", "model": "gpt-6-luna"}}),
+    );
+    let error = rpc.call("kiln.terminalThreads.launch", refused).await;
+    assert_eq!(
+        error.unwrap_err()["cause"][0]["error"]["message"],
+        "Terminal threads are not available for this provider."
+    );
+}
+
+#[tokio::test]
+async fn a_turn_typed_in_the_cli_is_a_run_with_its_text_and_changes() {
+    let mut scene = Scene::start().await;
+    let label = scene.terminal().await["label"].clone();
+    assert_eq!(label, "Codex");
+    scene.write("before.txt");
+    scene.types("write first.txt one;hello there").await;
+    let thread = scene.after(1).await;
+
+    assert_eq!(statuses(&thread), ["completed"]);
+    assert_eq!(
+        messages(&thread),
+        [
+            ("user", "write first.txt one;hello there"),
+            ("assistant", "hello there")
+        ]
+    );
+    assert_eq!(items(&thread, "file_change").len(), 1);
+    // The baseline is the folder as the first prompt found it.
+    assert_eq!(changed(&thread, 1), ["first.txt"]);
+    assert_eq!(thread["providerSessions"][0]["driver"], "codex");
+
+    // The next turn's is where the last one ended: what changed in between is in its diff.
+    scene.write("between.txt");
+    scene.types("write second.txt two").await;
+    let thread = scene.after(2).await;
+    assert_eq!(changed(&thread, 2), ["between.txt", "second.txt"]);
+    assert_eq!(native(&thread).len(), 1);
+}
+
+#[tokio::test]
+async fn the_first_message_goes_to_the_cli_and_kilns_tools_answer_it() {
+    let mut scene = Scene::with(json!({"initialMessage": "mcp"})).await;
+    let thread = scene.after(1).await;
+    assert_eq!(
+        messages(&thread),
+        [
+            ("user", "mcp"),
+            ("assistant", "MCP 200, t3_thread_wait: true")
+        ]
+    );
+    let launch = scene.cli.launch(1).await;
+    assert_eq!(
+        launch.args[4..],
+        ["-c", "check_for_update_on_startup=false", "--", "mcp"]
+    );
+}
+
+#[tokio::test]
+async fn an_approval_is_answered_on_either_side_and_clears_on_the_other() {
+    let mut scene = Scene::start().await;
+    scene.types("ask touch one").await;
+    let request = scene.asked(1).await;
+    assert_eq!(request["responseCapability"]["type"], "live");
+    scene.shows("asks \"touch one\"").await;
+    scene.respond("a", &request).await.unwrap();
+    scene.shows("prompt gone").await;
+    let thread = scene.after(1).await;
+    assert_eq!(thread["runtimeRequests"][0]["status"], "resolved");
+    assert_eq!(changed(&thread, 1), ["one"]);
+
+    scene.types("ask touch two").await;
+    let request = scene.asked(2).await;
+    scene.shows("asks \"touch two\"").await;
+    scene.types("yes").await;
+    let thread = scene.after(2).await;
+    assert_ne!(thread["runtimeRequests"][1]["status"], "pending");
+    assert!(thread["runtimeRequests"][1]["decision"].is_null());
+    assert_eq!(changed(&thread, 2), ["two"]);
+    scene.respond("late", &request).await.unwrap_err();
+}
+
+#[tokio::test]
+async fn stop_from_elsewhere_interrupts_the_turn_and_leaves_the_cli() {
+    let mut scene = Scene::start().await;
+    scene.types("wait").await;
+    let thread = scene.when("running", |t| statuses(t) == ["running"]).await;
+    let command = json!({"type": "run.interrupt", "commandId": "s", "threadId": scene.thread,
+                         "runId": thread["runs"][0]["id"]});
+    scene.dispatch(command).await.unwrap();
+    let thread = scene.after(1).await;
+    assert_eq!(statuses(&thread), ["interrupted"]);
+    scene.shows("turn \"interrupted\"").await;
+    assert_eq!(notices(&thread), [""; 0]);
+
+    scene.types("still here").await;
+    let thread = scene.after(2).await;
+    assert_eq!(statuses(&thread), ["interrupted", "completed"]);
+}
+
+#[tokio::test]
+async fn subagents_are_in_the_list_with_a_thread_of_their_own() {
+    let mut scene = Scene::start().await;
+    scene.types("spawn ask echo hi").await;
+    let request = scene.asked(1).await;
+    assert_eq!(request["responseCapability"]["type"], "live");
+    scene.respond("a", &request).await.unwrap();
+    scene.after(1).await;
+    let thread = scene
+        .when("the subagent is done", |thread| {
+            thread["subagents"][0]["status"] == "completed"
+        })
+        .await;
+    assert_eq!(items(&thread, "subagent").len(), 1);
+    let child = json!({"threadId": thread["subagents"][0]["childThreadId"]});
+    let method = "orchestration.getThreadProjection";
+    let child = scene.rpc.ok(method, child).await;
+    assert_eq!(items(&child, "command_execution").len(), 1, "{child:#}");
+}
+
+#[tokio::test]
+async fn messages_from_elsewhere_are_refused() {
+    let mut scene = Scene::start().await;
+    let message = json!({"type": "message.dispatch", "createdBy": "user",
+                         "creationSource": "mobile", "commandId": "m", "threadId": scene.thread,
+                         "messageId": "m", "text": "hello", "attachments": [],
+                         "dispatchMode": {"type": "start_immediately"}});
+    assert_eq!(scene.dispatch(message).await.unwrap_err(), REFUSAL);
+    assert_eq!(scene.now().await["runs"], json!([]));
+}
+
+#[tokio::test]
+async fn after_exiting_resume_goes_on_in_the_same_conversation() {
+    let mut scene = Scene::start().await;
+    scene.types("one").await;
+    let before = scene.after(1).await;
+    let first = scene.cli.launch(1).await;
+    scene.types("/quit").await;
+    assert_eq!(scene.exited().await["exitCode"], 0);
+    scene
+        .when("stopped", |t| {
+            t["providerSessions"][0]["status"] == "stopped"
+        })
+        .await;
+
+    scene.resume().await;
+    let second = scene.cli.launch(2).await;
+    assert_eq!(second.args[1], first.args[1]);
+    assert_eq!(second.args[1], native(&before)[0]);
+    assert!(
+        !second.args.contains(&"--".into()),
+        "nothing is asked of it"
+    );
+    scene.shows("resumed ").await;
+    // Kiln's tools, with this launch's token.
+    scene.types("mcp").await;
+    let thread = scene.after(2).await;
+    assert_eq!(messages(&thread)[3].1, "MCP 200, t3_thread_wait: true");
+    assert_eq!(native(&thread).len(), 1);
+}
+
+#[tokio::test]
+async fn a_cli_comes_back_after_a_restart_and_a_turn_cut_short_says_so() {
+    let mut scene = Scene::start().await;
+    let first = scene.cli.launch(1).await;
+    // Unused, then in the middle of a turn, then between turns.
+    let mut scene = {
+        scene = scene.restart().await;
+        assert_eq!(scene.cli.launch(2).await.args[1], first.args[1]);
+        scene.shows("resumed ").await;
+        assert_eq!(notices(&scene.now().await), [""; 0]);
+        scene
+    };
+    scene.types("wait").await;
+    scene.when("running", |t| statuses(t) == ["running"]).await;
+    let mut scene = scene.restart().await;
+    assert_eq!(scene.cli.launch(3).await.args[1], first.args[1]);
+    scene.shows("resumed ").await;
+    let thread = scene.after(1).await;
+    assert_eq!(statuses(&thread), ["interrupted"]);
+    let cut_short = "Kiln stopped while Codex was working, which interrupted this turn. It isn't \
+                     continued by itself. To go on with it, say so in the terminal.";
+    assert_eq!(notices(&thread), [cut_short]);
+
+    scene.types("mcp").await;
+    let thread = scene.after(2).await;
+    assert_eq!(messages(&thread)[2].1, "MCP 200, t3_thread_wait: true");
+
+    scene.types("/quit").await;
+    scene.exited().await;
+    let scene = scene.restart().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(scene.cli.launches().len(), 3, "it was exited");
+}
+
+#[tokio::test]
+async fn the_thread_follows_the_cli_to_a_new_conversation_and_back_there_later() {
+    let mut scene = Scene::start().await;
+    scene.types("one").await;
+    scene.after(1).await;
+    scene.types("/new").await;
+    let thread = scene.when("told", |t| !notices(t).is_empty()).await;
+    assert_eq!(notices(&thread).len(), 1);
+    assert!(notices(&thread)[0].contains("(/new)"));
+    scene.shows("opened ").await;
+    scene.types("write in.txt x").await;
+    let thread = scene.after(2).await;
+    let new = native(&thread).pop().unwrap().to_owned();
+    assert_ne!(new, scene.cli.launch(1).await.args[1]);
+    // It works in the thread's folder, which the CLI didn't name.
+    assert_eq!(changed(&thread, 2), ["in.txt"]);
+
+    scene.types("/quit").await;
+    scene.exited().await;
+    scene.resume().await;
+    assert_eq!(scene.cli.launch(2).await.args[1], new);
+}
+
+#[tokio::test]
+async fn the_cli_cannot_go_on_in_another_threads_conversation() {
+    let mut scene = Scene::start().await;
+    let theirs = scene.cli.create(&mut scene.rpc, "d", json!({})).await;
+    let other = scene.cli.launch(2).await.args[1].clone();
+
+    // It has had no turn, so only its terminal says whose it is.
+    scene.types(&format!("/resume {other}")).await;
+    scene.shows("belongs to another Kiln thread").await;
+    scene.types("mine").await;
+    let thread = scene.after(1).await;
+    assert_eq!(messages(&thread), [("user", "mine"), ("assistant", "mine")]);
+    assert_eq!(
+        native(&thread),
+        [scene.cli.launch(1).await.args[1].as_str()]
+    );
+    scene.thread = theirs;
+    assert_eq!(scene.now().await["runs"], json!([]));
+}
+
+#[tokio::test]
+async fn when_the_app_server_dies_the_cli_is_closed_and_can_be_resumed() {
+    let mut scene = Scene::start().await;
+    scene.types("one").await;
+    scene.after(1).await;
+    scene.types("crash").await;
+    let thread = scene.after(2).await;
+    assert_eq!(statuses(&thread), ["completed", "failed"]);
+    scene.exited().await;
+    let thread = scene.when("told", |t| !notices(t).is_empty()).await;
+    assert!(notices(&thread)[0].contains("app-server stopped"));
+
+    scene.resume().await;
+    scene.cli.launch(2).await;
+    scene.shows("resumed ").await;
+    scene.types("back").await;
+    let thread = scene.after(3).await;
+    assert_eq!(statuses(&thread)[2], "completed");
+}

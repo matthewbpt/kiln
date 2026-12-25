@@ -51,8 +51,12 @@ pub enum Surface {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Support {
-    /// The provider drivers with a CLI that Kiln can run. Any of their instances will do.
+    /// The provider drivers with a CLI that Kiln can run. Any of their instances will do, but for
+    /// those in `except`.
     pub drivers: Vec<String>,
+    /// Provider instances of these drivers whose CLI can't be run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub except: Vec<String>,
 }
 
 /// As T3's `orchestration.launchThread`, for a thread whose surface is Terminal. The answer comes

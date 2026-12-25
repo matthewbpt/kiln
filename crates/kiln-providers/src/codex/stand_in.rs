@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixListener};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -89,6 +89,22 @@ impl Server {
                     let Ok((stream, _)) = accepted else { return };
                     clients.spawn(self.clone().client(stream));
                 }
+            }
+        }
+    }
+
+    /// Serves the one client on standard input and output.
+    async fn serve_lines(self) {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        let (send, mut outbound) = mpsc::unbounded_channel::<Value>();
+        self.inner().clients.insert(0, send);
+        loop {
+            tokio::select! {
+                Some(frame) = outbound.recv() => println!("\n{frame}"),
+                line = lines.next_line() => match line {
+                    Ok(Some(line)) => self.on_frame(0, serde_json::from_str(&line).expect("JSON")),
+                    _ => return,
+                },
             }
         }
     }
@@ -451,7 +467,7 @@ impl Server {
     }
 
     /// `write FILE TEXT` changes a file in the thread's folder, `ask COMMAND` runs one if it is
-    /// approved, `wait` goes on until the turn is stopped, `spawn TEXT` has a subagent say
+    /// approved, `wait` goes on until the turn is stopped, `crash` ends the server, `spawn TEXT` has a subagent say
     /// something, `spawn ask COMMAND` has one ask, `mcp` lists the tools of Kiln's MCP server,
     /// and anything else is said back. Codex refuses a prompt that begins with `refuse`.
     async fn act(&self, thread: &str, turn: &str, step: &str) {
@@ -482,6 +498,10 @@ impl Server {
                 }
             }
             "wait" => std::future::pending().await,
+            "crash" => {
+                self.end();
+                std::future::pending().await
+            }
             "spawn" => self.spawn(thread, turn, rest).await,
             "mcp" => {
                 let said = self.mcp(thread).await;
@@ -610,28 +630,53 @@ impl Server {
         let authorization = server["http_headers"]["Authorization"]
             .as_str()
             .unwrap_or_default();
-        let (host, path) = url
-            .trim_start_matches("http://")
-            .split_once('/')
-            .unwrap_or_default();
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
-        let request = format!(
-            "POST /{path} HTTP/1.1\r\nhost: {host}\r\nauthorization: {authorization}\r\n\
-             content-type: application/json\r\naccept: application/json, text/event-stream\r\n\
-             connection: close\r\ncontent-length: {}\r\n\r\n{body}",
-            body.len(),
-        );
-        let Ok(mut stream) = TcpStream::connect(host).await else {
-            return "the MCP server can't be reached".into();
-        };
-        let mut answer = Vec::new();
-        let _ = stream.write_all(request.as_bytes()).await;
-        let _ = stream.read_to_end(&mut answer).await;
-        let answer = String::from_utf8_lossy(&answer);
+        let hello = json!({
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "codex", "version": "0.177.4"},
+        });
+        let opened = post(url, authorization, "", "initialize", hello).await;
+        let mut headers = opened.lines().filter_map(|line| line.split_once(": "));
+        let session = headers.find(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"));
+        let session = session.map_or("", |(_, session)| session);
+        let answer = post(url, authorization, session, "tools/list", json!({})).await;
         let status = answer.split(' ').nth(1).unwrap_or("no status");
         let waits = answer.contains("t3_thread_wait");
         format!("MCP {status}, t3_thread_wait: {waits}")
     }
+}
+
+/// One request to an MCP server. Returns the whole HTTP response, or nothing.
+async fn post(
+    url: &str,
+    authorization: &str,
+    session: &str,
+    method: &str,
+    params: Value,
+) -> String {
+    let (host, path) = url
+        .trim_start_matches("http://")
+        .split_once('/')
+        .unwrap_or_default();
+    // An empty one would be taken for a session.
+    let session = if session.is_empty() {
+        String::new()
+    } else {
+        format!("mcp-session-id: {session}\r\n")
+    };
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+    let request = format!(
+        "POST /{path} HTTP/1.1\r\nhost: {host}\r\nauthorization: {authorization}\r\n{session}\
+         content-type: application/json\r\n\
+         accept: application/json, text/event-stream\r\nconnection: close\r\n\
+         content-length: {}\r\n\r\n{body}",
+        body.len(),
+    );
+    let mut answer = Vec::new();
+    if let Ok(mut stream) = TcpStream::connect(host).await {
+        let _ = stream.write_all(request.as_bytes()).await;
+        let _ = stream.read_to_end(&mut answer).await;
+    }
+    String::from_utf8_lossy(&answer).into_owned()
 }
 
 /// Starts the app-server in the test's own process, on the socket it is told to listen on.
@@ -653,6 +698,34 @@ impl Launcher for Server {
         });
         Ok(Transport::new(stdin, stdout, Box::new(())))
     }
+}
+
+/// Runs as the `codex` binary with these arguments, and returns the exit status. `old`: a Codex
+/// from before `--listen`.
+pub async fn main(args: &[String], home: &Path, old: bool) -> i32 {
+    if args.first().is_some_and(|arg| arg == "app-server") {
+        let listen = args.iter().find_map(|arg| arg.strip_prefix("unix://"));
+        match listen {
+            Some(_) if old => {
+                eprintln!("error: unexpected argument '--listen' found");
+                return 2;
+            }
+            Some(path) => {
+                let listener = UnixListener::bind(path).expect("a free socket");
+                Server::new(home).serve(listener).await;
+            }
+            None => Server::new(home).serve_lines().await,
+        }
+        return 0;
+    }
+    let (typing, typed) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let _ = typing.send(line);
+        }
+    });
+    Cli::run(args, typed, |line| println!("{line}")).await
 }
 
 /// What a line typed in the CLI does: `/new`, `/resume ID`, `/fork`, `/side PROMPT`, `/quit`,

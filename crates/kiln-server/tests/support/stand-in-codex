@@ -1,0 +1,19 @@
+#!/bin/sh
+# Stands in for `codex` in tests (see `codex_cli.rs`), both its app-server and its CLI: records its
+# arguments under $KILN_STAND_IN/<n> and goes on as the test binary $KILN_STAND_IN_EXE, which has
+# them in `kiln_providers::codex::stand_in`. A file, not written by each test: macOS takes seconds
+# to vet a new script.
+case " $* " in *" --version "*) echo "codex-cli 0.177.4"; exit 0;; esac
+[ -n "$KILN_STAND_IN" ] || exit 9
+n=1
+until mkdir "$KILN_STAND_IN/$n" 2>/dev/null; do
+  n=$((n + 1))
+  [ "$n" -lt 1000 ] || exit 9
+done
+KILN_STAND_IN_RUN="$KILN_STAND_IN/$n"
+export KILN_STAND_IN_RUN
+: > "$KILN_STAND_IN_RUN/draft"
+for argument; do printf '%s\0' "$argument" >> "$KILN_STAND_IN_RUN/draft"; done
+echo $$ > "$KILN_STAND_IN_RUN/pid"
+mv "$KILN_STAND_IN_RUN/draft" "$KILN_STAND_IN_RUN/args"
+exec "$KILN_STAND_IN_EXE" --exact stand_in_codex --ignored --nocapture

@@ -41,6 +41,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use super::attached::{self, Attached};
+use super::cli::cli_name;
 use super::held::{self, Asked, Held};
 use super::reopen;
 use super::watch::Watch;
@@ -64,9 +66,9 @@ const MOVED: &str =
     "Claude Code went on in another conversation. This thread goes on with that one.";
 
 /// Shown when the CLI goes on with a turn that was stopped from elsewhere.
-fn not_stopped(limit: Duration) -> String {
+fn not_stopped(cli: &str, limit: Duration) -> String {
     format!(
-        "Claude Code did not stop within {} seconds, and the turn goes on. Open this thread's \
+        "{cli} did not stop within {} seconds, and the turn goes on. Open this thread's \
          terminal to stop it there with Esc.",
         limit.as_secs()
     )
@@ -87,6 +89,8 @@ pub(crate) struct Recordings {
     endpoint: OnceLock<Endpoint>,
     /// One task for each CLI that runs, which ends once its exit is recorded.
     running: Mutex<JoinSet<()>>,
+    /// The CLIs that run attached to their provider's server, which have no launch above.
+    attached: Mutex<HashMap<ThreadId, Arc<Attached>>>,
     /// Each thread's latest launch.
     latest: Mutex<HashMap<ThreadId, Unfinished>>,
 }
@@ -132,8 +136,10 @@ pub(super) struct Launch {
     stops: mpsc::UnboundedSender<String>,
 }
 
-enum Work {
+pub(super) enum Work {
     Steps(Steps),
+    /// For the thread as a whole.
+    Notice(String),
     /// Only the terminal still takes an answer to this request.
     Unanswerable {
         request_id: String,
@@ -148,14 +154,16 @@ enum Work {
     CutShort {
         provider_turn_id: String,
     },
+    /// Nothing more comes.
+    Over,
 }
 
-struct Steps {
-    steps: Vec<Step>,
+pub(super) struct Steps {
+    pub steps: Vec<Step>,
     /// When the CLI stops waiting for them.
-    until: Instant,
+    pub until: Instant,
     /// Told once they are carried out.
-    done: Option<oneshot::Sender<()>>,
+    pub done: Option<oneshot::Sender<()>>,
 }
 
 impl Recordings {
@@ -178,6 +186,32 @@ impl Recordings {
             .get(thread_id)
             .filter(|launch| !launch.finished())
             .cloned()
+    }
+
+    /// The thread's CLI runs attached, or no longer does.
+    pub(super) fn attached(&self, thread_id: &ThreadId, cli: Option<Arc<Attached>>) {
+        let mut attached = self.attached.lock().unwrap_or_else(|e| e.into_inner());
+        match cli {
+            Some(cli) => attached.insert(thread_id.clone(), cli),
+            None => attached.remove(thread_id),
+        };
+    }
+
+    /// The attached CLI that waits for the answer to this request.
+    fn waiting(&self, request_id: &str) -> Option<Arc<Attached>> {
+        let attached = self.attached.lock().unwrap_or_else(|e| e.into_inner());
+        let mut attached = attached.values();
+        attached.find(|cli| cli.waits_for(request_id)).cloned()
+    }
+
+    /// The longest a turn is held back until its start is recorded.
+    pub(super) fn hold(&self) -> Duration {
+        self.endpoint.get().map_or(HOLD, |endpoint| endpoint.hold)
+    }
+
+    pub(super) fn stop_limit(&self) -> Duration {
+        let endpoint = self.endpoint.get();
+        endpoint.map_or(super::STOP_LIMIT, |endpoint| endpoint.stop_limit)
     }
 
     /// Whether the server is shutting down.
@@ -204,11 +238,16 @@ impl Recordings {
 
     /// Whether an answer to a request of a Terminal thread would reach its CLI.
     pub(crate) fn takes_answer(&self, request_id: &RuntimeRequestId) -> bool {
-        self.holding(request_id.as_str()).is_some()
+        let request_id = request_id.as_str();
+        self.holding(request_id).is_some() || self.waiting(request_id).is_some()
     }
 
     /// Gives the CLI an answer.
     pub(crate) fn answer(&self, response: RuntimeRequestResponse) {
+        if let Some(cli) = self.waiting(&response.request_id) {
+            cli.answer(response);
+            return;
+        }
         let launch = self.holding(&response.request_id);
         if !launch.is_some_and(|launch| launch.held.answer(response)) {
             tracing::info!("a request was answered in the terminal, or its CLI ended, first");
@@ -217,11 +256,20 @@ impl Recordings {
 
     pub(crate) fn private_details(&self, request_id: &RuntimeRequestId) -> Option<PrivateDetails> {
         let request_id = request_id.as_str();
+        if let Some(cli) = self.waiting(request_id) {
+            return cli.private_details(request_id);
+        }
         self.holding(request_id)?.held.private_details(request_id)
     }
 
     /// Has the thread's CLI stop the turn. The turn ends when the CLI says so.
     pub(crate) fn stop(&self, thread_id: &ThreadId, provider_turn_id: &str) {
+        let attached = self.attached.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cli) = attached.get(thread_id) {
+            cli.clone().stop(provider_turn_id.to_owned());
+            return;
+        }
+        drop(attached);
         let launches = self.launches.lock().unwrap_or_else(|e| e.into_inner());
         // One without a CLI has nothing to stop: its end closes what it left open.
         for launch in launches.values().filter(|l| l.thread_id == *thread_id) {
@@ -477,16 +525,7 @@ pub(super) fn begin(
         )),
         work,
     });
-    let session_id =
-        Orchestrator::provider_session_id(&thread.id, thread.provider_instance_id.as_str());
-    let recorder = Recorder {
-        orchestrator: orchestrator.clone(),
-        thread_id: thread.id.clone(),
-        driver: driver.to_owned(),
-        instance,
-        cwd,
-        mapper: EventMapper::new(thread.id.clone(), driver.into(), session_id),
-    };
+    let recorder = Recorder::new(orchestrator, thread, driver, instance, cwd);
     recordings
         .launches
         .lock()
@@ -587,9 +626,10 @@ fn ended_turn(step: &Step) -> Option<String> {
 }
 
 /// Carries out one launch's steps, one after another.
-struct Recorder {
+pub(super) struct Recorder {
     orchestrator: Orchestrator,
     thread_id: ThreadId,
+    instance_id: String,
     driver: String,
     instance: Arc<dyn ProviderInstance>,
     cwd: PathBuf,
@@ -597,10 +637,37 @@ struct Recorder {
 }
 
 impl Recorder {
-    async fn run(mut self, mut queue: mpsc::UnboundedReceiver<Work>) {
+    pub(super) fn new(
+        orchestrator: &Orchestrator,
+        thread: &AppThread,
+        driver: &str,
+        instance: Arc<dyn ProviderInstance>,
+        cwd: PathBuf,
+    ) -> Self {
+        let session_id =
+            Orchestrator::provider_session_id(&thread.id, thread.provider_instance_id.as_str());
+        Recorder {
+            orchestrator: orchestrator.clone(),
+            thread_id: thread.id.clone(),
+            instance_id: thread.provider_instance_id.to_string(),
+            driver: driver.to_owned(),
+            instance,
+            cwd,
+            mapper: EventMapper::new(thread.id.clone(), driver.into(), session_id),
+        }
+    }
+
+    pub(super) async fn run(mut self, mut queue: mpsc::UnboundedReceiver<Work>) {
         while let Some(work) = queue.recv().await {
             let work = match work {
                 Work::Steps(work) => work,
+                Work::Over => break,
+                Work::Notice(message) => {
+                    if let Err(error) = self.notice(&message).await {
+                        tracing::warn!(thread_id = %self.thread_id, %error, "a notice was not recorded");
+                    }
+                    continue;
+                }
                 Work::Unanswerable { request_id, done } => {
                     let input = ProviderInput::RuntimeRequestUnanswerable {
                         request_id: request_id.into(),
@@ -694,9 +761,10 @@ impl Recorder {
                     .await
                     .map_err(|error| error.to_string())?;
                 self.notice(match why {
+                    _ if self.instance.cli_attaches() => attached::changed(why),
                     SessionChange::Cleared => CLEARED,
                     SessionChange::Resumed => RESUMED,
-                    SessionChange::Other => MOVED,
+                    SessionChange::Lost | SessionChange::Other => MOVED,
                 })
                 .await
             }
@@ -708,12 +776,24 @@ impl Recorder {
                         .map(|run| (end.provider_turn_id.clone(), run)),
                     _ => None,
                 };
-                for input in self.mapper.map(*event, self.orchestrator.now()) {
-                    self.ingest(input).await?;
+                let now = self.orchestrator.now();
+                if let ProviderEvent::UsageLimitsUpdated { windows } = &*event {
+                    self.orchestrator.inner.providers.record_usage(
+                        &self.instance_id,
+                        windows,
+                        &now.to_string(),
+                    );
+                }
+                let (target, inputs) = self.mapper.map_routed(*event, now);
+                for input in inputs {
+                    let ingested = self.orchestrator.ingest(&target, input).await;
+                    ingested.map_err(|error| error.to_string())?;
                 }
                 if let Some((turn, run)) = ended {
-                    // The CLI may carry on with it (see `HookReader`): that is shown there too.
-                    self.mapper.register_turn(&turn, run);
+                    // Claude may carry on with it (see `HookReader`): that is shown there too.
+                    if !self.instance.cli_attaches() {
+                        self.mapper.register_turn(&turn, run);
+                    }
                     self.session_is(ProviderSessionStatus::Ready).await;
                 }
                 Ok(())
@@ -737,7 +817,7 @@ impl Recorder {
         self.ingest(ProviderInput::StopUnanswered {
             run_id,
             notice_id: format!("cli-not-stopped:{}", uuid::Uuid::new_v4()).into(),
-            message: not_stopped(limit),
+            message: not_stopped(cli_name(&self.driver), limit),
         })
         .await
     }

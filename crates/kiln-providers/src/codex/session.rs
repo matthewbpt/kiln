@@ -551,6 +551,10 @@ impl Actor {
 
     /// Shows the turn the sign-ins its MCP servers wait for.
     fn announce_mcp_sign_ins(&mut self, out: &mut Vec<ProviderEvent>) {
+        if self.cli.is_some() {
+            // The CLI says so itself, and Kiln signs in for sessions of its own.
+            return;
+        }
         let Some(turn) = self.turn.as_mut() else {
             return;
         };

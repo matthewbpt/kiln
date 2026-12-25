@@ -12,6 +12,7 @@ use kiln_domain::ProviderInput;
 use kiln_protocol::ids::{RunId, ThreadId};
 use tokio::sync::watch;
 
+use super::cli::cli_of;
 use super::resume;
 use crate::orchestrator::Orchestrator;
 use crate::terminal::AgentExit;
@@ -26,8 +27,12 @@ const KILN_MAY_FOLLOW: Duration = Duration::from_secs(6);
 const LOOK_AGAIN: Duration = Duration::from_millis(250);
 
 /// Shown when Kiln stopped during a turn.
-const CUT_SHORT: &str = "Kiln stopped while Claude Code was working, which interrupted this turn. \
-It isn't continued by itself. To go on with it, say so in the terminal.";
+fn while_working(cli: &str) -> String {
+    format!(
+        "Kiln stopped while {cli} was working, which interrupted this turn. It isn't continued by \
+         itself. To go on with it, say so in the terminal."
+    )
+}
 
 type Stopping = watch::Receiver<bool>;
 
@@ -111,9 +116,10 @@ async fn reopen(
         return;
     }
     set_meant_to_run(orchestrator, &thread_id, false).await;
+    let cli = cli_of(orchestrator, &thread_id).await;
     let notice = ProviderInput::ThreadNotice {
         id: format!("cli-not-reopened:{}", uuid::Uuid::new_v4()).into(),
-        message: format!("Claude Code did not start again after Kiln restarted: {why}"),
+        message: format!("{cli} did not start again after Kiln restarted: {why}"),
     };
     if let Err(error) = orchestrator.ingest(&thread_id, notice).await {
         tracing::warn!(%thread_id, %error, "a CLI that did not start again was not reported");
@@ -184,7 +190,7 @@ pub(super) async fn ended_by_signal(
 pub(crate) async fn cut_short(orchestrator: &Orchestrator, thread_id: &ThreadId, run_id: &RunId) {
     let notice = ProviderInput::ThreadNotice {
         id: format!("cli-cut-short:{run_id}").into(),
-        message: CUT_SHORT.into(),
+        message: while_working(cli_of(orchestrator, thread_id).await),
     };
     if let Err(error) = orchestrator.ingest(thread_id, notice).await {
         tracing::warn!(%thread_id, %error, "an interrupted turn has no notice");
