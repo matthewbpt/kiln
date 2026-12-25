@@ -26,6 +26,7 @@ use kiln_protocol::orchestration::{
     AppThread, MessageDispatch, NativeRefStrength, ProviderRef, ProviderSessionStatus, Run,
     ThreadProjection,
 };
+use kiln_providers::background::WakeNotice;
 use kiln_providers::claude::hooks::{HookReader, Step, Wanted};
 use kiln_providers::events::ProviderEvent;
 use kiln_providers::provider::{HookEndpoint, ProviderInstance};
@@ -342,8 +343,9 @@ impl Recorder {
                 provider_turn_id,
                 native_thread_id,
                 prompt,
+                wake,
             } => {
-                let run = self.typed(&prompt, None).await?;
+                let run = self.typed(&prompt, None, wake).await?;
                 self.mapper.register_turn(&provider_turn_id, run.id.clone());
                 let started = self
                     .turn_started(&run, provider_turn_id, native_thread_id, until)
@@ -363,7 +365,7 @@ impl Recorder {
             } => {
                 let run = self.mapper.run_of(&provider_turn_id);
                 let run = run.ok_or("the turn it joins was not recorded")?;
-                self.typed(&text, Some(run)).await.map(drop)
+                self.typed(&text, Some(run), None).await.map(drop)
             }
             Step::NotReporting => {
                 self.ingest(ProviderInput::ThreadNotice {
@@ -408,8 +410,15 @@ impl Recorder {
             .ok_or_else(|| "the thread is gone".into())
     }
 
-    /// Records what the user typed, as a new run or as part of `joins`, and returns the run.
-    async fn typed(&self, prompt: &str, joins: Option<RunId>) -> Result<Run, String> {
+    /// Records what the user typed, as a new run or as part of `joins`, and returns the run. With
+    /// `wake` nobody typed it: background work reported back, and Claude went on by itself.
+    async fn typed(
+        &self,
+        prompt: &str,
+        joins: Option<RunId>,
+        wake: Option<WakeNotice>,
+    ) -> Result<Run, String> {
+        let by = if wake.is_some() { "agent" } else { "user" };
         let message_id = format!("message:terminal:{}", uuid::Uuid::new_v4());
         let mode = match &joins {
             Some(run) => json!({"type": "steer_active", "targetRunId": run}),
@@ -418,7 +427,7 @@ impl Recorder {
                 json!({"type": "start_immediately"})
             }
         };
-        let message: MessageDispatch = serde_json::from_value(json!({
+        let mut message = json!({
             "commandId": format!("terminal-prompt:{message_id}"),
             "threadId": self.thread_id,
             "messageId": message_id,
@@ -426,10 +435,14 @@ impl Recorder {
             "attachments": [],
             "titleSeed": effects::title_from(prompt),
             "dispatchMode": mode,
-            "createdBy": "user",
+            "createdBy": by,
             "creationSource": "provider",
-        }))
-        .map_err(|error| error.to_string())?;
+        });
+        if let Some(notice) = wake {
+            message["notification"] = json!(notice);
+        }
+        let message: MessageDispatch =
+            serde_json::from_value(message).map_err(|error| error.to_string())?;
         self.ingest(ProviderInput::PromptTyped(Box::new(message)))
             .await?;
         self.projection()

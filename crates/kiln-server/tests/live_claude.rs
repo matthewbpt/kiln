@@ -623,3 +623,32 @@ async fn a_real_cli_with_its_hooks_off_gets_a_notice() {
     assert_eq!(told["runs"], json!([]));
     harness.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn a_real_clis_nested_subagents_get_threads_and_wake_it() {
+    let (harness, mut rpc, _repo) = live_server().await;
+    let thread = launch_terminal(&mut rpc).await;
+    let prompt = "Use the Agent tool (general-purpose, description Outer) with this prompt: \
+                  Use the Agent tool (general-purpose, description Inner) with the prompt: run \
+                  sleep 3 in bash, then reply INNER_DONE. Once it has reported, reply OUTER_DONE. \
+                  After launching Outer reply LAUNCHED. When it reports back reply WOKE.";
+    press(&mut rpc, &thread, prompt).await;
+    press(&mut rpc, &thread, "\r").await;
+    let after = wait_for(&mut rpc, &thread, 60, |p| {
+        p["runs"][1]["checkpointId"].is_string()
+    })
+    .await;
+    println!("{:#}", after["subagents"]);
+    println!("{:#}", after["messages"]);
+    let rows = after["subagents"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["status"] == "completed"));
+    assert_eq!(rows[1]["parentNodeId"], rows[0]["id"]);
+    assert_eq!(after["runs"].as_array().unwrap().len(), 2);
+    let wake = &after["runs"][1]["userMessageId"];
+    let mut messages = after["messages"].as_array().unwrap().iter();
+    let wake = messages.find(|message| &message["id"] == wake).unwrap();
+    assert_eq!(wake["notification"]["source"]["kind"], "subagent");
+    harness.stop().await;
+}

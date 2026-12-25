@@ -11,13 +11,16 @@
 //! an interrupted run ends with the next prompt or the CLI instead.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
+use super::hook_subagents::{Subagents, notifications};
+use super::subagents::AGENT_TOOL;
 use super::transcript::{self, RowKind};
 use super::turn::{tool_item_kind, tool_result_text};
+use crate::background::WakeNotice;
 use crate::events::{
     FailureClass, ItemStatus, ProviderEvent, ProviderFailure, ThreadDisposition, TurnItem,
     TurnItemKind, TurnStatus, TurnTerminal,
@@ -27,9 +30,11 @@ use crate::provider::HookEndpoint;
 /// The hooks that can begin a turn, so Kiln may hold their answer ([`HookEndpoint::hold`]).
 const HELD: [&str; 3] = ["UserPromptSubmit", "PreCompact", "PreToolUse"];
 /// The hooks that only report.
-const REPORTING: [&str; 6] = [
+const REPORTING: [&str; 8] = [
     "PostToolUse",
     "PostToolUseFailure",
+    "SubagentStart",
+    "SubagentStop",
     "Stop",
     "StopFailure",
     "PostCompact",
@@ -69,8 +74,10 @@ pub enum Step {
     StartTurn {
         provider_turn_id: String,
         native_thread_id: String,
-        /// What the user typed.
+        /// What the user typed, or what Claude was told if `wake` is there.
         prompt: String,
+        /// Claude began the turn by itself, because of this.
+        wake: Option<WakeNotice>,
     },
     /// The running turn read another message.
     Steer {
@@ -126,9 +133,10 @@ pub struct HookReader {
     /// Typed while a turn ran. Claude reads them at the turn's next tool result; what is left
     /// when it ends becomes a turn of its own, which no prompt hook announces.
     queued: Vec<String>,
+    subagents: Subagents,
 }
 
-fn text(payload: &Value, key: &str) -> Option<String> {
+pub(super) fn text(payload: &Value, key: &str) -> Option<String> {
     payload[key].as_str().map(str::to_owned)
 }
 
@@ -154,6 +162,7 @@ impl HookReader {
             turn: None,
             last: None,
             queued: Vec::new(),
+            subagents: Subagents::default(),
         }
     }
 
@@ -178,7 +187,7 @@ impl HookReader {
                     let of_turn =
                         |turn: &Turn| turn.prompt_id.is_some() && turn.prompt_id == row.prompt_id;
                     if self.turn.as_ref().is_some_and(of_turn) {
-                        self.end(TurnStatus::Interrupted, None, &mut out);
+                        self.stopped(&mut out);
                     }
                 }
                 // Claude waits for the prompt's hook before it writes the row. An older one is
@@ -211,9 +220,25 @@ impl HookReader {
     pub fn settled(&mut self) -> Vec<Step> {
         let mut out = Vec::new();
         if self.withdrawn() {
-            self.end(TurnStatus::Interrupted, None, &mut out);
+            self.stopped(&mut out);
         }
         out
+    }
+
+    /// Kiln looks in from time to time: something that should have come may not have.
+    pub fn check(&mut self) -> Vec<Step> {
+        let mut out = Vec::new();
+        if self.subagents.overdue(Instant::now()) {
+            self.subagents.report_roster(&mut out);
+        }
+        out
+    }
+
+    /// The user stopped the turn.
+    fn stopped(&mut self, out: &mut Vec<Step>) {
+        self.subagents.turn_stopped(out);
+        self.subagents.report_roster(out);
+        self.end(TurnStatus::Interrupted, None, out);
     }
 
     /// Whether the turn looks stopped before Claude had done anything: Esc then puts the prompt
@@ -228,61 +253,108 @@ impl HookReader {
     pub fn read(&mut self, payload: &Value) -> Vec<Step> {
         let mut out = Vec::new();
         self.heard = true;
-        // A subagent's own work, not the thread's turn.
+        let name = payload["hook_event_name"].as_str().unwrap_or_default();
         if payload["agent_id"].is_string() {
-            return out;
+            self.read_subagent(name, payload, &mut out);
+        } else {
+            self.read_own(name, payload, &mut out);
         }
+        self.subagents.report_roster(&mut out);
+        out
+    }
+
+    /// A hook of a subagent: its own work, not the thread's turn. After `/clear` it may name
+    /// another prompt, or none.
+    fn read_subagent(&mut self, name: &str, payload: &Value, out: &mut Vec<Step>) {
+        let subagents = &mut self.subagents;
+        match name {
+            "SubagentStart" => {
+                let turn = self.turn.as_ref().or(self.last.as_ref());
+                subagents.started(payload, turn.map(|turn| turn.id.as_str()), out);
+            }
+            "PreToolUse" => subagents.tool(payload, ItemStatus::Running, None, out),
+            "PostToolUse" => {
+                let output = &payload["tool_response"];
+                subagents.tool(payload, ItemStatus::Completed, Some(output), out);
+            }
+            "PostToolUseFailure" => {
+                let output = &payload["error"];
+                subagents.tool(payload, ItemStatus::Failed, Some(output), out);
+            }
+            "SubagentStop" => {
+                subagents.stopped(payload, out);
+                subagents.listed(payload, out);
+                if self.turn.is_none() {
+                    subagents.idle(Instant::now());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A hook of the thread's own conversation.
+    fn read_own(&mut self, name: &str, payload: &Value, out: &mut Vec<Step>) {
         if let Some(path) = payload["transcript_path"].as_str() {
             self.transcript = Some(path.into());
         }
         let manual = payload["trigger"] == "manual";
-        match payload["hook_event_name"].as_str().unwrap_or_default() {
+        match name {
             "UserPromptSubmit" => {
                 let Some(prompt) = text(payload, "prompt") else {
-                    return out;
+                    return;
                 };
-                match &self.turn {
-                    Some(turn)
-                        if turn.prompt_id.is_some()
-                            && turn.prompt_id == text(payload, "prompt_id") =>
-                    {
-                        self.queued.push(prompt);
+                let prompt_id = text(payload, "prompt_id");
+                let joins = |turn: &Turn| turn.prompt_id.is_some() && turn.prompt_id == prompt_id;
+                let joins = self.turn.as_ref().is_some_and(joins);
+                if let Some(notices) = notifications(&prompt) {
+                    let mut told = |notice| self.subagents.notified(notice, out);
+                    let reports: Vec<_> = notices.iter().map(&mut told).collect();
+                    // Otherwise the running turn has read it already.
+                    if !joins {
+                        let said: Vec<_> = notices.into_iter().map(|told| told.summary).collect();
+                        let wake = WakeNotice::from_reports(&reports);
+                        self.start(payload, said.join("\n"), Some(wake), out);
                     }
-                    _ => {
-                        // One taken back from the queue is typed again, or was dropped.
-                        self.queued.clear();
-                        self.start(payload, prompt, &mut out);
-                    }
+                } else if joins {
+                    self.queued.push(prompt);
+                } else {
+                    // One taken back from the queue is typed again, or was dropped.
+                    self.queued.clear();
+                    self.start(payload, prompt, None, out);
                 }
             }
             "PreToolUse" => {
-                self.follow_queue(payload, &mut out);
-                self.tool(payload, ItemStatus::Running, None, &mut out);
+                self.follow_queue(payload, out);
+                self.tool(payload, ItemStatus::Running, None, out);
             }
             "PostToolUse" => {
-                self.follow_queue(payload, &mut out);
+                self.follow_queue(payload, out);
                 let output = &payload["tool_response"];
-                self.tool(payload, ItemStatus::Completed, Some(output), &mut out);
-                self.steer(&mut out);
+                self.tool(payload, ItemStatus::Completed, Some(output), out);
+                self.steer(out);
             }
             "PostToolUseFailure" => {
-                self.follow_queue(payload, &mut out);
+                self.follow_queue(payload, out);
                 let output = &payload["error"];
-                self.tool(payload, ItemStatus::Failed, Some(output), &mut out);
-                self.steer(&mut out);
+                self.tool(payload, ItemStatus::Failed, Some(output), out);
+                self.steer(out);
             }
             "Stop" => {
-                self.follow_queue(payload, &mut out);
-                self.reply(payload, &mut out);
-                self.end(TurnStatus::Completed, None, &mut out);
+                self.follow_queue(payload, out);
+                self.reply(payload, out);
+                // First, so that the thread never looks finished while it is not.
+                self.subagents.listed(payload, out);
+                self.subagents.idle(Instant::now());
+                self.subagents.report_roster(out);
+                self.end(TurnStatus::Completed, None, out);
             }
             "StopFailure" => {
-                self.follow_queue(payload, &mut out);
+                self.follow_queue(payload, out);
                 let message = text(payload, "last_assistant_message")
                     .or_else(|| text(payload, "error_details"))
                     .unwrap_or_else(|| "Claude ended the turn with an error.".into());
                 let failure = failure(FailureClass::ProviderError, message, text(payload, "error"));
-                self.end(TurnStatus::Failed, Some(failure), &mut out);
+                self.end(TurnStatus::Failed, Some(failure), out);
             }
             "PreCompact" => {
                 if manual {
@@ -290,7 +362,7 @@ impl HookReader {
                         Some(more) if !more.is_empty() => format!("/compact {more}"),
                         _ => "/compact".into(),
                     };
-                    self.start(payload, prompt, &mut out);
+                    self.start(payload, prompt, None, out);
                 }
                 if let Some(turn) = &mut self.turn {
                     turn.only_compacts = manual;
@@ -304,7 +376,7 @@ impl HookReader {
             }
             "PostCompact" => {
                 let Some(turn) = &mut self.turn else {
-                    return out;
+                    return;
                 };
                 if let Some(mut item) = turn.compacting.take() {
                     item.status = ItemStatus::Completed;
@@ -312,17 +384,16 @@ impl HookReader {
                     out.push(event(item));
                 }
                 if turn.only_compacts {
-                    self.end(TurnStatus::Completed, None, &mut out);
+                    self.end(TurnStatus::Completed, None, out);
                 }
             }
             // Also `/clear` and `/resume`, after which the CLI goes on with another session.
             "SessionEnd" => {
                 self.queued.clear();
-                self.end(TurnStatus::Interrupted, None, &mut out);
+                self.end(TurnStatus::Interrupted, None, out);
             }
             _ => {}
         }
-        out
     }
 
     /// The CLI is gone. `crashed`: neither the user nor Kiln ended it.
@@ -336,12 +407,25 @@ impl HookReader {
         } else {
             (TurnStatus::Interrupted, None)
         };
+        let ended = if crashed {
+            ItemStatus::Failed
+        } else {
+            ItemStatus::Interrupted
+        };
+        self.subagents.end_all(ended, &mut out);
+        self.subagents.report_roster(&mut out);
         self.end(status, failure, &mut out);
         out
     }
 
     /// Begins a turn. One still open is over: a hook was missed, or a stop went unnoticed.
-    fn start(&mut self, payload: &Value, prompt: String, out: &mut Vec<Step>) {
+    fn start(
+        &mut self,
+        payload: &Value,
+        prompt: String,
+        wake: Option<WakeNotice>,
+        out: &mut Vec<Step>,
+    ) {
         self.end(TurnStatus::Interrupted, None, out);
         let turn = Turn {
             id: format!("provider-turn:claude-terminal:{}", uuid::Uuid::new_v4()),
@@ -358,8 +442,12 @@ impl HookReader {
             provider_turn_id: turn.id.clone(),
             native_thread_id: turn.native_thread_id.clone(),
             prompt,
+            wake,
         });
         self.turn = Some(turn);
+        // Only now, so that the thread never looks finished in between.
+        self.subagents.busy();
+        self.subagents.report_roster(out);
     }
 
     /// Work on a prompt no hook announced: Claude took up what was queued, all of it at once.
@@ -368,7 +456,7 @@ impl HookReader {
         let latest = self.turn.as_ref().or(self.last.as_ref());
         if !self.queued.is_empty() && latest.is_some_and(|turn| turn.prompt_id != prompt_id) {
             let prompt = std::mem::take(&mut self.queued).join("\n");
-            self.start(payload, prompt, out);
+            self.start(payload, prompt, None, out);
         }
     }
 
@@ -392,28 +480,16 @@ impl HookReader {
         output: Option<&Value>,
         out: &mut Vec<Step>,
     ) {
-        let (Some(id), Some(turn)) = (text(payload, "tool_use_id"), self.turn_of(payload)) else {
+        let Some(turn) = self.turn_of(payload) else {
             return;
         };
         turn.used_tool = true;
-        let name = payload["tool_name"].as_str().unwrap_or_default();
-        // The input as it ran: another hook may have changed it since the call was announced.
-        let mut kind = tool_item_kind(name, &payload["tool_input"]);
-        if let Some(output) = output {
-            match &mut kind {
-                TurnItemKind::CommandExecution { output: shown, .. } => {
-                    *shown = Some(command_output(output));
-                }
-                TurnItemKind::DynamicTool { output: shown, .. } => {
-                    *shown = Some(tool_output(output))
-                }
-                _ => {}
-            }
+        if payload["tool_name"] == AGENT_TOOL {
+            let turn_id = turn.id.clone();
+            self.subagents.agent_tool(payload, Some(&turn_id), out);
+        } else if let Some(item) = tool_item(payload, &turn.id, status, output) {
+            out.push(event(item));
         }
-        let mut item = turn.item(id.clone(), status, kind);
-        item.native_item_ref = Some(id);
-        item.title = Some(name.to_owned());
-        out.push(event(item));
     }
 
     fn steer(&mut self, out: &mut Vec<Step>) {
@@ -470,6 +546,39 @@ impl Turn {
             kind,
         }
     }
+}
+
+/// The tool call a hook is about, as an item of the turn.
+pub(super) fn tool_item(
+    payload: &Value,
+    turn_id: &str,
+    status: ItemStatus,
+    output: Option<&Value>,
+) -> Option<TurnItem> {
+    let id = text(payload, "tool_use_id")?;
+    let name = payload["tool_name"].as_str().unwrap_or_default();
+    // The input as it ran: another hook may have changed it since the call was announced.
+    let mut kind = tool_item_kind(name, &payload["tool_input"]);
+    if let Some(output) = output {
+        match &mut kind {
+            TurnItemKind::CommandExecution { output: shown, .. } => {
+                *shown = Some(command_output(output));
+            }
+            TurnItemKind::DynamicTool { output: shown, .. } => {
+                *shown = Some(tool_output(output));
+            }
+            _ => {}
+        }
+    }
+    Some(TurnItem {
+        id: id.clone(),
+        provider_turn_id: turn_id.to_owned(),
+        native_item_ref: Some(id),
+        parent_item_id: None,
+        status,
+        title: Some(name.to_owned()),
+        kind,
+    })
 }
 
 fn event(turn_item: TurnItem) -> Step {

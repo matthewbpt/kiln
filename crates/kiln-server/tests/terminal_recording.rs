@@ -850,6 +850,470 @@ async fn telegram_tells_of_a_finished_turn_as_in_a_chat_thread() {
     until(|| said("In the terminal\nCompleted\n\none")).await;
 }
 
+#[tokio::test]
+async fn telegram_tells_once_when_a_background_subagent_and_its_turn_are_done() {
+    let bot = FakeTelegram::start().await;
+    let base = bot.base.clone();
+    let cli = ClaudeCli::start_with(|options| options.telegram.api_base = base).await;
+    let mut scene = Scene::on(cli).await;
+    scene
+        .rpc
+        .ok("kiln.telegram.connect", json!({"token": TOKEN}))
+        .await;
+    let pairing = json!({"action": "beginPairing"});
+    let status = scene.rpc.ok("kiln.telegram.configure", pairing).await;
+    bot.push(message(
+        1,
+        OWNER,
+        "private",
+        status["pairingCode"].as_str().unwrap(),
+    ));
+    let said = |part: &str| bot.sent().iter().any(|(_, text)| text.contains(part));
+    until(|| said("Telegram is paired")).await;
+    let hooks = recorded("subagent");
+    let stop = at(&hooks, "Stop", None, 0);
+    // The report takes a moment to follow the subagent's stop.
+    scene.play(&hooks[..=stop]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let report = at(&hooks, "UserPromptSubmit", None, 1);
+    scene.play(&hooks[stop + 1..report]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    scene.play(&hooks[report..]).await;
+    until(|| said("In the terminal\nCompleted\n\nWOKE")).await;
+    assert!(!said("LAUNCHED"), "{:?}", bot.sent());
+}
+
+/// Where a payload of the recording is: the `n`th (from 0) of `event`, from `agent` if given.
+fn at(payloads: &[Value], event: &str, agent: Option<&Value>, n: usize) -> usize {
+    let mut found = payloads.iter().enumerate().filter(|(_, payload)| {
+        payload["hook_event_name"] == event && agent.is_none_or(|id| &payload["agent_id"] == id)
+    });
+    found.nth(n).unwrap().0
+}
+
+/// Title and status of each subagent in the list. The cards must say the same.
+fn subagents(thread: &Value) -> Vec<(&str, &str)> {
+    let rows = thread["subagents"].as_array().unwrap();
+    let cards = items(thread, "subagent");
+    assert_eq!(cards.len(), rows.len());
+    rows.iter()
+        .map(|row| {
+            let card = cards.iter().find(|card| card["subagentId"] == row["id"]);
+            let card = card.unwrap();
+            assert_eq!(card["status"], row["status"]);
+            assert_eq!(card["title"], row["title"]);
+            assert_eq!(card["childThreadId"], row["childThreadId"]);
+            (
+                row["title"].as_str().unwrap(),
+                row["status"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The kind and description of the background work the thread's shell lists.
+fn background(shell: &Value) -> Vec<(&str, &str)> {
+    let tasks = shell["pendingBackgroundTasks"].as_array().unwrap();
+    tasks
+        .iter()
+        .map(|task| {
+            (
+                task["kind"].as_str().unwrap(),
+                task["description"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+impl Scene {
+    /// The thread of the `n`th subagent.
+    async fn child(&mut self, n: usize) -> Value {
+        let id = self.now().await["subagents"][n]["childThreadId"].clone();
+        let input = json!({"threadId": id});
+        self.rpc
+            .ok("orchestration.getThreadProjection", input)
+            .await
+    }
+
+    /// The thread's shell, once it lists this background work.
+    async fn background_is(&mut self, expected: &[(&str, &str)]) -> Value {
+        let started = Instant::now();
+        loop {
+            let shell = self.shell().await;
+            if background(&shell) == expected {
+                return shell;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "{shell:#}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The `n`th subagent's thread, once `ready`.
+    async fn child_when(&mut self, n: usize, ready: impl Fn(&Value) -> bool) -> Value {
+        let started = Instant::now();
+        loop {
+            let child = self.child(n).await;
+            if ready(&child) {
+                return child;
+            }
+            assert!(started.elapsed() < Duration::from_secs(15), "{child:#}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// The types and texts of a subagent's conversation.
+fn conversation(child: &Value) -> Vec<(&str, &str)> {
+    let items = child["turnItems"].as_array().unwrap();
+    items
+        .iter()
+        .map(|item| {
+            let said = item["text"].as_str().or(item["input"].as_str());
+            (item["type"].as_str().unwrap(), said.unwrap_or_default())
+        })
+        .collect()
+}
+
+const PROMPT: &str = "Run ls in bash, then sleep 6 in bash, then reply with exactly SUB_DONE.";
+
+#[tokio::test]
+async fn a_background_subagent_has_a_thread_of_its_own_and_keeps_the_parent_working() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("subagent");
+    let agent = &hooks[at(&hooks, "SubagentStart", None, 0)]["agent_id"];
+    let first_call = at(&hooks, "PreToolUse", Some(agent), 0);
+    scene.play(&hooks[..=first_call]).await;
+    let child = scene
+        .child_when(0, |child| {
+            child["turnItems"].as_array().is_some_and(|i| i.len() == 2)
+        })
+        .await;
+    assert_eq!(conversation(&child)[0], ("user_message", PROMPT));
+    let call = &child["turnItems"][1];
+    assert_eq!(call["type"], "command_execution");
+    assert_eq!(call["status"], "running");
+    assert_eq!(child["thread"]["creationSource"], "provider");
+    assert_eq!(child["thread"]["lineage"]["parentThreadId"], scene.thread);
+
+    // The parent's own turn is over, and yet the thread is not done.
+    let thread = scene.after(1).await;
+    assert_eq!(statuses(&thread), ["completed"]);
+    assert_eq!(
+        subagents(&thread),
+        [("List files (general-purpose)", "running")]
+    );
+    assert!(items(&thread, "dynamic_tool").is_empty());
+    assert!(items(&thread, "command_execution").is_empty());
+    let shell = scene.shell().await;
+    assert_eq!(
+        background(&shell),
+        [("subagent", "List files (general-purpose)")]
+    );
+    assert_eq!(shell["runningSubagentCount"], 1);
+
+    // Its stop still lists it as running.
+    let stop = at(&hooks, "SubagentStop", Some(agent), 0);
+    scene.play(&hooks[first_call + 1..=stop]).await;
+    let thread = scene
+        .when("done", |thread| {
+            thread["subagents"][0]["status"] == "completed"
+        })
+        .await;
+    assert_eq!(thread["subagents"][0]["result"], "SUB_DONE");
+    let child = scene.child(0).await;
+    let said = conversation(&child);
+    assert_eq!(said.len(), 4);
+    assert_eq!(said[3], ("assistant_message", "SUB_DONE"));
+    assert!(child["turnItems"][1]["output"].is_string());
+    // Should the turn Claude begins for it never come, the thread is done all the same.
+    let shell = scene.background_is(&[]).await;
+    assert_eq!(shell["runningSubagentCount"], Value::Null);
+
+    // Claude goes on by itself.
+    scene.play(&hooks[stop + 1..]).await;
+    let thread = scene.after(2).await;
+    assert_eq!(statuses(&thread), ["completed", "completed"]);
+    let wake = thread["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["id"] == thread["runs"][1]["userMessageId"])
+        .unwrap();
+    assert_eq!(wake["createdBy"], "agent");
+    assert_eq!(wake["creationSource"], "provider");
+    assert_eq!(wake["text"], "Agent \"List files\" finished");
+    assert_eq!(
+        wake["notification"],
+        json!({"source": {"kind": "subagent"}, "outcome": "completed",
+               "summary": "Subagent \"List files (general-purpose)\" finished"})
+    );
+    assert_eq!(messages(&thread).last(), Some(&("assistant", "WOKE", 2)));
+    // The stops of hidden helpers, in this recording too, showed nothing.
+    assert_eq!(subagents(&thread).len(), 1);
+}
+
+#[tokio::test]
+async fn a_hidden_helper_that_never_started_is_ignored() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("compact");
+    let helper = &hooks[at(&hooks, "SubagentStop", None, 0)];
+    assert_eq!(helper["agent_type"], "");
+    scene.play(&hooks).await;
+    let mut call = payload("PreToolUse", "p1", json!({"tool_name": "Bash"}));
+    call["agent_id"] = helper["agent_id"].clone();
+    call["tool_use_id"] = json!("t1");
+    scene.play(&[call]).await;
+    let thread = scene.after(2).await;
+    assert_eq!(thread["subagents"], json!([]));
+    assert!(!thread.to_string().contains("A helper's own words."));
+    assert_eq!(background(&scene.shell().await), []);
+}
+
+#[tokio::test]
+async fn a_nested_subagent_is_linked_to_the_one_that_started_it() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("subagent-nested");
+    let outer = &hooks[at(&hooks, "SubagentStart", None, 0)]["agent_id"];
+    let inner = &hooks[at(&hooks, "SubagentStart", None, 1)]["agent_id"];
+    // The outer one stops while it waits, and is started again.
+    let waits = at(&hooks, "SubagentStop", Some(outer), 0);
+    scene.play(&hooks[..=waits]).await;
+    scene
+        .child_when(0, |child| conversation(child).len() == 2)
+        .await;
+    let thread = scene.now().await;
+    let names = ["Outer (general-purpose)", "Inner (general-purpose)"];
+    assert_eq!(
+        subagents(&thread),
+        [(names[0], "running"), (names[1], "running")]
+    );
+    let rows = &thread["subagents"];
+    assert_eq!(rows[1]["parentNodeId"], rows[0]["id"]);
+
+    // A stop of the thread's own turn then names only the inner one.
+    let done = at(&hooks, "SubagentStop", Some(inner), 0);
+    let mut aside = stop("p9", "aside");
+    aside["background_tasks"] = json!([{"id": inner, "type": "subagent", "status": "running"}]);
+    scene.play(&[typed("p9", "aside"), aside]).await;
+    scene.play(&hooks[waits + 1..=done]).await;
+    let thread = scene
+        .when("done", |thread| {
+            thread["subagents"][1]["status"] == "completed"
+        })
+        .await;
+    assert_eq!(subagents(&thread)[0], (names[0], "running"));
+
+    scene.play(&hooks[done + 1..]).await;
+    let thread = scene.after(3).await;
+    assert_eq!(
+        subagents(&thread),
+        [(names[0], "completed"), (names[1], "completed")]
+    );
+    assert_eq!(thread["subagents"][0]["result"], "OUTER_DONE");
+    let child = scene.child(0).await;
+    let said = conversation(&child);
+    assert_eq!(said.last(), Some(&("assistant_message", "OUTER_DONE")));
+    assert!(said.contains(&("command_execution", "echo outer")));
+    assert!(!said.contains(&("command_execution", "sleep 4")));
+}
+
+#[tokio::test]
+async fn work_that_ends_together_is_told_apart_and_each_report_is_a_turn() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("subagents-two");
+    scene.play(&hooks[..=at(&hooks, "Stop", None, 0)]).await;
+    scene.after(1).await;
+    let shell = scene.shell().await;
+    assert_eq!(
+        background(&shell),
+        [
+            ("subagent", "One (general-purpose)"),
+            ("subagent", "Two (general-purpose)"),
+            ("command", "Nap")
+        ]
+    );
+    scene.play(&hooks[at(&hooks, "Stop", None, 0) + 1..]).await;
+    let thread = scene.after(4).await;
+    let results: Vec<_> = thread["subagents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["title"].as_str(), row["result"].as_str()))
+        .collect();
+    assert_eq!(
+        results,
+        [
+            (Some("One (general-purpose)"), Some("ONE")),
+            (Some("Two (general-purpose)"), Some("TWO"))
+        ]
+    );
+    let told: Vec<_> = thread["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["notification"]["summary"].as_str())
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "Subagent \"Two (general-purpose)\" finished",
+            "Subagent \"One (general-purpose)\" finished",
+            "Command \"Nap\" finished (exit 0)"
+        ]
+    );
+    assert_eq!(background(&scene.shell().await), []);
+}
+
+#[tokio::test]
+async fn a_report_the_running_turn_reads_is_no_message() {
+    let mut scene = Scene::start().await;
+    scene.play(&recorded("subagent-reports-mid-turn")).await;
+    let thread = scene.after(1).await;
+    let said = messages(&thread);
+    assert_eq!(said.len(), 2);
+    assert_eq!(said[1], ("assistant", "DONE", 1));
+    assert_eq!(
+        subagents(&thread),
+        [("Quick (general-purpose)", "completed")]
+    );
+}
+
+/// Nothing but the next list, and Claude's own note, tells of one that was stopped.
+#[tokio::test]
+async fn a_subagent_claude_stopped_is_cancelled() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("subagent-stopped");
+    let after = at(&hooks, "Stop", None, 1);
+    scene.play(&hooks[..=after]).await;
+    let thread = scene.after(2).await;
+    assert_eq!(
+        subagents(&thread),
+        [("Long (general-purpose)", "cancelled")]
+    );
+    let child = scene.child(0).await;
+    assert_eq!(child["turnItems"][1]["status"], "interrupted");
+    scene.play(&hooks[after + 1..]).await;
+    let thread = scene.after(3).await;
+    let wake = &thread["messages"].as_array().unwrap()[4];
+    assert_eq!(wake["notification"]["outcome"], "cancelled");
+
+    // The user can stop it while the thread is idle: then only the note tells.
+    let first = at(&hooks, "Stop", None, 0);
+    let mut scene = Scene::start().await;
+    scene.play(&hooks[..=first]).await;
+    scene.play(&hooks[after + 1..]).await;
+    let thread = scene.after(2).await;
+    assert_eq!(
+        subagents(&thread),
+        [("Long (general-purpose)", "cancelled")]
+    );
+}
+
+#[tokio::test]
+async fn a_finished_subagent_that_gets_another_message_works_again() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("subagent");
+    scene.play(&hooks).await;
+    scene.after(2).await;
+    let of = |event: &str, extra: Value| {
+        let mut payload = payload(event, "p3", extra);
+        payload["agent_id"] = hooks[at(&hooks, "SubagentStart", None, 0)]["agent_id"].clone();
+        payload["agent_type"] = json!("general-purpose");
+        payload
+    };
+    let id = of("SubagentStart", json!({}));
+    let listed = json!([{"id": id["agent_id"], "type": "subagent", "status": "running"}]);
+    let mut over = stop("p3", "asked it");
+    over["background_tasks"] = listed;
+    scene.play(&[typed("p3", "again"), id, over]).await;
+    let thread = scene.after(3).await;
+    assert_eq!(subagents(&thread)[0].1, "running");
+    assert_eq!(background(&scene.shell().await).len(), 1);
+    scene
+        .play(&[of(
+            "SubagentStop",
+            json!({"last_assistant_message": "MORE"}),
+        )])
+        .await;
+    let thread = scene
+        .when("done", |thread| {
+            thread["subagents"][0]["status"] == "completed"
+        })
+        .await;
+    assert_eq!(thread["subagents"][0]["result"], "MORE");
+    let child = scene.child(0).await;
+    let said = conversation(&child);
+    assert_eq!(said[said.len() - 2], ("assistant_message", "SUB_DONE"));
+    assert_eq!(said[said.len() - 1], ("assistant_message", "MORE"));
+}
+
+#[tokio::test]
+async fn subagents_still_running_end_with_the_cli() {
+    for (exit, outcome) in [("exit 0", "interrupted"), ("kill -9 $$", "failed")] {
+        let mut scene = Scene::start().await;
+        let hooks = recorded("subagent");
+        // With a tool call still open.
+        let agent = &hooks[at(&hooks, "SubagentStart", None, 0)]["agent_id"];
+        scene
+            .play(&hooks[..=at(&hooks, "PreToolUse", Some(agent), 0)])
+            .await;
+        scene.after(1).await;
+        // `/clear` leaves them running.
+        scene
+            .play(&[payload("SessionEnd", "p2", json!({"reason": "clear"}))])
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(subagents(&scene.now().await)[0].1, "running");
+        scene.launch.tell(exit);
+        let thread = scene
+            .when("stopped", |thread| {
+                thread["providerSessions"][0]["status"] == "stopped"
+            })
+            .await;
+        assert_eq!(subagents(&thread)[0].1, outcome, "{exit}");
+        assert_eq!(statuses(&thread), ["completed"]);
+        assert_eq!(background(&scene.shell().await), []);
+        let child = scene.child(0).await;
+        assert_eq!(child["turnItems"][1]["status"], outcome);
+    }
+}
+
+#[tokio::test]
+async fn esc_ends_only_the_subagents_the_turn_waited_for() {
+    let mut scene = Scene::start().await;
+    let start = |tool: &str, agent: &str| {
+        let input = json!({"description": agent, "prompt": "look", "subagent_type": "Explore"});
+        let call = json!({"tool_name": "Agent", "tool_use_id": tool, "tool_input": input});
+        [
+            payload("PreToolUse", "p1", call),
+            payload(
+                "SubagentStart",
+                "p1",
+                json!({"agent_id": agent, "agent_type": "Explore"}),
+            ),
+        ]
+    };
+    let mut answered = start("t1", "a1")[0].clone();
+    answered["hook_event_name"] = json!("PostToolUse");
+    answered["tool_response"] = json!({"isAsync": true, "agentId": "a1"});
+    scene.play(&scene.here(&[typed("p1", "go")])).await;
+    scene.play(&start("t1", "a1")).await;
+    scene.play(&[answered]).await;
+    scene.play(&start("t2", "a2")).await;
+    let mut esc = rows("esc-in-tool")
+        .into_iter()
+        .rfind(|row| row.to_string().contains("[Request interrupted by user"))
+        .unwrap();
+    esc["promptId"] = json!("p1");
+    scene.write_rows(&[esc]);
+    let thread = scene.after(1).await;
+    assert_eq!(statuses(&thread), ["interrupted"]);
+    assert_eq!(
+        subagents(&thread),
+        [("a1 (Explore)", "running"), ("a2 (Explore)", "interrupted")]
+    );
+}
+
 #[test]
 fn the_fixtures_name_nobody() {
     for folder in ["claude-hooks", "claude-transcripts"] {
