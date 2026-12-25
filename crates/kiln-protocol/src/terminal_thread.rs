@@ -59,6 +59,14 @@ pub struct Support {
     pub except: Vec<String>,
 }
 
+impl Support {
+    /// Whether a new thread of this provider instance can run in the terminal.
+    pub fn offers(&self, instance_id: &str, driver: &str) -> bool {
+        self.drivers.iter().any(|known| known == driver)
+            && !self.except.iter().any(|except| except == instance_id)
+    }
+}
+
 /// As T3's `orchestration.launchThread`, for a thread whose surface is Terminal. The answer comes
 /// once the workspace is ready (a new worktree made and set up) and the CLI was started.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

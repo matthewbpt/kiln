@@ -113,7 +113,8 @@ impl AppState {
         let instance = self
             .catalog_of_environment(&draft.environment_id)
             .instance(&draft.model.instance_id)?;
-        support.drivers.contains(&instance.driver).then(|| {
+        let offered = support.offers(&draft.model.instance_id, &instance.driver);
+        offered.then(|| {
             draft
                 .surface
                 .unwrap_or_else(|| self.default_surface(&instance.driver))

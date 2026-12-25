@@ -15,6 +15,7 @@ fn env(id: &str, drivers: Option<&[&str]>) -> Environment {
         telegram: false,
         terminal_threads: drivers.map(|drivers| Support {
             drivers: drivers.iter().map(|d| (*d).to_owned()).collect(),
+            except: Vec::new(),
         }),
     }
 }
@@ -119,6 +120,20 @@ fn the_choice_is_offered_only_where_the_server_can_run_the_providers_cli() {
     assert_eq!(draft("kiln", "codex").draft_surface(), None);
     assert_eq!(draft("old", "claudeAgent").draft_surface(), None);
     assert_eq!(world().draft_surface(), None, "no draft");
+}
+
+#[test]
+fn an_instance_whose_cli_cant_run_offers_no_choice_though_its_driver_does() {
+    let mut s = draft("kiln", "codex");
+    let mut kiln = env("kiln", Some(&["claudeAgent", "codex"]));
+    s.apply(Update::EnvironmentUpserted(kiln.clone()));
+    assert_eq!(s.draft_surface(), Some(Surface::Chat));
+
+    kiln.terminal_threads.as_mut().unwrap().except = vec!["codex".into()];
+    s.apply(Update::EnvironmentUpserted(kiln));
+    assert_eq!(s.draft_surface(), None);
+    s.set_composer_model(on("claudeAgent"));
+    assert_eq!(s.draft_surface(), Some(Surface::Chat));
 }
 
 /// `world`, whose `kiln` server also runs Codex's CLI.

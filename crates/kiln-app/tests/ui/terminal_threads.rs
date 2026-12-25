@@ -26,6 +26,7 @@ fn local(drivers: Option<&[&str]>) -> Environment {
         telegram: false,
         terminal_threads: drivers.map(|drivers| Support {
             drivers: drivers.iter().map(|d| (*d).to_owned()).collect(),
+            except: Vec::new(),
         }),
     }
 }
@@ -117,19 +118,26 @@ fn pick_model(cx: &mut TestAppContext, window: WindowHandle<Root>, name: &'stati
 
 /// The demo's first thread, which the server says runs in the terminal.
 fn terminal_thread(cx: &mut TestAppContext) -> Hooked {
+    terminal_thread_of(cx, kiln_app::model::ProviderKind::ClaudeAgent, "opus")
+}
+
+fn terminal_thread_of(
+    cx: &mut TestAppContext,
+    provider: kiln_app::model::ProviderKind,
+    model: &str,
+) -> Hooked {
     TERMINALS.with(|t| t.borrow_mut().clear());
     let hooked = open_with_hooks(cx);
     let (window, _, commands, _, pushed) = &hooked;
     push(
         cx,
         pushed,
-        Update::EnvironmentUpserted(local(Some(&["claudeAgent"]))),
+        Update::EnvironmentUpserted(local(Some(&["claudeAgent", "codex"]))),
     );
     let mut shell = demo_snapshot(Utc::now()).threads[0].clone();
     shell.id = ThreadId::new("t-cli");
     shell.title = "In the terminal".into();
-    shell.model =
-        kiln_app::model::ModelSelection::new(kiln_app::model::ProviderKind::ClaudeAgent, "opus");
+    shell.model = kiln_app::model::ModelSelection::new(provider, model);
     shell.activity.latest_run_id = None;
     push(cx, pushed, Update::ThreadUpserted(shell));
     click(cx, *window, "thread-t-cli");
@@ -791,4 +799,47 @@ fn a_request_of_the_cli_shows_where_to_answer_it_and_no_buttons(cx: &mut TestApp
             assert!(ws.state().pending_question().is_none());
         });
     }
+}
+
+#[gpui_kit::test]
+fn codex_offers_a_terminal_where_its_cli_can_attach(cx: &mut TestAppContext) {
+    let (window, _, commands, _, pushed) = draft(cx, Some(&["claudeAgent", "codex"]));
+    pick_model(cx, window, "Gpt");
+    // The server found that this instance's app-server fell back to the old transport.
+    let mut fell_back = local(Some(&["claudeAgent", "codex"]));
+    fell_back.terminal_threads.as_mut().unwrap().except = vec!["codex".into()];
+    push(cx, &pushed, Update::EnvironmentUpserted(fell_back));
+    assert!(!shown(cx, window, "draft-surface"));
+
+    push(
+        cx,
+        &pushed,
+        Update::EnvironmentUpserted(local(Some(&["claudeAgent", "codex"]))),
+    );
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        click_label(window, "Terminal", cx);
+    });
+    click(cx, window, "send");
+    let launched = commands.borrow().last().cloned();
+    let Some(Command::LaunchThread { surface, model, .. }) = launched else {
+        panic!("{launched:?}");
+    };
+    assert_eq!(surface, Surface::Terminal);
+    assert_eq!(model.instance_id.as_str(), "codex");
+}
+
+#[gpui_kit::test]
+fn a_codex_terminal_thread_names_codex(cx: &mut TestAppContext) {
+    let (window, ..) =
+        terminal_thread_of(cx, kiln_app::model::ProviderKind::Codex, "gpt-5.5-codex");
+    server(cx, RemoteEvent::Missing);
+    assert!(says(cx, window, "Codex is not running."));
+    running(cx, "> ");
+    click(cx, window, "agent-terminal");
+    step_in(cx, window, &|window, cx| window.input("hi", cx));
+    cx.run_until_parked();
+    assert_eq!(typed(), "hi");
+    exited(cx, 0);
+    assert!(says(cx, window, "Codex has exited."));
 }
