@@ -588,6 +588,92 @@ async fn subagents_are_reported_with_what_they_ask() {
     )));
 }
 
+/// Types a turn that does what Codex did in a recording of T3's.
+fn types_recorded(terminal: &Terminal, name: &str) {
+    let recordings = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/codex");
+    terminal.types(&format!("replay {recordings}/{name}.ndjson"));
+}
+
+#[tokio::test]
+async fn a_recorded_turn_typed_in_the_cli_is_reported_with_its_streamed_output() {
+    let codex = Codex::new();
+    let mut terminal = codex.open().await;
+
+    types_recorded(&terminal, "command_output_streaming");
+    let turn = terminal.turn().await;
+
+    assert_eq!(turn.end.status, TurnStatus::Completed);
+    let outputs: Vec<_> = turn
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Event(event) => match &**event {
+                ProviderEvent::TurnItemUpdated { turn_item } => match &turn_item.kind {
+                    TurnItemKind::CommandExecution { output, .. } => output.clone(),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let whole = outputs.last().expect("the command's output");
+    assert!(outputs.len() > 2, "streamed: {outputs:?}");
+    assert!(
+        outputs
+            .iter()
+            .all(|output| whole.starts_with(output.as_str()))
+    );
+    assert!(whole.contains("stream line 2") && whole.ends_with("progress 100%\n"));
+    assert_eq!(
+        turn.said(),
+        [
+            "I’ll run the command in the foreground and wait for it to finish.",
+            "command output fixture complete"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_recorded_approval_of_a_typed_turn_can_be_answered_from_elsewhere() {
+    let codex = Codex::new();
+    let mut terminal = codex.open().await;
+
+    types_recorded(&terminal, "tool_call_read_only_on_request");
+    let request = terminal.asks().await;
+    terminal.shows("asks").await;
+    let accept = terminal.accept(&request);
+    terminal.control.respond(accept).await.unwrap();
+    terminal.shows("prompt gone").await;
+    assert_eq!(terminal.ends().await.status, TurnStatus::Completed);
+}
+
+#[tokio::test]
+async fn a_recorded_subagent_of_a_typed_turn_is_reported_with_what_it_said() {
+    let codex = Codex::new();
+    let mut terminal = codex.open().await;
+
+    types_recorded(&terminal, "subagent_v2");
+    let turn = terminal.turn().await;
+
+    assert_eq!(turn.said(), ["Hello."]);
+    let subagents: Vec<_> = turn
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Event(event) => match &**event {
+                ProviderEvent::CodexSubagentUpdated { .. } => Some(format!("{event:?}")),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(
+        subagents.last().is_some_and(|last| last.contains("Hello.")),
+        "{subagents:#?}"
+    );
+}
+
 #[tokio::test]
 async fn a_turn_codex_refuses_ends_as_failed() {
     let codex = Codex::new();

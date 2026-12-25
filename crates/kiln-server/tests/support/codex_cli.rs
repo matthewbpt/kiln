@@ -69,17 +69,34 @@ impl CodexCli {
         Self::start_with(false, |_| {}).await
     }
 
+    /// With the machine's own `codex`, in this home.
+    pub async fn real(codex_home: &str) -> Self {
+        let environment = json!([{"name": "CODEX_HOME", "value": codex_home, "sensitive": false}]);
+        let instance = json!({"driver": "codex", "enabled": true, "environment": environment,
+                              "config": {"binaryPath": "codex"}});
+        let codex = tempfile::tempdir().unwrap();
+        Self::open(codex, json!({"codex": instance}), |_| {}).await
+    }
+
     /// `also_old`: there is a second instance, `codex-old`, whose Codex doesn't know `--listen`.
     pub async fn start_with(also_old: bool, tweak: impl FnOnce(&mut ServerOptions)) -> Self {
         let codex = tempfile::tempdir().unwrap();
         for folder in ["launches", "home"] {
             std::fs::create_dir(codex.path().join(folder)).unwrap();
         }
-        let home = tempfile::tempdir().unwrap();
         let mut instances = json!({"codex": instance(codex.path(), false)});
         if also_old {
             instances["codex-old"] = instance(codex.path(), true);
         }
+        Self::open(codex, instances, tweak).await
+    }
+
+    async fn open(
+        codex: tempfile::TempDir,
+        instances: Value,
+        tweak: impl FnOnce(&mut ServerOptions),
+    ) -> Self {
+        let home = tempfile::tempdir().unwrap();
         let settings = json!({"providerInstances": instances});
         std::fs::write(home.path().join("settings.json"), settings.to_string()).unwrap();
         let harness = Self::serve(home, tweak).await;

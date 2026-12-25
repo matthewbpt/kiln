@@ -17,6 +17,8 @@ async fn stand_in_codex() {
 }
 
 const DEADLINE: Duration = Duration::from_secs(20);
+/// For a real model.
+const PATIENCE: Duration = Duration::from_secs(150);
 const REFUSAL: &str = "This thread runs in the terminal. Open its terminal to reply.";
 
 struct Scene {
@@ -55,6 +57,15 @@ impl Scene {
         let write = json!({"threadId": self.thread, "terminalId": "agent",
                            "data": format!("{line}\r")});
         self.rpc.ok("terminal.write", write).await;
+    }
+
+    /// The text and then Enter, not at once, so that it can't be taken for something pasted.
+    async fn types_like_a_person(&mut self, line: &str) {
+        for data in [line, "\r"] {
+            let write = json!({"threadId": self.thread, "terminalId": "agent", "data": data});
+            self.rpc.ok("terminal.write", write).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     async fn terminal(&mut self) -> Value {
@@ -477,4 +488,74 @@ async fn when_the_app_server_dies_the_cli_is_closed_and_can_be_resumed() {
     scene.types("back").await;
     let thread = scene.after(3).await;
     assert_eq!(statuses(&thread)[2], "completed");
+}
+
+/// Answers whatever Codex asks until the thread has `count` finished runs. Returns it with how
+/// many answers were given.
+async fn accepting(scene: &mut Scene, count: usize) -> (Value, usize) {
+    let started = Instant::now();
+    let mut answered = Vec::new();
+    loop {
+        let thread = scene.now().await;
+        for request in thread["runtimeRequests"].as_array().unwrap() {
+            if request["status"] == "pending" && !answered.contains(&request["id"]) {
+                eprintln!("asked: {request}");
+                answered.push(request["id"].clone());
+                let command = format!("live-{count}-{}", answered.len());
+                scene.respond(&command, request).await.unwrap();
+            }
+        }
+        let runs = thread["runs"].as_array().unwrap();
+        if runs.len() == count && runs.iter().all(|run| !run["checkpointId"].is_null()) {
+            return (thread, answered.len());
+        }
+        if started.elapsed() > PATIENCE {
+            let terminal = scene.terminal().await;
+            panic!("not done: {thread:#}\n{}", terminal["history"]);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// `KILN_LIVE_CODEX_HOME=<a throwaway, signed-in CODEX_HOME> cargo test -p kiln-server --test
+/// terminal_codex live -- --ignored --nocapture`. Takes two short turns of a cheap model.
+#[tokio::test]
+#[ignore = "needs the real codex CLI, a throwaway CODEX_HOME that is signed in, and two turns"]
+async fn live_codex_is_recorded_reaches_kilns_tools_and_comes_back() {
+    let home = std::env::var("KILN_LIVE_CODEX_HOME").expect("KILN_LIVE_CODEX_HOME");
+    let cli = CodexCli::real(&home).await;
+    let mut rpc = cli.harness.rpc().await;
+    let selection = json!({"instanceId": "codex", "model": "gpt-6-luna",
+                           "options": [{"id": "reasoningEffort", "value": "low"}]});
+    let extra = json!({"modelSelection": selection, "initialMessage":
+        "Call the MCP tool t3_thread_list once. Then run the shell command `echo hi > made.txt` \
+         once. Then reply with only the title of the thread it listed."});
+    let thread = cli.create(&mut rpc, "live", extra).await;
+    let mut scene = Scene { cli, rpc, thread };
+
+    let (thread, answers) = accepting(&mut scene, 1).await;
+    eprintln!("{:#?}\nanswers: {answers}", messages(&thread));
+    for item in thread["turnItems"].as_array().unwrap() {
+        eprintln!("item: {} {}", item["type"], item["status"]);
+    }
+    assert_eq!(statuses(&thread), ["completed"]);
+    assert_eq!(changed(&thread, 1), ["made.txt"]);
+    let title = thread["thread"]["title"].as_str().unwrap();
+    assert!(messages(&thread).last().unwrap().1.contains(title));
+
+    // With the CLI still open when the server stops.
+    let mut scene = scene.restart().await;
+    // Until the CLI is back there is no terminal to attach to.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    scene.shows("made.txt").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    scene
+        .types_like_a_person("Reply with only the word again.")
+        .await;
+    let (thread, _) = accepting(&mut scene, 2).await;
+    eprintln!("{:#?}", messages(&thread));
+    assert_eq!(statuses(&thread), ["completed", "completed"]);
+    assert_eq!(native(&thread).len(), 1);
+    scene.types_like_a_person("/quit").await;
+    assert_eq!(scene.exited().await["exitCode"], 0);
 }

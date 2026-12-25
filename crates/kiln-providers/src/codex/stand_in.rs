@@ -467,9 +467,10 @@ impl Server {
     }
 
     /// `write FILE TEXT` changes a file in the thread's folder, `ask COMMAND` runs one if it is
-    /// approved, `wait` goes on until the turn is stopped, `crash` ends the server, `spawn TEXT` has a subagent say
-    /// something, `spawn ask COMMAND` has one ask, `mcp` lists the tools of Kiln's MCP server,
-    /// and anything else is said back. Codex refuses a prompt that begins with `refuse`.
+    /// approved, `wait` goes on until the turn is stopped, `crash` ends the server, `spawn TEXT`
+    /// has a subagent say something, `spawn ask COMMAND` has one ask, `mcp` lists the tools of
+    /// Kiln's MCP server, `replay FILE` does what a recorded turn did, and anything else is said
+    /// back. Codex refuses a prompt that begins with `refuse`.
     async fn act(&self, thread: &str, turn: &str, step: &str) {
         let (verb, rest) = step.split_once(' ').unwrap_or((step, ""));
         match verb {
@@ -503,6 +504,7 @@ impl Server {
                 std::future::pending().await
             }
             "spawn" => self.spawn(thread, turn, rest).await,
+            "replay" => self.replay(thread, turn, Path::new(rest)).await,
             "mcp" => {
                 let said = self.mcp(thread).await;
                 self.say(thread, turn, &said).await;
@@ -522,6 +524,53 @@ impl Server {
     }
 
     async fn ask(&self, thread: &str, turn: &str, item: &str, command: &str) -> Value {
+        self.ask_clients(
+            thread,
+            "item/commandExecution/requestApproval",
+            json!({"threadId": thread, "turnId": turn, "itemId": item, "command": command}),
+        )
+        .await
+    }
+
+    /// What Codex sent in the first turn of a recording of T3's, as this turn. The start and end
+    /// of the turn and its user message are this server's own.
+    async fn replay(&self, thread: &str, turn: &str, recording: &Path) {
+        let recording = std::fs::read_to_string(recording).expect("a recording");
+        let mut started = None;
+        for line in recording.lines() {
+            let line: Value = serde_json::from_str(line).expect("JSON");
+            let (frame, label) = (&line["frame"], &line["label"]);
+            if line["type"] != "emit_inbound" {
+                continue;
+            }
+            let Some((old_thread, old_turn)) = &started else {
+                if label == "turn/started" {
+                    let text = |value: &Value| value.as_str().expect("an id").to_owned();
+                    let params = &frame["params"];
+                    started = Some((text(&params["threadId"]), text(&params["turn"]["id"])));
+                }
+                continue;
+            };
+            let of_turn = frame["params"]["threadId"] == **old_thread;
+            let params = frame["params"]
+                .to_string()
+                .replace(old_thread, thread)
+                .replace(old_turn, turn);
+            let params: Value = serde_json::from_str(&params).expect("JSON");
+            match frame["method"].as_str() {
+                Some("turn/completed") if of_turn => return,
+                Some("serverRequest/resolved") | None => {}
+                Some(_) if of_turn && params["item"]["type"] == "userMessage" => {}
+                Some(method) if frame["id"].is_null() => self.tell(thread, method, params),
+                Some(method) => {
+                    self.ask_clients(thread, method, params).await;
+                }
+            }
+        }
+    }
+
+    /// The first answer of the thread's clients.
+    async fn ask_clients(&self, thread: &str, method: &str, params: Value) -> Value {
         let (answer, answered) = oneshot::channel();
         let (id, clients) = {
             let mut inner = self.inner();
@@ -537,10 +586,7 @@ impl Server {
             (id, clients)
         };
         for client in clients {
-            let _ = client.send(json!({
-                "id": id, "method": "item/commandExecution/requestApproval",
-                "params": {"threadId": thread, "turnId": turn, "itemId": item, "command": command},
-            }));
+            let _ = client.send(json!({"id": id, "method": method, "params": params}));
         }
         answered.await.unwrap_or_default()
     }

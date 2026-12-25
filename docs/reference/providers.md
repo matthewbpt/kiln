@@ -805,6 +805,31 @@ existing child moves the card to the current parent run and clears its previous 
 Requests from descendants are shown under their top-level ancestor on the root
 thread, and answers use the original Codex JSON-RPC request id.
 
+### 3.5 Codex's CLI on Kiln's app-server (Kiln's Terminal threads, verified with 0.177.4)
+
+`codex resume <thread id> --remote unix://<socket>` attaches the TUI to an app-server that runs with `--listen unix://<path>`.
+Kiln puts a relay between the two (`codex/session/relay.rs`), one per launch, and is itself another client of the same thread.
+
+- **Several clients of one thread.** All that hold it (`thread/start`, `thread/resume`) get its notifications and its server requests.
+  The first answer to a request counts; the others get `serverRequest/resolved` and the TUI closes its prompt. `turn/interrupt` from
+  one client stops a turn another began, and the TUI keeps what is typed in its input.
+- **Before the TUI opens**, Kiln starts the thread. A thread without a turn can't be resumed ("no rollout found for thread id …")
+  until it has a name (`thread/name/set`). `thread/settings/update` sets policy, model, effort and plan mode; the TUI follows it.
+- **MCP tools reach typed turns**: the `config` of `thread/start` or `thread/resume` belongs to the thread, not to the client. A
+  thread that is loaded ignores a new `config`. It unloads once every client has unsubscribed or gone and no turn runs, so a new
+  launch waits until `thread/loaded/list` no longer has it, then resumes with its own MCP token.
+- **The update menu** comes before the TUI attaches, when Codex finds a newer version. `-c check_for_update_on_startup=false`
+  turns it off for that launch.
+- **What the TUI sends.** A prompt is `turn/start`, during a turn `turn/steer`; `!command` is `thread/shellCommand`, which makes a turn
+  without a user message. `/new` is `thread/start` (no `config` or `cwd`), then `thread/unsubscribe` of the old thread. `/resume` lists and
+  reads threads, then `thread/resume`; `/fork` is `thread/fork`. `/side` is a fork with `ephemeral: true`.
+- An error answer to any of these is shown, and the TUI goes on as before; a refused `turn/start` puts the prompt back in the input.
+- **The baseline.** `turn/start` waits in the relay until the run and its baseline checkpoint are recorded (8 s at most), so the first
+  run's baseline is the folder as the prompt found it. A later run's is the checkpoint at the end of the run before. A turn
+  that Codex starts by itself (a goal, a queued message) can't wait: if it is the first, its earliest changes may be missing.
+- `/quit` and Ctrl-C at an empty input exit 0. When the app-server dies the TUI stays at "Reconnecting to server…", so Kiln closes it.
+- Kiln doesn't record `/side`, nor take runs back when a conversation is rolled back in the CLI.
+
 ---
 
 ## 4. Antigravity driver (ACP)

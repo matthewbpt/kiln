@@ -94,7 +94,7 @@ impl Relay {
             } => {}
             () = async {
                 while let Some(text) = arrivals.recv().await {
-                    let _ = down.send(relay.from_codex(text).await);
+                    let _ = down.send(relay.codex_says(text).await);
                 }
             } => {}
             () = async {
@@ -107,7 +107,7 @@ impl Relay {
             () = async {
                 while let Some(Ok(message)) = from_cli.next().await {
                     let Message::Text(text) = message else { continue };
-                    match relay.from_cli(&text).await {
+                    match relay.cli_says(&text).await {
                         Ok(changed) => {
                             let text = changed.map_or_else(|| text.to_string(), |f| f.to_string());
                             for part in fragments(text) {
@@ -149,7 +149,7 @@ impl Relay {
     }
 
     /// Passes a message from Codex on, once Kiln has done its part.
-    async fn from_codex(&self, text: Utf8Bytes) -> Utf8Bytes {
+    async fn codex_says(&self, text: Utf8Bytes) -> Utf8Bytes {
         let Some(tracked) = self.answered(&text) else {
             return text;
         };
@@ -184,7 +184,7 @@ impl Relay {
     }
 
     /// What to pass on instead of the message, or the answer that refuses it.
-    async fn from_cli(&self, text: &str) -> Result<Option<Value>, Value> {
+    async fn cli_says(&self, text: &str) -> Result<Option<Value>, Value> {
         let Ok(mut frame) = serde_json::from_str::<Value>(text) else {
             return Ok(None);
         };
