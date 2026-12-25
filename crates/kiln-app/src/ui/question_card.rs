@@ -156,6 +156,8 @@ impl Workspace {
             return None;
         };
         let ready = self.state.question_ready(request_id);
+        // A CLI takes answers alone; its question is left unanswered by stopping the turn.
+        let dismissable = (self.state.selected()).is_none_or(|id| !self.state.runs_in_terminal(id));
         // Inputs of answered or dismissed questions are not needed any more.
         self.question_inputs
             .retain(|(request, _), _| request == request_id);
@@ -308,7 +310,7 @@ impl Workspace {
                     .flex_none()
                     .justify_end()
                     .gap_2()
-                    .child(
+                    .children(dismissable.then(|| {
                         Button::new("question-dismiss")
                             .outline()
                             .small()
@@ -318,8 +320,8 @@ impl Workspace {
                                 this.after_local_transcript_edit();
                                 this.execute(command);
                                 cx.notify();
-                            })),
-                    )
+                            }))
+                    }))
                     .child(
                         Button::new("question-submit")
                             .primary()

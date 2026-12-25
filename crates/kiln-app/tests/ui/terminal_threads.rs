@@ -1,7 +1,9 @@
 //! Terminal threads (#114): the choice of Chat or Terminal, and the CLI in place of the composer.
 
 use kiln_app::model::{
-    Catalog, ConnectionState, Environment, EnvironmentId, EnvironmentKind, Surface,
+    ApprovalDecision, ApprovalState, Catalog, ConnectionState, Environment, EnvironmentId,
+    EnvironmentKind, ItemId, ItemKind, Question, QuestionOption, QuestionState, RequestId, Surface,
+    TranscriptItem, TurnRef,
 };
 use kiln_app::terminal::remote::{RemoteCommand, RemoteEvent};
 use kiln_protocol::terminal::{
@@ -400,22 +402,21 @@ fn find_goes_to_the_conversation_which_is_what_it_searches(cx: &mut TestAppConte
     assert!(!shown(cx, window, "agent-terminal"));
 }
 
-#[gpui_kit::test]
-fn a_request_of_the_cli_shows_where_to_answer_it_and_no_buttons(cx: &mut TestAppContext) {
-    use kiln_app::model::{
-        ApprovalState, ItemId, ItemKind, Question, QuestionState, RequestId, TranscriptItem,
-        TurnRef,
-    };
-    let why = "This thread runs in the terminal. Open its terminal to answer.";
-    let (window, workspace, _, _, pushed) = terminal_thread(cx);
+/// An approval and a question the CLI waits on; `unanswerable` says why not from here.
+fn asked(unanswerable: Option<&str>) -> [ItemKind; 2] {
     let approval = ItemKind::Approval {
         request_id: RequestId::new("r"),
         summary: "touch a.txt".into(),
-        detail: why.into(),
+        detail: unanswerable.unwrap_or_default().into(),
         app_name: None,
         options: Vec::new(),
         state: ApprovalState::Pending,
-        unanswerable: Some(why.into()),
+        unanswerable: unanswerable.map(str::to_owned),
+    };
+    let option = |label: &str| QuestionOption {
+        label: label.into(),
+        description: String::new(),
+        value: None,
     };
     let question = ItemKind::Question {
         request_id: RequestId::new("r"),
@@ -423,7 +424,7 @@ fn a_request_of_the_cli_shows_where_to_answer_it_and_no_buttons(cx: &mut TestApp
             id: "q".into(),
             header: "Color".into(),
             question: "Red or blue?".into(),
-            options: Vec::new(),
+            options: vec![option("Red"), option("Blue")],
             multi_select: false,
             allow_custom_answer: None,
             initial_answer: None,
@@ -432,28 +433,74 @@ fn a_request_of_the_cli_shows_where_to_answer_it_and_no_buttons(cx: &mut TestApp
         state: QuestionState::Pending,
         answers: Vec::new(),
         by_message: false,
-        unanswerable: Some(why.into()),
+        unanswerable: unanswerable.map(str::to_owned),
     };
+    [approval, question]
+}
+
+fn ask(cx: &mut TestAppContext, window: WindowHandle<Root>, pushed: &Pushed, kind: ItemKind) {
+    let item = TranscriptItem {
+        turn: TurnRef {
+            run_id: Some("run-1".into()),
+            updated_at: None,
+        },
+        id: ItemId::new("asked"),
+        created_at: Utc::now(),
+        kind,
+    };
+    push(
+        cx,
+        pushed,
+        Update::ItemUpserted {
+            thread_id: ThreadId::new("t-cli"),
+            item: Arc::new(item),
+        },
+    );
+    draw(cx, window);
+}
+
+#[gpui_kit::test]
+fn a_request_of_the_cli_is_answered_from_the_conversation(cx: &mut TestAppContext) {
+    let (window, _, commands, _, pushed) = terminal_thread(cx);
+    click(cx, window, "thread-surface-conversation");
+    let [approval, question] = asked(None);
+    for (label, decision) in [
+        ("Approve", ApprovalDecision::Approve),
+        ("Deny", ApprovalDecision::Deny),
+    ] {
+        ask(cx, window, &pushed, approval.clone());
+        assert!(shown(cx, window, "approval-card"));
+        step_in(cx, window, &|window, cx| click_label(window, label, cx));
+        let answered = commands.borrow().last().cloned();
+        assert!(
+            matches!(&answered, Some(Command::RespondToApproval { decision: given, .. })
+                if *given == decision),
+            "{answered:?}"
+        );
+        assert!(!shown(cx, window, "approval-card"));
+    }
+
+    ask(cx, window, &pushed, question);
+    assert!(shown(cx, window, "question-card"));
+    // The CLI takes answers alone.
+    assert!(!shown(cx, window, "question-dismiss"));
+    click(cx, window, "q-q-opt-1");
+    click(cx, window, "question-submit");
+    let answered = commands.borrow().last().cloned();
+    let Some(Command::RespondToQuestion { answers, .. }) = &answered else {
+        panic!("{answered:?}");
+    };
+    assert!(format!("{answers:?}").contains("Blue"), "{answers:?}");
+}
+
+#[gpui_kit::test]
+fn a_request_of_the_cli_shows_where_to_answer_it_and_no_buttons(cx: &mut TestAppContext) {
+    let why = "This thread runs in the terminal. Open its terminal to answer.";
+    let (window, workspace, _, _, pushed) = terminal_thread(cx);
+    let [approval, question] = asked(Some(why));
     click(cx, window, "thread-surface-conversation");
     for kind in [approval, question] {
-        let item = TranscriptItem {
-            turn: TurnRef {
-                run_id: Some("run-1".into()),
-                updated_at: None,
-            },
-            id: ItemId::new("asked"),
-            created_at: Utc::now(),
-            kind,
-        };
-        push(
-            cx,
-            &pushed,
-            Update::ItemUpserted {
-                thread_id: ThreadId::new("t-cli"),
-                item: Arc::new(item),
-            },
-        );
-        draw(cx, window);
+        ask(cx, window, &pushed, kind);
         let label = cx
             .update_window(window.into(), |_, window, _| {
                 let why = window.find("no-answer-here");

@@ -8,7 +8,8 @@
 //!
 //! The endpoint listens on loopback only, whatever address the server is on. Most hooks are
 //! answered at once, before their events are stored. One that begins a turn is held until the
-//! baseline checkpoint is taken, for [`crate::ServerOptions::terminal_hook_hold`] at most.
+//! baseline checkpoint is taken, for [`crate::ServerOptions::terminal_hook_hold`] at most. One that
+//! asks for permission is kept until someone answers ([`super::held`]).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -19,18 +20,19 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::post;
 use kiln_domain::{ProviderInput, TurnStarted};
-use kiln_protocol::ids::{RunId, ThreadId};
+use kiln_protocol::ids::{RunId, RuntimeRequestId, ThreadId};
 use kiln_protocol::orchestration::{
-    AppThread, MessageDispatch, NativeRefStrength, ProviderRef, ProviderSessionStatus,
-    ResponseCapability, Run, ThreadProjection, TurnItemBody,
+    AppThread, MessageDispatch, NativeRefStrength, ProviderRef, ProviderSessionStatus, Run,
+    ThreadProjection,
 };
 use kiln_protocol::terminal_thread::ANSWER_REFUSED;
 use kiln_providers::background::WakeNotice;
-use kiln_providers::claude::hooks::{HookReader, Step, Wanted};
-use kiln_providers::events::ProviderEvent;
-use kiln_providers::provider::{HookEndpoint, ProviderInstance};
+use kiln_providers::claude::hooks::{self, HookReader, Step, Wanted};
+use kiln_providers::events::{PrivateDetails, ProviderEvent};
+use kiln_providers::provider::{HookEndpoint, ProviderInstance, RuntimeRequestResponse};
 use kiln_store::NewEvent;
 use rand::Rng as _;
 use serde_json::{Value, json};
@@ -39,6 +41,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use super::held::{self, Asked, Held};
 use super::watch::Watch;
 use crate::effects;
 use crate::orchestrator::{EventMapper, Orchestrator};
@@ -63,19 +66,38 @@ pub(crate) struct Recordings {
     /// By the hash of each launch's token.
     launches: Mutex<HashMap<TokenHash, Arc<Launch>>>,
     /// Set once the server listens for hooks.
-    endpoint: OnceLock<(String, Duration)>,
+    endpoint: OnceLock<Endpoint>,
     /// One task for each CLI that runs, which ends once its exit is recorded.
     running: Mutex<JoinSet<()>>,
+}
+
+/// Where the server listens for hooks, and how long it takes over things.
+#[derive(Clone)]
+struct Endpoint {
+    url: String,
+    hold: Duration,
+    answer_hold: Duration,
 }
 
 type TokenHash = [u8; 32];
 
 pub(super) struct Launch {
+    thread_id: ThreadId,
     reader: Mutex<HookReader>,
     work: mpsc::UnboundedSender<Work>,
+    held: Held,
 }
 
-struct Work {
+enum Work {
+    Steps(Steps),
+    /// Only the terminal still takes an answer to this request.
+    Unanswerable {
+        request_id: String,
+        done: oneshot::Sender<()>,
+    },
+}
+
+struct Steps {
     steps: Vec<Step>,
     /// When the CLI stops waiting for them.
     until: Instant,
@@ -94,6 +116,31 @@ impl Recordings {
         launches.get(&hash(given)).cloned()
     }
 
+    /// The launch whose CLI still waits for the answer to this request.
+    fn holding(&self, request_id: &str) -> Option<Arc<Launch>> {
+        let launches = self.launches.lock().unwrap_or_else(|e| e.into_inner());
+        let mut launches = launches.values();
+        launches.find(|launch| launch.held.has(request_id)).cloned()
+    }
+
+    /// Whether an answer to a request of a Terminal thread would reach its CLI.
+    pub(crate) fn takes_answer(&self, request_id: &RuntimeRequestId) -> bool {
+        self.holding(request_id.as_str()).is_some()
+    }
+
+    /// Gives the CLI an answer.
+    pub(crate) fn answer(&self, response: RuntimeRequestResponse) {
+        let launch = self.holding(&response.request_id);
+        if !launch.is_some_and(|launch| launch.held.answer(response)) {
+            tracing::info!("a request was answered in the terminal, or its CLI ended, first");
+        }
+    }
+
+    pub(crate) fn private_details(&self, request_id: &RuntimeRequestId) -> Option<PrivateDetails> {
+        let request_id = request_id.as_str();
+        self.holding(request_id)?.held.private_details(request_id)
+    }
+
     fn revoke(&self, token: &TokenHash) {
         let mut launches = self.launches.lock().unwrap_or_else(|e| e.into_inner());
         launches.remove(token);
@@ -107,6 +154,21 @@ fn hash(authorization: &[u8]) -> TokenHash {
 impl Launch {
     fn reader(&self) -> MutexGuard<'_, HookReader> {
         self.reader.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn thread_id(&self) -> &ThreadId {
+        &self.thread_id
+    }
+
+    pub(super) fn held(&self) -> &Held {
+        &self.held
+    }
+
+    /// Queues that only the terminal still takes an answer to a request. Tells once it is recorded.
+    pub(super) fn unanswerable(&self, request_id: String) -> oneshot::Receiver<()> {
+        let (done, recorded) = oneshot::channel();
+        let _ = self.work.send(Work::Unanswerable { request_id, done });
+        recorded
     }
 
     pub(super) fn wanted(&self) -> Wanted {
@@ -129,44 +191,63 @@ impl Launch {
         self.report(Duration::ZERO, read);
     }
 
-    /// Queues what `read` finds, in the order hooks are read. Returns when to go on, if the CLI
-    /// should wait for it.
+    /// Queues what `read` finds, in the order hooks are read. Returns what the CLI should wait for.
     fn report(
         &self,
         hold: Duration,
         read: impl FnOnce(&mut HookReader) -> Vec<Step>,
-    ) -> Option<oneshot::Receiver<()>> {
+    ) -> Option<WaitFor> {
         // Held over the send as well: what is read first is recorded first.
         let mut reader = self.reader();
         let steps = read(&mut reader);
+        self.held.keep(|request_id| reader.awaits(request_id));
         if steps.is_empty() {
             return None;
         }
+        // Before the request shows, so that it never shows as answerable while it is not.
+        let mut requests = steps.iter().filter_map(Step::request);
+        let asked = requests.next().map(|request| self.held.hold(request));
         let starts = steps
             .iter()
             .any(|step| matches!(step, Step::StartTurn { .. }));
         let (done, wait) = oneshot::channel();
-        let _ = self.work.send(Work {
+        let _ = self.work.send(Work::Steps(Steps {
             steps,
             until: Instant::now() + hold,
             done: starts.then_some(done),
-        });
-        starts.then_some(wait)
+        }));
+        let start = starts.then_some(WaitFor::Start(wait));
+        asked.map(WaitFor::Answer).or(start)
     }
+}
+
+/// What a hook is kept waiting for.
+enum WaitFor {
+    /// The start of a turn, to be recorded.
+    Start(oneshot::Receiver<()>),
+    Answer(Asked),
 }
 
 /// Listens for hooks until the server stops.
 pub(crate) async fn serve(
     orchestrator: &Orchestrator,
     hold: Duration,
+    answer_hold: Duration,
     mut stopping: watch::Receiver<bool>,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let url = format!("http://{}{PATH}", listener.local_addr()?);
-    let _ = orchestrator.inner.recordings.endpoint.set((url, hold));
-    let router = Router::new()
-        .route(PATH, post(hook))
-        .with_state((orchestrator.clone(), hold));
+    let endpoint = Endpoint {
+        url,
+        hold,
+        answer_hold,
+    };
+    let _ = orchestrator.inner.recordings.endpoint.set(endpoint.clone());
+    let router = Router::new().route(PATH, post(hook)).with_state(Hooks {
+        orchestrator: orchestrator.clone(),
+        endpoint,
+        stopping: stopping.clone(),
+    });
     Ok(tokio::spawn(async move {
         let stop = async move {
             let _ = stopping.wait_for(|stop| *stop).await;
@@ -180,27 +261,44 @@ pub(crate) async fn serve(
     }))
 }
 
-/// Takes one hook. The answer has no body, as Claude shows one to the user.
-async fn hook(
-    State((orchestrator, hold)): State<(Orchestrator, Duration)>,
-    headers: HeaderMap,
-    body: Body,
-) -> StatusCode {
-    let Some(launch) = orchestrator.inner.recordings.of_token(&headers) else {
-        return StatusCode::UNAUTHORIZED;
+#[derive(Clone)]
+struct Hooks {
+    orchestrator: Orchestrator,
+    endpoint: Endpoint,
+    stopping: watch::Receiver<bool>,
+}
+
+/// Takes one hook. The answer has no body unless it decides something, as Claude shows one to the
+/// user.
+async fn hook(State(hooks): State<Hooks>, headers: HeaderMap, body: Body) -> Response {
+    let Some(launch) = hooks.orchestrator.inner.recordings.of_token(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     let Ok(body) = axum::body::to_bytes(body, MAX_PAYLOAD).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE;
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
-        return StatusCode::BAD_REQUEST;
+        return StatusCode::BAD_REQUEST.into_response();
     };
-    if let Some(done) = launch.report(hold, |reader| reader.read(&payload))
-        && tokio::time::timeout(hold, done).await.is_err()
-    {
-        tracing::warn!("a Terminal thread's turn goes on before its start is recorded");
+    let Endpoint {
+        hold, answer_hold, ..
+    } = hooks.endpoint;
+    match launch.report(hold, |reader| reader.read(&payload)) {
+        Some(WaitFor::Start(recorded)) => {
+            if tokio::time::timeout(hold, recorded).await.is_err() {
+                tracing::warn!("a Terminal thread's turn goes on before its start is recorded");
+            }
+        }
+        Some(WaitFor::Answer(asked)) => {
+            let (orchestrator, stopping) = (&hooks.orchestrator, hooks.stopping);
+            let answer = held::wait(orchestrator, launch, asked, answer_hold, stopping).await;
+            if let Some(response) = answer {
+                return axum::Json(hooks::answer(&payload, &response)).into_response();
+            }
+        }
+        None => {}
     }
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
 }
 
 /// The launch's hooks are accepted for as long as this lives.
@@ -227,7 +325,11 @@ pub(super) fn begin(
     cwd: PathBuf,
 ) -> Result<(Recording, HookEndpoint), String> {
     let recordings = &orchestrator.inner.recordings;
-    let (url, hold) = recordings
+    let Endpoint {
+        url,
+        hold,
+        answer_hold,
+    } = recordings
         .endpoint
         .get()
         .cloned()
@@ -238,6 +340,8 @@ pub(super) fn begin(
     let token = hash(authorization_header.as_bytes());
     let (work, queue) = mpsc::unbounded_channel();
     let launch = Arc::new(Launch {
+        thread_id: thread.id.clone(),
+        held: Held::default(),
         reader: Mutex::new(HookReader::new(chrono::Utc::now())),
         work,
     });
@@ -269,6 +373,7 @@ pub(super) fn begin(
         url,
         authorization_header,
         hold,
+        answer_hold,
     };
     Ok((recording, endpoint))
 }
@@ -307,6 +412,7 @@ impl Recording {
         drop(accepted);
         watch.shutdown().await;
         launch.observe(|reader| reader.exited(crashed));
+        launch.held.keep(|_| false);
         // The queue then has no more senders, so the recorder ends once it is empty.
         drop(launch);
         let _ = recorder.await;
@@ -316,19 +422,6 @@ impl Recording {
 impl Drop for Accepted {
     fn drop(&mut self) {
         self.orchestrator.inner.recordings.revoke(&self.token);
-    }
-}
-
-/// The CLI's prompt is what waits for the answer to a request, so nothing else can give one. The
-/// reason is in the approval as well: T3's clients say why with a text of their own.
-fn answer_in_terminal(input: &mut ProviderInput) {
-    if let ProviderInput::RuntimeRequestOpened { request, body, .. } = input {
-        request.response_capability = ResponseCapability::NotResumable {
-            reason: ANSWER_REFUSED.into(),
-        };
-        if let TurnItemBody::ApprovalRequest(asked) = body {
-            asked.reason = Some(ANSWER_REFUSED.into());
-        }
     }
 }
 
@@ -345,6 +438,20 @@ struct Recorder {
 impl Recorder {
     async fn run(mut self, mut queue: mpsc::UnboundedReceiver<Work>) {
         while let Some(work) = queue.recv().await {
+            let work = match work {
+                Work::Steps(work) => work,
+                Work::Unanswerable { request_id, done } => {
+                    let input = ProviderInput::RuntimeRequestUnanswerable {
+                        request_id: request_id.into(),
+                        reason: ANSWER_REFUSED.into(),
+                    };
+                    if let Err(error) = self.ingest(input).await {
+                        tracing::warn!(thread_id = %self.thread_id, %error, "a request may show as answerable although it is not");
+                    }
+                    let _ = done.send(());
+                    continue;
+                }
+            };
             for step in work.steps {
                 if let Err(error) = self.carry_out(step, work.until).await {
                     tracing::warn!(thread_id = %self.thread_id, %error, "a hook was not recorded");
@@ -414,8 +521,7 @@ impl Recorder {
                         .map(|run| (end.provider_turn_id.clone(), run)),
                     _ => None,
                 };
-                for mut input in self.mapper.map(*event, self.orchestrator.now()) {
-                    answer_in_terminal(&mut input);
+                for input in self.mapper.map(*event, self.orchestrator.now()) {
                     self.ingest(input).await?;
                 }
                 if let Some((turn, run)) = ended {

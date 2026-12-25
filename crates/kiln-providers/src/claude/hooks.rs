@@ -18,21 +18,22 @@ use serde_json::{Map, Value, json};
 
 use super::hook_subagents::{Subagents, notifications};
 use super::requests::Requests;
+pub use super::requests::answer;
 use super::subagents::{AGENT_TOOL, task_item_id};
 use super::transcript::{self, RowKind};
 use super::turn::{tool_item_kind, tool_result_text};
 use crate::background::WakeNotice;
 use crate::events::{
-    ChildRequestEvent, FailureClass, ItemStatus, ProviderEvent, ProviderFailure, RuntimeRequest,
-    RuntimeRequestStatus, ThreadDisposition, TurnItem, TurnItemKind, TurnStatus, TurnTerminal,
+    ChildRequestEvent, FailureClass, ItemStatus, PrivateDetails, ProviderEvent, ProviderFailure,
+    RequestKind, RuntimeRequest, RuntimeRequestStatus, ThreadDisposition, TurnItem, TurnItemKind,
+    TurnStatus, TurnTerminal,
 };
 use crate::provider::HookEndpoint;
 
 /// The hooks that can begin a turn, so Kiln may hold their answer ([`HookEndpoint::hold`]).
 const HELD: [&str; 3] = ["UserPromptSubmit", "PreCompact", "PreToolUse"];
 /// The hooks that only report.
-const REPORTING: [&str; 9] = [
-    "PermissionRequest",
+const REPORTING: [&str; 8] = [
     "PostToolUse",
     "PostToolUseFailure",
     "SubagentStart",
@@ -44,6 +45,9 @@ const REPORTING: [&str; 9] = [
 ];
 /// How long the CLI waits for an answer that Kiln does not hold.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How much longer than a request can be answered the CLI waits for the answer: one given at the
+/// last moment is still on its way.
+const ANSWER_MARGIN: Duration = Duration::from_secs(10);
 /// How long Claude must look idle before a turn it does not report on is over. A turn that ends
 /// otherwise has its hook or its row by then.
 pub const SETTLE: Duration = Duration::from_millis(1500);
@@ -63,8 +67,10 @@ pub(super) fn settings(endpoint: &HookEndpoint) -> Map<String, Value> {
     };
     let held = HELD.map(|event| (event, endpoint.hold + HOLD_MARGIN));
     let reporting = REPORTING.map(|event| (event, REPORT_TIMEOUT));
+    let asking = ("PermissionRequest", endpoint.answer_hold + ANSWER_MARGIN);
     held.into_iter()
         .chain(reporting)
+        .chain([asking])
         .map(|(event, timeout)| (event.to_owned(), hook(timeout)))
         .collect()
 }
@@ -96,6 +102,24 @@ pub enum Step {
     },
     /// The CLI is used, but its hooks do not reach Kiln: nothing of it can be recorded.
     NotReporting,
+}
+
+impl Step {
+    /// The permission request or question this raises. Its hook can be answered with [`answer`].
+    pub fn request(&self) -> Option<&RuntimeRequest> {
+        let Step::Event(event) = self else {
+            return None;
+        };
+        let request = match &**event {
+            ProviderEvent::RuntimeRequestUpdated { runtime_request } => runtime_request,
+            ProviderEvent::SubagentRequest { event, .. } => match &**event {
+                ChildRequestEvent::Request(request) => request,
+                ChildRequestEvent::Item(_) => return None,
+            },
+            _ => return None,
+        };
+        (request.status == RuntimeRequestStatus::Pending).then_some(request)
+    }
 }
 
 /// The transcript whose new rows [`HookReader::transcript`] has a use for.
@@ -184,6 +208,11 @@ impl HookReader {
             _ if !self.heard && !self.told => Wanted::Launched,
             _ => Wanted::Nothing,
         }
+    }
+
+    /// Whether a request still waits for an answer, as far as Claude has shown.
+    pub fn awaits(&self, request_id: &str) -> bool {
+        self.requests.waits(request_id)
     }
 
     /// Reads new lines of the transcript. A line may be given twice.
@@ -562,7 +591,10 @@ impl HookReader {
             status: RuntimeRequestStatus::Pending,
             decision: None,
             answers: None,
-            private: None,
+            private: (asked.kind != RequestKind::UserInput).then(|| PrivateDetails::ClaudeTool {
+                tool: asked.tool.clone(),
+                input: payload["tool_input"].clone(),
+            }),
         };
         let item = TurnItem {
             id: format!("{}:request", asked.id),

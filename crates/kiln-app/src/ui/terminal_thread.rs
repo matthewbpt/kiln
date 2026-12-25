@@ -316,6 +316,39 @@ impl Workspace {
             }))
     }
 
+    /// What the CLI asks, to be answered here as well as in its terminal, above `bar`.
+    pub(super) fn with_cli_requests(
+        &mut self,
+        bar: Div,
+        tokens: &Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let question = self
+            .render_question_card(window, cx)
+            .map(IntoElement::into_any_element);
+        let approval = self.render_approval_card(tokens, window, cx);
+        let cards: Vec<_> = question.into_iter().chain(approval).collect();
+        let asked = (!cards.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .w_full()
+                .gap_2()
+                .px_6()
+                .pb_2()
+                .children(cards)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .children(asked)
+            .child(bar)
+    }
+
     /// Stands where the composer would under a Terminal thread's conversation.
     pub(super) fn terminal_thread_bar(
         &self,

@@ -199,6 +199,8 @@ pub struct ServerOptions {
     pub settle_script_slot_timeout: Duration,
     /// The longest a Terminal thread's CLI waits for Kiln at the start of a turn.
     pub terminal_hook_hold: Duration,
+    /// How long a request of a Terminal thread's CLI can be answered from elsewhere.
+    pub terminal_answer_hold: Duration,
     /// The environment terminal shells start from. `None`: the server's own.
     pub terminal_env: Option<Vec<(String, String)>>,
     /// The transcripts `server.getUsageSummary` reads. `None`: the user's own.
@@ -240,6 +242,7 @@ impl ServerOptions {
             telegram: telegram::Options::default(),
             settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
             terminal_hook_hold: terminal_threads::HOLD,
+            terminal_answer_hold: terminal_threads::ANSWER_HOLD,
             terminal_env: None,
             usage_roots: None,
             session_env: None,
@@ -565,6 +568,7 @@ impl App {
         let hooks = terminal_threads::listen_for_hooks(
             &orchestrator,
             self.options.terminal_hook_hold,
+            self.options.terminal_answer_hold,
             self.state.shutdown.clone(),
         )
         .await

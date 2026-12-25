@@ -113,6 +113,9 @@ pub struct HookEndpoint {
     pub authorization_header: String,
     /// The longest the server keeps a hook waiting before a turn may go on.
     pub hold: Duration,
+    /// How long a permission request can be answered through its hook. The CLI's own prompt can
+    /// be used meanwhile, and after.
+    pub answer_hold: Duration,
 }
 
 /// Opens sessions for one instance.

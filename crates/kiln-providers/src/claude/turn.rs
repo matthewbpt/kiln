@@ -933,14 +933,9 @@ impl ActiveTurn {
             .ok_or_else(|| ProviderError::UnknownRuntimeRequest(response.request_id.clone()))?;
         let result = if entry.kind == RequestKind::UserInput {
             let answers = response.answers.clone().unwrap_or_default();
-            json!({
-                "behavior": "allow",
-                "updatedInput": {
-                    "questions": entry.input["questions"],
-                    "answers": sdk_answers(&answers),
-                },
-                "toolUseID": entry.tool_use_id,
-            })
+            let mut result = question_answer(&entry.input, &answers);
+            result["toolUseID"] = json!(entry.tool_use_id);
+            result
         } else {
             let decision = response.decision.unwrap_or(ApprovalDecision::Decline);
             if decision == ApprovalDecision::Cancel {
@@ -991,20 +986,38 @@ fn permission_result(
     decision: ApprovalDecision,
     feedback: Option<&str>,
 ) -> Value {
+    let suggestions = entry.suggestions.as_ref();
+    let mut result = permission_decision(
+        &entry.tool_name,
+        &entry.input,
+        suggestions,
+        decision,
+        feedback,
+    );
+    result["toolUseID"] = json!(entry.tool_use_id);
+    result["decisionClassification"] = json!(match decision {
+        ApprovalDecision::Accept => "user_temporary",
+        ApprovalDecision::AcceptForSession | ApprovalDecision::AcceptAlways => "user_permanent",
+        ApprovalDecision::Decline | ApprovalDecision::Cancel => "user_reject",
+    });
+    result
+}
+
+/// What Claude is told of a decision, whichever way it takes answers.
+pub(super) fn permission_decision(
+    tool_name: &str,
+    input: &Value,
+    suggestions: Option<&Value>,
+    decision: ApprovalDecision,
+    feedback: Option<&str>,
+) -> Value {
     match decision {
         ApprovalDecision::Accept
         | ApprovalDecision::AcceptForSession
         | ApprovalDecision::AcceptAlways => {
-            let permanent = decision != ApprovalDecision::Accept;
-            let mut result = json!({
-                "behavior": "allow",
-                "updatedInput": entry.input,
-                "toolUseID": entry.tool_use_id,
-                "decisionClassification": if permanent { "user_permanent" } else { "user_temporary" },
-            });
-            if permanent {
-                result["updatedPermissions"] =
-                    session_permission_updates(&entry.tool_name, entry.suggestions.as_ref());
+            let mut result = json!({"behavior": "allow", "updatedInput": input});
+            if decision != ApprovalDecision::Accept {
+                result["updatedPermissions"] = session_permission_updates(tool_name, suggestions);
             }
             result
         }
@@ -1015,12 +1028,7 @@ fn permission_result(
                 (None, ApprovalDecision::Cancel) => "User cancelled tool execution.".into(),
                 (None, _) => "User declined tool execution.".into(),
             };
-            let mut result = json!({
-                "behavior": "deny",
-                "message": message,
-                "toolUseID": entry.tool_use_id,
-                "decisionClassification": "user_reject",
-            });
+            let mut result = json!({"behavior": "deny", "message": message});
             if decision == ApprovalDecision::Cancel {
                 result["interrupt"] = json!(true);
             }
@@ -1047,6 +1055,14 @@ fn session_permission_updates(tool_name: &str, suggestions: Option<&Value>) -> V
     } else {
         Value::Array(updates)
     }
+}
+
+/// The answers to the `AskUserQuestion` that has this input.
+pub(super) fn question_answer(input: &Value, answers: &Map<String, Value>) -> Value {
+    json!({
+        "behavior": "allow",
+        "updatedInput": {"questions": input["questions"], "answers": sdk_answers(answers)},
+    })
 }
 
 /// `claudeSdkUserInputAnswers`: every answer becomes a string; multi-select joins with ", ".

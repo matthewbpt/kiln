@@ -376,3 +376,39 @@ fn a_question_the_turn_waits_on_cannot_be_dismissed() {
         "This question needs an answer. Answer it or stop the turn."
     );
 }
+
+#[test]
+fn a_request_out_of_time_still_waits_but_takes_no_answer() {
+    let mut h = running_thread();
+    h.ingest(approval_opened(1, "rr-1", live_capability()))
+        .unwrap();
+    let out_of_time = || kiln_domain::ProviderInput::RuntimeRequestUnanswerable {
+        request_id: "rr-1".into(),
+        reason: "Answer it there.".into(),
+    };
+    h.ingest(out_of_time()).unwrap();
+    let request = &h.projection().runtime_requests[0];
+    assert_eq!(request.status, RuntimeRequestStatus::Pending);
+    let item = h.item_of(|b| matches!(b, TurnItemBody::ApprovalRequest(_)))[0];
+    assert_eq!(item.status, ItemStatus::Waiting);
+    let TurnItemBody::ApprovalRequest(asked) = &item.body else {
+        unreachable!()
+    };
+    assert_eq!(asked.reason.as_deref(), Some("Answer it there."));
+    assert!(h.shell().pending_runtime_request.is_some());
+    assert_eq!(
+        h.dispatch(respond("rr-1", json!({"decision": "accept"}))),
+        Err(Rejection::RequestNotResumable("Answer it there.".into()))
+    );
+
+    // One that was answered in time stays so.
+    h.ingest(approval_opened(1, "rr-2", live_capability()))
+        .unwrap();
+    h.dispatch(respond("rr-2", json!({"decision": "accept"})))
+        .unwrap();
+    let late = kiln_domain::ProviderInput::RuntimeRequestUnanswerable {
+        request_id: "rr-2".into(),
+        reason: "Answer it there.".into(),
+    };
+    assert!(h.ingest(late).unwrap().events.is_empty());
+}

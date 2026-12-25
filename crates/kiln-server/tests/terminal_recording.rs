@@ -6,11 +6,12 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use kiln_server::ServerOptions;
 use serde_json::{Value, json};
 use support::Rpc;
-use support::claude_cli::{ClaudeCli, Launch};
-use support::fake_telegram::{FakeTelegram, TOKEN, message};
-use support::telegram::{OWNER, until};
+use support::claude_cli::{Asked, ClaudeCli, Launch};
+use support::fake_telegram::{FakeTelegram, TOKEN, message, press};
+use support::telegram::{OWNER, data, keyboard, labels, until};
 
 /// A recorded session's payloads, in order.
 fn recorded(name: &str) -> Vec<Value> {
@@ -76,14 +77,37 @@ impl Scene {
         }
     }
 
-    /// Has the CLI post hooks that Kiln must take.
+    /// [`Self::start`], where requests can be answered from elsewhere for this long.
+    async fn answerable_for(hold: Duration) -> Self {
+        let tweak = |options: &mut ServerOptions| options.terminal_answer_hold = hold;
+        Self::on(ClaudeCli::start_with(tweak).await).await
+    }
+
+    /// Has the CLI post hooks that Kiln must take. It goes on while one waits for an answer.
     async fn play(&self, payloads: &[Value]) {
         for payload in payloads {
+            if payload["hook_event_name"] == "PermissionRequest" {
+                let before = self.asked();
+                self.launch.ask(payload).await;
+                let started = Instant::now();
+                while self.asked() == before {
+                    assert!(started.elapsed() < Duration::from_secs(15), "{payload}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                continue;
+            }
             // The CLI was only asked to post some events.
             for status in self.launch.hook(payload).await {
                 assert_eq!(status, 204, "{payload}");
             }
         }
+    }
+
+    /// How many requests the thread has had.
+    fn asked(&self) -> usize {
+        let store = self.cli.harness.server.orchestrator().store();
+        let thread = store.thread_projection(&self.thread.as_str().into());
+        thread.unwrap().unwrap().runtime_requests.len()
     }
 
     /// The transcript Claude keeps of this launch's session.
@@ -643,20 +667,276 @@ fn requests(thread: &Value) -> Vec<(&str, &str)> {
         .collect()
 }
 
+impl Scene {
+    /// Has the CLI post a permission request, and returns it once the thread shows it.
+    async fn asks(&mut self, payload: &Value) -> (Asked, Value) {
+        let before = self.now().await["runtimeRequests"]
+            .as_array()
+            .unwrap()
+            .len();
+        let asked = self.launch.ask(payload).await;
+        let thread = self
+            .when("asked", |thread| requests(thread).len() > before)
+            .await;
+        (asked, thread["runtimeRequests"][before].clone())
+    }
+
+    async fn respond(&mut self, id: &str, request: &Value, answer: Value) -> Result<Value, String> {
+        let mut command = json!({"type": "runtime-request.respond", "commandId": id,
+                                 "threadId": self.thread, "requestId": request["id"]});
+        let answer = answer.as_object().unwrap().clone();
+        command.as_object_mut().unwrap().extend(answer);
+        self.rpc
+            .call("orchestration.dispatchCommand", command)
+            .await
+            .map_err(|error| {
+                let message = &error["cause"][0]["error"]["message"];
+                message.as_str().unwrap().to_owned()
+            })
+    }
+}
+
+/// What Claude reads in the body of an answered hook.
+fn decision(body: &Value) -> &Value {
+    let answer = &body["hookSpecificOutput"];
+    assert_eq!(answer["hookEventName"], "PermissionRequest", "{body}");
+    &answer["decision"]
+}
+
 #[tokio::test]
-async fn a_permission_request_waits_until_it_is_answered_in_the_terminal() {
+async fn a_request_is_approved_or_declined_from_elsewhere() {
     let mut scene = Scene::start().await;
-    let hooks = scene.here(&recorded("permission"));
-    scene.play(&hooks[..3]).await;
-    let thread = scene
+    let hooks = recorded("permission");
+    scene.play(&hooks[..2]).await;
+    let (asked, request) = scene.asks(&hooks[2]).await;
+    assert_eq!(request["responseCapability"]["type"], "live");
+    assert!(asked.waits());
+    let accept = json!({"decision": "accept"});
+    scene.respond("a", &request, accept).await.unwrap();
+    let (status, body) = asked.answer().await;
+    assert_eq!(status, 200);
+    assert_eq!(decision(&body)["behavior"], "allow");
+    assert_eq!(decision(&body)["updatedInput"], hooks[2]["tool_input"]);
+    scene.play(&hooks[3..5]).await;
+    let thread = scene.after(1).await;
+    assert_eq!(requests(&thread), [("command", "resolved")]);
+    assert_eq!(thread["runtimeRequests"][0]["decision"], "accept");
+
+    scene.play(&hooks[5..7]).await;
+    let (asked, request) = scene.asks(&hooks[7]).await;
+    let decline = json!({"decision": "decline"});
+    scene.respond("d", &request, decline).await.unwrap();
+    let (_, body) = asked.answer().await;
+    assert_eq!(
+        *decision(&body),
+        json!({"behavior": "deny", "message": "User declined tool execution."})
+    );
+    // Claude reads that and says something.
+    scene
+        .play(&[stop(hooks[7]["prompt_id"].as_str().unwrap(), "ok")])
+        .await;
+    let thread = scene.after(2).await;
+    assert_eq!(statuses(&thread), ["completed", "completed"]);
+    assert_eq!(thread["runtimeRequests"][1]["decision"], "decline");
+}
+
+/// Whether the last request can be answered in the terminal alone.
+fn only_there(thread: &Value) -> bool {
+    let requests = thread["runtimeRequests"].as_array().unwrap();
+    let last = requests.last();
+    last.is_some_and(|last| last["responseCapability"]["type"] == "not_resumable")
+}
+
+#[tokio::test]
+async fn a_question_is_answered_from_elsewhere() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("question");
+    scene.play(&hooks[..2]).await;
+    let (asked, request) = scene.asks(&hooks[2]).await;
+    let answers = json!({"answers": {"Red or blue?": "Blue"}});
+    scene.respond("a", &request, answers).await.unwrap();
+    let (_, body) = asked.answer().await;
+    assert_eq!(
+        *decision(&body),
+        json!({"behavior": "allow", "updatedInput": {
+            "questions": hooks[2]["tool_input"]["questions"],
+            "answers": {"Red or blue?": "Blue"},
+        }})
+    );
+    scene.play(&hooks[3..]).await;
+    let thread = scene.after(1).await;
+    assert_eq!(requests(&thread), [("user_input", "resolved")]);
+}
+
+/// T3's clients also offer to allow for the session, to cancel, and to say why not.
+#[tokio::test]
+async fn every_answer_offered_reaches_the_cli_as_it_was_meant() {
+    let mut scene = Scene::start().await;
+    scene.play(&[typed("p1", "go")]).await;
+    let mut ask = recorded("permission")[2].clone();
+    let accept = json!({"behavior": "allow", "updatedInput": ask["tool_input"]});
+    let mut session = accept.clone();
+    session["updatedPermissions"] = ask["permission_suggestions"].clone();
+    session["updatedPermissions"][0]["destination"] = json!("session");
+    let cancel = json!({"behavior": "deny", "message": "User cancelled tool execution.",
+                        "interrupt": true});
+    let answers = [
+        ("accept", accept),
+        ("acceptForSession", session),
+        ("cancel", cancel),
+    ];
+    for (given, expected) in answers {
+        let (asked, request) = scene.asks(&ask).await;
+        let answer = json!({"decision": given});
+        scene.respond(given, &request, answer).await.unwrap();
+        assert_eq!(*decision(&asked.answer().await.1), expected, "{given}");
+    }
+
+    // A plan is approved once: there is no rule for the plans to come.
+    ask["tool_name"] = json!("ExitPlanMode");
+    ask["tool_input"] = json!({"plan": "# Plan"});
+    ask.as_object_mut()
+        .unwrap()
+        .remove("permission_suggestions");
+    let (asked, request) = scene.asks(&ask).await;
+    let thread = scene.now().await;
+    let items = items(&thread, "approval_request");
+    let options = items.last().unwrap()["options"].as_array().unwrap().clone();
+    let offered: Vec<_> = options.iter().map(|option| &option["decision"]).collect();
+    assert_eq!(offered, ["cancel", "decline", "accept"]);
+    let answer = json!({"decision": "accept"});
+    scene.respond("plan", &request, answer).await.unwrap();
+    assert_eq!(
+        *decision(&asked.answer().await.1),
+        json!({"behavior": "allow", "updatedInput": {"plan": "# Plan"}})
+    );
+}
+
+#[tokio::test]
+async fn an_answer_in_the_terminal_is_the_one_that_counts() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("permission");
+    // Seen by the title while the command still runs, and by its result.
+    for by_title in [true, false] {
+        let prompt = format!("p-{by_title}");
+        scene.play(&[typed(&prompt, "go")]).await;
+        scene.title("◐ Working").await;
+        let (asked, request) = scene.asks(&hooks[2]).await;
+        scene.title("✳ Waiting").await;
+        if by_title {
+            scene.title("◐ Working").await;
+        } else {
+            scene.play(&hooks[3..4]).await;
+        }
+        // The hook is let go without a word.
+        assert_eq!(asked.answer().await, (204, Value::Null));
+        let answer = json!({"decision": "decline"});
+        let refused = scene.respond(&prompt, &request, answer).await.unwrap_err();
+        assert!(
+            refused.ends_with("is no longer pending.") || refused.ends_with("is resolved."),
+            "{refused}"
+        );
+        let thread = scene
+            .when("answered", |thread| {
+                requests(thread).last() == Some(&("command", "resolved"))
+            })
+            .await;
+        let last = thread["runtimeRequests"].as_array().unwrap().last();
+        assert!(last.unwrap().get("decision").is_none());
+    }
+}
+
+#[tokio::test]
+async fn of_two_answers_from_elsewhere_one_counts_and_the_other_is_told() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("permission");
+    scene.play(&hooks[..2]).await;
+    let (asked, request) = scene.asks(&hooks[2]).await;
+    let mut other = scene.cli.harness.rpc().await;
+    let command = |id: &str, decision: &str| {
+        json!({"type": "runtime-request.respond", "commandId": id, "threadId": scene.thread,
+               "requestId": request["id"], "decision": decision})
+    };
+    let (accept, decline) = (command("a", "accept"), command("d", "decline"));
+    let answers = tokio::join!(
+        scene.rpc.call("orchestration.dispatchCommand", accept),
+        other.call("orchestration.dispatchCommand", decline),
+    );
+    let (behavior, late) = match answers {
+        (Ok(_), Err(late)) => ("allow", late),
+        (Err(late), Ok(_)) => ("deny", late),
+        both => panic!("{both:?}"),
+    };
+    let late = late["cause"][0]["error"]["message"].as_str().unwrap();
+    assert!(late.ends_with("is resolved."), "{late}");
+    assert_eq!(decision(&asked.answer().await.1)["behavior"], behavior);
+}
+
+/// Claude Code hangs up when its prompt is left with Esc, and when its own limit is over.
+#[tokio::test]
+async fn a_request_whose_hook_is_gone_waits_for_the_terminal_alone() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("permission");
+    scene.play(&hooks[..2]).await;
+    let (asked, request) = scene.asks(&hooks[2]).await;
+    asked.hang_up();
+    let thread = scene.when("hung up", only_there).await;
+    assert_eq!(requests(&thread), [("command", "pending")]);
+    let answer = json!({"decision": "accept"});
+    let refused = scene.respond("a", &request, answer).await.unwrap_err();
+    assert_eq!(refused, ANSWER);
+}
+
+#[tokio::test]
+async fn a_server_that_stops_leaves_the_cli_its_prompt() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("permission");
+    scene.play(&hooks[..2]).await;
+    let hook = scene.launch.hooks("PermissionRequest")[0].clone();
+    // Not from the CLI, which ends with the server here.
+    let post = reqwest::Client::new()
+        .post(hook["url"].as_str().unwrap())
+        .header(
+            "Authorization",
+            hook["headers"]["Authorization"].as_str().unwrap(),
+        )
+        .body(hooks[2].to_string());
+    let waits = tokio::spawn(async move {
+        match post.send().await {
+            Ok(response) => response.text().await.unwrap_or_default(),
+            Err(_) => String::new(),
+        }
+    });
+    scene
         .when("asked", |thread| !requests(thread).is_empty())
         .await;
+    assert!(!waits.is_finished());
+    let stopped = Instant::now();
+    scene.cli = scene.cli.restart().await;
+    let answer = tokio::time::timeout(Duration::from_secs(1), waits).await;
+    assert_eq!(answer.unwrap().unwrap(), "", "nothing was decided");
+    println!("stopped and started in {:?}", stopped.elapsed());
+    scene.rpc = scene.cli.harness.rpc().await;
+    let thread = scene.after(1).await;
+    assert_eq!(requests(&thread), [("command", "cancelled")]);
+}
+
+#[tokio::test]
+async fn a_request_nobody_answered_in_time_waits_for_the_terminal_alone() {
+    let mut scene = Scene::answerable_for(Duration::from_millis(500)).await;
+    let hooks = scene.here(&recorded("permission"));
+    scene.play(&hooks[..2]).await;
+    let (hook, request) = scene.asks(&hooks[2]).await;
+    assert_eq!(request["responseCapability"]["type"], "live");
+    let thread = scene.when("out of time", only_there).await;
     assert_eq!(requests(&thread), [("command", "pending")]);
     let request = &thread["runtimeRequests"][0];
     assert_eq!(
         request["responseCapability"],
         json!({"type": "not_resumable", "reason": ANSWER})
     );
+    // Claude's own prompt is left as it is.
+    assert_eq!(hook.answer().await, (204, Value::Null));
     let asked = items(&thread, "approval_request")[0];
     assert_eq!(asked["prompt"], "touch a.txt && echo hi > b.txt");
     // T3's clients show it beside the buttons they turn off.
@@ -737,12 +1017,10 @@ async fn a_request_is_answered_once_claude_is_seen_working_again() {
 
 #[tokio::test]
 async fn claudes_questions_wait_for_the_terminal_too() {
-    let mut scene = Scene::start().await;
+    let mut scene = Scene::answerable_for(Duration::ZERO).await;
     let hooks = recorded("question");
     scene.play(&hooks[..3]).await;
-    let thread = scene
-        .when("asked", |thread| !requests(thread).is_empty())
-        .await;
+    let thread = scene.when("out of time", only_there).await;
     assert_eq!(requests(&thread), [("user_input", "pending")]);
     let question = &items(&thread, "user_input_request")[0]["questions"][0];
     assert_eq!(question["question"], "Red or blue?");
@@ -1047,8 +1325,16 @@ async fn an_untitled_thread_is_named_after_its_first_prompt() {
 /// A thread whose server has a bot, paired to [`OWNER`].
 async fn with_telegram(bot: &FakeTelegram) -> Scene {
     let base = bot.base.clone();
-    let cli = ClaudeCli::start_with(|options| options.telegram.api_base = base).await;
-    let mut scene = Scene::on(cli).await;
+    with_telegram_on(bot, |options| options.telegram.api_base = base).await
+}
+
+async fn with_telegram_on(bot: &FakeTelegram, tweak: impl FnOnce(&mut ServerOptions)) -> Scene {
+    let mut scene = Scene::on(ClaudeCli::start_with(tweak).await).await;
+    pair(&mut scene, bot).await;
+    scene
+}
+
+async fn pair(scene: &mut Scene, bot: &FakeTelegram) {
     scene
         .rpc
         .ok("kiln.telegram.connect", json!({"token": TOKEN}))
@@ -1062,7 +1348,6 @@ async fn with_telegram(bot: &FakeTelegram) -> Scene {
         status["pairingCode"].as_str().unwrap(),
     ));
     until(|| said(bot, "Telegram is paired")).await;
-    scene
 }
 
 fn said(bot: &FakeTelegram, part: &str) -> bool {
@@ -1077,16 +1362,144 @@ async fn telegram_tells_of_a_finished_turn_as_in_a_chat_thread() {
     until(|| said(&bot, "In the terminal\nCompleted\n\none")).await;
 }
 
+/// Allows approvals from Telegram, which is off at first.
+async fn allow_approvals(scene: &mut Scene) {
+    let allow = json!({"action": "setRemoteApprovals", "enabled": true});
+    scene.rpc.ok("kiln.telegram.configure", allow).await;
+}
+
+/// The buttons of the message sent with `part` in it.
+async fn buttons(bot: &FakeTelegram, part: &str) -> Vec<(String, String)> {
+    let with_part = |sent: &Value| {
+        sent["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(part))
+    };
+    keyboard(&bot.wait_for("sendMessage", with_part).await)
+}
+
+/// Taps a button and returns what Telegram shows the user.
+async fn tap(bot: &FakeTelegram, update: i64, button: &str) -> String {
+    bot.push(press(update, OWNER, button));
+    let of_tap = |answer: &Value| answer["callback_query_id"] == update.to_string();
+    let answer = bot.wait_for("answerCallbackQuery", of_tap).await;
+    answer["text"].as_str().unwrap().to_owned()
+}
+
+/// What a message was changed to, once it ends with `end`.
+async fn rewritten(bot: &FakeTelegram, end: &str) -> Value {
+    let ends = |edit: &Value| {
+        edit["text"]
+            .as_str()
+            .is_some_and(|text| text.ends_with(end))
+    };
+    bot.wait_for("editMessageText", ends).await
+}
+
+#[tokio::test]
+async fn telegram_approves_declines_and_answers_questions() {
+    let bot = FakeTelegram::start().await;
+    let mut scene = with_telegram(&bot).await;
+    allow_approvals(&mut scene).await;
+    let hooks = recorded("permission");
+    scene.play(&hooks[..2]).await;
+    let (hook, _) = scene.asks(&hooks[2]).await;
+    let offered = buttons(&bot, "touch a.txt").await;
+    assert_eq!(labels(&offered), ["Approve", "Decline"]);
+    assert_eq!(tap(&bot, 2, data(&offered, "Approve")).await, "Approved.");
+    assert_eq!(decision(&hook.answer().await.1)["behavior"], "allow");
+    rewritten(&bot, "Answered.").await;
+    let late = tap(&bot, 3, data(&offered, "Decline")).await;
+    assert_eq!(late, "This request is no longer pending.");
+    scene.play(&hooks[3..7]).await;
+
+    let (hook, _) = scene.asks(&hooks[7]).await;
+    let offered = buttons(&bot, "rm a.txt").await;
+    assert_eq!(tap(&bot, 4, data(&offered, "Decline")).await, "Declined.");
+    assert_eq!(decision(&hook.answer().await.1)["behavior"], "deny");
+
+    // A question needs no permission for approvals.
+    let question = recorded("question");
+    scene.play(&question[..2]).await;
+    let (hook, _) = scene.asks(&question[2]).await;
+    let offered = buttons(&bot, "Red or blue?").await;
+    assert_eq!(tap(&bot, 5, data(&offered, "Blue")).await, "Answered.");
+    let body = hook.answer().await.1;
+    let answers = &decision(&body)["updatedInput"]["answers"];
+    assert_eq!(*answers, json!({"Red or blue?": "Blue"}));
+}
+
+#[tokio::test]
+async fn telegram_offers_no_approval_while_its_setting_is_off() {
+    let bot = FakeTelegram::start().await;
+    let mut scene = with_telegram(&bot).await;
+    let hooks = recorded("permission");
+    scene.play(&hooks[..3]).await;
+    assert!(buttons(&bot, "touch a.txt").await.is_empty());
+    scene.play(&hooks[3..5]).await;
+
+    // Turned off after the buttons were sent.
+    allow_approvals(&mut scene).await;
+    scene.play(&hooks[5..7]).await;
+    let (hook, _) = scene.asks(&hooks[7]).await;
+    let offered = buttons(&bot, "rm a.txt").await;
+    let off = json!({"action": "setRemoteApprovals", "enabled": false});
+    scene.rpc.ok("kiln.telegram.configure", off).await;
+    let told = tap(&bot, 2, data(&offered, "Approve")).await;
+    assert_eq!(told, "That button no longer works.");
+    assert!(hook.waits());
+}
+
+#[tokio::test]
+async fn telegram_takes_its_buttons_back_when_the_time_to_answer_runs_out() {
+    let bot = FakeTelegram::start().await;
+    let base = bot.base.clone();
+    let mut scene = with_telegram_on(&bot, |options| {
+        options.telegram.api_base = base;
+        options.terminal_answer_hold = Duration::from_secs(2);
+    })
+    .await;
+    allow_approvals(&mut scene).await;
+    let hooks = recorded("permission");
+    scene.play(&hooks[..3]).await;
+    let offered = buttons(&bot, "touch a.txt").await;
+    let edited = rewritten(&bot, ANSWER).await;
+    assert!(keyboard(&edited).is_empty(), "{edited}");
+    let late = tap(&bot, 2, data(&offered, "Approve")).await;
+    assert_ne!(late, "Approved.");
+    assert_eq!(requests(&scene.now().await), [("command", "pending")]);
+    scene.play(&hooks[3..5]).await;
+    until(|| said(&bot, "Completed")).await;
+
+    let question = recorded("question");
+    scene.play(&question[..3]).await;
+    let offered = buttons(&bot, "Red or blue?").await;
+    assert_eq!(labels(&offered), ["Red", "Blue"]);
+    let edited = |edit: &Value| {
+        let text = edit["text"].as_str().unwrap_or_default();
+        text.contains("Red or blue?") && text.ends_with(ANSWER)
+    };
+    let edited = bot.wait_for("editMessageText", edited).await;
+    assert!(keyboard(&edited).is_empty(), "{edited}");
+}
+
+/// The chat is paired only once the time to answer is over.
 #[tokio::test]
 async fn telegram_tells_of_a_request_but_offers_no_answer() {
     let bot = FakeTelegram::start().await;
-    let mut scene = with_telegram(&bot).await;
-    let allow = json!({"action": "setRemoteApprovals", "enabled": true});
-    scene.rpc.ok("kiln.telegram.configure", allow).await;
+    let base = bot.base.clone();
+    let cli = ClaudeCli::start_with(|options| {
+        options.telegram.api_base = base;
+        options.terminal_answer_hold = Duration::ZERO;
+    });
+    let mut scene = Scene::on(cli.await).await;
     let last = || bot.sent().pop().unwrap().1;
 
     let hooks = recorded("permission");
     scene.play(&hooks[..3]).await;
+    scene.when("out of time", only_there).await;
+    pair(&mut scene, &bot).await;
+    allow_approvals(&mut scene).await;
     until(|| said(&bot, "Needs approval")).await;
     assert_eq!(
         last(),
@@ -1095,14 +1508,6 @@ async fn telegram_tells_of_a_request_but_offers_no_answer() {
              <pre>touch a.txt &amp;&amp; echo hi &gt; b.txt</pre>\n\n{ANSWER}"
         )
     );
-    scene.play(&hooks[3..5]).await;
-    until(|| said(&bot, "Completed")).await;
-
-    let question = recorded("question");
-    scene.play(&question[..3]).await;
-    until(|| said(&bot, "Has a question")).await;
-    assert!(last().contains("Red or blue?"), "{}", last());
-    assert!(last().ends_with(ANSWER), "{}", last());
     for call in bot.calls("sendMessage") {
         assert!(call.payload["reply_markup"].is_null(), "{call:?}");
     }
@@ -1339,7 +1744,7 @@ async fn background_subagents_requests_wait_on_the_parent_after_its_turn() {
     assert_eq!(requests(&thread), [("command", "pending"); 2]);
     for (n, call) in calls.into_iter().enumerate() {
         let request = &thread["runtimeRequests"][n];
-        assert_eq!(request["responseCapability"]["reason"], ANSWER);
+        assert_eq!(request["responseCapability"]["type"], "live");
         let node = thread["nodes"]
             .as_array()
             .unwrap()
@@ -1375,6 +1780,36 @@ async fn background_subagents_requests_wait_on_the_parent_after_its_turn() {
         })
         .await;
     assert!(scene.shell().await["pendingRuntimeRequest"].is_null());
+}
+
+#[tokio::test]
+async fn background_subagents_requests_are_answered_from_elsewhere() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("subagents-two");
+    let agent = |n| hooks[at(&hooks, "SubagentStart", None, n)]["agent_id"].clone();
+    let calls = [agent(0), agent(1)].map(|agent| at(&hooks, "PreToolUse", Some(&agent), 0));
+    scene
+        .play(&hooks[..=at(&hooks, "Stop", None, 0).max(calls[1])])
+        .await;
+    let (first, asked_first) = scene.asks(&asks_for(&hooks[calls[0]])).await;
+    let (second, asked_second) = scene.asks(&asks_for(&hooks[calls[1]])).await;
+    // The later one first: each answer goes to its own hook.
+    let answer = json!({"decision": "decline"});
+    let answered = scene.respond("d", &asked_second, answer).await;
+    answered.unwrap();
+    assert_eq!(decision(&second.answer().await.1)["behavior"], "deny");
+    assert!(first.waits());
+    let answer = json!({"decision": "accept"});
+    let answered = scene.respond("a", &asked_first, answer).await;
+    answered.unwrap();
+    let body = first.answer().await.1;
+    assert_eq!(decision(&body)["behavior"], "allow");
+    assert_eq!(
+        decision(&body)["updatedInput"],
+        hooks[calls[0]]["tool_input"]
+    );
+    let thread = scene.now().await;
+    assert_eq!(requests(&thread), [("command", "resolved"); 2]);
 }
 
 #[tokio::test]

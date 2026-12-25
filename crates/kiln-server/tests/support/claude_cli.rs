@@ -25,6 +25,40 @@ pub struct ClaudeCli {
     launches: tempfile::TempDir,
 }
 
+/// A permission request whose hook the CLI waits on.
+pub struct Asked(PathBuf);
+
+impl Asked {
+    fn status(&self) -> Option<u16> {
+        let status = std::fs::read_to_string(self.0.with_extension("status")).ok()?;
+        status.parse().ok()
+    }
+
+    pub fn waits(&self) -> bool {
+        self.status().is_none()
+    }
+
+    /// The hook's answer, once it is in: its status (0: the connection was lost) and its body.
+    pub async fn answer(&self) -> (u16, Value) {
+        let started = Instant::now();
+        loop {
+            if let Some(status) = self.status() {
+                let body = std::fs::read(self.0.with_extension("answer")).unwrap_or_default();
+                return (status, serde_json::from_slice(&body).unwrap_or_default());
+            }
+            assert!(started.elapsed() < DEADLINE, "the hook was never answered");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The CLI stops waiting for the hook, as after Esc at its prompt.
+    pub fn hang_up(&self) {
+        let pid = std::fs::read_to_string(self.0.with_extension("pid")).unwrap();
+        let status = std::process::Command::new("kill").arg(pid.trim()).status();
+        assert!(status.unwrap().success());
+    }
+}
+
 /// One launch of the CLI.
 pub struct Launch {
     dir: PathBuf,
@@ -282,6 +316,30 @@ impl Launch {
         self.finished(step).await;
         let status = std::fs::read_to_string(file("status")).unwrap();
         status.parse().unwrap()
+    }
+
+    /// Has the CLI post a permission request and go on, as Claude Code does: its own prompt shows
+    /// at the same time. An answer to the hook may still come.
+    pub async fn ask(&self, payload: &Value) -> Asked {
+        let hooks = self.hooks(payload["hook_event_name"].as_str().unwrap());
+        let [hook] = &hooks[..] else {
+            panic!("one hook, not {hooks:?}");
+        };
+        let asked = Asked(self.dir.join(format!("ask-{}", uuid::Uuid::new_v4())));
+        let token = hook["headers"]["Authorization"].as_str().unwrap();
+        std::fs::write(asked.0.with_extension("body"), payload.to_string()).unwrap();
+        let header = format!("Authorization: {token}");
+        std::fs::write(asked.0.with_extension("header"), header).unwrap();
+        let file = asked.0.display();
+        let step = self.tell(&format!(
+            "curl -s -o '{file}.answer' -w '%{{http_code}}' --max-time {} -H @'{file}.header' \
+             -H 'Content-Type: application/json' --data-binary @'{file}.body' {} > '{file}.status' &\n\
+             echo $! > '{file}.pid'",
+            hook["timeout"],
+            hook["url"].as_str().unwrap(),
+        ));
+        self.finished(step).await;
+        asked
     }
 
     /// Waits for a snippet given with [`Self::tell`] to have run.

@@ -8,6 +8,7 @@
 //! (`kiln_domain::Caps::terminal`), and the session module opens no session for one.
 
 mod cli;
+mod held;
 mod recording;
 mod watch;
 
@@ -25,6 +26,7 @@ use crate::orchestrator::{self, Orchestrator};
 use crate::rpc::{Registry, RpcError};
 
 pub(crate) use cli::{ending, remove_stale_files};
+pub(crate) use held::ANSWER_HOLD;
 pub(crate) use recording::{HOLD, Recordings, serve as listen_for_hooks};
 
 const UNSUPPORTED: &str = "Terminal threads are not available for this provider.";
