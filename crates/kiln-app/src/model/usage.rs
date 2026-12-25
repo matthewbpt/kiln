@@ -317,7 +317,7 @@ impl ContextWindow {
     /// Where the compaction tick sits on the bar, 0–100.
     pub fn compact_tick(&self) -> Option<f64> {
         let (max, at) = (self.max_tokens?, self.auto_compact_threshold?);
-        (at > 0 && at < max).then(|| at as f64 / max as f64 * 100.0)
+        (at > 0 && at < max).then_some(at as f64 / max as f64 * 100.0)
     }
 }
 
@@ -335,6 +335,133 @@ pub fn format_tokens(value: u64) -> String {
         format!("{}m", trim(n / 1_000_000.0))
     }
 }
+
+// ---- app state -------------------------------------------------------------------------------
+
+use super::{AppState, ThreadId};
+
+/// A thread's provider allowance, ready to draw.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadLimits {
+    /// The provider instance's name ("Claude").
+    pub provider: String,
+    pub model: String,
+    antigravity_model: Option<String>,
+    pub limits: UsageLimits,
+}
+
+impl ThreadLimits {
+    pub fn windows(&self) -> impl Iterator<Item = &LimitWindow> {
+        self.limits
+            .windows_for(Some(&self.model))
+            .into_iter()
+            .filter(|window| {
+                self.antigravity_model.as_deref().is_none_or(|model| {
+                    kiln_protocol::usage::antigravity_window_applies(&window.id, model)
+                })
+            })
+    }
+}
+
+impl AppState {
+    pub(super) fn set_context(&mut self, thread: ThreadId, context: Option<ContextWindow>) {
+        match context {
+            Some(context) => self.contexts.insert(thread, context),
+            None => self.contexts.remove(&thread),
+        };
+    }
+
+    /// How full the thread's context window is, when its provider has measured it.
+    pub fn context_window(&self, thread: &ThreadId) -> Option<&ContextWindow> {
+        self.contexts.get(thread)
+    }
+
+    /// Account status survives even if the provider failed to load its model catalog.
+    pub fn providers_reporting_status(
+        &self,
+        environment: &super::EnvironmentId,
+    ) -> &[super::catalog::ProviderInstance] {
+        self.catalogs
+            .get(environment)
+            .map_or(&[], super::catalog::Catalog::instances)
+    }
+
+    /// The allowance windows of the provider the thread runs on, when the server reports any.
+    pub fn thread_limits(&self, thread: &ThreadId) -> Option<ThreadLimits> {
+        let shell = self.threads.get(thread)?;
+        let (selection, _) = self.composer_selection(thread)?;
+        let environment = &self.project(&shell.project_id)?.environment_id;
+        let instance = self
+            .providers_reporting_status(environment)
+            .iter()
+            .find(|provider| provider.instance_id == selection.instance_id)?;
+        Some(ThreadLimits {
+            provider: instance.name.clone(),
+            antigravity_model: matches!(instance.driver.as_str(), "antigravity" | "antigravityCli")
+                .then(|| {
+                    instance
+                        .models
+                        .iter()
+                        .find(|model| {
+                            model.aliases.contains(&selection.model)
+                                || (selection.model == "default" && model.is_default)
+                        })
+                        .map_or_else(|| selection.model.clone(), |model| model.slug.clone())
+                }),
+            model: selection.model,
+            limits: instance.usage_limits.clone()?,
+        })
+    }
+
+    /// Opens or closes the limits strip above the composer (`/usage-limits`).
+    pub fn toggle_usage_strip(&mut self) {
+        self.usage_strip = match (&self.usage_strip, &self.selected) {
+            (Some(open), Some(selected)) if open == selected => None,
+            (_, selected) => selected.clone(),
+        };
+    }
+
+    /// `/usage-limits` typed alone in a thread whose provider has limits to show opens the
+    /// strip instead of being sent (T3 intercepts it the same way). Whether it did.
+    pub fn take_usage_command(&mut self) -> bool {
+        let Some(thread) = self.selected.clone() else {
+            return false;
+        };
+        let asked = self.draft().trim().eq_ignore_ascii_case("/usage-limits");
+        if !asked || self.thread_limits(&thread).is_none() {
+            return false;
+        }
+        self.set_draft(String::new());
+        self.usage_strip = Some(thread);
+        true
+    }
+
+    pub fn usage_strip_open(&self) -> bool {
+        self.usage_strip.is_some() && self.usage_strip == self.selected
+    }
+
+    /// What to ask the server once the strip has opened: a fresh reading of the thread's
+    /// provider when the one shown is older than [`STRIP_REFRESH_AFTER`] (or undated). Kiln's
+    /// server reads limits only at startup and on request, so the strip asks.
+    pub fn usage_strip_refresh(&self, now: DateTime<Utc>) -> Option<super::Command> {
+        if !self.usage_strip_open() {
+            return None;
+        }
+        let thread = self.selected.clone()?;
+        let checked_at = self.thread_limits(&thread)?.limits.checked_at;
+        if checked_at.is_some_and(|at| now - at < STRIP_REFRESH_AFTER) {
+            return None;
+        }
+        let instance_id = self.composer_selection(&thread)?.0.instance_id;
+        Some(super::Command::RefreshUsageLimits {
+            thread_id: thread,
+            instance_id,
+        })
+    }
+}
+
+/// How old a limits reading may be before opening the strip asks for a new one.
+pub const STRIP_REFRESH_AFTER: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 
 #[cfg(test)]
 mod tests {
@@ -553,130 +680,3 @@ mod tests {
         assert_eq!(over.used_percent(), Some(100.0));
     }
 }
-
-// ---- app state -------------------------------------------------------------------------------
-
-use super::{AppState, ThreadId};
-
-/// A thread's provider allowance, ready to draw.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ThreadLimits {
-    /// The provider instance's name ("Claude").
-    pub provider: String,
-    pub model: String,
-    antigravity_model: Option<String>,
-    pub limits: UsageLimits,
-}
-
-impl ThreadLimits {
-    pub fn windows(&self) -> impl Iterator<Item = &LimitWindow> {
-        self.limits
-            .windows_for(Some(&self.model))
-            .into_iter()
-            .filter(|window| {
-                self.antigravity_model.as_deref().is_none_or(|model| {
-                    kiln_protocol::usage::antigravity_window_applies(&window.id, model)
-                })
-            })
-    }
-}
-
-impl AppState {
-    pub(super) fn set_context(&mut self, thread: ThreadId, context: Option<ContextWindow>) {
-        match context {
-            Some(context) => self.contexts.insert(thread, context),
-            None => self.contexts.remove(&thread),
-        };
-    }
-
-    /// How full the thread's context window is, when its provider has measured it.
-    pub fn context_window(&self, thread: &ThreadId) -> Option<&ContextWindow> {
-        self.contexts.get(thread)
-    }
-
-    /// Account status survives even if the provider failed to load its model catalog.
-    pub fn providers_reporting_status(
-        &self,
-        environment: &super::EnvironmentId,
-    ) -> &[super::catalog::ProviderInstance] {
-        self.catalogs
-            .get(environment)
-            .map_or(&[], super::catalog::Catalog::instances)
-    }
-
-    /// The allowance windows of the provider the thread runs on, when the server reports any.
-    pub fn thread_limits(&self, thread: &ThreadId) -> Option<ThreadLimits> {
-        let shell = self.threads.get(thread)?;
-        let (selection, _) = self.composer_selection(thread)?;
-        let environment = &self.project(&shell.project_id)?.environment_id;
-        let instance = self
-            .providers_reporting_status(environment)
-            .iter()
-            .find(|provider| provider.instance_id == selection.instance_id)?;
-        Some(ThreadLimits {
-            provider: instance.name.clone(),
-            antigravity_model: matches!(instance.driver.as_str(), "antigravity" | "antigravityCli")
-                .then(|| {
-                    instance
-                        .models
-                        .iter()
-                        .find(|model| {
-                            model.aliases.contains(&selection.model)
-                                || (selection.model == "default" && model.is_default)
-                        })
-                        .map_or_else(|| selection.model.clone(), |model| model.slug.clone())
-                }),
-            model: selection.model,
-            limits: instance.usage_limits.clone()?,
-        })
-    }
-
-    /// Opens or closes the limits strip above the composer (`/usage-limits`).
-    pub fn toggle_usage_strip(&mut self) {
-        self.usage_strip = match (&self.usage_strip, &self.selected) {
-            (Some(open), Some(selected)) if open == selected => None,
-            (_, selected) => selected.clone(),
-        };
-    }
-
-    /// `/usage-limits` typed alone in a thread whose provider has limits to show opens the
-    /// strip instead of being sent (T3 intercepts it the same way). Whether it did.
-    pub fn take_usage_command(&mut self) -> bool {
-        let Some(thread) = self.selected.clone() else {
-            return false;
-        };
-        let asked = self.draft().trim().eq_ignore_ascii_case("/usage-limits");
-        if !asked || self.thread_limits(&thread).is_none() {
-            return false;
-        }
-        self.set_draft(String::new());
-        self.usage_strip = Some(thread);
-        true
-    }
-
-    pub fn usage_strip_open(&self) -> bool {
-        self.usage_strip.is_some() && self.usage_strip == self.selected
-    }
-
-    /// What to ask the server once the strip has opened: a fresh reading of the thread's
-    /// provider when the one shown is older than [`STRIP_REFRESH_AFTER`] (or undated). Kiln's
-    /// server reads limits only at startup and on request, so the strip asks.
-    pub fn usage_strip_refresh(&self, now: DateTime<Utc>) -> Option<super::Command> {
-        if !self.usage_strip_open() {
-            return None;
-        }
-        let thread = self.selected.clone()?;
-        let checked_at = self.thread_limits(&thread)?.limits.checked_at;
-        if checked_at.is_some_and(|at| now - at < STRIP_REFRESH_AFTER) {
-            return None;
-        }
-        let instance_id = self.composer_selection(&thread)?.0.instance_id;
-        Some(super::Command::RefreshUsageLimits {
-            thread_id: thread,
-            instance_id,
-        })
-    }
-}
-
-/// How old a limits reading may be before opening the strip asks for a new one.
-pub const STRIP_REFRESH_AFTER: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
