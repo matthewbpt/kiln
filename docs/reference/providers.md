@@ -566,6 +566,14 @@ Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own
   SIGTERM and SIGHUP fire it too (reason `other`).
 - `<id>.jsonl` exists from a session's first prompt on, or from the `/clear` that began it. Without it `--resume <id>` exits 1 ("No
   conversation found") and `--session-id <id>` works; with it `--session-id <id>` exits 1 ("already in use"). `--resume` keeps the id.
+- **After Claude was killed mid-turn** (SIGKILL or SIGTERM; during a tool, a reply or a permission prompt, or before any reply),
+  `--resume` opens at an empty prompt and does nothing: no hook, title `✳`. A cut-off call shows as "Interrupted · What should
+  Claude do instead?", text that was streaming is lost, and the next prompt is a normal turn that knows of the earlier one.
+  A background subagent is reported as "didn't finish before the previous session ended", without a turn.
+- With `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1` it goes on by itself instead ("Continue from where you left off.") and **runs the
+  cut-off command again**, with no `UserPromptSubmit`. Kiln takes the variable out of a Terminal thread's environment.
+- Ended by SIGTERM or SIGHUP Claude exits with 143 or 129, not by the signal; by SIGINT with 0. A command it was running can
+  outlive it when only Claude itself is killed.
 - `PermissionRequest` fires when the CLI shows a prompt, beside that prompt: for tools the permission mode doesn't allow, for
   `AskUserQuestion` (with its questions) and for `ExitPlanMode`. It has no `tool_use_id`; the `PreToolUse` just before it has. What a mode
   or auto's classifier allows fires none. A subagent's carries its `agent_id`, and can come after the parent's `Stop`.

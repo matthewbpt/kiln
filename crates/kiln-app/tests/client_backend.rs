@@ -1661,7 +1661,7 @@ fn stand_in_claude(home: &std::path::Path, launches: &std::path::Path) {
     let settings = serde_json::json!({"providerInstances": {
         "claudeAgent": {
             "driver": "claudeAgent",
-            "config": {"binaryPath": program},
+            "config": {"binaryPath": program, "homePath": home.join("claude").display().to_string()},
             "environment": [{"name": "KILN_STAND_IN", "sensitive": false,
                              "value": launches.display().to_string()}],
         },
@@ -1729,6 +1729,20 @@ async fn both_machines(rx: &async_channel::Receiver<Update>) -> [Environment; 2]
     .await
 }
 
+/// Waits until the server has told the app of the thread.
+async fn thread_known(rx: &async_channel::Receiver<Update>, thread: &str) {
+    next(rx, |u| match u {
+        Update::ThreadUpserted(shell) => (shell.id.as_str() == thread).then_some(()),
+        Update::Snapshot(known) => known
+            .threads
+            .iter()
+            .any(|shell| shell.id.as_str() == thread)
+            .then_some(()),
+        _ => None,
+    })
+    .await;
+}
+
 /// The process of the CLI a thread's pane shows. `missing`: whether the pane first heard that
 /// there is none yet.
 async fn attached_pid(link: &kiln_app::terminal::remote::RemoteLink) -> (i64, bool) {
@@ -1759,6 +1773,97 @@ async fn next_exit(link: &kiln_app::terminal::remote::RemoteLink) {
             return;
         }
     }
+}
+
+/// The server is inside the app, as by default: its CLIs end with it, and come back with it.
+#[tokio::test]
+async fn a_terminal_threads_cli_comes_back_when_the_app_is_opened_again() {
+    let home = tempfile::tempdir().unwrap();
+    let launches = tempfile::tempdir().unwrap();
+    stand_in_claude(home.path(), launches.path());
+    let thread = ThreadId::new("t-inside");
+    let open_app = async || {
+        let options = local_options(home.path());
+        let opening = launch(tokio::runtime::Handle::current(), options);
+        let app = within("opening the app", opening).await.unwrap();
+        let rx = app.backend.subscribe();
+        let local = next(&rx, |update| {
+            connected(update, "Local").filter(|e| e.terminal_threads.is_some())
+        })
+        .await;
+        (app, rx, local)
+    };
+    let pane = |environment: &Environment| kiln_app::backend::TerminalRequest {
+        environment_id: environment.id.clone(),
+        thread_id: thread.clone(),
+        terminal_id: kiln_protocol::terminal::AGENT_TERMINAL_ID.into(),
+        cwd: String::new(),
+        cols: 80,
+        rows: 24,
+    };
+    // What follows `flag` in the arguments of the launch that has it, once there is one.
+    let session = async |flag: &str| {
+        within("the launch", async {
+            loop {
+                for n in 1..20 {
+                    let dir = launches.path().join(n.to_string());
+                    let args = std::fs::read_to_string(dir.join("args")).unwrap_or_default();
+                    let mut after = args.split('\0').skip_while(|arg| *arg != flag);
+                    if dir.join("ready").exists()
+                        && !args.contains("stream-json")
+                        && let Some(id) = after.nth(1)
+                    {
+                        return id.to_owned();
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+    };
+
+    let (app, rx, local) = open_app().await;
+    app.backend
+        .execute(terminal_launch("t-inside", &local, claude()));
+    let start_error = next(&rx, |u| match u {
+        Update::CliLaunched { start_error, .. } => Some(start_error.clone()),
+        Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(start_error, None);
+    let link = app.backend.open_terminal(pane(&local)).unwrap();
+    let (pid, _) = attached_pid(&link).await;
+    let conversation = session("--session-id").await;
+    // Claude keeps the conversation from its first prompt on.
+    let project = home.path().join("claude/projects/-work");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join(format!("{conversation}.jsonl")), "{}\n").unwrap();
+    within("quitting the app", app.shutdown()).await;
+    drop((link, rx));
+
+    let (app, _, local) = open_app().await;
+    // A new subscriber hears of the threads known by now.
+    let rx = app.backend.subscribe();
+    thread_known(&rx, thread.as_str()).await;
+    app.backend.execute(Command::LoadSurface {
+        thread_id: thread.clone(),
+    });
+    let surface = next(&rx, |u| match u {
+        Update::SurfaceLoaded { surface, .. } => Some(*surface),
+        _ => None,
+    })
+    .await;
+    assert_eq!(surface, Some(Surface::Terminal));
+    let link = app.backend.open_terminal(pane(&local)).unwrap();
+    assert_ne!(
+        attached_pid(&link).await.0,
+        pid,
+        "a new CLI runs in the pane"
+    );
+    assert_eq!(session("--resume").await, conversation);
+    assert_eq!(interactive_launches(launches.path()), 2);
+    within("quitting the app", app.shutdown()).await;
 }
 
 /// The app beside a `kiln-server` of its own home, and a second machine. (A server inside the app
@@ -1828,16 +1933,7 @@ async fn a_terminal_threads_cli_is_still_there_when_the_app_is_opened_again() {
     for ((machine, thread), pid) in machines.iter().zip(threads).zip(pids) {
         // A new subscriber hears of the threads known by now.
         let rx = app.backend.subscribe();
-        next(&rx, |u| match u {
-            Update::ThreadUpserted(shell) => (shell.id.as_str() == thread).then_some(()),
-            Update::Snapshot(known) => known
-                .threads
-                .iter()
-                .any(|shell| shell.id.as_str() == thread)
-                .then_some(()),
-            _ => None,
-        })
-        .await;
+        thread_known(&rx, thread).await;
         app.backend.execute(Command::LoadSurface {
             thread_id: ThreadId::new(thread),
         });

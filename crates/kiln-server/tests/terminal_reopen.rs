@@ -290,6 +290,7 @@ impl Process {
             .args(["serve", "--host", "127.0.0.1", "--port", "0"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
         Process { child, _user: user }

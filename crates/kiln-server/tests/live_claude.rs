@@ -243,7 +243,7 @@ async fn live_server() -> (Harness, support::rpc::Rpc, tempfile::TempDir) {
     live_server_with(&[]).await
 }
 
-async fn live_server_with(launch_args: &[&str]) -> (Harness, support::rpc::Rpc, tempfile::TempDir) {
+async fn live_harness(home: tempfile::TempDir, launch_args: &[&str]) -> Harness {
     let instance = kiln_providers::claude::ClaudeDriver
         .create(InstanceConfig {
             instance_id: "claudeAgent".into(),
@@ -252,7 +252,6 @@ async fn live_server_with(launch_args: &[&str]) -> (Harness, support::rpc::Rpc, 
         })
         .await
         .unwrap();
-    let home = tempfile::tempdir().unwrap();
     let mut options: ServerOptions = support::options(home.path());
     options.providers = ProviderSetup::Explicit(vec![ProviderInstanceSpec {
         instance_id: "claudeAgent".into(),
@@ -265,12 +264,16 @@ async fn live_server_with(launch_args: &[&str]) -> (Harness, support::rpc::Rpc, 
     let app = App::open(options).unwrap();
     let registry = app.default_registry();
     let server = app.serve(registry).await.unwrap();
-    let harness = Harness {
+    Harness {
         home,
         base: format!("http://{}", server.local_addr()),
         server,
         http: reqwest::Client::new(),
-    };
+    }
+}
+
+async fn live_server_with(launch_args: &[&str]) -> (Harness, support::rpc::Rpc, tempfile::TempDir) {
+    let harness = live_harness(tempfile::tempdir().unwrap(), launch_args).await;
     let repo = init_repo();
     let mut rpc = harness.rpc().await;
     rpc.ok(
@@ -885,5 +888,54 @@ async fn a_real_clis_nested_subagents_get_threads_and_wake_it() {
     let mut messages = after["messages"].as_array().unwrap().iter();
     let wake = messages.find(|message| &message["id"] == wake).unwrap();
     assert_eq!(wake["notification"]["source"]["kind"], "subagent");
+    harness.stop().await;
+}
+
+/// Kiln restarts while a command runs: Claude opens in the same conversation, says that the call
+/// was interrupted, and waits.
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn a_real_cli_cut_off_by_a_restart_opens_at_its_prompt() {
+    let (harness, mut rpc, repo) = live_server().await;
+    let thread = launch_terminal(&mut rpc, "full-access").await;
+    let command = "Run exactly this in bash in the foreground: sleep 12; touch finished.txt";
+    press(&mut rpc, &thread, command).await;
+    press(&mut rpc, &thread, "\r").await;
+    wait_for(&mut rpc, &thread, 25, |p| {
+        let mut items = p["turnItems"].as_array().unwrap().iter();
+        items.any(|item| item["type"] == "command_execution")
+    })
+    .await;
+    let harness = live_harness(harness.stop().await, &[]).await;
+    let mut rpc = harness.rpc().await;
+    // Longer than the command would take.
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    let shown = wait_for(&mut rpc, &thread, 1, |_| true).await;
+    assert_eq!(shown["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["runs"][0]["status"], "interrupted");
+    let items = shown["turnItems"].as_array().unwrap();
+    let notices = items.iter().filter(|item| item["type"] == "system_notice");
+    assert_eq!(notices.count(), 1);
+    assert!(!repo.path().join("finished.txt").exists());
+    let terminal = json!({"threadId": thread, "terminalId": "agent"});
+    let stream = rpc.subscribe("terminal.attach", terminal).await;
+    let screen = rpc.next(stream).await["snapshot"].clone();
+    assert_eq!(screen["status"], "running");
+    assert!(screen["history"].as_str().unwrap().contains("Interrupted"));
+
+    press(
+        &mut rpc,
+        &thread,
+        "Which file was to be touched? Its name only.",
+    )
+    .await;
+    press(&mut rpc, &thread, "\r").await;
+    let after = wait_for(&mut rpc, &thread, 40, |p| {
+        !p["runs"][1]["completedAt"].is_null()
+    })
+    .await;
+    let reply = after["messages"].as_array().unwrap().last().unwrap()["text"].clone();
+    println!("{reply}");
+    assert!(reply.as_str().unwrap().contains("finished.txt"), "{reply}");
     harness.stop().await;
 }
