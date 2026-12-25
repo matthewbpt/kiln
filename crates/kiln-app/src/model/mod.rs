@@ -125,6 +125,9 @@ pub use types::*;
 pub struct Snapshot {
     pub environments: Vec<Environment>,
     pub projects: Vec<Project>,
+    /// The environments whose project list the backend has received (`InitialProjects`); see
+    /// [`AppState::projects_loaded`].
+    pub project_lists: Vec<EnvironmentId>,
     pub threads: Vec<ThreadShell>,
     pub transcripts: Vec<(ThreadId, Vec<Arc<TranscriptItem>>)>,
     pub catalogs: Vec<(EnvironmentId, Catalog)>,
@@ -1179,8 +1182,8 @@ pub struct AppState {
     /// Workspaces captured at creation, independent of which project the dialog will open.
     pending_project_workspaces:
         HashMap<(EnvironmentId, ProjectId), projects::PendingProjectWorkspace>,
-    /// Environments for which the app has received a project snapshot.
-    project_snapshots: HashSet<EnvironmentId>,
+    /// Environments whose project list has been received; see [`AppState::projects_loaded`].
+    received_project_lists: HashSet<EnvironmentId>,
     /// Project ids observed during this app session, including projects subsequently removed.
     seen_projects: HashSet<(EnvironmentId, ProjectId)>,
     /// The new-thread page, while it is up (no thread is selected then).
@@ -1232,8 +1235,7 @@ impl AppState {
             Update::Snapshot(snapshot) => {
                 out.workspace_membership_changed =
                     self.refresh_snapshot_project_workspaces(&snapshot.projects);
-                self.project_snapshots
-                    .extend(snapshot.environments.iter().map(|env| env.id.clone()));
+                self.received_project_lists = snapshot.project_lists.into_iter().collect();
                 self.environments = snapshot.environments;
                 self.projects = snapshot.projects;
                 // The reads of linked threads are this client's own, not the backend's.
@@ -1314,6 +1316,7 @@ impl AppState {
                 self.editor.configs.remove(&id);
                 self.provider_settings.remove(&id);
                 self.environment_access.remove(id.as_str());
+                self.received_project_lists.remove(&id);
                 self.forget_linked_via(&id);
                 self.environments.retain(|e| e.id != id);
                 self.pending_project_workspaces
@@ -1335,7 +1338,7 @@ impl AppState {
                 environment_id,
                 projects,
             } => {
-                self.project_snapshots.insert(environment_id);
+                self.received_project_lists.insert(environment_id);
                 for project in projects {
                     out.workspace_membership_changed |= self.upsert_project(project, false);
                 }
@@ -1930,6 +1933,12 @@ impl AppState {
 
     pub fn has_projects(&self) -> bool {
         !self.projects.is_empty()
+    }
+
+    /// Whether `environment`'s project list has been received: a machine without one has not
+    /// reported its projects yet, so it is not known to be empty.
+    pub fn projects_loaded(&self, environment: &EnvironmentId) -> bool {
+        self.received_project_lists.contains(environment)
     }
 
     pub fn thread(&self, id: &ThreadId) -> Option<&ThreadShell> {

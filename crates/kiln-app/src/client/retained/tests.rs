@@ -352,10 +352,11 @@ fn removing_an_environment_forgets_everything_held_for_it_and_nothing_else() {
             retained.project(&project(id).id).is_some(),
             retained.thread(&thread(id, "live").id).is_some(),
             retained.archived_thread(&thread(id, "old").id).is_some(),
+            retained.snapshot.project_lists.contains(&env_id(id)),
         )
     };
-    assert_eq!(held("gone"), (false, false, false, false));
-    assert_eq!(held("kept"), (true, true, true, true));
+    assert_eq!(held("gone"), (false, false, false, false, false));
+    assert_eq!(held("kept"), (true, true, true, true, true));
 }
 
 #[test]

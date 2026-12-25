@@ -184,7 +184,10 @@ impl Retained {
                 upsert(&mut self.snapshot.environments, environment, |e| &e.id);
             }
             Change::EnvironmentRemoved(id) => self.forget_environment(id),
-            Change::Projects(_, projects) => {
+            Change::Projects(environment_id, projects) => {
+                if !self.snapshot.project_lists.contains(environment_id) {
+                    self.snapshot.project_lists.push(environment_id.clone());
+                }
                 for project in projects {
                     upsert(&mut self.snapshot.projects, project, |p| &p.id);
                 }
@@ -254,6 +257,7 @@ impl Retained {
             .retain(|key, _| key.environment.as_ref() != Some(id));
         self.snapshot.environments.retain(|e| &e.id != id);
         self.snapshot.catalogs.retain(|(env, _)| env != id);
+        self.snapshot.project_lists.retain(|e| e != id);
         let projects = self.snapshot.projects.iter();
         let gone = projects
             .filter(|p| &p.environment_id == id)
