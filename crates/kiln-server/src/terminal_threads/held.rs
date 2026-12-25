@@ -5,6 +5,9 @@
 //! [`Held`]: when the time runs out, that is recorded before the hook is let go, so no answer is
 //! accepted that the CLI would not get. An answer in the terminal shows in the hooks or the title,
 //! and then [`Held::keep`] lets the hook go.
+//!
+//! What a subagent asks is different: Claude shows its prompt only once the hook is over. So that
+//! hook is let go as well when someone types in the terminal, who then finds the prompt there.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -13,7 +16,7 @@ use std::time::Duration;
 use kiln_protocol::orchestration::RuntimeRequestStatus;
 use kiln_providers::events::{PrivateDetails, RuntimeRequest};
 use kiln_providers::provider::RuntimeRequestResponse;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 
 use super::recording::Launch;
 use crate::orchestrator::Orchestrator;
@@ -27,7 +30,11 @@ const ON_ITS_WAY: Duration = Duration::from_secs(8);
 
 /// One launch's hooks that wait for an answer, by request.
 #[derive(Default)]
-pub(super) struct Held(Mutex<HashMap<String, Waiting>>);
+pub(super) struct Held {
+    waiting: Mutex<HashMap<String, Waiting>>,
+    /// Someone typed in the terminal.
+    pub(super) typed: Notify,
+}
 
 struct Waiting {
     answer: oneshot::Sender<RuntimeRequestResponse>,
@@ -43,7 +50,7 @@ pub(super) struct Asked {
 
 impl Held {
     fn waiting(&self) -> MutexGuard<'_, HashMap<String, Waiting>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(super) fn hold(&self, request: &RuntimeRequest) -> Asked {
@@ -105,6 +112,7 @@ pub(super) async fn wait(
     orchestrator: &Orchestrator,
     launch: Arc<Launch>,
     asked: Asked,
+    of_subagent: bool,
     hold: Duration,
     mut stopping: watch::Receiver<bool>,
 ) -> Option<RuntimeRequestResponse> {
@@ -112,6 +120,7 @@ pub(super) async fn wait(
         request_id,
         mut answer,
     } = asked;
+    let at_terminal = launch.clone();
     let mut kept = Kept {
         launch,
         request_id,
@@ -122,7 +131,12 @@ pub(super) async fn wait(
         answer = &mut answer => answer.ok(),
         // The CLI ends with the server, or keeps its prompt if it does not.
         () = async { let _ = stopping.wait_for(|stop| *stop).await; } => None,
-        () = tokio::time::sleep(hold) => {
+        () = async {
+            tokio::select! {
+                () = tokio::time::sleep(hold) => {}
+                () = at_terminal.held().typed.notified(), if of_subagent => {}
+            }
+        } => {
             let recorded = kept.launch.unanswerable(kept.request_id.clone());
             tokio::select! {
                 biased;
@@ -141,7 +155,7 @@ pub(super) async fn wait(
     response
 }
 
-/// Whether someone's answer was accepted before the time ran out.
+/// Whether someone's answer was accepted before the hook was to be let go.
 async fn accepted(orchestrator: &Orchestrator, kept: &Kept) -> bool {
     let projection = orchestrator.projection(kept.launch.thread_id()).await;
     projection.ok().flatten().is_some_and(|projection| {

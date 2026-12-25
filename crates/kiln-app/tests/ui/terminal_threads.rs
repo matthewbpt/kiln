@@ -425,6 +425,173 @@ fn find_goes_to_the_conversation_which_is_what_it_searches(cx: &mut TestAppConte
     assert!(!shown(cx, window, "agent-terminal"));
 }
 
+fn resumes(commands: &std::cell::RefCell<Vec<Command>>) -> usize {
+    let resume = Command::ResumeCli {
+        thread_id: ThreadId::new("t-cli"),
+    };
+    commands.borrow().iter().filter(|c| **c == resume).count()
+}
+
+#[gpui_kit::test]
+fn an_exited_cli_is_resumed_with_a_button_beside_its_last_output(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = terminal_thread(cx);
+    let resumed = |cx: &mut TestAppContext, error: Option<&str>| {
+        push(
+            cx,
+            &pushed,
+            Update::CliResumed {
+                thread_id: ThreadId::new("t-cli"),
+                error: error.map(str::to_owned),
+            },
+        );
+    };
+    running(cx, "last words\r\n");
+    assert!(!shown(cx, window, "resume-cli"));
+    exited(cx, 0);
+    let screen = cx.update(|cx| {
+        let pane = workspace.read(cx).agent_terminal().unwrap();
+        pane.update(cx, |pane, _| pane.screen_text())
+    });
+    assert!(screen.contains("last words"));
+
+    // By its name, as a screen reader finds it. While it starts there is no second press.
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        click_label(window, "Resume", cx)
+    });
+    assert_eq!(resumes(&commands), 1);
+    assert!(says(cx, window, "Starting Claude Code"));
+    assert!(!shown(cx, window, "resume-cli"));
+    running(cx, "> ");
+    resumed(cx, None);
+    assert!(!shown(cx, window, "cli-notice"));
+    typed();
+    step_in(cx, window, &|window, cx| window.input("hi", cx));
+    cx.run_until_parked();
+    assert_eq!(typed(), "hi", "the terminal has the keys");
+
+    // It exits straight away: the button is back, and nothing is tried by itself.
+    exited(cx, 1);
+    assert!(shown(cx, window, "resume-cli"));
+    assert_eq!(resumes(&commands), 1);
+
+    // One that cannot start says why, until it does.
+    click(cx, window, "resume-cli");
+    resumed(cx, Some("The folder is gone."));
+    assert!(says(cx, window, "did not start: The folder is gone."));
+    assert!(shown(cx, window, "resume-cli"));
+    running(cx, "> ");
+    exited(cx, 0);
+    assert!(says(cx, window, "Claude Code has exited."));
+
+    // The server was restarted and has no terminal for it.
+    server(cx, RemoteEvent::Missing);
+    assert!(shown(cx, window, "resume-cli"));
+}
+
+/// The thread `t-cli`, working or not.
+fn working(cx: &mut TestAppContext, pushed: &Pushed, workspace: &Entity<Workspace>, on: bool) {
+    let mut shell = cx.update(|cx| {
+        let state = workspace.read(cx).state();
+        state.thread(&ThreadId::new("t-cli")).unwrap().clone()
+    });
+    shell.activity.run_active = on;
+    shell.has_pending_approval = false;
+    shell.activity.running_subagent_count = None;
+    shell.session = on.then_some(kiln_app::model::SessionStatus::Running);
+    push(cx, pushed, Update::ThreadUpserted(shell));
+}
+
+#[gpui_kit::test]
+fn ending_a_thread_whose_cli_is_working_asks_first(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = terminal_thread(cx);
+    running(cx, "> ");
+    working(cx, &pushed, &workspace, true);
+    let archive = |cx: &mut TestAppContext| {
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            window.press("secondary-k", cx);
+            window.render_frame(cx);
+            window.input("archive thread:", cx);
+        });
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            window.press("enter", cx)
+        });
+    };
+    let id = ThreadId::new("t-cli");
+    let ended = |commands: &std::cell::RefCell<Vec<Command>>| {
+        let of = |c: &&Command| {
+            matches!(
+                c,
+                Command::ArchiveThread { .. } | Command::DeleteThread { .. }
+            )
+        };
+        commands
+            .borrow()
+            .iter()
+            .filter(of)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    archive(cx);
+    assert!(shown(cx, window, "confirm-dialog"));
+    let asked = cx
+        .update_window(window.into(), |_, window, _| {
+            let dialog = window.try_find("confirm-dialog").unwrap();
+            dialog.label().unwrap_or_default().to_string()
+        })
+        .unwrap();
+    assert!(
+        asked.contains(
+            "Claude Code is still working in this thread. Archiving the thread stops it."
+        ),
+        "{asked}"
+    );
+    click(cx, window, "confirm-cancel");
+    assert_eq!(ended(&commands), []);
+
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| ws.ask_delete_thread(&id, window, cx))
+    });
+    assert!(shown(cx, window, "confirm-dialog"));
+    click(cx, window, "confirm-cancel");
+    assert_eq!(ended(&commands), []);
+
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| ws.request_archive_thread(&id, window, cx))
+    });
+    click(cx, window, "confirm-accept");
+    let archived = Command::ArchiveThread {
+        thread_id: id.clone(),
+    };
+    assert_eq!(ended(&commands), [archived]);
+}
+
+#[gpui_kit::test]
+fn ending_a_thread_whose_cli_is_idle_does_not_ask(cx: &mut TestAppContext) {
+    let (window, workspace, commands, _, pushed) = terminal_thread(cx);
+    working(cx, &pushed, &workspace, false);
+    let id = ThreadId::new("t-cli");
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| ws.request_archive_thread(&id, window, cx))
+    });
+    let asked = cx
+        .update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let dialog = window.try_find("confirm-dialog")?;
+            dialog.label().map(|label| label.to_string())
+        })
+        .unwrap();
+    assert_eq!(asked, None);
+    assert!(
+        commands
+            .borrow()
+            .contains(&Command::ArchiveThread { thread_id: id })
+    );
+}
+
 /// An approval and a question the CLI waits on; `unanswerable` says why not from here.
 fn asked(unanswerable: Option<&str>) -> [ItemKind; 2] {
     let approval = ItemKind::Approval {

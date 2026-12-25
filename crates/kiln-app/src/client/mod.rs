@@ -1561,6 +1561,24 @@ impl ClientBackend {
         });
     }
 
+    /// The pane follows the CLI by itself; the answer matters when there is none.
+    fn resume_cli(&self, thread_id: ThreadId) {
+        let shared = self.shared.clone();
+        let client = shared.environment_of(&thread_id);
+        self.shared.handle.spawn(async move {
+            let input = serde_json::json!({"threadId": thread_id.as_str()});
+            let error = match client {
+                Some(client) => client
+                    .call(terminal_thread::RESUME, input)
+                    .await
+                    .err()
+                    .map(|error| map::project_error(&error)),
+                None => Some("The environment is not available.".into()),
+            };
+            shared.broadcast(Update::CliResumed { thread_id, error });
+        });
+    }
+
     /// Sends a project command (rename, archive, remove); the shell stream brings the change
     /// back. A refusal is reported to the user.
     fn mutate_project(&self, command: Command) {
@@ -2472,6 +2490,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
         | Command::LoadSurface { .. }
+        | Command::ResumeCli { .. }
         | Command::LoadIssue { .. }
         | Command::SaveScheduledTask { .. }
         | Command::SetScheduledTaskEnabled { .. }
@@ -2989,6 +3008,7 @@ impl Backend for ClientBackend {
             } => self.search_threads(query, environment_ids),
             launch @ Command::LaunchThread { .. } => self.launch_thread(launch),
             Command::LoadSurface { thread_id } => self.load_surface(thread_id),
+            Command::ResumeCli { thread_id } => self.resume_cli(thread_id),
             Command::LoadAttachment {
                 thread_id,
                 attachment,

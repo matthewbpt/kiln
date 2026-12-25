@@ -1747,6 +1747,20 @@ async fn attached_pid(link: &kiln_app::terminal::remote::RemoteLink) -> (i64, bo
     }
 }
 
+/// Waits until the CLI a pane shows has ended.
+async fn next_exit(link: &kiln_app::terminal::remote::RemoteLink) {
+    use kiln_app::terminal::remote::RemoteEvent;
+    use kiln_protocol::terminal::TerminalAttachStreamEvent as Event;
+    loop {
+        let event = within("the exit", link.events.recv()).await.unwrap();
+        if let RemoteEvent::Stream(event) = event
+            && matches!(*event, Event::Exited { .. })
+        {
+            return;
+        }
+    }
+}
+
 /// The app beside a `kiln-server` of its own home, and a second machine. (A server inside the app
 /// stops with it, and its CLIs too.)
 #[tokio::test]
@@ -1841,6 +1855,39 @@ async fn a_terminal_threads_cli_is_still_there_when_the_app_is_opened_again() {
     for launches in &launches {
         assert_eq!(interactive_launches(launches.path()), 1);
     }
+
+    // One that ended is started again, and only once.
+    let link = app
+        .backend
+        .open_terminal(request(&machines[1], "t-remote"))
+        .unwrap();
+    let (pid, _) = attached_pid(&link).await;
+    let kill = std::process::Command::new("kill")
+        .arg(pid.to_string())
+        .status();
+    assert!(kill.unwrap().success());
+    next_exit(&link).await;
+    for launches_now in [2, 2] {
+        app.backend.execute(Command::ResumeCli {
+            thread_id: ThreadId::new("t-remote"),
+        });
+        let error = next(&rx, |u| match u {
+            Update::CliResumed { thread_id, error } if thread_id.as_str() == "t-remote" => {
+                Some(error.clone())
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(error, None);
+        within("the CLI", async {
+            while interactive_launches(launches[1].path()) < launches_now {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+    assert_ne!(attached_pid(&link).await.0, pid);
+    assert_eq!(interactive_launches(launches[1].path()), 2);
 
     // What the server refuses is said in its own words.
     let codex = ModelSelection::new(ProviderKind::Codex, "gpt-5.5-codex");

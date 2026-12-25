@@ -12,11 +12,12 @@ use kiln_protocol::orchestration::AppThread;
 use kiln_providers::provider::{McpServerConfig, NativeThread, RuntimePolicy, TerminalLaunch};
 use tokio::task::JoinSet;
 
+use crate::import::sessions::claude_transcript;
 use crate::orchestrator::Orchestrator;
 use crate::sessions::{interaction_mode, mcp_grant, provider_model_selection, runtime_mode};
 use crate::terminal::AgentLaunch;
 
-use super::recording;
+use super::recording::{self, Unfinished};
 
 /// What clients call the terminal.
 const LABEL: &str = "Claude Code";
@@ -72,23 +73,43 @@ fn mcp_server(
     Some((config, LaunchToken { tokens, token }))
 }
 
-/// Starts the thread's CLI in its reserved terminal. An error is for the user to read; one from
-/// the program itself is in the terminal too.
+/// Why a CLI was not started.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum StartError {
+    /// The thread's CLI runs, or its end is still being recorded.
+    #[error("The thread's CLI is already running.")]
+    Busy(Unfinished),
+    /// For the user to read. One from the program itself is in the terminal too.
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for StartError {
+    fn from(why: String) -> Self {
+        StartError::Failed(why)
+    }
+}
+
+/// Starts the thread's CLI in its reserved terminal, in the conversation the thread is in.
 pub(super) async fn start(
     orchestrator: &Orchestrator,
     thread_id: &ThreadId,
-    native_thread: NativeThread,
     first_prompt: Option<String>,
-) -> Result<(), String> {
-    // Held until the CLI runs, so that archiving or deleting the thread cannot miss it.
+) -> Result<(), StartError> {
+    // Held until the CLI runs, so that archiving or deleting the thread cannot miss it, and two
+    // clients cannot start two.
     let _guard = orchestrator.lock_thread(thread_id.as_str()).await;
+    let recordings = &orchestrator.inner.recordings;
+    if let Some(launch) = recordings.unfinished(thread_id) {
+        return Err(StartError::Busy(launch));
+    }
     let thread = orchestrator
         .projection(thread_id)
         .await
         .map_err(|error| error.to_string())?
         .map(|projection| projection.thread)
         .filter(|thread| thread.deleted_at.is_none() && thread.archived_at.is_none())
-        .ok_or("The thread was archived or deleted.")?;
+        .ok_or_else(|| "The thread was archived or deleted.".to_owned())?;
     let instance_id = thread.provider_instance_id.as_str();
     let provider = orchestrator
         .inner
@@ -102,6 +123,7 @@ pub(super) async fn start(
             .await
             .map_err(|error| error.to_string())?,
     };
+    let native_thread = conversation(orchestrator, thread_id, instance_id).await?;
     let files = private_dir(&orchestrator.inner.home)
         .map_err(|error| format!("Could not make a folder for the launch: {error}"))?;
     let (NativeThread::Start(session_id) | NativeThread::Resume(session_id)) = &native_thread;
@@ -112,6 +134,7 @@ pub(super) async fn start(
         &provider.driver,
         provider.instance.clone(),
         cwd.clone().into(),
+        &session_id,
     )?;
     let (mcp, token) = mcp_server(orchestrator, &thread).unzip();
     let spec = provider
@@ -141,19 +164,43 @@ pub(super) async fn start(
             spec,
         })
         .map_err(|error| error.to_string())?;
-    if let Some(titles) = run.titles() {
-        recording.watch(titles, instance_id.to_owned(), session_id);
+    if let Some(news) = run.news() {
+        recording.watch(news, instance_id.to_owned(), session_id);
     }
     let thread_id = thread_id.clone();
-    let mut running = orchestrator.inner.recordings.running();
+    let launch = recordings.launched(&thread_id);
+    let mut running = recordings.running();
     while running.try_join_next().is_some() {}
     running.spawn(async move {
         let exit = run.exited().await;
         tracing::info!(%thread_id, ?exit, "a Terminal thread's CLI ended");
         drop((files, token));
         recording.finish(exit).await;
+        drop(launch);
     });
     Ok(())
+}
+
+/// The conversation the thread is in. Claude keeps one from its first prompt on: before that there
+/// is nothing to resume, and after it the id cannot be used for a new one.
+async fn conversation(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    instance_id: &str,
+) -> Result<NativeThread, String> {
+    let id = thread_id.clone();
+    let session = orchestrator
+        .blocking(move |store| store.terminal_thread(&id))
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("Thread {thread_id} is a Chat thread."))?
+        .native_session_id;
+    let saved = claude_transcript(orchestrator, instance_id, &session).await;
+    Ok(if saved.is_some() {
+        NativeThread::Resume(session)
+    } else {
+        NativeThread::Start(session)
+    })
 }
 
 /// What is still to be recorded of the CLIs that run, or have just been ended. For the shutdown.

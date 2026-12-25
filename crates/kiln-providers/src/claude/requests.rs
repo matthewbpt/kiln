@@ -83,6 +83,17 @@ struct Waiting {
     turn_id: String,
     /// Whether `id` is that of the call it is for.
     of_call: bool,
+    prompt: Prompt,
+}
+
+/// The prompt of a request in the terminal. Claude shows a subagent's once the hooks are over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prompt {
+    /// The hook is still kept.
+    Hidden,
+    /// It may show now, but the title has not told of it.
+    Due,
+    Shown,
 }
 
 /// A request as it is raised.
@@ -128,7 +139,12 @@ impl Requests {
         let call = calls.last().map(|call| call.id.clone());
         let of_call = call.is_some();
         let id = call.unwrap_or_else(|| format!("claude-request:{}", uuid::Uuid::new_v4()));
+        let prompt = match agent {
+            Some(_) => Prompt::Hidden,
+            None => Prompt::Shown,
+        };
         self.waiting.push(Waiting {
+            prompt,
             id: id.clone(),
             agent,
             tool: tool.clone(),
@@ -184,9 +200,27 @@ impl Requests {
         self.take(|waiting| waiting.agent.as_deref() == Some(agent))
     }
 
+    /// The request's hook is over, without an answer.
+    pub fn let_go(&mut self, id: &str) {
+        for waiting in self.waiting.iter_mut().filter(|waiting| waiting.id == id) {
+            if waiting.prompt == Prompt::Hidden {
+                waiting.prompt = Prompt::Due;
+            }
+        }
+    }
+
+    /// The title says that Claude waits for the user.
+    pub fn idle(&mut self) {
+        for waiting in &mut self.waiting {
+            if waiting.prompt == Prompt::Due {
+                waiting.prompt = Prompt::Shown;
+            }
+        }
+    }
+
     /// Claude waits for nobody any more.
     pub fn none_wait(&mut self) -> Vec<String> {
-        self.take(|_| true)
+        self.take(|waiting| waiting.prompt == Prompt::Shown)
     }
 
     /// Whether this request still waits, as far as Claude has shown.
@@ -194,8 +228,11 @@ impl Requests {
         self.waiting.iter().any(|waiting| waiting.id == id)
     }
 
+    /// Whether the terminal shows a prompt, or is about to.
     pub fn any_wait(&self) -> bool {
-        !self.waiting.is_empty()
+        self.waiting
+            .iter()
+            .any(|waiting| waiting.prompt != Prompt::Hidden)
     }
 
     /// A turn is over, and its requests with it. If it `completed`, its subagents may still wait.

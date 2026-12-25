@@ -561,12 +561,28 @@ Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own
   up after `Stop` as a new turn with a new id and no `UserPromptSubmit`; several are joined into one.
 - Another `Stop` hook can make Claude go on: same `prompt_id`, and the later `Stop` has `stop_hook_active: true`.
 - `/compact` fires only `PreCompact` and `PostCompact`, plus the `SubagentStop` of a hidden helper. `/clear` fires `SessionEnd` with reason
-  `clear`; the process stays and the next prompt has a new `session_id`.
+  `clear`; the process stays and the next prompt has a new `session_id`. `/resume <id>` does the same with reason `resume`.
+- Leaving with `/exit` fires `SessionEnd` with the session the CLI was in then, so it names a new one even if no prompt followed.
+  SIGTERM and SIGHUP fire it too (reason `other`).
+- `<id>.jsonl` exists from a session's first prompt on, or from the `/clear` that began it. Without it `--resume <id>` exits 1 ("No
+  conversation found") and `--session-id <id>` works; with it `--session-id <id>` exits 1 ("already in use"). `--resume` keeps the id.
 - `PermissionRequest` fires when the CLI shows a prompt, beside that prompt: for tools the permission mode doesn't allow, for
   `AskUserQuestion` (with its questions) and for `ExitPlanMode`. It has no `tool_use_id`; the `PreToolUse` just before it has. What a mode
   or auto's classifier allows fires none. A subagent's carries its `agent_id`, and can come after the parent's `Stop`.
 - No hook tells of the answer. Approved: `PostToolUse` once the tool is done. Refused with an instruction: only `PostToolBatch`. Refused
   otherwise, also a question: an interrupt row, no hook; for a subagent, its `SubagentStop`. Web-fetch subagents fire no start or stop.
+- **A held `PermissionRequest` can answer the prompt** (`claude/requests.rs::answer`), which stays usable meanwhile (not a subagent's) and goes away once answered:
+  `{hookSpecificOutput: {hookEventName: "PermissionRequest", decision}}`, where `decision` is as for `can_use_tool` (§2.3).
+  - `allow` with `updatedInput` works for tools, `AskUserQuestion` (`{questions, answers}`) and `ExitPlanMode`. For a plan, `allow`
+    without `updatedInput` changes nothing: the prompt stays. `updatedPermissions` for the session is honoured.
+  - `deny` gives Claude the `message` and it goes on. With `interrupt: true` the turn ends with an interrupt row; a subagent is stopped
+    without a `SubagentStop`.
+  - No body, a lost connection or the hook's timeout: the prompt stays. A hook held for 10 minutes was still obeyed.
+  - Esc at the prompt closes the hook's connection; allowing there does not, and a later answer is ignored.
+  - **A subagent's prompt shows only once its hook is over** (they all run in the background, also with `run_in_background: false`):
+    until then the terminal shows nothing of it and the title stays `◐`. So Kiln lets those hooks go when someone types in the
+    terminal; the prompt is there about 0.1 s later. With text in the input Claude has the user clear it before they can answer.
+  - Parallel subagents' hooks are answered independently.
 - The title is `✳` while any prompt waits, whatever else runs, and `◐`/`◑` again when the last one is answered.
 - A refused connection costs no time; a server that hangs costs each hook its `timeout`, then the CLI goes on.
 - The CLI shows a hook's response body after `/compact`, so answer without one.

@@ -837,6 +837,14 @@ async fn a_real_subagents_request_waits_on_the_parent() {
         .find(|node| node["id"] == asked["runtimeRequests"][0]["nodeId"])
         .unwrap();
     assert_eq!(node["parentNodeId"], asked["subagents"][0]["id"]);
+    // Its prompt shows only once Kiln lets the hook go, which the first key has it do.
+    // Not a letter: Claude has the user clear what they typed before they can answer.
+    press(&mut rpc, &thread, "\u{1b}[B").await;
+    wait_for(&mut rpc, &thread, 3, |p| {
+        p["runtimeRequests"][0]["responseCapability"]["type"] == "not_resumable"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     press(&mut rpc, &thread, "\r").await;
     let after = wait_for(&mut rpc, &thread, 5, |p| {
         p["runtimeRequests"][0]["status"] != "pending"
@@ -861,6 +869,73 @@ async fn a_real_cli_with_its_hooks_off_gets_a_notice() {
     press(&mut rpc, &thread, "\r").await;
     let told = wait_for(&mut rpc, &thread, 20, notice).await;
     assert_eq!(told["runs"], json!([]));
+    harness.stop().await;
+}
+
+/// Exits the CLI with its own command, and has Kiln resume it.
+async fn exit_and_resume(rpc: &mut support::rpc::Rpc, thread: &str) {
+    press(rpc, thread, "/exit").await;
+    press(rpc, thread, "\r").await;
+    for _ in 0..100 {
+        let input = json!({"threadId": thread});
+        let answer = rpc.ok("kiln.terminalThreads.resume", input).await;
+        if answer["alreadyRunning"] == false {
+            // Until it takes what is typed.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("it did not exit");
+}
+
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn a_real_cli_resumes_its_conversation_and_after_clear_the_new_one() {
+    let (harness, mut rpc, _repo) = live_server().await;
+    let thread = launch_terminal(&mut rpc, "full-access").await;
+    // One that has had no prompt yet starts again.
+    exit_and_resume(&mut rpc, &thread).await;
+    let ask = async |rpc: &mut support::rpc::Rpc, n: usize, prompt: &str| {
+        press(rpc, &thread, prompt).await;
+        press(rpc, &thread, "\r").await;
+        let shown = wait_for(rpc, &thread, 40, |p| !p["runs"][n]["completedAt"].is_null()).await;
+        let messages = shown["messages"].as_array().unwrap().clone();
+        let reply = messages.last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        println!("{prompt} -> {reply}");
+        (shown, reply.to_lowercase())
+    };
+    ask(
+        &mut rpc,
+        0,
+        "The secret word is pelican. Reply with exactly: ok",
+    )
+    .await;
+    exit_and_resume(&mut rpc, &thread).await;
+    let question = "What is the secret word? One word, or none if I gave you none.";
+    let (shown, reply) = ask(&mut rpc, 1, question).await;
+    assert!(reply.contains("pelican"), "{reply}");
+    let session = |p: &serde_json::Value| p["providerThreads"][0]["nativeThreadRef"].clone();
+    let before = session(&shown);
+
+    press(&mut rpc, &thread, "/clear").await;
+    press(&mut rpc, &thread, "\r").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    exit_and_resume(&mut rpc, &thread).await;
+    let (shown, reply) = ask(&mut rpc, 2, question).await;
+    assert!(!reply.contains("pelican"), "{reply}");
+    assert_ne!(session(&shown), before);
+    let items = shown["turnItems"].as_array().unwrap();
+    let notices: Vec<_> = items
+        .iter()
+        .filter(|item| item["type"] == "system_notice")
+        .map(|item| &item["message"])
+        .collect();
+    println!("{notices:?}");
+    assert_eq!(notices.len(), 1);
     harness.stop().await;
 }
 

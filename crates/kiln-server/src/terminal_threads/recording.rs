@@ -30,7 +30,7 @@ use kiln_protocol::orchestration::{
 };
 use kiln_protocol::terminal_thread::ANSWER_REFUSED;
 use kiln_providers::background::WakeNotice;
-use kiln_providers::claude::hooks::{self, HookReader, Step, TurnState, Wanted};
+use kiln_providers::claude::hooks::{self, HookReader, SessionChange, Step, TurnState, Wanted};
 use kiln_providers::events::{PrivateDetails, ProviderEvent};
 use kiln_providers::provider::{HookEndpoint, ProviderInstance, RuntimeRequestResponse};
 use kiln_store::NewEvent;
@@ -46,13 +46,21 @@ use super::watch::Watch;
 use crate::effects;
 use crate::orchestrator::{EventMapper, Orchestrator};
 use crate::sessions::session_record;
-use crate::terminal::AgentExit;
+use crate::terminal::{AgentExit, AgentNews};
 
 /// Shown when the CLI is used but no hook arrives.
 const NOT_REPORTING: &str = "Kiln can't follow this thread: Claude Code is running, but its hooks \
 don't reach Kiln. The CLI works as usual, but its prompts, replies, status and changes aren't \
 recorded here. A setting may turn hooks off, such as disableAllHooks, allowManagedHooksOnly or \
 allowedHttpHookUrls, or --bare in the provider's launch arguments.";
+
+/// Shown when the CLI goes on in another conversation.
+const CLEARED: &str = "The conversation was cleared in Claude Code (/clear). This thread goes on \
+with the new one: Claude no longer knows what is above.";
+const RESUMED: &str = "Another conversation was opened in Claude Code (/resume). This thread goes on \
+with that one, which may not include what is above. Turns it had elsewhere aren't shown here.";
+const MOVED: &str =
+    "Claude Code went on in another conversation. This thread goes on with that one.";
 
 /// Shown when the CLI goes on with a turn that was stopped from elsewhere.
 fn not_stopped(limit: Duration) -> String {
@@ -78,6 +86,26 @@ pub(crate) struct Recordings {
     endpoint: OnceLock<Endpoint>,
     /// One task for each CLI that runs, which ends once its exit is recorded.
     running: Mutex<JoinSet<()>>,
+    /// Each thread's latest launch.
+    latest: Mutex<HashMap<ThreadId, Unfinished>>,
+}
+
+/// A launch whose [`LaunchGuard`] may still be held.
+#[derive(Clone, Debug)]
+pub(super) struct Unfinished(watch::Receiver<()>);
+
+/// Held from the start of a CLI until all it did is recorded.
+pub(super) struct LaunchGuard(#[expect(dead_code)] watch::Sender<()>);
+
+impl Unfinished {
+    fn finished(&self) -> bool {
+        self.0.has_changed().is_err()
+    }
+
+    /// Waits until the CLI has ended and all it did is recorded.
+    pub(super) async fn recorded(mut self) {
+        while self.0.changed().await.is_ok() {}
+    }
 }
 
 /// Where the server listens for hooks, and how long it takes over things.
@@ -126,6 +154,23 @@ struct Steps {
 impl Recordings {
     pub(super) fn running(&self) -> MutexGuard<'_, JoinSet<()>> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The thread's CLI was started. Called with the thread locked.
+    pub(super) fn launched(&self, thread_id: &ThreadId) -> LaunchGuard {
+        let (guard, launch) = watch::channel(());
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        latest.retain(|_, launch| !launch.finished());
+        latest.insert(thread_id.clone(), Unfinished(launch));
+        LaunchGuard(guard)
+    }
+
+    pub(super) fn unfinished(&self, thread_id: &ThreadId) -> Option<Unfinished> {
+        let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        latest
+            .get(thread_id)
+            .filter(|launch| !launch.finished())
+            .cloned()
     }
 
     fn of_token(&self, headers: &HeaderMap) -> Option<Arc<Launch>> {
@@ -193,6 +238,7 @@ impl Launch {
 
     /// Queues that only the terminal still takes an answer to a request. Tells once it is recorded.
     pub(super) fn unanswerable(&self, request_id: String) -> oneshot::Receiver<()> {
+        self.reader().let_go(&request_id);
         let (done, recorded) = oneshot::channel();
         let _ = self.work.send(Work::Unanswerable { request_id, done });
         recorded
@@ -215,6 +261,11 @@ impl Launch {
             provider_turn_id,
             limit,
         });
+    }
+
+    /// Someone is at the terminal, who can't see what a subagent asks while its hook is kept.
+    pub(super) fn typed(&self) {
+        self.held.typed.notify_waiters();
     }
 
     /// See [`HookReader::title`].
@@ -335,7 +386,16 @@ async fn hook(State(hooks): State<Hooks>, headers: HeaderMap, body: Body) -> Res
         }
         Some(WaitFor::Answer(asked)) => {
             let (orchestrator, stopping) = (&hooks.orchestrator, hooks.stopping);
-            let answer = held::wait(orchestrator, launch, asked, answer_hold, stopping).await;
+            let of_subagent = payload["agent_id"].is_string();
+            let answer = held::wait(
+                orchestrator,
+                launch,
+                asked,
+                of_subagent,
+                answer_hold,
+                stopping,
+            )
+            .await;
             if let Some(response) = answer {
                 return axum::Json(hooks::answer(&payload, &response)).into_response();
             }
@@ -363,13 +423,14 @@ pub(super) struct Recording {
     recorder: tokio::task::JoinHandle<()>,
 }
 
-/// Prepares to record a launch of the thread's CLI in `cwd`.
+/// Prepares to record a launch of the thread's CLI in `cwd`, in its conversation `native_session`.
 pub(super) fn begin(
     orchestrator: &Orchestrator,
     thread: &AppThread,
     driver: &str,
     instance: Arc<dyn ProviderInstance>,
     cwd: PathBuf,
+    native_session: &str,
 ) -> Result<(Recording, HookEndpoint), String> {
     let recordings = &orchestrator.inner.recordings;
     let Endpoint {
@@ -392,7 +453,10 @@ pub(super) fn begin(
         thread_id: thread.id.clone(),
         held: Held::default(),
         stops,
-        reader: Mutex::new(HookReader::new(chrono::Utc::now())),
+        reader: Mutex::new(HookReader::new(
+            chrono::Utc::now(),
+            native_session.to_owned(),
+        )),
         work,
     });
     let session_id =
@@ -431,11 +495,11 @@ pub(super) fn begin(
 }
 
 impl Recording {
-    /// Follows the CLI that runs now by the titles of its terminal and the transcript of the
+    /// Follows the CLI that runs now by what its terminal tells of and the transcript of the
     /// session it was started with, or whichever its hooks name.
     pub(super) fn watch(
         &mut self,
-        titles: mpsc::UnboundedReceiver<String>,
+        news: mpsc::UnboundedReceiver<AgentNews>,
         instance_id: String,
         session_id: String,
     ) {
@@ -445,7 +509,7 @@ impl Recording {
         let watch = Watch {
             orchestrator: self.accepted.orchestrator.clone(),
             launch: self.launch.clone(),
-            titles,
+            news,
             stops,
             instance_id,
             session_id,
@@ -574,10 +638,21 @@ impl Recorder {
                 })
                 .await
             }
-            Step::NotReporting => {
-                self.ingest(ProviderInput::ThreadNotice {
-                    id: format!("cli-not-reporting:{}", uuid::Uuid::new_v4()).into(),
-                    message: NOT_REPORTING.into(),
+            Step::NotReporting => self.notice(NOT_REPORTING).await,
+            Step::SessionChanged {
+                native_thread_id,
+                why,
+            } => {
+                // First, as it is what a later launch resumes.
+                let id = self.thread_id.clone();
+                self.orchestrator
+                    .blocking(move |store| store.set_terminal_session(&id, &native_thread_id))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                self.notice(match why {
+                    SessionChange::Cleared => CLEARED,
+                    SessionChange::Resumed => RESUMED,
+                    SessionChange::Other => MOVED,
                 })
                 .await
             }
@@ -600,6 +675,15 @@ impl Recorder {
                 Ok(())
             }
         }
+    }
+
+    /// Warns about the thread as a whole.
+    async fn notice(&self, message: &str) -> Result<(), String> {
+        self.ingest(ProviderInput::ThreadNotice {
+            id: format!("cli-notice:{}", uuid::Uuid::new_v4()).into(),
+            message: message.into(),
+        })
+        .await
     }
 
     async fn not_stopped(&self, provider_turn_id: &str, limit: Duration) -> Result<(), String> {

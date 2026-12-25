@@ -188,6 +188,13 @@ impl ClaudeCli {
         .await
     }
 
+    /// Has Claude keep a transcript of the session, as it does from the first prompt on.
+    pub fn save_session(&self, session_id: &str) {
+        let project = self.config.path().join("projects").join("-work-repo");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(format!("{session_id}.jsonl")), "{}\n").unwrap();
+    }
+
     /// Attaches to the thread's CLI and returns the stream with its snapshot.
     pub async fn attach(&self, rpc: &mut Rpc, thread_id: &str) -> (u64, Value) {
         let stream = rpc

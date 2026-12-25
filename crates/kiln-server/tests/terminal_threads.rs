@@ -704,3 +704,183 @@ async fn an_agent_in_the_cli_collects_the_result_of_a_task_it_delegated() {
     assert_eq!(parent["messages"].as_array().unwrap().len(), 1);
     assert_eq!(cli.sessions(), 0);
 }
+
+/// What the CLI reports once a prompt was typed, and once it was answered.
+fn a_turn(session: &str, prompt_id: &str) -> [Value; 2] {
+    let of = |event: &str, field: &str| {
+        json!({"hook_event_name": event, "session_id": session, "prompt_id": prompt_id,
+               field: "hello"})
+    };
+    [
+        of("UserPromptSubmit", "prompt"),
+        of("Stop", "last_assistant_message"),
+    ]
+}
+
+async fn resume(rpc: &mut Rpc, thread_id: &str) -> Result<Value, String> {
+    rpc.call(
+        "kiln.terminalThreads.resume",
+        json!({"threadId": thread_id}),
+    )
+    .await
+    .map_err(|error| {
+        let error = &error["cause"][0]["error"];
+        assert_eq!(error["_tag"], "KilnTerminalThreadError");
+        error["message"].as_str().unwrap().to_owned()
+    })
+}
+
+#[tokio::test]
+async fn resuming_continues_the_conversation_and_replaces_the_launchs_tokens() {
+    let cli = ClaudeCli::start().await;
+    let mut rpc = cli.harness.rpc().await;
+    let thread = id(&cli
+        .create(&mut rpc, "c", json!({"initialMessage": "hello"}))
+        .await);
+    let first = cli.launch(1).await;
+    let session = first.option("--session-id").unwrap().to_owned();
+    for hook in a_turn(&session, "p1") {
+        assert_eq!(first.hook(&hook).await, [204]);
+    }
+    cli.save_session(&session);
+    first.tell("echo last words; exit 0");
+    let (stream, snapshot) = cli.attach(&mut rpc, &thread).await;
+    if snapshot["status"] == "running" {
+        rpc.next_matching(stream, |event| event["type"] == "exited")
+            .await;
+    }
+
+    assert_eq!(
+        resume(&mut rpc, &thread).await,
+        Ok(json!({"alreadyRunning": false}))
+    );
+    let second = cli.launch(2).await;
+    assert_eq!(second.option("--resume"), Some(session.as_str()));
+    assert!(!second.has("--session-id"));
+    assert_eq!(prompt(&second), None, "the first message is not sent again");
+    assert_eq!(second.cwd, first.cwd);
+    // Whoever was attached follows it.
+    let restarted = rpc
+        .next_matching(stream, |event| event["snapshot"]["status"] == "running")
+        .await;
+    assert_eq!(restarted["snapshot"]["pid"], second.pid);
+
+    // Neither the hook token nor the MCP one of the first launch works any more.
+    let hook = |launch: &Launch| launch.hooks("Stop")[0].clone();
+    let token = |hook: &Value| {
+        hook["headers"]["Authorization"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (old, new) = (hook(&first), hook(&second));
+    assert_ne!(token(&old), token(&new));
+    let [typed, stop] = a_turn(&session, "p2").map(|payload| payload.to_string());
+    assert_eq!(second.post(&new, Some(&token(&old)), &typed).await, 401);
+    assert_eq!(second.post(&new, Some(&token(&new)), &typed).await, 204);
+    assert_eq!(second.post(&new, Some(&token(&new)), &stop).await, 204);
+    let ((_, old), (_, new)) = (mcp_server(&first), mcp_server(&second));
+    assert_eq!(mcp_status(&cli, &old).await, 401);
+    assert_eq!(mcp_status(&cli, &new).await, 200);
+
+    let shown = projection(&mut rpc, &thread).await;
+    assert_eq!(shown["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(shown["providerThreads"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_cli_that_never_had_a_prompt_starts_again_with_the_same_session() {
+    let cli = ClaudeCli::start().await;
+    let mut rpc = cli.harness.rpc().await;
+    let thread = id(&cli.create(&mut rpc, "c", json!({})).await);
+    let first = cli.launch(1).await;
+    // "No, exit" at the trust question.
+    first.tell("exit 1");
+    ended(&cli, &mut rpc, &thread).await;
+    resume(&mut rpc, &thread).await.unwrap();
+    let second = cli.launch(2).await;
+    assert_eq!(
+        second.option("--session-id"),
+        first.option("--session-id"),
+        "Claude has nothing to resume yet"
+    );
+    assert!(!second.has("--resume"));
+}
+
+#[tokio::test]
+async fn only_one_cli_runs_however_many_clients_resume_it() {
+    let cli = ClaudeCli::start().await;
+    let mut rpc = cli.harness.rpc().await;
+    let mut other = cli.harness.rpc().await;
+    let thread = id(&cli.create(&mut rpc, "c", json!({})).await);
+    let first = cli.launch(1).await;
+    let running = json!({"alreadyRunning": true});
+    assert_eq!(resume(&mut rpc, &thread).await, Ok(running.clone()));
+    first.tell("exit 0");
+    ended(&cli, &mut rpc, &thread).await;
+    let (one, two) = tokio::join!(resume(&mut rpc, &thread), resume(&mut other, &thread));
+    let answers = [one.unwrap(), two.unwrap()];
+    assert_eq!(
+        answers.iter().filter(|answer| **answer == running).count(),
+        1,
+        "{answers:?}"
+    );
+    let second = cli.launch(2).await;
+    assert_eq!(resume(&mut other, &thread).await, Ok(running));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(second.alive());
+    assert_eq!(cli.launches().len(), 2);
+}
+
+#[tokio::test]
+async fn a_cli_that_exits_straight_after_resuming_is_not_tried_again() {
+    let cli = ClaudeCli::start().await;
+    let mut rpc = cli.harness.rpc().await;
+    let thread = id(&cli.create(&mut rpc, "c", json!({})).await);
+    cli.launch(1).await.tell("exit 0");
+    ended(&cli, &mut rpc, &thread).await;
+    resume(&mut rpc, &thread).await.unwrap();
+    cli.launch(2).await.tell("echo please sign in; exit 1");
+    let snapshot = ended(&cli, &mut rpc, &thread).await;
+    let history = snapshot["history"].as_str().unwrap();
+    assert!(history.contains("please sign in"), "{history:?}");
+    assert_eq!(snapshot["exitCode"], 1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(cli.launches().len(), 2);
+    // The user may.
+    resume(&mut rpc, &thread).await.unwrap();
+    cli.launch(3).await;
+}
+
+#[tokio::test]
+async fn what_cannot_be_resumed_says_why() {
+    let cli = ClaudeCli::start().await;
+    let mut rpc = cli.harness.rpc().await;
+    let chat = launch_input("chat", json!({"threadId": "chat-1"}));
+    rpc.ok("orchestration.launchThread", chat).await;
+    let refused = resume(&mut rpc, "chat-1").await.unwrap_err();
+    assert!(refused.contains("is a Chat thread"), "{refused}");
+    let refused = resume(&mut rpc, "nowhere").await.unwrap_err();
+    assert!(refused.contains("was not found"), "{refused}");
+
+    let thread = id(&cli.create(&mut rpc, "c", json!({})).await);
+    let launch = cli.launch(1).await;
+    let command = |kind: &str| json!({"type": kind, "commandId": kind, "threadId": thread});
+    dispatch(&mut rpc, command("thread.archive")).await.unwrap();
+    let refused = resume(&mut rpc, &thread).await.unwrap_err();
+    assert!(refused.contains("archived"), "{refused}");
+    launch.gone().await;
+    dispatch(&mut rpc, command("thread.unarchive"))
+        .await
+        .unwrap();
+    resume(&mut rpc, &thread).await.unwrap();
+    cli.launch(2).await;
+
+    // Its folder is gone.
+    cli.launch(2).await.tell("exit 0");
+    ended(&cli, &mut rpc, &thread).await;
+    std::fs::remove_dir_all(cli.repo.path()).unwrap();
+    let refused = resume(&mut rpc, &thread).await.unwrap_err();
+    let folder = cli.repo.path().file_name().unwrap().to_str().unwrap();
+    assert!(refused.contains(folder), "{refused}");
+}

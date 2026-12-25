@@ -419,6 +419,11 @@ pub enum Update {
         thread_id: ThreadId,
         start_error: Option<String>,
     },
+    /// Answers [`Command::ResumeCli`]; `error` is why the CLI did not start.
+    CliResumed {
+        thread_id: ThreadId,
+        error: Option<String>,
+    },
     /// Answers [`Command::LoadSurface`]; `None` when the server could not be asked.
     SurfaceLoaded {
         thread_id: ThreadId,
@@ -767,6 +772,10 @@ pub enum Command {
     },
     /// Read whether a thread is a Terminal thread; answered by [`Update::SurfaceLoaded`].
     LoadSurface {
+        thread_id: ThreadId,
+    },
+    /// Start a Terminal thread's CLI again; answered by [`Update::CliResumed`].
+    ResumeCli {
         thread_id: ThreadId,
     },
     /// Read a thread folder's git status (`vcs.refreshStatus`); answered by
@@ -1497,6 +1506,9 @@ impl AppState {
                 thread_id,
                 start_error,
             } => self.terminal_threads.launched(&thread_id, start_error),
+            Update::CliResumed { thread_id, error } => {
+                self.terminal_threads.launched(&thread_id, error)
+            }
             Update::SurfaceLoaded { thread_id, surface } => {
                 self.terminal_threads.loaded(thread_id, surface)
             }
@@ -2283,9 +2295,9 @@ impl AppState {
     }
 
     /// The fetches the model wants made: thumbnails messages need that are not here yet (each
-    /// asked for once), linked issues not read lately, and what the open thread runs in.
+    /// asked for once), linked issues not read lately, and what the open and working threads run in.
     pub fn take_attachment_loads(&mut self) -> Vec<Command> {
-        self.want_surface();
+        self.want_surfaces();
         std::mem::take(&mut self.pending_loads)
     }
 
