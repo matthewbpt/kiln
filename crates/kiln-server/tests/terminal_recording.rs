@@ -1109,8 +1109,11 @@ async fn a_cli_that_goes_on_after_a_stop_is_not_shown_as_stopped() {
     let limit = Duration::from_secs(2);
     let cli = ClaudeCli::start_with(|options| options.terminal_stop_limit = limit).await;
     let mut scene = Scene::on(cli).await;
+    let session = scene.launch.option("--session-id").unwrap().to_owned();
     scene.title("◐ Work").await;
-    scene.play(&[typed("p1", "one")]).await;
+    scene
+        .play(&[in_session(&session, typed("p1", "one"))])
+        .await;
     scene.stop("s1").await.unwrap();
     let thread = scene
         .when("told", |thread| !items(thread, "system_notice").is_empty())
@@ -1132,7 +1135,9 @@ async fn a_cli_that_goes_on_after_a_stop_is_not_shown_as_stopped() {
     scene.stop("s2").await.unwrap();
     assert_eq!(scene.launch.typed(30).await, ESC);
     assert!(request(&scene.now().await)["unresponsiveAt"].is_null());
-    scene.play(&[stop("p1", "done")]).await;
+    scene
+        .play(&[in_session(&session, stop("p1", "done"))])
+        .await;
     let thread = scene.after(1).await;
     assert_eq!(statuses(&thread), ["completed"]);
     assert_eq!(items(&thread, "system_notice").len(), 1);
