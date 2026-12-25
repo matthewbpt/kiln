@@ -1082,7 +1082,7 @@ fn empty_notification_result(result: &Value) -> bool {
 }
 
 /// `… (exit code 2)` in a background command's notification summary.
-fn exit_code(summary: &str) -> Option<i64> {
+pub(super) fn exit_code(summary: &str) -> Option<i64> {
     let rest = &summary[summary.rfind("(exit code ")? + "(exit code ".len()..];
     rest[..rest.find(')')?].trim().parse().ok()
 }

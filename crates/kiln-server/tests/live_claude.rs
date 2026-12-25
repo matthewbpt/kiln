@@ -653,6 +653,36 @@ async fn a_real_clis_requests_are_over_once_answered_there() {
     harness.stop().await;
 }
 
+/// A real background subagent's request waits on the parent, whose own turn is over.
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn a_real_subagents_request_waits_on_the_parent() {
+    let (harness, mut rpc, _repo) = live_server().await;
+    let thread = launch_terminal(&mut rpc, "approval-required").await;
+    let prompt = "Use the Agent tool (general-purpose) to run exactly this shell command: \
+                  sleep 1; mkdir sub. Then reply done.";
+    press(&mut rpc, &thread, prompt).await;
+    press(&mut rpc, &thread, "\r").await;
+    let asked = wait_for(&mut rpc, &thread, 40, |p| {
+        p["runtimeRequests"][0]["status"] == "pending" && p["runs"][0]["status"] == "completed"
+    })
+    .await;
+    let node = asked["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == asked["runtimeRequests"][0]["nodeId"])
+        .unwrap();
+    assert_eq!(node["parentNodeId"], asked["subagents"][0]["id"]);
+    press(&mut rpc, &thread, "\r").await;
+    let after = wait_for(&mut rpc, &thread, 5, |p| {
+        p["runtimeRequests"][0]["status"] != "pending"
+    })
+    .await;
+    assert_eq!(after["runtimeRequests"][0]["status"], "resolved");
+    harness.stop().await;
+}
+
 #[tokio::test]
 #[ignore = "needs the claude CLI, a login and network"]
 async fn a_real_cli_with_its_hooks_off_gets_a_notice() {
@@ -668,5 +698,34 @@ async fn a_real_cli_with_its_hooks_off_gets_a_notice() {
     press(&mut rpc, &thread, "\r").await;
     let told = wait_for(&mut rpc, &thread, 20, notice).await;
     assert_eq!(told["runs"], json!([]));
+    harness.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn a_real_clis_nested_subagents_get_threads_and_wake_it() {
+    let (harness, mut rpc, _repo) = live_server().await;
+    let thread = launch_terminal(&mut rpc, "full-access").await;
+    let prompt = "Use the Agent tool (general-purpose, description Outer) with this prompt: \
+                  Use the Agent tool (general-purpose, description Inner) with the prompt: run \
+                  sleep 3 in bash, then reply INNER_DONE. Once it has reported, reply OUTER_DONE. \
+                  After launching Outer reply LAUNCHED. When it reports back reply WOKE.";
+    press(&mut rpc, &thread, prompt).await;
+    press(&mut rpc, &thread, "\r").await;
+    let after = wait_for(&mut rpc, &thread, 60, |p| {
+        p["runs"][1]["checkpointId"].is_string()
+    })
+    .await;
+    println!("{:#}", after["subagents"]);
+    println!("{:#}", after["messages"]);
+    let rows = after["subagents"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["status"] == "completed"));
+    assert_eq!(rows[1]["parentNodeId"], rows[0]["id"]);
+    assert_eq!(after["runs"].as_array().unwrap().len(), 2);
+    let wake = &after["runs"][1]["userMessageId"];
+    let mut messages = after["messages"].as_array().unwrap().iter();
+    let wake = messages.find(|message| &message["id"] == wake).unwrap();
+    assert_eq!(wake["notification"]["source"]["kind"], "subagent");
     harness.stop().await;
 }

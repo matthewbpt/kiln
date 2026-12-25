@@ -4,7 +4,8 @@
 //! `PermissionRequest` says that one is shown, but not which call it is for, and no hook says that
 //! it was answered. [`Requests`] finds the call among those `PreToolUse` announced, and takes the
 //! request for answered once the call has a result, the subagent that asked has stopped, or the
-//! terminal's title shows that Claude waits for nobody. The end of the turn withdraws the rest.
+//! terminal's title shows that Claude waits for nobody. The end of the turn withdraws its own, and
+//! the end of a subagent what it asked, which can wait after the turn.
 
 use serde_json::Value;
 
@@ -30,6 +31,8 @@ struct Waiting {
     id: String,
     agent: Option<String>,
     tool: String,
+    /// The turn it is shown in: for a subagent's, the one that launched it.
+    turn_id: String,
     /// Whether `id` is that of the call it is for.
     of_call: bool,
 }
@@ -60,7 +63,7 @@ impl Requests {
     }
 
     /// `PermissionRequest`.
-    pub fn asked(&mut self, payload: &Value) -> Option<Asked> {
+    pub fn asked(&mut self, payload: &Value, turn_id: &str) -> Option<Asked> {
         let tool = text(payload, "tool_name")?;
         let agent = text(payload, "agent_id");
         let input = &payload["tool_input"];
@@ -81,6 +84,7 @@ impl Requests {
             id: id.clone(),
             agent,
             tool: tool.clone(),
+            turn_id: turn_id.to_owned(),
             of_call,
         });
         let (kind, item) = if tool == ASK_USER_QUESTION {
@@ -116,7 +120,7 @@ impl Requests {
         let (id, agent) = (text(payload, "tool_use_id"), text(payload, "agent_id"));
         let tool = text(payload, "tool_name");
         self.calls.retain(|call| Some(&call.id) != id.as_ref());
-        self.answered(|waiting| {
+        self.take(|waiting| {
             if waiting.of_call {
                 Some(&waiting.id) == id.as_ref()
             } else {
@@ -129,21 +133,31 @@ impl Requests {
     pub fn agent_stopped(&mut self, agent: &str) -> Vec<String> {
         self.calls
             .retain(|call| call.agent.as_deref() != Some(agent));
-        self.answered(|waiting| waiting.agent.as_deref() == Some(agent))
+        self.take(|waiting| waiting.agent.as_deref() == Some(agent))
     }
 
     /// Claude waits for nobody any more.
     pub fn none_wait(&mut self) -> Vec<String> {
-        self.answered(|_| true)
+        self.take(|_| true)
     }
 
-    /// The turn is over, and its requests with it. A subagent may still work.
-    pub fn turn_ended(&mut self) {
+    pub fn any_wait(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    /// A turn is over, and its requests with it. If it `completed`, its subagents may still wait.
+    pub fn turn_ended(&mut self, turn_id: &str, completed: bool) {
         self.calls.retain(|call| call.agent.is_some());
-        self.waiting.clear();
+        self.waiting
+            .retain(|waiting| waiting.turn_id != turn_id || completed && waiting.agent.is_some());
     }
 
-    fn answered(&mut self, of: impl Fn(&Waiting) -> bool) -> Vec<String> {
+    /// Returns the requests of subagents that have `ended` without an answer.
+    pub fn withdrawn(&mut self, ended: impl Fn(&str) -> bool) -> Vec<String> {
+        self.take(|waiting| waiting.agent.as_deref().is_some_and(&ended))
+    }
+
+    fn take(&mut self, of: impl Fn(&Waiting) -> bool) -> Vec<String> {
         self.waiting
             .extract_if(.., |waiting| of(waiting))
             .map(|waiting| waiting.id)

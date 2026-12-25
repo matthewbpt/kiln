@@ -555,7 +555,7 @@ Verified live against `claude` 2.1.333 (Haiku) and T3's recordings
 Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own `--settings` file.
 
 - They fire for `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `StopFailure`,
-  `SubagentStop`, `PreCompact`, `PostCompact` and `SessionEnd`. `SessionStart` never arrived over HTTP.
+  `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact` and `SessionEnd`. `SessionStart` never arrived over HTTP.
 - Of several `--settings`, the last replaces the others whole, so Kiln joins an instance's own with its hooks.
 - `prompt_id` names the turn. A prompt typed mid-turn has the running turn's id. If no tool result follows, Claude takes it
   up after `Stop` as a new turn with a new id and no `UserPromptSubmit`; several are joined into one.
@@ -566,7 +566,7 @@ Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own
   `AskUserQuestion` (with its questions) and for `ExitPlanMode`. It has no `tool_use_id`; the `PreToolUse` just before it has. What a mode
   or auto's classifier allows fires none. A subagent's carries its `agent_id`, and can come after the parent's `Stop`.
 - No hook tells of the answer. Approved: `PostToolUse` once the tool is done. Refused with an instruction: only `PostToolBatch`. Refused
-  otherwise, also a question: an interrupt row, no hook; for a subagent, its `SubagentStop`.
+  otherwise, also a question: an interrupt row, no hook; for a subagent, its `SubagentStop`. Web-fetch subagents fire no start or stop.
 - The title is `✳` while any prompt waits, whatever else runs, and `◐`/`◑` again when the last one is answered.
 - A refused connection costs no time; a server that hangs costs each hook its `timeout`, then the CLI goes on.
 - The CLI shows a hook's response body after `/compact`, so answer without one.
@@ -580,6 +580,21 @@ Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own
 - A typed prompt's row has `origin.kind: "human"` and is written after its `UserPromptSubmit` hook is answered. `!command` and
   commands like `/model` leave rows without an `origin`, and no prompt hook (`!command` can still start a turn, with a `Stop`).
 - With `disableAllHooks`, `allowedHttpHookUrls` or `--bare` no hook arrives, and the transcript is written as usual.
+- **Subagents** (`claude/hook_subagents.rs`). `PreToolUse` of `Agent` has the description, prompt and `subagent_type`;
+  `SubagentStart` follows at once with only `agent_id` and `agent_type`; `PostToolUse` links them (`tool_response.agentId`,
+  `isAsync: true`, `resolvedModel`). They always ran in the background, also with `run_in_background: false`. Their own tool
+  hooks carry `agent_id`; the `prompt_id` there is the thread's current one, or missing after `/clear`, which leaves them running.
+- `SubagentStop` has the reply, and still lists the subagent in `background_tasks`. Helpers of Claude's own send one with an
+  empty `agent_type` and no start.
+- A **nested** subagent's `Agent` call carries its owner's `agent_id`. The owner stops while it waits, is then missing from
+  `background_tasks`, and gets another `SubagentStart` with the same id when the inner one is done. A finished one that gets a
+  `SendMessage` starts again the same way.
+- One that is stopped (`TaskStop`, or Ctrl-X Ctrl-K) fires **no** `SubagentStop`: the next `Stop` no longer lists it, and a
+  notification with `<status>killed</status>` follows.
+- When background work ends, Claude submits a prompt to itself: `UserPromptSubmit` with one `<task-notification>` (`task-id`,
+  `status`, `summary`, `result`), one turn for each. Mid-turn it comes after a tool result, with the running turn's `prompt_id`.
+  The transcript's row has `origin.kind: "task-notification"`, but is written only after the hook is answered.
+- `Stop.background_tasks` also lists shells (`type: "shell"`).
 - `/model <name>` typed in the CLI saves the user's default model in `settings.json`. Don't script it.
 
 ## 3. Codex driver

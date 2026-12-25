@@ -3,6 +3,7 @@
 
 pub mod args;
 mod auth;
+mod hook_subagents;
 pub mod hooks;
 mod mcp;
 pub mod models;
