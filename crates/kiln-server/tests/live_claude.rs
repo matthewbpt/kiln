@@ -632,7 +632,7 @@ async fn a_real_clis_requests_are_over_once_answered_there() {
         println!("asked: {}", asked["runtimeRequests"][n]);
         assert_eq!(
             asked["runtimeRequests"][n]["responseCapability"]["type"],
-            "not_resumable"
+            "live"
         );
         tokio::time::sleep(Duration::from_secs(2)).await;
         let answered = std::time::Instant::now();
@@ -650,6 +650,169 @@ async fn a_real_clis_requests_are_over_once_answered_there() {
         assert_eq!(over["runs"][n]["status"], run);
         assert_eq!(over["runtimeRequests"].as_array().unwrap().len(), n + 1);
     }
+    harness.stop().await;
+}
+
+/// Stop from elsewhere, whatever the CLI shows. What was typed there stays, and Enter then sends it.
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn stop_from_elsewhere_ends_a_real_clis_turn() {
+    let (harness, mut rpc, _repo) = live_server().await;
+    let thread = launch_terminal(&mut rpc, "approval-required").await;
+    // Asked for the same again, Claude looks into what became of it instead.
+    let sleep = |n: u8| format!("Run exactly this one shell command in the foreground: sleep {n}");
+    let (a, b, c, d) = (sleep(41), sleep(52), sleep(63), sleep(74));
+    let asks = "Run exactly this in bash, nothing else: python3 -c \"print(1)\" > out.txt";
+    let story = "Write a 900 word story about a river. No tools.";
+    let typed = "Reply with exactly: ok";
+    let mut run = 0;
+    for (what, prompt, shown, keys, sends) in [
+        ("a tool runs", a.as_str(), "command_execution", "", false),
+        (
+            "a tool runs, text typed",
+            b.as_str(),
+            "command_execution",
+            typed,
+            true,
+        ),
+        (
+            "a menu is open",
+            c.as_str(),
+            "command_execution",
+            "/he",
+            false,
+        ),
+        (
+            "a dialog is open",
+            d.as_str(),
+            "command_execution",
+            "/help",
+            false,
+        ),
+        (
+            "a request waits, text typed",
+            asks,
+            "approval_request",
+            typed,
+            true,
+        ),
+        ("nothing was said yet", story, "", "", false),
+    ] {
+        press(&mut rpc, &thread, prompt).await;
+        press(&mut rpc, &thread, "\r").await;
+        let begun = |p: &serde_json::Value| p["runs"][run]["status"] == "running";
+        let before = wait_for(&mut rpc, &thread, 10, begun).await;
+        if !keys.is_empty() {
+            press(&mut rpc, &thread, keys).await;
+        }
+        if what == "a dialog is open" {
+            press(&mut rpc, &thread, "\r").await;
+        }
+        // Its call, or its request, or nothing yet.
+        let shows = |p: &serde_json::Value| {
+            let mut items = p["turnItems"].as_array().unwrap().iter();
+            shown.is_empty()
+                || items
+                    .any(|item| item["runId"] == before["runs"][run]["id"] && item["type"] == shown)
+        };
+        wait_for(&mut rpc, &thread, 25, shows).await;
+        let stopped = std::time::Instant::now();
+        rpc.ok(
+            "orchestration.dispatchCommand",
+            json!({"type": "run.interrupt", "commandId": format!("stop-{run}"),
+                   "threadId": thread, "runId": before["runs"][run]["id"]}),
+        )
+        .await;
+        let over = |p: &serde_json::Value| !p["runs"][run]["completedAt"].is_null();
+        let after = wait_for(&mut rpc, &thread, 12, over).await;
+        let status = &after["runs"][run]["status"];
+        println!("{what}: {status} after {:?}", stopped.elapsed());
+        assert_eq!(status, "interrupted", "{what}");
+        run += 1;
+        if sends {
+            press(&mut rpc, &thread, "\r").await;
+            let over = |p: &serde_json::Value| !p["runs"][run]["completedAt"].is_null();
+            let after = wait_for(&mut rpc, &thread, 30, over).await;
+            assert_eq!(after["runs"][run]["status"], "completed", "{what}");
+            let id = &after["runs"][run]["userMessageId"];
+            let mut messages = after["messages"].as_array().unwrap().iter();
+            assert_eq!(messages.find(|m| m["id"] == *id).unwrap()["text"], typed);
+            run += 1;
+        }
+        press(&mut rpc, &thread, "\x15").await;
+    }
+    harness.stop().await;
+}
+
+/// What the hook is answered with is what the CLI does, and its prompt goes away.
+#[tokio::test]
+#[ignore = "needs the claude CLI, a login and network"]
+async fn a_real_clis_requests_are_answered_from_elsewhere() {
+    let (harness, mut rpc, repo) = live_server().await;
+    let thread = launch_terminal(&mut rpc, "approval-required").await;
+    let shell = |command: &str| {
+        format!("Run exactly this one shell command, once, then reply done: {command}")
+    };
+    let question = "Ask me with the AskUserQuestion tool: red or blue? Then reply with my answer.";
+    let agent = "Use the Agent tool (general-purpose) to run exactly this shell command: \
+                 mkdir sub. Then reply done.";
+    let blue = |request: &serde_json::Value, thread: &serde_json::Value| {
+        let mut items = thread["turnItems"].as_array().unwrap().iter();
+        let asked = items
+            .find(|item| item["requestId"] == request["id"])
+            .unwrap();
+        json!({"answers": {asked["questions"][0]["id"].as_str().unwrap(): "Blue"}})
+    };
+    for (n, (prompt, decision, run)) in [
+        (shell("touch yes.txt"), Some("accept"), "completed"),
+        (shell("touch no.txt"), Some("decline"), "completed"),
+        (shell("touch never.txt"), Some("cancel"), "interrupted"),
+        (question.to_owned(), None, "completed"),
+        (agent.to_owned(), Some("accept"), "completed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        press(&mut rpc, &thread, &prompt).await;
+        press(&mut rpc, &thread, "\r").await;
+        let asked = wait_for(&mut rpc, &thread, 40, |p| {
+            p["runtimeRequests"][n]["status"] == "pending"
+        })
+        .await;
+        let request = &asked["runtimeRequests"][n];
+        assert_eq!(request["responseCapability"]["type"], "live");
+        // The CLI's own prompt shows meanwhile.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut answer = json!({"type": "runtime-request.respond", "commandId": format!("r{n}"),
+                                "threadId": thread, "requestId": request["id"]});
+        let given = match decision {
+            Some(decision) => json!({"decision": decision}),
+            None => blue(request, &asked),
+        };
+        let given = given.as_object().unwrap().clone();
+        answer.as_object_mut().unwrap().extend(given);
+        let answered = std::time::Instant::now();
+        rpc.ok("orchestration.dispatchCommand", answer).await;
+        let over = wait_for(&mut rpc, &thread, 40, |p| {
+            !p["runs"][n]["completedAt"].is_null()
+        })
+        .await;
+        println!("{decision:?}: run over after {:?}", answered.elapsed());
+        assert_eq!(over["runs"][n]["status"], run);
+        assert_eq!(over["runtimeRequests"][n]["status"], "resolved");
+        if decision.is_none() {
+            let reply = assistant_texts(&over, &over["runs"][n]);
+            assert!(reply.to_lowercase().contains("blue"), "{reply}");
+        }
+    }
+    wait_for(&mut rpc, &thread, 40, |p| {
+        p["subagents"][0]["status"] == "completed"
+    })
+    .await;
+    assert!(repo.path().join("yes.txt").exists());
+    assert!(repo.path().join("sub").exists());
+    assert!(!repo.path().join("no.txt").exists());
+    assert!(!repo.path().join("never.txt").exists());
     harness.stop().await;
 }
 

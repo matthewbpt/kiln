@@ -30,7 +30,7 @@ use kiln_protocol::orchestration::{
 };
 use kiln_protocol::terminal_thread::ANSWER_REFUSED;
 use kiln_providers::background::WakeNotice;
-use kiln_providers::claude::hooks::{self, HookReader, Step, Wanted};
+use kiln_providers::claude::hooks::{self, HookReader, Step, TurnState, Wanted};
 use kiln_providers::events::{PrivateDetails, ProviderEvent};
 use kiln_providers::provider::{HookEndpoint, ProviderInstance, RuntimeRequestResponse};
 use kiln_store::NewEvent;
@@ -53,6 +53,15 @@ const NOT_REPORTING: &str = "Kiln can't follow this thread: Claude Code is runni
 don't reach Kiln. The CLI works as usual, but its prompts, replies, status and changes aren't \
 recorded here. A setting may turn hooks off, such as disableAllHooks, allowManagedHooksOnly or \
 allowedHttpHookUrls, or --bare in the provider's launch arguments.";
+
+/// Shown when the CLI goes on with a turn that was stopped from elsewhere.
+fn not_stopped(limit: Duration) -> String {
+    format!(
+        "Claude Code did not stop within {} seconds, and the turn goes on. Open this thread's \
+         terminal to stop it there with Esc.",
+        limit.as_secs()
+    )
+}
 
 /// The longest a hook that begins a turn is kept waiting, by default.
 pub(crate) const HOLD: Duration = Duration::from_secs(8);
@@ -77,6 +86,7 @@ struct Endpoint {
     url: String,
     hold: Duration,
     answer_hold: Duration,
+    stop_limit: Duration,
 }
 
 type TokenHash = [u8; 32];
@@ -86,6 +96,9 @@ pub(super) struct Launch {
     reader: Mutex<HookReader>,
     work: mpsc::UnboundedSender<Work>,
     held: Held,
+    /// The turns the user stopped elsewhere, by the reader's names for them. The [`Watch`] stops
+    /// them.
+    stops: mpsc::UnboundedSender<String>,
 }
 
 enum Work {
@@ -94,6 +107,11 @@ enum Work {
     Unanswerable {
         request_id: String,
         done: oneshot::Sender<()>,
+    },
+    /// The CLI goes on with this turn, although it was stopped `limit` ago.
+    NotStopped {
+        provider_turn_id: String,
+        limit: Duration,
     },
 }
 
@@ -141,6 +159,15 @@ impl Recordings {
         self.holding(request_id)?.held.private_details(request_id)
     }
 
+    /// Has the thread's CLI stop the turn. The turn ends when the CLI says so.
+    pub(crate) fn stop(&self, thread_id: &ThreadId, provider_turn_id: &str) {
+        let launches = self.launches.lock().unwrap_or_else(|e| e.into_inner());
+        // One without a CLI has nothing to stop: its end closes what it left open.
+        for launch in launches.values().filter(|l| l.thread_id == *thread_id) {
+            let _ = launch.stops.send(provider_turn_id.to_owned());
+        }
+    }
+
     fn revoke(&self, token: &TokenHash) {
         let mut launches = self.launches.lock().unwrap_or_else(|e| e.into_inner());
         launches.remove(token);
@@ -173,6 +200,21 @@ impl Launch {
 
     pub(super) fn wanted(&self) -> Wanted {
         self.reader().wanted()
+    }
+
+    /// See [`HookReader::state_of`].
+    pub(super) fn state_of(&self, provider_turn_id: &str) -> TurnState {
+        self.reader().state_of(provider_turn_id)
+    }
+
+    /// Queues that the user is to be told that the turn goes on.
+    pub(super) fn not_stopped(&self, provider_turn_id: String, limit: Duration) {
+        // Not between a step being read and queued.
+        let _reader = self.reader();
+        let _ = self.work.send(Work::NotStopped {
+            provider_turn_id,
+            limit,
+        });
     }
 
     /// See [`HookReader::title`].
@@ -233,6 +275,7 @@ pub(crate) async fn serve(
     orchestrator: &Orchestrator,
     hold: Duration,
     answer_hold: Duration,
+    stop_limit: Duration,
     mut stopping: watch::Receiver<bool>,
 ) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
@@ -241,6 +284,7 @@ pub(crate) async fn serve(
         url,
         hold,
         answer_hold,
+        stop_limit,
     };
     let _ = orchestrator.inner.recordings.endpoint.set(endpoint.clone());
     let router = Router::new().route(PATH, post(hook)).with_state(Hooks {
@@ -311,6 +355,9 @@ struct Accepted {
 pub(super) struct Recording {
     accepted: Accepted,
     launch: Arc<Launch>,
+    /// For the [`Watch`].
+    stops: Option<mpsc::UnboundedReceiver<String>>,
+    stop_limit: Duration,
     /// The [`Watch`], ended with this.
     watch: JoinSet<()>,
     recorder: tokio::task::JoinHandle<()>,
@@ -329,6 +376,7 @@ pub(super) fn begin(
         url,
         hold,
         answer_hold,
+        stop_limit,
     } = recordings
         .endpoint
         .get()
@@ -339,9 +387,11 @@ pub(super) fn begin(
     let authorization_header = format!("Bearer {secret}");
     let token = hash(authorization_header.as_bytes());
     let (work, queue) = mpsc::unbounded_channel();
+    let (stops, stopped) = mpsc::unbounded_channel();
     let launch = Arc::new(Launch {
         thread_id: thread.id.clone(),
         held: Held::default(),
+        stops,
         reader: Mutex::new(HookReader::new(chrono::Utc::now())),
         work,
     });
@@ -366,6 +416,8 @@ pub(super) fn begin(
             token,
         },
         launch,
+        stops: Some(stopped),
+        stop_limit,
         watch: JoinSet::new(),
         recorder: tokio::spawn(recorder.run(queue)),
     };
@@ -387,12 +439,17 @@ impl Recording {
         instance_id: String,
         session_id: String,
     ) {
+        let Some(stops) = self.stops.take() else {
+            return;
+        };
         let watch = Watch {
             orchestrator: self.accepted.orchestrator.clone(),
             launch: self.launch.clone(),
             titles,
+            stops,
             instance_id,
             session_id,
+            stop_limit: self.stop_limit,
         };
         self.watch.spawn(watch.run());
     }
@@ -406,6 +463,8 @@ impl Recording {
         let Recording {
             accepted,
             launch,
+            stops: _,
+            stop_limit: _,
             mut watch,
             recorder,
         } = self;
@@ -449,6 +508,15 @@ impl Recorder {
                         tracing::warn!(thread_id = %self.thread_id, %error, "a request may show as answerable although it is not");
                     }
                     let _ = done.send(());
+                    continue;
+                }
+                Work::NotStopped {
+                    provider_turn_id,
+                    limit,
+                } => {
+                    if let Err(error) = self.not_stopped(&provider_turn_id, limit).await {
+                        tracing::warn!(thread_id = %self.thread_id, %error, "a stop that failed was not recorded");
+                    }
                     continue;
                 }
             };
@@ -532,6 +600,18 @@ impl Recorder {
                 Ok(())
             }
         }
+    }
+
+    async fn not_stopped(&self, provider_turn_id: &str, limit: Duration) -> Result<(), String> {
+        let Some(run_id) = self.mapper.run_of(provider_turn_id) else {
+            return Ok(());
+        };
+        self.ingest(ProviderInput::StopUnanswered {
+            run_id,
+            notice_id: format!("cli-not-stopped:{}", uuid::Uuid::new_v4()).into(),
+            message: not_stopped(limit),
+        })
+        .await
     }
 
     async fn ingest(&self, input: ProviderInput) -> Result<(), String> {

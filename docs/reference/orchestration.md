@@ -704,6 +704,8 @@ Code anchors:
   `provider-turn.interrupt`. If the provider doesn't confirm in time, the internal
   `thread.interrupt.unresponsive` sets `unresponsiveAt` on that item and the client offers
   `forceStopThread`. `thread.stop` also holds the queue and stops delegated tasks.
+  Kiln sets `unresponsiveAt` only for Terminal threads (`ProviderInput::StopUnanswered`), with a notice, and has
+  no Force stop.
 - **Steering.** `steer_active` writes a `user_message` turn item with `inputIntent: steer` and
   the effect `provider-turn.steer` (`EffectOutbox.ts:74-82`). `restart_active` uses the effect
   `provider-turn.restart`, which supersedes the attempt and starts a new one with reason

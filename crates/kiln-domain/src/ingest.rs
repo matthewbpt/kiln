@@ -49,6 +49,13 @@ pub enum ProviderInput {
         id: TurnItemId,
         message: String,
     },
+    /// The provider did not end the run although the user stopped it, and still works on it
+    /// (T3's `thread.interrupt.unresponsive`). `message` tells the user what to do.
+    StopUnanswered {
+        run_id: RunId,
+        notice_id: TurnItemId,
+        message: String,
+    },
     /// The provider asks for an approval or an answer. `body` is the matching
     /// `approval_request` or `user_input_request` turn item body.
     RuntimeRequestOpened {
@@ -197,6 +204,11 @@ pub fn ingest(
             message,
         } => item_updated(&mut ctx, run_id, item, message.as_ref())?,
         ProviderInput::ThreadNotice { id, message } => thread_notice(&mut ctx, id, message),
+        ProviderInput::StopUnanswered {
+            run_id,
+            notice_id,
+            message,
+        } => stop_unanswered(&mut ctx, run_id, notice_id, message)?,
         ProviderInput::RuntimeRequestOpened {
             run_id,
             parent_node_id,
@@ -493,6 +505,36 @@ fn item_updated(
         );
     }
     ctx.emit(meta, EventBody::TurnItemUpdated(known.into()));
+    Ok(())
+}
+
+fn stop_unanswered(
+    ctx: &mut Ctx,
+    run_id: &RunId,
+    notice_id: &TurnItemId,
+    message: &str,
+) -> Result<(), Rejection> {
+    let run = find_run(ctx, run_id)?;
+    let request_id = run_signal_turn_item(run_id, "interrupt-request");
+    let request = ctx
+        .projection
+        .turn_items
+        .iter()
+        .filter_map(TurnItem::known)
+        .find(|item| item.id == request_id)
+        .cloned();
+    // One that ended late needs no telling.
+    if let Some(mut item) = request.filter(|_| is_active(&run))
+        && let TurnItemBody::RunInterruptRequest(request) = &mut item.body
+    {
+        request.unresponsive_at = Some(ctx.now);
+        item.updated_at = ctx.now;
+        ctx.emit(
+            provider_meta(ctx, &run),
+            EventBody::TurnItemUpdated(item.into()),
+        );
+        thread_notice(ctx, notice_id, message);
+    }
     Ok(())
 }
 

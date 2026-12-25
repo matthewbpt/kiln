@@ -201,6 +201,8 @@ pub struct ServerOptions {
     pub terminal_hook_hold: Duration,
     /// How long a request of a Terminal thread's CLI can be answered from elsewhere.
     pub terminal_answer_hold: Duration,
+    /// How long a Terminal thread's CLI has to stop a turn before the user is told it did not.
+    pub terminal_stop_limit: Duration,
     /// The environment terminal shells start from. `None`: the server's own.
     pub terminal_env: Option<Vec<(String, String)>>,
     /// The transcripts `server.getUsageSummary` reads. `None`: the user's own.
@@ -243,6 +245,7 @@ impl ServerOptions {
             settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
             terminal_hook_hold: terminal_threads::HOLD,
             terminal_answer_hold: terminal_threads::ANSWER_HOLD,
+            terminal_stop_limit: terminal_threads::STOP_LIMIT,
             terminal_env: None,
             usage_roots: None,
             session_env: None,
@@ -569,6 +572,7 @@ impl App {
             &orchestrator,
             self.options.terminal_hook_hold,
             self.options.terminal_answer_hold,
+            self.options.terminal_stop_limit,
             self.state.shutdown.clone(),
         )
         .await
