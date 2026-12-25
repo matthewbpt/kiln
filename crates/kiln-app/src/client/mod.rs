@@ -317,6 +317,15 @@ impl Shared {
         self.hub.lock().unwrap().reassert(update);
     }
 
+    /// Sends the access requests held, even if unchanged. Read under the hub's lock, so a newer
+    /// value from the watcher is never followed by an older one.
+    fn reassert_access_requests(&self) {
+        let mut hub = self.hub.lock().unwrap();
+        if let Some(held) = hub.retained.access_requests().cloned() {
+            hub.reassert(held);
+        }
+    }
+
     /// Sends what the config says of `client`'s providers, even if unchanged. Read under the
     /// hub's lock, so it cannot overtake a later value from the watcher.
     fn reassert_provider_settings(&self, client: &EnvironmentClient) {
@@ -2167,15 +2176,20 @@ impl ClientBackend {
         });
     }
 
-    /// Access requests go to this computer's server, which sends, answers and follows them.
+    /// Access requests go to this computer's server, which sends, answers and follows them. A
+    /// failure to turn them on or off puts the switch back.
     fn access_request_command(&self, command: Command) {
         let shared = self.shared.clone();
         let client = self.local_client();
+        let switching = matches!(command, Command::SetAccessRequestsEnabled(_));
         self.shared.handle.spawn(async move {
             let Some(client) = client else {
                 shared.broadcast(Update::ActionFailed {
                     message: "This computer's server is not running.".into(),
                 });
+                if switching {
+                    shared.reassert_access_requests();
+                }
                 return;
             };
             let (tag, payload, what) = match command {
@@ -2217,6 +2231,9 @@ impl ClientBackend {
                 shared.broadcast(Update::ActionFailed {
                     message: format!("{what}: {detail}"),
                 });
+                if switching {
+                    shared.reassert_access_requests();
+                }
             }
         });
     }
