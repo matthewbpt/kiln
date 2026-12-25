@@ -7,10 +7,58 @@
 //! terminal's title shows that Claude waits for nobody. The end of the turn withdraws its own, and
 //! the end of a subagent what it asked, which can wait after the turn.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::turn::{ASK_USER_QUESTION, EXIT_PLAN_MODE, request_kind, user_input_questions};
-use crate::events::{RequestKind, TurnItemKind};
+use super::turn::{
+    ASK_USER_QUESTION, EXIT_PLAN_MODE, permission_decision, question_answer, request_kind,
+    user_input_questions,
+};
+use crate::events::{ApprovalDecision, ApprovalOption, RequestKind, TurnItemKind};
+use crate::provider::RuntimeRequestResponse;
+
+/// The body that answers the held `PermissionRequest` hook with this payload. Claude then takes
+/// its own prompt away. Without a body, only the prompt can answer.
+pub fn answer(payload: &Value, response: &RuntimeRequestResponse) -> Value {
+    let tool = payload["tool_name"].as_str().unwrap_or_default();
+    let input = &payload["tool_input"];
+    let answers = response.answers.as_ref();
+    let decision = if let Some(answers) = answers.filter(|_| tool == ASK_USER_QUESTION) {
+        question_answer(input, answers)
+    } else {
+        let decision = match response.decision.unwrap_or(ApprovalDecision::Decline) {
+            // Not a rule for every plan to come.
+            ApprovalDecision::AcceptForSession | ApprovalDecision::AcceptAlways
+                if tool == EXIT_PLAN_MODE =>
+            {
+                ApprovalDecision::Accept
+            }
+            decision => decision,
+        };
+        let suggestions = payload.get("permission_suggestions");
+        permission_decision(
+            tool,
+            input,
+            suggestions,
+            decision,
+            response.feedback.as_deref(),
+        )
+    };
+    json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}})
+}
+
+/// The answers offered for a plan: allowing plans for the whole session is not one.
+fn plan_options() -> Vec<ApprovalOption> {
+    [
+        (ApprovalDecision::Cancel, "Cancel"),
+        (ApprovalDecision::Decline, "Decline"),
+        (ApprovalDecision::Accept, "Approve"),
+    ]
+    .map(|(decision, label)| ApprovalOption {
+        decision,
+        label: label.into(),
+    })
+    .into()
+}
 
 #[derive(Default)]
 pub(super) struct Requests {
@@ -35,6 +83,17 @@ struct Waiting {
     turn_id: String,
     /// Whether `id` is that of the call it is for.
     of_call: bool,
+    prompt: Prompt,
+}
+
+/// The prompt of a request in the terminal. Claude shows a subagent's once the hooks are over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prompt {
+    /// The hook is still kept.
+    Hidden,
+    /// It may show now, but the title has not told of it.
+    Due,
+    Shown,
 }
 
 /// A request as it is raised.
@@ -80,7 +139,12 @@ impl Requests {
         let call = calls.last().map(|call| call.id.clone());
         let of_call = call.is_some();
         let id = call.unwrap_or_else(|| format!("claude-request:{}", uuid::Uuid::new_v4()));
+        let prompt = match agent {
+            Some(_) => Prompt::Hidden,
+            None => Prompt::Shown,
+        };
         self.waiting.push(Waiting {
+            prompt,
             id: id.clone(),
             agent,
             tool: tool.clone(),
@@ -102,7 +166,7 @@ impl Requests {
                 prompt: Some(prompt),
                 reason: None,
                 app_name: None,
-                options: None,
+                options: (tool == EXIT_PLAN_MODE).then(plan_options),
             };
             (kind, item)
         };
@@ -136,13 +200,39 @@ impl Requests {
         self.take(|waiting| waiting.agent.as_deref() == Some(agent))
     }
 
-    /// Claude waits for nobody any more.
-    pub fn none_wait(&mut self) -> Vec<String> {
-        self.take(|_| true)
+    /// The request's hook is over, without an answer.
+    pub fn let_go(&mut self, id: &str) {
+        for waiting in self.waiting.iter_mut().filter(|waiting| waiting.id == id) {
+            if waiting.prompt == Prompt::Hidden {
+                waiting.prompt = Prompt::Due;
+            }
+        }
     }
 
+    /// The title says that Claude waits for the user.
+    pub fn idle(&mut self) {
+        for waiting in &mut self.waiting {
+            if waiting.prompt == Prompt::Due {
+                waiting.prompt = Prompt::Shown;
+            }
+        }
+    }
+
+    /// Claude waits for nobody any more.
+    pub fn none_wait(&mut self) -> Vec<String> {
+        self.take(|waiting| waiting.prompt == Prompt::Shown)
+    }
+
+    /// Whether this request still waits, as far as Claude has shown.
+    pub fn waits(&self, id: &str) -> bool {
+        self.waiting.iter().any(|waiting| waiting.id == id)
+    }
+
+    /// Whether the terminal shows a prompt, or is about to.
     pub fn any_wait(&self) -> bool {
-        !self.waiting.is_empty()
+        self.waiting
+            .iter()
+            .any(|waiting| waiting.prompt != Prompt::Hidden)
     }
 
     /// A turn is over, and its requests with it. If it `completed`, its subagents may still wait.

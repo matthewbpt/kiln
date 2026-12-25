@@ -121,6 +121,68 @@ fn the_choice_is_offered_only_where_the_server_can_run_the_providers_cli() {
     assert_eq!(world().draft_surface(), None, "no draft");
 }
 
+/// `world`, whose `kiln` server also runs Codex's CLI.
+fn world_with_codex() -> AppState {
+    let mut s = world();
+    s.apply(Update::EnvironmentUpserted(env(
+        "kiln",
+        Some(&["claudeAgent", "codex"]),
+    )));
+    s
+}
+
+#[test]
+fn a_new_thread_starts_as_its_providers_default_until_the_user_picks() {
+    let mut s = world_with_codex();
+    s.set_default_surface("claudeAgent", Surface::Terminal);
+    s.start_draft(DraftTarget::NoProject(EnvironmentId::new("kiln")));
+    // It follows the provider, whichever of its instances is picked.
+    for (instance, surface) in [
+        ("codex", Surface::Chat),
+        ("claudeAgent", Surface::Terminal),
+        ("codex", Surface::Chat),
+        ("work", Surface::Terminal),
+    ] {
+        s.set_composer_model(on(instance));
+        assert_eq!(s.draft_surface(), Some(surface), "{instance}");
+    }
+    // A choice for this thread stays, and leaves the default alone.
+    s.set_draft_surface(Surface::Chat);
+    assert_eq!(s.draft_surface(), Some(Surface::Chat));
+    s.set_draft_surface(Surface::Terminal);
+    s.set_composer_model(on("codex"));
+    assert_eq!(s.draft_surface(), Some(Surface::Terminal));
+    assert_eq!(s.default_surface("codex"), Surface::Chat);
+}
+
+#[test]
+fn a_terminal_default_launches_a_chat_thread_where_the_server_has_none() {
+    let mut s = draft("old", "claudeAgent");
+    s.set_default_surface("claudeAgent", Surface::Terminal);
+    s.set_draft("hello");
+    assert_eq!(s.draft_surface(), None);
+    let Some(Command::LaunchThread { surface, .. }) = s.submit_composer(Utc::now()) else {
+        panic!("not launched");
+    };
+    assert_eq!(surface, Surface::Chat);
+}
+
+#[test]
+fn a_default_is_offered_for_each_provider_a_machine_can_run_in_the_terminal() {
+    assert_eq!(world().terminal_providers(), [ProviderKind::ClaudeAgent]);
+    let mut s = world_with_codex();
+    s.apply(Update::EnvironmentUpserted(env("old", Some(&["codex"]))));
+    assert_eq!(
+        s.terminal_providers(),
+        [ProviderKind::Codex, ProviderKind::ClaudeAgent],
+        "each once"
+    );
+    for id in ["kiln", "old"] {
+        s.apply(Update::EnvironmentUpserted(env(id, None)));
+    }
+    assert_eq!(s.terminal_providers(), []);
+}
+
 #[test]
 fn a_choice_that_stops_being_possible_launches_a_chat_thread_and_comes_back() {
     let mut s = draft("kiln", "claudeAgent");

@@ -14,6 +14,7 @@ use kiln_protocol::terminal::AGENT_TERMINAL_ID;
 
 use super::Workspace;
 use super::linked::read_only_composer_bar;
+use super::settings::{heading, hint};
 use super::terminal_pane::{PaneEvent, TerminalPane};
 use crate::backend::TerminalRequest;
 use crate::model::{CliStatus, Surface, ThreadId};
@@ -27,8 +28,10 @@ pub(super) struct AgentTerminal {
 
 /// One of the options of [`choice`].
 struct ChoiceOption {
-    id: &'static str,
+    id: SharedString,
     label: &'static str,
+    /// Its accessible name.
+    name: SharedString,
     icon: IconName,
     selected: bool,
 }
@@ -36,19 +39,19 @@ struct ChoiceOption {
 /// Two or more options side by side, one of them on. Each is a radio button to screen readers and
 /// a tab stop.
 fn choice(
-    id: &'static str,
-    label: &'static str,
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
     options: [ChoiceOption; 2],
     tokens: &Tokens,
     cx: &mut Context<Workspace>,
-    pick: fn(&mut Workspace, usize, &mut Window, &mut Context<Workspace>),
-) -> impl IntoElement + use<> {
+    pick: impl Fn(&mut Workspace, usize, &mut Window, &mut Context<Workspace>) + Copy + 'static,
+) -> AnyElement {
     let tokens = *tokens;
     div()
-        .id(id)
+        .id(id.into())
         .test_support()
         .role(Role::RadioGroup)
-        .aria_label(label)
+        .aria_label(label.into())
         .flex()
         .flex_none()
         .items_center()
@@ -82,7 +85,7 @@ fn choice(
                 })
                 .focus_visible(|s| s.border_color(tokens.primary))
                 .role(Role::RadioButton)
-                .aria_label(option.label)
+                .aria_label(option.name)
                 .aria_toggled(if option.selected {
                     Toggled::True
                 } else {
@@ -93,6 +96,42 @@ fn choice(
                 .child(Icon::new(option.icon).xsmall())
                 .child(option.label)
         }))
+        .into_any_element()
+}
+
+/// Chat or Terminal. `suffix` tells these options from others like them, to a screen reader.
+fn surface_choice(
+    id: &str,
+    label: impl Into<SharedString>,
+    suffix: &str,
+    surface: Surface,
+    tokens: &Tokens,
+    cx: &mut Context<Workspace>,
+    pick: impl Fn(&mut Workspace, Surface, &mut Context<Workspace>) + Copy + 'static,
+) -> AnyElement {
+    let option = |of: Surface, slug: &str, label: &'static str, icon| ChoiceOption {
+        id: format!("{id}-{slug}").into(),
+        label,
+        name: format!("{label}{suffix}").into(),
+        icon,
+        selected: surface == of,
+    };
+    choice(
+        id.to_owned(),
+        label,
+        [
+            option(Surface::Chat, "chat", "Chat", IconName::Bot),
+            option(
+                Surface::Terminal,
+                "terminal",
+                "Terminal",
+                IconName::SquareTerminal,
+            ),
+        ],
+        tokens,
+        cx,
+        move |this, ix, _, cx| pick(this, [Surface::Chat, Surface::Terminal][ix], cx),
+    )
 }
 
 impl Workspace {
@@ -103,31 +142,78 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let surface = self.state.draft_surface()?;
-        Some(choice(
+        Some(surface_choice(
             "draft-surface",
             "Run the thread as",
-            [
-                ChoiceOption {
-                    id: "draft-surface-chat",
-                    label: "Chat",
-                    icon: IconName::Bot,
-                    selected: surface == Surface::Chat,
-                },
-                ChoiceOption {
-                    id: "draft-surface-terminal",
-                    label: "Terminal",
-                    icon: IconName::SquareTerminal,
-                    selected: surface == Surface::Terminal,
-                },
-            ],
+            "",
+            surface,
             tokens,
             cx,
-            |this, ix, _, cx| {
-                this.state
-                    .set_draft_surface([Surface::Chat, Surface::Terminal][ix]);
+            |this, surface, cx| {
+                this.state.set_draft_surface(surface);
                 cx.notify();
             },
         ))
+    }
+
+    /// Settings → Threads: Chat or Terminal for each provider's new threads. `None` where no
+    /// machine of this app has Terminal threads.
+    pub(super) fn render_default_surfaces(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tokens = *cx.tokens();
+        let providers = self.state.terminal_providers();
+        if providers.is_empty() {
+            return None;
+        }
+        let rows = providers.into_iter().enumerate().map(|(ix, provider)| {
+            let driver = provider.default_instance_id();
+            let name = provider.label();
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .px_4()
+                .py_3()
+                .when(ix > 0, |row| row.border_t_1().border_color(tokens.border))
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(name))
+                .child(surface_choice(
+                    &format!("default-surface-{driver}"),
+                    format!("Start new {name} threads as"),
+                    &format!(" for {name}"),
+                    self.state.default_surface(driver),
+                    &tokens,
+                    cx,
+                    move |this, surface, cx| {
+                        this.state.set_default_surface(driver, surface);
+                        this.save_preferences(cx);
+                        cx.notify();
+                    },
+                ))
+        });
+        let card = div()
+            .rounded_xl()
+            .border_1()
+            .border_color(tokens.border)
+            .bg(tokens.card)
+            .children(rows);
+        Some(
+            div()
+                .id("default-surfaces")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .pt_4()
+                .child(heading("Start new threads as", &tokens))
+                .child(hint(
+                    "Terminal runs the provider's own CLI. You can still choose for each thread. \
+                     This app remembers it and uses it on every machine that supports it. Threads \
+                     started by agents, Telegram, scheduled tasks or other apps don't use it.",
+                    &tokens,
+                ))
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     /// The header's switch between a Terminal thread's terminal and its conversation.
@@ -146,14 +232,16 @@ impl Workspace {
             "Show",
             [
                 ChoiceOption {
-                    id: "thread-surface-terminal",
+                    id: "thread-surface-terminal".into(),
                     label: "Terminal",
+                    name: "Terminal".into(),
                     icon: IconName::SquareTerminal,
                     selected: terminal,
                 },
                 ChoiceOption {
-                    id: "thread-surface-conversation",
+                    id: "thread-surface-conversation".into(),
                     label: "Conversation",
+                    name: "Conversation".into(),
                     icon: IconName::BookOpen,
                     selected: !terminal,
                 },
@@ -336,6 +424,39 @@ impl Workspace {
                             )
                     }))
             }))
+    }
+
+    /// What the CLI asks, to be answered here as well as in its terminal, above `bar`.
+    pub(super) fn with_cli_requests(
+        &mut self,
+        bar: Div,
+        tokens: &Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let question = self
+            .render_question_card(window, cx)
+            .map(IntoElement::into_any_element);
+        let approval = self.render_approval_card(tokens, window, cx);
+        let cards: Vec<_> = question.into_iter().chain(approval).collect();
+        let asked = (!cards.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .w_full()
+                .gap_2()
+                .px_6()
+                .pb_2()
+                .children(cards)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .children(asked)
+            .child(bar)
     }
 
     /// Starts the open thread's CLI again, which then takes the keys.

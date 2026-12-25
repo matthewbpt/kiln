@@ -29,6 +29,7 @@ fn input(private_dir: &Path) -> TerminalLaunch {
         hooks: HookEndpoint {
             url: "http://127.0.0.1:4000/hooks".into(),
             authorization_header: "Bearer secret".into(),
+            answer_hold: std::time::Duration::from_secs(60),
             hold: Duration::from_secs(8),
         },
     }

@@ -2,13 +2,14 @@
 //! server runs in the thread's reserved terminal.
 //!
 //! This module creates them, tells a client what surface a thread has, and ends the CLI with the
-//! thread; [`cli`] starts the CLI, the first time and again ([`resume`]), [`reopen`] after the server
-//! restarted, [`recording`] turns its
-//! hooks into runs, and [`watch`] finds out what the hooks don't say. That a thread is one is a
-//! row in the store, written with the thread itself. What such a thread refuses, the domain decides
+//! thread; [`cli`] starts the CLI, the first time and again ([`resume`]), [`reopen`] does so after
+//! the server restarted, [`recording`] turns its hooks into runs, [`held`] keeps those that can be
+//! answered from elsewhere, and [`watch`] finds out what the hooks don't say. That a thread is one
+//! is a row in the store, written with the thread itself. What such a thread refuses, the domain decides
 //! (`kiln_domain::Caps::terminal`), and the session module opens no session for one.
 
 mod cli;
+mod held;
 mod recording;
 mod reopen;
 mod watch;
@@ -29,6 +30,7 @@ use crate::rpc::{Registry, RpcError};
 
 use cli::StartError;
 pub(crate) use cli::{ending, remove_stale_files};
+pub(crate) use held::ANSWER_HOLD;
 pub(crate) use recording::{HOLD, Recordings, serve as listen_for_hooks};
 pub(crate) use reopen::{PAUSE as REOPEN_PAUSE, cut_short, spawn as reopen_clis};
 pub(crate) use watch::STOP_LIMIT;

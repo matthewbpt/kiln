@@ -71,6 +71,12 @@ pub enum ProviderInput {
     RuntimeRequestAnswered {
         request_id: RuntimeRequestId,
     },
+    /// The time to answer from here ran out. Only the provider's own interface still takes an
+    /// answer, as `reason` tells the user.
+    RuntimeRequestUnanswerable {
+        request_id: RuntimeRequestId,
+        reason: String,
+    },
     /// The provider measured how full the run's context window is. Lands on the turn that is
     /// running (`OrchestrationV2ProviderTurn.tokenUsage`); a measurement with no turn is dropped.
     TokenUsage {
@@ -214,6 +220,9 @@ pub fn ingest(
         }
         ProviderInput::RuntimeRequestAnswered { request_id } => {
             request_closed(&mut ctx, request_id, true)
+        }
+        ProviderInput::RuntimeRequestUnanswerable { request_id, reason } => {
+            request_unanswerable(&mut ctx, request_id, reason)
         }
         ProviderInput::TokenUsage { run_id, usage } => token_usage(&mut ctx, run_id, usage)?,
         ProviderInput::TurnTokenUsage { run_id, usage } => {
@@ -649,17 +658,49 @@ fn request_opened(
     Ok(())
 }
 
+fn pending_request(ctx: &Ctx, id: &RuntimeRequestId) -> Option<RuntimeRequest> {
+    let mut requests = ctx.projection.runtime_requests.iter();
+    requests
+        .find(|request| &request.id == id && request.status == RuntimeRequestStatus::Pending)
+        .cloned()
+}
+
+/// The request goes on waiting, but not for an answer from here.
+fn request_unanswerable(ctx: &mut Ctx, request_id: &RuntimeRequestId, reason: &str) {
+    let Some(mut request) = pending_request(ctx, request_id) else {
+        return;
+    };
+    let run_id = (ctx.projection.nodes.iter())
+        .find(|node| node.id == request.node_id)
+        .and_then(|node| node.run_id.clone());
+    let meta = Meta {
+        run_id,
+        ..Meta::thread(&ctx.projection.thread)
+            .node(request.node_id.clone())
+            .driver(ctx.caps.driver.clone())
+    };
+    request.response_capability = ResponseCapability::NotResumable {
+        reason: reason.to_owned(),
+    };
+    ctx.emit(meta.clone(), EventBody::RuntimeRequestUpdated(request));
+    // The reason is in the approval as well: T3's clients say why with a text of their own.
+    let item_id = approval_turn_item(request_id);
+    let item = (ctx.projection.turn_items.iter())
+        .filter_map(TurnItem::known)
+        .find(|item| item.id == item_id)
+        .cloned();
+    if let Some(mut item) = item
+        && let TurnItemBody::ApprovalRequest(asked) = &mut item.body
+    {
+        asked.reason = Some(reason.to_owned());
+        item.updated_at = ctx.now;
+        ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));
+    }
+}
+
 /// Closes a request that is still pending: `answered`, or withdrawn.
 fn request_closed(ctx: &mut Ctx, request_id: &RuntimeRequestId, answered: bool) {
-    let Some(mut request) = ctx
-        .projection
-        .runtime_requests
-        .iter()
-        .find(|request| {
-            &request.id == request_id && request.status == RuntimeRequestStatus::Pending
-        })
-        .cloned()
-    else {
+    let Some(mut request) = pending_request(ctx, request_id) else {
         return;
     };
     let node = ctx

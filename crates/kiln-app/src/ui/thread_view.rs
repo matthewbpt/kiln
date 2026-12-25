@@ -331,7 +331,10 @@ impl Workspace {
             .child(match self.state.subagent_bar(&thread.id) {
                 // Its provider runs it: no composer (T3's `ProviderSubagentBar`).
                 Some(bar) => self.subagent_bar(&bar, &tokens, cx),
-                None if runs_in_terminal => self.terminal_thread_bar(&thread.id, &tokens, cx),
+                None if runs_in_terminal => {
+                    let bar = self.terminal_thread_bar(&thread.id, &tokens, cx);
+                    self.with_cli_requests(bar, &tokens, window, cx)
+                }
                 None => self.render_composer(window, cx),
             })
             .children(self.render_terminal_dock(cx))

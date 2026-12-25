@@ -165,8 +165,8 @@ pub(super) async fn start(
             spec,
         })
         .map_err(|error| error.to_string())?;
-    if let Some(titles) = run.titles() {
-        recording.watch(titles, instance_id.to_owned(), session_id);
+    if let Some(news) = run.news() {
+        recording.watch(news, instance_id.to_owned(), session_id);
     }
     reopen::set_meant_to_run(orchestrator, thread_id, true).await;
     let thread_id = thread_id.clone();

@@ -20,6 +20,7 @@ use tokio::time::Instant;
 
 use super::recording::Launch;
 use crate::orchestrator::Orchestrator;
+use crate::terminal::AgentNews;
 
 const POLL: Duration = Duration::from_millis(250);
 /// How often the transcript of a CLI that has sent no hook is looked for, among all of Claude's.
@@ -35,7 +36,7 @@ const PRESS_AGAIN: Duration = Duration::from_millis(1500);
 pub(super) struct Watch {
     pub orchestrator: Orchestrator,
     pub launch: Arc<Launch>,
-    pub titles: UnboundedReceiver<String>,
+    pub news: UnboundedReceiver<AgentNews>,
     /// The turns to stop.
     pub stops: UnboundedReceiver<String>,
     pub instance_id: String,
@@ -76,19 +77,20 @@ impl Watch {
         let mut poll = tokio::time::interval(POLL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut settles: Option<Instant> = None;
-        let mut titled = true;
+        let mut open = true;
         let mut found: Option<PathBuf> = None;
         let mut look = Instant::now();
         let mut tail = Tail::default();
         let mut stopping: Option<Stopping> = None;
         loop {
             tokio::select! {
-                title = self.titles.recv(), if titled => match title {
-                    Some(title) => {
+                news = self.news.recv(), if open => match news {
+                    Some(AgentNews::Typed) => self.launch.typed(),
+                    Some(AgentNews::Title(title)) => {
                         let may_be_over = self.launch.title(&title);
                         settles = may_be_over.then(|| Instant::now() + SETTLE);
                     }
-                    None => titled = false,
+                    None => open = false,
                 },
                 Some(turn) = self.stops.recv() => {
                     // Asking again while it is being stopped changes nothing.

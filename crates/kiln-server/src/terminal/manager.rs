@@ -485,6 +485,13 @@ impl TerminalManager {
             return Err(write_error("Invalid split terminal write"));
         }
         let process = session.process.as_ref().expect("running has a process");
+        // Kiln's own keys have no viewer.
+        if let Some(agent) = &session.agent
+            && viewer.is_some()
+            && input.reply != Some(true)
+        {
+            agent.on_input(&input.data);
+        }
 
         // A paste whose sender went quiet ends here, before the next write.
         if let Some(paste) = &session.paste

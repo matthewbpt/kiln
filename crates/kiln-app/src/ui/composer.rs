@@ -280,7 +280,7 @@ impl Workspace {
         )
     }
 
-    fn render_approval_card(
+    pub(super) fn render_approval_card(
         &self,
         tokens: &Tokens,
         window: &Window,

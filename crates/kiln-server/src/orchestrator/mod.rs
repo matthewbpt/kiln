@@ -550,9 +550,10 @@ impl Orchestrator {
         else {
             return None;
         };
-        self.inner
-            .sessions
+        let session = &self.inner.sessions;
+        session
             .private_details(provider_session_id, &request.id)
+            .or_else(|| self.inner.recordings.private_details(&request.id))
     }
 
     /// Runs a blocking store call off the async threads.
@@ -752,6 +753,18 @@ impl Orchestrator {
                 .isolated_restore_cwd(&projection.thread, &scope.cwd)
                 .await?
                 .is_some();
+        }
+        // The CLI has moved on, which is about to be recorded.
+        if let Command::RuntimeRequestRespond { request_id, .. } = &command
+            && caps.terminal
+            && projection
+                .as_ref()
+                .is_some_and(|p| takes_answers(p, request_id))
+            && !self.inner.recordings.takes_answer(request_id)
+        {
+            crate::attachments::release(&claimed);
+            let message = format!("Runtime request {request_id} is no longer pending.");
+            return self.reject(&receipt, message, precondition).await;
         }
         let plan = kiln_domain::decide(
             &command,
@@ -1196,4 +1209,17 @@ fn new_effect(effect: &PendingEffect) -> NewEffect {
         effect_type: payload["type"].as_str().unwrap_or_default().to_owned(),
         payload,
     }
+}
+
+/// Whether the request shows as waiting for an answer from a client.
+fn takes_answers(
+    projection: &ThreadProjection,
+    request_id: &kiln_protocol::ids::RuntimeRequestId,
+) -> bool {
+    use kiln_protocol::orchestration::{ResponseCapability, RuntimeRequestStatus};
+    projection.runtime_requests.iter().any(|request| {
+        request.id == *request_id
+            && request.status == RuntimeRequestStatus::Pending
+            && matches!(request.response_capability, ResponseCapability::Live { .. })
+    })
 }
