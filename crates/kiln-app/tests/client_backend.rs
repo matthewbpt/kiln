@@ -1,11 +1,19 @@
 //! `ClientBackend` against in-process t3-servers: the embedded "Local" one, then a second
 //! server added through the dialog's command and removed again.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use kiln_app::backend::Backend as _;
+use kiln_app::client::ClientBackend;
 use kiln_app::launch::{LaunchOptions, launch};
 use kiln_app::model::*;
+use kiln_client::connection::WsConnector;
+use kiln_client::credentials::FileCredentialStore;
+use kiln_client::pairing::{ClientIdentity, PairingTarget};
+use kiln_client::registry::EnvironmentRegistry;
+use kiln_client::supervisor::BackoffPolicy;
+use kiln_protocol::auth::AuthScope;
 use kiln_server::auth::{PairingOptions, issue_pairing_credential};
 use kiln_server::{App, ServerOptions};
 
@@ -182,6 +190,97 @@ async fn a_late_subscriber_receives_scheduled_tasks_and_access_requests() {
     both(&late, "late").await;
 
     launched.shutdown().await;
+}
+
+/// The switch moves before the server answers, so a refusal has to put it back: the watcher only
+/// has the value it already sent. The refusal is real: this window's session may read access
+/// requests but not change them.
+#[tokio::test]
+async fn a_refused_allow_access_requests_change_puts_the_switch_back() {
+    let server_home = tempfile::tempdir().unwrap();
+    let mut options = ServerOptions::new(server_home.path().to_path_buf());
+    options.host = "127.0.0.1".into();
+    options.port = 0;
+    let app = App::open(options).unwrap();
+    let providers = app.default_registry();
+    let server = within("starting the server", app.serve(providers))
+        .await
+        .unwrap();
+    let code = issue_pairing_credential(
+        server_home.path(),
+        PairingOptions {
+            scopes: Some(vec![AuthScope::OrchestrationRead, AuthScope::AccessRead]),
+            ..PairingOptions::default()
+        },
+    )
+    .unwrap()
+    .credential;
+
+    let client_home = tempfile::tempdir().unwrap();
+    let registry = Arc::new(EnvironmentRegistry::new(
+        Arc::new(FileCredentialStore::new(client_home.path().to_path_buf())),
+        Arc::new(WsConnector::default()),
+        BackoffPolicy::default(),
+    ));
+    let target =
+        PairingTarget::from_host_and_code(&server.local_addr().to_string(), &code).unwrap();
+    let paired = registry
+        .pair(&target, &ClientIdentity::default())
+        .await
+        .unwrap();
+    // Named as this computer's own server, which is the one access requests are read from.
+    let backend = ClientBackend::new(
+        tokio::runtime::Handle::current(),
+        registry.clone(),
+        Some(paired.record().environment_id),
+    );
+    let rx = backend.subscribe();
+    let held = next(&rx, |u| match u {
+        Update::AccessRequestsChanged(requests) => Some(requests.clone()),
+        _ => None,
+    })
+    .await;
+
+    let mut window = AppState::default();
+    window.apply(Update::AccessRequestsChanged(held.clone()));
+    backend.execute(window.set_access_requests_enabled(!held.enabled));
+    assert_eq!(window.access_requests().enabled, !held.enabled);
+
+    let error = next(&rx, |u| match u {
+        Update::ActionFailed { message } => Some(message.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(
+        error.starts_with("Could not change Allow access requests: "),
+        "{error}"
+    );
+    let back = next(&rx, |u| match u {
+        Update::AccessRequestsChanged(requests) => Some(requests.clone()),
+        _ => None,
+    })
+    .await;
+    window.apply(Update::AccessRequestsChanged(back));
+    assert_eq!(window.access_requests(), &held);
+
+    // With no server to ask, the switch goes back the same way.
+    registry.remove(&paired.record().environment_id).unwrap();
+    backend.execute(window.set_access_requests_enabled(!held.enabled));
+    let error = next(&rx, |u| match u {
+        Update::ActionFailed { message } => Some(message.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(error, "This computer's server is not running.");
+    let back = next(&rx, |u| match u {
+        Update::AccessRequestsChanged(requests) => Some(requests.clone()),
+        _ => None,
+    })
+    .await;
+    window.apply(Update::AccessRequestsChanged(back));
+    assert_eq!(window.access_requests(), &held);
+
+    server.shutdown().await;
 }
 
 #[tokio::test]
