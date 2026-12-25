@@ -324,3 +324,19 @@ fn an_archived_threads_cli_is_not_offered_to_be_resumed() {
     s.archive_thread(&id);
     assert!(!s.can_resume_cli(&id, exited));
 }
+
+#[test]
+fn a_subagent_that_outlives_the_turn_is_work_that_ends_with_the_cli() {
+    let (mut s, id) = opened("kiln");
+    s.apply(Update::SurfaceLoaded {
+        thread_id: id.clone(),
+        surface: Some(Surface::Terminal),
+    });
+    for (running, asks) in [(Some(1), true), (Some(0), false)] {
+        let mut thread = shell(&id, "p");
+        thread.activity.running_subagent_count = running;
+        s.apply(Update::ThreadUpserted(thread));
+        let archive = ConfirmedAction::ArchiveThread(id.clone());
+        assert_eq!(s.requires_confirmation(&archive), asks, "{running:?}");
+    }
+}

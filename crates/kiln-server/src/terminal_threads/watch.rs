@@ -58,6 +58,7 @@ impl Watch {
                     self.launch.observe(|reader| reader.settled());
                 }
                 _ = poll.tick() => {
+                    self.launch.observe(|reader| reader.check());
                     let path = match self.launch.wanted() {
                         Wanted::Nothing => None,
                         Wanted::File(path) => Some(path),

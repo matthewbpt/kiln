@@ -472,6 +472,7 @@ fn working(cx: &mut TestAppContext, pushed: &Pushed, workspace: &Entity<Workspac
     });
     shell.activity.run_active = on;
     shell.has_pending_approval = false;
+    shell.activity.running_subagent_count = None;
     shell.session = on.then_some(kiln_app::model::SessionStatus::Running);
     push(cx, pushed, Update::ThreadUpserted(shell));
 }
