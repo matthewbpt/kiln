@@ -19,10 +19,23 @@ const DEADLINE: Duration = Duration::from_secs(20);
 /// A server whose Claude is the stand-in, with one project (`project-1`) in a git repository.
 pub struct ClaudeCli {
     pub harness: Harness,
+    pub machine: Machine,
+}
+
+/// What is there whether or not a server runs.
+pub struct Machine {
     pub repo: tempfile::TempDir,
     /// The instance's `CLAUDE_CONFIG_DIR`.
     pub config: tempfile::TempDir,
     launches: tempfile::TempDir,
+}
+
+impl std::ops::Deref for ClaudeCli {
+    type Target = Machine;
+
+    fn deref(&self) -> &Machine {
+        &self.machine
+    }
 }
 
 /// One launch of the CLI.
@@ -66,9 +79,11 @@ impl ClaudeCli {
             .await;
         ClaudeCli {
             harness,
-            repo,
-            config,
-            launches,
+            machine: Machine {
+                repo,
+                config,
+                launches,
+            },
         }
     }
 
@@ -102,13 +117,48 @@ impl ClaudeCli {
 
     /// Stops the server and starts it again on the same home.
     pub async fn restart(self) -> Self {
-        let home = self.harness.stop().await;
-        ClaudeCli {
-            harness: Self::serve(home, |_| {}).await,
-            ..self
-        }
+        let (home, machine) = self.stop().await;
+        Self::again(home, machine, |_| {}).await
     }
 
+    pub async fn stop(self) -> (tempfile::TempDir, Machine) {
+        (self.harness.stop().await, self.machine)
+    }
+
+    /// Serves a home that an earlier one had.
+    pub async fn again(
+        home: tempfile::TempDir,
+        machine: Machine,
+        tweak: impl FnOnce(&mut ServerOptions),
+    ) -> Self {
+        let harness = Self::serve(home, tweak).await;
+        ClaudeCli { harness, machine }
+    }
+
+    /// Creates a Terminal thread with `extra` over a plain launch, and returns the answer.
+    pub async fn create(&self, rpc: &mut Rpc, command_id: &str, extra: Value) -> Value {
+        rpc.ok(
+            "kiln.terminalThreads.launch",
+            launch_input(command_id, extra),
+        )
+        .await
+    }
+
+    /// Attaches to the thread's CLI and returns the stream with its snapshot.
+    pub async fn attach(&self, rpc: &mut Rpc, thread_id: &str) -> (u64, Value) {
+        let stream = rpc
+            .subscribe(
+                "terminal.attach",
+                json!({"threadId": thread_id, "terminalId": AGENT_TERMINAL_ID,
+                       "cwd": "/", "restartIfNotRunning": true}),
+            )
+            .await;
+        let snapshot = rpc.next(stream).await["snapshot"].clone();
+        (stream, snapshot)
+    }
+}
+
+impl Machine {
     fn launched(&self) -> Vec<Launch> {
         (1..)
             .map(|n: u32| self.launches.path().join(n.to_string()))
@@ -145,33 +195,11 @@ impl ClaudeCli {
         }
     }
 
-    /// Creates a Terminal thread with `extra` over a plain launch, and returns the answer.
-    pub async fn create(&self, rpc: &mut Rpc, command_id: &str, extra: Value) -> Value {
-        rpc.ok(
-            "kiln.terminalThreads.launch",
-            launch_input(command_id, extra),
-        )
-        .await
-    }
-
     /// Has Claude keep a transcript of the session, as it does from the first prompt on.
     pub fn save_session(&self, session_id: &str) {
         let project = self.config.path().join("projects").join("-work-repo");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join(format!("{session_id}.jsonl")), "{}\n").unwrap();
-    }
-
-    /// Attaches to the thread's CLI and returns the stream with its snapshot.
-    pub async fn attach(&self, rpc: &mut Rpc, thread_id: &str) -> (u64, Value) {
-        let stream = rpc
-            .subscribe(
-                "terminal.attach",
-                json!({"threadId": thread_id, "terminalId": AGENT_TERMINAL_ID,
-                       "cwd": "/", "restartIfNotRunning": true}),
-            )
-            .await;
-        let snapshot = rpc.next(stream).await["snapshot"].clone();
-        (stream, snapshot)
     }
 }
 

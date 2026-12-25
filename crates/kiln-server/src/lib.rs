@@ -201,6 +201,9 @@ pub struct ServerOptions {
     pub terminal_hook_hold: Duration,
     /// How long a Terminal thread's CLI has to stop a turn before the user is told it did not.
     pub terminal_stop_limit: Duration,
+    /// After a restart, how long the CLI of a Terminal thread is taken to be starting: only a few
+    /// start at the same time.
+    pub terminal_reopen_pause: Duration,
     /// The environment terminal shells start from. `None`: the server's own.
     pub terminal_env: Option<Vec<(String, String)>>,
     /// The transcripts `server.getUsageSummary` reads. `None`: the user's own.
@@ -243,6 +246,7 @@ impl ServerOptions {
             settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
             terminal_hook_hold: terminal_threads::HOLD,
             terminal_stop_limit: terminal_threads::STOP_LIMIT,
+            terminal_reopen_pause: terminal_threads::REOPEN_PAUSE,
             terminal_env: None,
             usage_roots: None,
             session_env: None,
@@ -706,6 +710,12 @@ impl App {
         );
         workers.extend(self.scheduled_tasks.spawn(self.state.shutdown.clone()));
         workers.push(self.telegram.spawn(self.state.shutdown.clone()));
+        // Recovery is done, so none of them is still in its conversation.
+        workers.push(terminal_threads::reopen_clis(
+            orchestrator.clone(),
+            self.options.terminal_reopen_pause,
+            self.state.shutdown.clone(),
+        ));
         orchestrator.wake_effects();
         // Tasks that were waiting on another environment when the last run stopped.
         self.peer.remote_delegation().resume().await;

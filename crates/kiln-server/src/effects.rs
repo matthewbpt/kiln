@@ -357,7 +357,13 @@ async fn interrupt_orphaned_runs(
         };
         match orchestrator.ingest(&thread.id, input).await {
             Ok(()) => {
-                tracing::info!(thread = %thread.id, run = %run_id, "interrupted an orphaned run")
+                tracing::info!(thread = %thread.id, run = %run_id, "interrupted an orphaned run");
+                if crate::terminal_threads::is_terminal(orchestrator, &thread.id)
+                    .await
+                    .unwrap_or(false)
+                {
+                    crate::terminal_threads::cut_short(orchestrator, &thread.id, &run_id).await;
+                }
             }
             Err(error) => {
                 tracing::warn!(thread = %thread.id, %error, "could not interrupt an orphaned run")

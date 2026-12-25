@@ -361,20 +361,54 @@ impl Supervisor {
             .await
             .unwrap_or(0)
     }
+
+    /// Whether recorded processes run that this supervisor does not look after: those of another
+    /// server that still runs, or that [`Supervisor::recover`] could not end.
+    pub async fn others_running(&self) -> bool {
+        let supervisor = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let inner = &supervisor.inner;
+            let recorded = inner.registry.as_deref().map(entries).unwrap_or_default();
+            // After reading the records: one of ours is written before it is counted as live.
+            let ours: Vec<_> = inner
+                .state()
+                .live
+                .values()
+                .map(|l| l.record.clone())
+                .collect();
+            recorded.into_iter().any(|(path, entry)| {
+                entry.is_some_and(|entry| entry.process.matches_live_process())
+                    && !ours.contains(&Some(path))
+            })
+        })
+        .await
+        .unwrap_or(false)
+    }
+}
+
+/// The records in `registry`; `None` for one that cannot be read.
+fn entries(registry: &std::path::Path) -> Vec<(PathBuf, Option<Entry>)> {
+    let Ok(files) = std::fs::read_dir(registry) else {
+        return Vec::new();
+    };
+    files
+        .filter_map(|file| Some(file.ok()?.path()))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .map(|path| {
+            let entry = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            (path, entry)
+        })
+        .collect()
 }
 
 fn recover(registry: &std::path::Path) -> usize {
-    let Ok(files) = std::fs::read_dir(registry) else {
-        return 0;
-    };
     let mut survivors = Vec::new();
-    for path in files.filter_map(|file| Some(file.ok()?.path())) {
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
-        let entry: Option<Entry> = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    for (path, entry) in entries(registry) {
         let Some(Entry {
             owner,
             process,

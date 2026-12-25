@@ -65,15 +65,27 @@ pub(super) fn launch_spec(
     if let Some(prompt) = &input.first_prompt {
         args.extend(["--".to_owned(), prompt.clone()]);
     }
+    let env = config
+        .env
+        .iter()
+        .filter(|(name, _)| name != GO_ON_BY_ITSELF);
     Ok(LaunchSpec {
         program: config.binary_path.clone(),
         args,
         cwd: input.cwd.clone(),
-        env: config.env.clone(),
-        env_remove: OUTER_SESSION.map(str::to_owned).to_vec(),
+        env: env.cloned().collect(),
+        env_remove: OUTER_SESSION
+            .into_iter()
+            .chain([GO_ON_BY_ITSELF])
+            .map(str::to_owned)
+            .collect(),
         socket: None,
     })
 }
+
+/// Has Claude go on by itself with a turn that was cut off, and so run its last command again.
+/// After a restart of Kiln that is for the user to say.
+const GO_ON_BY_ITSELF: &str = "CLAUDE_CODE_RESUME_INTERRUPTED_TURN";
 
 /// Settings for this launch only; the user's own files are left alone. `settings` are those the
 /// instance's arguments name: Claude takes the last `--settings` alone, so theirs are joined with

@@ -18,6 +18,7 @@ use crate::sessions::{interaction_mode, mcp_grant, provider_model_selection, run
 use crate::terminal::AgentLaunch;
 
 use super::recording::{self, Unfinished};
+use super::reopen;
 
 /// What clients call the terminal.
 const LABEL: &str = "Claude Code";
@@ -167,7 +168,9 @@ pub(super) async fn start(
     if let Some(titles) = run.titles() {
         recording.watch(titles, instance_id.to_owned(), session_id);
     }
+    reopen::set_meant_to_run(orchestrator, thread_id, true).await;
     let thread_id = thread_id.clone();
+    let orchestrator = orchestrator.clone();
     let launch = recordings.launched(&thread_id);
     let mut running = recordings.running();
     while running.try_join_next().is_some() {}
@@ -175,8 +178,13 @@ pub(super) async fn start(
         let exit = run.exited().await;
         tracing::info!(%thread_id, ?exit, "a Terminal thread's CLI ended");
         drop((files, token));
-        recording.finish(exit).await;
+        let undecided = reopen::ended(&orchestrator, &thread_id, exit).await;
+        let recordings = &orchestrator.inner.recordings;
+        recording.finish(exit, recordings.stopping()).await;
         drop(launch);
+        if undecided && let Some(stopping) = recordings.until_stopping() {
+            reopen::ended_by_signal(&orchestrator, &thread_id, stopping).await;
+        }
     });
     Ok(())
 }

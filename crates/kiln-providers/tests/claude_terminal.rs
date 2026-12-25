@@ -43,7 +43,10 @@ async fn launch_with(input: &TerminalLaunch, args: &[&str]) -> Result<LaunchSpec
         .create(InstanceConfig {
             instance_id: "claudeAgent".into(),
             binary_path: Some("/opt/claude".into()),
-            env: vec![("CLAUDE_CODE_ENTRYPOINT".into(), "mine".into())],
+            env: vec![
+                ("CLAUDE_CODE_ENTRYPOINT".into(), "mine".into()),
+                ("CLAUDE_CODE_RESUME_INTERRUPTED_TURN".into(), "1".into()),
+            ],
             launch_args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             ..Default::default()
         })
@@ -155,7 +158,14 @@ async fn a_new_session_in_full_access() {
         ]
     );
     // Kiln may itself run inside a Claude Code session; what the instance sets stays.
-    assert_eq!(spec.env_remove, ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"]);
+    assert_eq!(
+        spec.env_remove,
+        [
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_RESUME_INTERRUPTED_TURN"
+        ]
+    );
     assert_eq!(
         spec.env,
         [("CLAUDE_CODE_ENTRYPOINT".to_owned(), "mine".to_owned())]

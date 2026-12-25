@@ -132,6 +132,7 @@ fn commit_in_tx(conn: &Connection, commit: &Commit, now: &str) -> Result<Committ
     for event in &commit.events {
         let sequence = log::append(conn, event, command_id)?;
         projection::apply(conn, event, &mut touched)?;
+        terminal_threads::apply(conn, event)?;
         logged.push(LoggedEvent {
             sequence,
             command_id: command_id.cloned(),

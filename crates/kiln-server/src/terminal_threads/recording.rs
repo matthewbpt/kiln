@@ -39,6 +39,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use super::reopen;
 use super::watch::Watch;
 use crate::effects;
 use crate::orchestrator::{EventMapper, Orchestrator};
@@ -111,6 +112,8 @@ struct Endpoint {
     url: String,
     hold: Duration,
     stop_limit: Duration,
+    /// The server's shutdown.
+    stopping: watch::Receiver<bool>,
 }
 
 type TokenHash = [u8; 32];
@@ -130,6 +133,10 @@ enum Work {
     NotStopped {
         provider_turn_id: String,
         limit: Duration,
+    },
+    /// Kiln's own end interrupted this turn, which is recorded as over.
+    CutShort {
+        provider_turn_id: String,
     },
 }
 
@@ -161,6 +168,15 @@ impl Recordings {
             .get(thread_id)
             .filter(|launch| !launch.finished())
             .cloned()
+    }
+
+    /// Whether the server is shutting down.
+    pub(super) fn stopping(&self) -> bool {
+        self.until_stopping().is_some_and(|stop| *stop.borrow())
+    }
+
+    pub(super) fn until_stopping(&self) -> Option<watch::Receiver<bool>> {
+        Some(self.endpoint.get()?.stopping.clone())
     }
 
     fn of_token(&self, headers: &HeaderMap) -> Option<Arc<Launch>> {
@@ -271,6 +287,7 @@ pub(crate) async fn serve(
         url,
         hold,
         stop_limit,
+        stopping: stopping.clone(),
     });
     let router = Router::new()
         .route(PATH, post(hook))
@@ -343,6 +360,7 @@ pub(super) fn begin(
         url,
         hold,
         stop_limit,
+        stopping: _,
     } = recordings
         .endpoint
         .get()
@@ -421,9 +439,10 @@ impl Recording {
         self.watch.spawn(watch.run());
     }
 
-    /// The CLI is gone: ends what it left open, and returns once that is stored.
-    pub(super) async fn finish(self, exit: AgentExit) {
-        let crashed = !matches!(
+    /// The CLI is gone: ends what it left open, and returns once that is stored. `stopping`: so
+    /// is Kiln.
+    pub(super) async fn finish(self, exit: AgentExit, stopping: bool) {
+        let ordinary = matches!(
             exit,
             AgentExit::Stopped | AgentExit::Exited { code: 0, signal: 0 }
         );
@@ -437,7 +456,15 @@ impl Recording {
         } = self;
         drop(accepted);
         watch.shutdown().await;
-        launch.observe(|reader| reader.exited(crashed));
+        let mut open = None;
+        launch.observe(|reader| {
+            let steps = reader.exited(!ordinary && !stopping);
+            open = steps.iter().find_map(ended_turn);
+            steps
+        });
+        if stopping && let Some(provider_turn_id) = open {
+            let _ = launch.work.send(Work::CutShort { provider_turn_id });
+        }
         // The queue then has no more senders, so the recorder ends once it is empty.
         drop(launch);
         let _ = recorder.await;
@@ -447,6 +474,17 @@ impl Recording {
 impl Drop for Accepted {
     fn drop(&mut self) {
         self.orchestrator.inner.recordings.revoke(&self.token);
+    }
+}
+
+/// The turn that `step` ends.
+fn ended_turn(step: &Step) -> Option<String> {
+    match step {
+        Step::Event(event) => match &**event {
+            ProviderEvent::TurnTerminal(end) => Some(end.provider_turn_id.clone()),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -484,6 +522,12 @@ impl Recorder {
                 } => {
                     if let Err(error) = self.not_stopped(&provider_turn_id, limit).await {
                         tracing::warn!(thread_id = %self.thread_id, %error, "a stop that failed was not recorded");
+                    }
+                    continue;
+                }
+                Work::CutShort { provider_turn_id } => {
+                    if let Some(run) = self.mapper.run_of(&provider_turn_id) {
+                        reopen::cut_short(&self.orchestrator, &self.thread_id, &run).await;
                     }
                     continue;
                 }

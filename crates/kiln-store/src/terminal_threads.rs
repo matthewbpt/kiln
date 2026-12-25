@@ -5,14 +5,23 @@
 use std::collections::HashSet;
 
 use kiln_protocol::ids::ThreadId;
+use kiln_protocol::orchestration::{EventBody, ThreadChange};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::{Result, Store};
+use crate::{NewEvent, Result, Store};
 
 pub(crate) const MIGRATION: &str = "
 CREATE TABLE IF NOT EXISTS terminal_threads (
   thread_id TEXT PRIMARY KEY,
   native_session_id TEXT NOT NULL
+);
+";
+
+/// The threads whose CLI is meant to be running, in the order they became so.
+pub(crate) const MEANT_TO_RUN_MIGRATION: &str = "
+CREATE TABLE IF NOT EXISTS terminal_threads_meant_to_run (
+  id INTEGER PRIMARY KEY,
+  thread_id TEXT NOT NULL UNIQUE
 );
 ";
 
@@ -31,7 +40,45 @@ pub(crate) fn insert(conn: &Connection, thread: &TerminalThread) -> Result<()> {
     Ok(())
 }
 
+/// The CLI of a thread that is archived or deleted is not started again.
+pub(crate) fn apply(conn: &Connection, event: &NewEvent) -> Result<()> {
+    if let NewEvent::Thread(event) = event
+        && let EventBody::ThreadChanged(ThreadChange::Archived | ThreadChange::Deleted, thread) =
+            &event.body
+    {
+        set_meant_to_run(conn, &thread.id, false)?;
+    }
+    Ok(())
+}
+
+fn set_meant_to_run(conn: &Connection, thread_id: &ThreadId, on: bool) -> Result<()> {
+    conn.execute(
+        if on {
+            "INSERT INTO terminal_threads_meant_to_run (thread_id) VALUES (?1)
+             ON CONFLICT (thread_id) DO NOTHING"
+        } else {
+            "DELETE FROM terminal_threads_meant_to_run WHERE thread_id = ?1"
+        },
+        params![thread_id.as_str()],
+    )?;
+    Ok(())
+}
+
 impl Store {
+    /// The threads whose CLI is meant to be running, also after a restart; the newest first.
+    pub fn terminals_meant_to_run(&self) -> Result<Vec<ThreadId>> {
+        self.read(|conn| {
+            let mut found = conn
+                .prepare("SELECT thread_id FROM terminal_threads_meant_to_run ORDER BY id DESC")?;
+            let ids = found.query_map([], |row| Ok(ThreadId::new(row.get::<_, String>(0)?)))?;
+            Ok(ids.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn set_terminal_meant_to_run(&self, thread_id: &ThreadId, on: bool) -> Result<()> {
+        self.write(|conn| set_meant_to_run(conn, thread_id, on))
+    }
+
     /// Every Terminal thread.
     pub fn terminal_ids(&self) -> Result<HashSet<ThreadId>> {
         self.read(|conn| {
