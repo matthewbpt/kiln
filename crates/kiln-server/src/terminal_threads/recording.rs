@@ -26,7 +26,7 @@ use kiln_protocol::orchestration::{
     AppThread, MessageDispatch, NativeRefStrength, ProviderRef, ProviderSessionStatus, Run,
     ThreadProjection,
 };
-use kiln_providers::claude::hooks::{HookReader, Step, Wanted};
+use kiln_providers::claude::hooks::{HookReader, SessionChange, Step, Wanted};
 use kiln_providers::events::ProviderEvent;
 use kiln_providers::provider::{HookEndpoint, ProviderInstance};
 use kiln_store::NewEvent;
@@ -48,6 +48,14 @@ const NOT_REPORTING: &str = "Kiln can't follow this thread: Claude Code is runni
 don't reach Kiln. The CLI works as usual, but its prompts, replies, status and changes aren't \
 recorded here. A setting may turn hooks off, such as disableAllHooks, allowManagedHooksOnly or \
 allowedHttpHookUrls, or --bare in the provider's launch arguments.";
+
+/// Shown when the CLI goes on in another conversation.
+const CLEARED: &str = "The conversation was cleared in Claude Code (/clear). This thread goes on \
+with the new one: Claude no longer knows what is above.";
+const RESUMED: &str = "Another conversation was opened in Claude Code (/resume). This thread goes on \
+with that one, which may not include what is above. Turns it had elsewhere aren't shown here.";
+const MOVED: &str =
+    "Claude Code went on in another conversation. This thread goes on with that one.";
 
 /// The longest a hook that begins a turn is kept waiting, by default.
 pub(crate) const HOLD: Duration = Duration::from_secs(8);
@@ -247,13 +255,14 @@ pub(super) struct Recording {
     recorder: tokio::task::JoinHandle<()>,
 }
 
-/// Prepares to record a launch of the thread's CLI in `cwd`.
+/// Prepares to record a launch of the thread's CLI in `cwd`, in its conversation `native_session`.
 pub(super) fn begin(
     orchestrator: &Orchestrator,
     thread: &AppThread,
     driver: &str,
     instance: Arc<dyn ProviderInstance>,
     cwd: PathBuf,
+    native_session: &str,
 ) -> Result<(Recording, HookEndpoint), String> {
     let recordings = &orchestrator.inner.recordings;
     let (url, hold) = recordings
@@ -267,7 +276,10 @@ pub(super) fn begin(
     let token = hash(authorization_header.as_bytes());
     let (work, queue) = mpsc::unbounded_channel();
     let launch = Arc::new(Launch {
-        reader: Mutex::new(HookReader::new(chrono::Utc::now())),
+        reader: Mutex::new(HookReader::new(
+            chrono::Utc::now(),
+            native_session.to_owned(),
+        )),
         work,
     });
     let session_id =
@@ -402,10 +414,21 @@ impl Recorder {
                 let run = run.ok_or("the turn it joins was not recorded")?;
                 self.typed(&text, Some(run)).await.map(drop)
             }
-            Step::NotReporting => {
-                self.ingest(ProviderInput::ThreadNotice {
-                    id: format!("cli-not-reporting:{}", uuid::Uuid::new_v4()).into(),
-                    message: NOT_REPORTING.into(),
+            Step::NotReporting => self.notice(NOT_REPORTING).await,
+            Step::SessionChanged {
+                native_thread_id,
+                why,
+            } => {
+                // First, as it is what a later launch resumes.
+                let id = self.thread_id.clone();
+                self.orchestrator
+                    .blocking(move |store| store.set_terminal_session(&id, &native_thread_id))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                self.notice(match why {
+                    SessionChange::Cleared => CLEARED,
+                    SessionChange::Resumed => RESUMED,
+                    SessionChange::Other => MOVED,
                 })
                 .await
             }
@@ -428,6 +451,15 @@ impl Recorder {
                 Ok(())
             }
         }
+    }
+
+    /// Warns about the thread as a whole.
+    async fn notice(&self, message: &str) -> Result<(), String> {
+        self.ingest(ProviderInput::ThreadNotice {
+            id: format!("cli-notice:{}", uuid::Uuid::new_v4()).into(),
+            message: message.into(),
+        })
+        .await
     }
 
     async fn ingest(&self, input: ProviderInput) -> Result<(), String> {

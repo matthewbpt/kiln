@@ -561,7 +561,11 @@ Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own
   up after `Stop` as a new turn with a new id and no `UserPromptSubmit`; several are joined into one.
 - Another `Stop` hook can make Claude go on: same `prompt_id`, and the later `Stop` has `stop_hook_active: true`.
 - `/compact` fires only `PreCompact` and `PostCompact`, plus the `SubagentStop` of a hidden helper. `/clear` fires `SessionEnd` with reason
-  `clear`; the process stays and the next prompt has a new `session_id`.
+  `clear`; the process stays and the next prompt has a new `session_id`. `/resume <id>` does the same with reason `resume`.
+- Leaving with `/exit` fires `SessionEnd` with the session the CLI was in then, so it names a new one even if no prompt followed.
+  SIGTERM and SIGHUP fire it too (reason `other`).
+- `<id>.jsonl` exists from a session's first prompt on, or from the `/clear` that began it. Without it `--resume <id>` exits 1 ("No
+  conversation found") and `--session-id <id>` works; with it `--session-id <id>` exits 1 ("already in use"). `--resume` keeps the id.
 - A refused connection costs no time; a server that hangs costs each hook its `timeout`, then the CLI goes on.
 - The CLI shows a hook's response body after `/compact`, so answer without one.
 - Esc and Ctrl-C fire no hook, and nor does refusing a permission or a question. The transcript (`transcript_path` in each

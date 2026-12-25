@@ -588,7 +588,7 @@ impl Backend for DemoBackend {
                 }
             }
             // The demo runs no CLIs, so no thread runs in one.
-            Command::LoadSurface { .. } => {}
+            Command::LoadSurface { .. } | Command::ResumeCli { .. } => {}
             // The demo has no server whose providers could change.
             Command::SetTextGenerationModel { .. }
             | Command::MutateProviderInstance { .. }

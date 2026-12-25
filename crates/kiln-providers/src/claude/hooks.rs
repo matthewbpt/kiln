@@ -78,8 +78,24 @@ pub enum Step {
         text: String,
     },
     Event(Box<ProviderEvent>),
+    /// The CLI went on in another conversation, which steps after this one are about.
+    SessionChanged {
+        native_thread_id: String,
+        why: SessionChange,
+    },
     /// The CLI is used, but its hooks do not reach Kiln: nothing of it can be recorded.
     NotReporting,
+}
+
+/// Why the CLI is in another conversation than before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionChange {
+    /// `/clear`: a new one, which knows nothing of the last.
+    Cleared,
+    /// `/resume`: one from before.
+    Resumed,
+    /// Claude did not say.
+    Other,
 }
 
 /// The transcript whose new rows [`HookReader::transcript`] has a use for.
@@ -112,6 +128,10 @@ struct Turn {
 /// Follows one launch of the CLI through its hooks.
 pub struct HookReader {
     launched: DateTime<Utc>,
+    /// The conversation the CLI is in.
+    session_id: String,
+    /// Why it last left one, as its `SessionEnd` hook says.
+    left: SessionChange,
     /// A hook has arrived.
     heard: bool,
     /// Kiln was told that none do.
@@ -144,9 +164,12 @@ fn shows_working(title: &str) -> Option<bool> {
 }
 
 impl HookReader {
-    pub fn new(launched: DateTime<Utc>) -> Self {
+    /// Follows a CLI started at `launched` in the conversation `session_id`.
+    pub fn new(launched: DateTime<Utc>, session_id: String) -> Self {
         HookReader {
             launched,
+            session_id,
+            left: SessionChange::Other,
             heard: false,
             told: false,
             transcript: None,
@@ -235,6 +258,7 @@ impl HookReader {
         if let Some(path) = payload["transcript_path"].as_str() {
             self.transcript = Some(path.into());
         }
+        self.follow_session(payload, &mut out);
         let manual = payload["trigger"] == "manual";
         match payload["hook_event_name"].as_str().unwrap_or_default() {
             "UserPromptSubmit" => {
@@ -317,12 +341,28 @@ impl HookReader {
             }
             // Also `/clear` and `/resume`, after which the CLI goes on with another session.
             "SessionEnd" => {
+                self.left = match payload["reason"].as_str() {
+                    Some("clear") => SessionChange::Cleared,
+                    Some("resume") => SessionChange::Resumed,
+                    _ => SessionChange::Other,
+                };
                 self.queued.clear();
                 self.end(TurnStatus::Interrupted, None, &mut out);
             }
             _ => {}
         }
         out
+    }
+
+    /// `/clear` and `/resume` are only seen in the next hook, which may be that of the exit.
+    fn follow_session(&mut self, payload: &Value, out: &mut Vec<Step>) {
+        if let Some(id) = text(payload, "session_id").filter(|id| *id != self.session_id) {
+            self.session_id.clone_from(&id);
+            out.push(Step::SessionChanged {
+                native_thread_id: id,
+                why: std::mem::replace(&mut self.left, SessionChange::Other),
+            });
+        }
     }
 
     /// The CLI is gone. `crashed`: neither the user nor Kiln ended it.

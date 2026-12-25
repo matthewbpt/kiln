@@ -16,7 +16,7 @@ use super::Workspace;
 use super::linked::read_only_composer_bar;
 use super::terminal_pane::{PaneEvent, TerminalPane};
 use crate::backend::TerminalRequest;
-use crate::model::{Surface, ThreadId};
+use crate::model::{CliStatus, Surface, ThreadId};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 /// A Terminal thread's CLI, as this window shows it.
@@ -256,7 +256,13 @@ impl Workspace {
             TerminalPane::new_remote(started, link, appearance, window, cx).without_add_to_chat()
         });
         // Ended or not, it stays: its last output and why it ended are worth reading.
-        let subscription = cx.subscribe(&pane, |_, _, _: &PaneEvent, cx| cx.notify());
+        let id = thread.clone();
+        let subscription = cx.subscribe(&pane, move |this, pane, _: &PaneEvent, cx| {
+            if pane.read(cx).status() == CliStatus::Running {
+                this.state.cli_runs(&id);
+            }
+            cx.notify();
+        });
         self.agents.insert(
             thread.clone(),
             AgentTerminal {
@@ -276,6 +282,7 @@ impl Workspace {
         let agent = self.agents.get(thread);
         let status = agent.map_or_else(Default::default, |agent| agent.pane.read(cx).status());
         let notice = self.state.cli_notice(thread, status);
+        let resume = self.state.can_resume_cli(thread, status);
         div()
             .flex()
             .flex_col()
@@ -297,10 +304,6 @@ impl Workspace {
             )
             .children(notice.map(|notice| {
                 div()
-                    .id("cli-notice")
-                    .test_support()
-                    .role(Role::Status)
-                    .aria_label(notice.clone())
                     .flex()
                     .flex_none()
                     .items_center()
@@ -312,8 +315,37 @@ impl Workspace {
                     .text_sm()
                     .text_color(tokens.muted_foreground)
                     .child(Icon::new(IconName::Info).small().flex_none())
-                    .child(div().flex_1().min_w_0().child(notice))
+                    .child(
+                        div()
+                            .id("cli-notice")
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label(notice.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .child(notice),
+                    )
+                    .children(resume.then(|| {
+                        Button::new("resume-cli")
+                            .primary()
+                            .small()
+                            .label("Resume")
+                            .accessibility_label("Resume")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.resume_cli(window, cx)),
+                            )
+                    }))
             }))
+    }
+
+    /// Starts the open thread's CLI again, which then takes the keys.
+    fn resume_cli(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(thread) = self.state.selected().cloned() {
+            let command = self.state.resume_cli(&thread);
+            self.execute(command);
+            self.focus_main(window, cx);
+            cx.notify();
+        }
     }
 
     /// Stands where the composer would under a Terminal thread's conversation.

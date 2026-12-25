@@ -2338,6 +2338,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
         | Command::LoadSurface { .. }
+        | Command::ResumeCli { .. }
         | Command::LoadAttachment { .. }
         | Command::LoadIssue { .. }
         | Command::SaveScheduledTask { .. }

@@ -1101,6 +1101,8 @@ impl Workspace {
         let card = div()
             .id("confirm-dialog")
             .test_support()
+            .role(Role::AlertDialog)
+            .aria_label(format!("{} {}", prompt.title, prompt.detail.join(" ")))
             .flex()
             .flex_col()
             .gap_2()

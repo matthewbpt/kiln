@@ -271,3 +271,56 @@ fn an_exit_before_the_first_prompt_explains_the_trust_question() {
     let notice = s.cli_notice(&id, refused).unwrap();
     assert_eq!(notice, "Claude Code has exited.");
 }
+
+#[test]
+fn a_working_thread_is_asked_about_unopened_and_asks_before_it_ends() {
+    let (mut s, open) = opened("kiln");
+    s.take_attachment_loads();
+    let id = ThreadId::new("unopened");
+    let mut working = shell(&id, "p");
+    working.activity.run_active = true;
+    let mut codex = working.clone();
+    codex.id = ThreadId::new("codex");
+    codex.model = on("codex");
+    s.apply(Update::ThreadUpserted(codex));
+    s.apply(Update::ThreadUpserted(working));
+    let reads = s.take_attachment_loads();
+    let read = Command::LoadSurface {
+        thread_id: id.clone(),
+    };
+    assert_eq!(reads, [read], "not the one that can only be a Chat thread");
+    assert_eq!(surface_reads(&mut s), 0, "once");
+
+    // Until the server has said, it may be a Terminal thread.
+    let archive = ConfirmedAction::ArchiveThread(id.clone());
+    assert!(s.requires_confirmation(&archive));
+    s.apply(Update::SurfaceLoaded {
+        thread_id: id.clone(),
+        surface: Some(Surface::Chat),
+    });
+    assert!(!s.requires_confirmation(&archive), "as the settings say");
+    s.apply(Update::SurfaceLoaded {
+        thread_id: id.clone(),
+        surface: Some(Surface::Terminal),
+    });
+    assert!(s.requires_confirmation(&archive));
+    let mut never = s.confirmations();
+    never.thread_delete = false;
+    s.set_confirmations(never);
+    assert!(s.requires_confirmation(&ConfirmedAction::DeleteThread(id)));
+    assert!(!s.requires_confirmation(&ConfirmedAction::DeleteThread(open.clone())));
+    assert!(!s.requires_confirmation(&ConfirmedAction::ArchiveThread(open)));
+}
+
+#[test]
+fn an_archived_threads_cli_is_not_offered_to_be_resumed() {
+    let (mut s, id) = opened("kiln");
+    s.apply(Update::SurfaceLoaded {
+        thread_id: id.clone(),
+        surface: Some(Surface::Terminal),
+    });
+    let exited = CliStatus::Exited { failed: false };
+    assert!(s.can_resume_cli(&id, exited));
+    s.archive_thread(&id);
+    assert!(!s.can_resume_cli(&id, exited));
+}

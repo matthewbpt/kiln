@@ -134,6 +134,7 @@ pub(super) async fn start(
         &provider.driver,
         provider.instance.clone(),
         cwd.clone().into(),
+        &session_id,
     )?;
     let (mcp, token) = mcp_server(orchestrator, &thread).unzip();
     let spec = provider
