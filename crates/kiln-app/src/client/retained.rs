@@ -117,6 +117,14 @@ impl Retained {
         self.reassert(update)
     }
 
+    /// The held [`Update::AccessRequestsChanged`], to re-assert.
+    pub fn access_requests(&self) -> Option<&Update> {
+        self.values.get(&Key {
+            kind: Kind::AccessRequests,
+            environment: None,
+        })
+    }
+
     /// As [`Retained::publish`], for what a watcher says of `environment`: nothing once that is
     /// not admitted. A thread sent this way is kept whether or not its project is held.
     pub fn publish_from(&mut self, environment: &EnvironmentId, update: &Update) -> bool {
