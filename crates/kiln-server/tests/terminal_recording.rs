@@ -624,6 +624,86 @@ async fn a_cli_that_is_unused_or_reports_gets_no_notice() {
     assert_eq!(notices(&scene.after(1).await), [""; 0]);
 }
 
+/// Why a request of the CLI can't be answered from elsewhere.
+const ANSWER: &str = "This thread runs in the terminal. Open its terminal to answer.";
+
+/// The thread's requests as `(kind, status)`, in the order they were raised.
+fn requests(thread: &Value) -> Vec<(&str, &str)> {
+    let requests = thread["runtimeRequests"].as_array().unwrap();
+    requests
+        .iter()
+        .map(|request| {
+            (
+                request["kind"].as_str().unwrap(),
+                request["status"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_permission_request_waits_until_it_is_answered_in_the_terminal() {
+    let mut scene = Scene::start().await;
+    let hooks = scene.here(&recorded("permission"));
+    scene.play(&hooks[..3]).await;
+    let thread = scene
+        .when("asked", |thread| !requests(thread).is_empty())
+        .await;
+    assert_eq!(requests(&thread), [("command", "pending")]);
+    let request = &thread["runtimeRequests"][0];
+    assert_eq!(
+        request["responseCapability"],
+        json!({"type": "not_resumable", "reason": ANSWER})
+    );
+    let asked = items(&thread, "approval_request")[0];
+    assert_eq!(asked["prompt"], "touch a.txt && echo hi > b.txt");
+    // T3's clients show it beside the buttons they turn off.
+    assert_eq!(asked["reason"], ANSWER);
+    assert_eq!(asked["status"], "waiting");
+    let shell = scene.shell().await;
+    assert_eq!(shell["pendingRuntimeRequest"]["id"], request["id"]);
+
+    // Nobody can answer it from here.
+    for decision in ["accept", "decline"] {
+        let error = scene
+            .rpc
+            .call(
+                "orchestration.dispatchCommand",
+                json!({"type": "runtime-request.respond", "commandId": decision,
+                       "threadId": scene.thread, "requestId": request["id"],
+                       "decision": decision}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error["cause"][0]["error"]["message"], ANSWER);
+    }
+    assert_eq!(requests(&scene.now().await), [("command", "pending")]);
+
+    // Approved there: the command ran.
+    scene.play(&hooks[3..5]).await;
+    let thread = scene.after(1).await;
+    assert_eq!(requests(&thread), [("command", "resolved")]);
+    assert_eq!(items(&thread, "approval_request")[0]["status"], "completed");
+    assert_eq!(statuses(&thread), ["completed"]);
+    assert!(scene.shell().await["pendingRuntimeRequest"].is_null());
+
+    // Refused there with Esc, which stops the turn.
+    scene.play(&hooks[5..]).await;
+    scene
+        .when("asked again", |thread| requests(thread).len() == 2)
+        .await;
+    let mut refusal = rows("esc-in-tool")
+        .into_iter()
+        .rfind(|row| row.to_string().contains("[Request interrupted by user"))
+        .unwrap();
+    refusal["promptId"] = hooks[5]["prompt_id"].clone();
+    scene.write_rows(&[refusal]);
+    let thread = scene.after(2).await;
+    assert_eq!(statuses(&thread), ["completed", "interrupted"]);
+    assert_eq!(requests(&thread)[1], ("command", "cancelled"));
+    assert!(scene.shell().await["pendingRuntimeRequest"].is_null());
+}
+
 #[tokio::test]
 async fn when_the_cli_exits_its_open_run_ends_and_the_session_is_stopped() {
     for (exit, outcome) in [("exit 0", "interrupted"), ("kill -9 $$", "failed")] {
