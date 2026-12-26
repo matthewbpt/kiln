@@ -387,6 +387,7 @@ fn classify(update: &Update) -> Class<'_> {
         | Update::DirectoryBrowsed { .. }
         | Update::LinksLoaded(_)
         | Update::TextGenerationModelSaveFailed(_)
+        | Update::ProvidersRefreshed(_)
         | Update::TitleRegenerationNotice(_)
         | Update::PairingLinkCreated(_)
         | Update::MachinesDiscovered(_)

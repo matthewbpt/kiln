@@ -38,6 +38,8 @@ pub(super) struct ProvidersUi {
     confirm_delete: bool,
     error: Option<String>,
     refreshing: bool,
+    /// Why the last refresh failed, until the next one.
+    refresh_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -62,6 +64,7 @@ impl ProvidersUi {
             confirm_delete: false,
             error: None,
             refreshing: false,
+            refresh_error: None,
             _subscriptions: Vec::new(),
         }
     }
@@ -558,7 +561,9 @@ impl Workspace {
                         checked_label(settings.checked_at())
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.providers_ui().refreshing = true;
+                        let ui = this.providers_ui();
+                        ui.refreshing = true;
+                        ui.refresh_error = None;
                         this.backend.execute(Command::RefreshProviders);
                         cx.notify();
                     })),
@@ -642,6 +647,14 @@ impl Workspace {
             .flex_col()
             .gap_2()
             .child(header)
+            .children(self.providers_ui().refresh_error.clone().map(|error| {
+                div()
+                    .id("providers-refresh-error")
+                    .test_support()
+                    .text_xs()
+                    .text_color(tokens.error)
+                    .child(div().test_text(error.clone()).child(error))
+            }))
             .when(environment.connection != ConnectionState::Connected, |d| {
                 d.child(provider_environment_status(environment, Some(&settings)))
             })
@@ -1518,10 +1531,12 @@ impl Workspace {
             )
     }
 
-    /// The refresh finished (its answer arrived): the label shows the time again.
-    pub(super) fn providers_refreshed(&mut self) {
+    /// The refresh ended: the label shows the time again, and a failure shows on the page,
+    /// since Settings covers the sidebar's notice.
+    pub(super) fn providers_refreshed(&mut self, error: Option<String>) {
         if let Some(ui) = self.providers_ui.as_mut() {
             ui.refreshing = false;
+            ui.refresh_error = error;
         }
     }
 }

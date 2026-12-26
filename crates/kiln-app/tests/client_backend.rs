@@ -284,6 +284,70 @@ async fn a_refused_allow_access_requests_change_puts_the_switch_back() {
 }
 
 #[tokio::test]
+async fn a_provider_refresh_that_cannot_reach_a_server_says_it_has_ended() {
+    let refreshed = |u: &Update| match u {
+        Update::ProvidersRefreshed(result) => Some(result.clone()),
+        _ => None,
+    };
+    let server_home = tempfile::tempdir().unwrap();
+    let mut options = ServerOptions::new(server_home.path().to_path_buf());
+    options.host = "127.0.0.1".into();
+    options.port = 0;
+    let app = App::open(options).unwrap();
+    let providers = app.default_registry();
+    let server = within("starting the server", app.serve(providers))
+        .await
+        .unwrap();
+    let code = issue_pairing_credential(server_home.path(), PairingOptions::default())
+        .unwrap()
+        .credential;
+
+    let client_home = tempfile::tempdir().unwrap();
+    let registry = Arc::new(EnvironmentRegistry::new(
+        Arc::new(FileCredentialStore::new(client_home.path().to_path_buf())),
+        Arc::new(WsConnector::default()),
+        BackoffPolicy::default(),
+    ));
+    let target =
+        PairingTarget::from_host_and_code(&server.local_addr().to_string(), &code).unwrap();
+    let paired = registry
+        .pair(&target, &ClientIdentity::default())
+        .await
+        .unwrap();
+    let backend = ClientBackend::new(
+        tokio::runtime::Handle::current(),
+        registry.clone(),
+        Some(paired.record().environment_id),
+    );
+    let rx = backend.subscribe();
+    next(&rx, |u| match u {
+        Update::EnvironmentUpserted(env) if env.connection == ConnectionState::Connected => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // The server is gone, so the call fails.
+    server.shutdown().await;
+    backend.execute(Command::RefreshProviders);
+    let error = next(&rx, refreshed).await.unwrap_err();
+    assert!(
+        error.starts_with("Could not refresh providers: "),
+        "{error}"
+    );
+
+    // With no server to ask at all.
+    registry.remove(&paired.record().environment_id).unwrap();
+    backend.execute(Command::RefreshProviders);
+    let error = next(&rx, refreshed).await.unwrap_err();
+    assert_eq!(
+        error,
+        "Could not refresh providers: this computer's server is not connected"
+    );
+}
+
+#[tokio::test]
 async fn a_provider_refreshs_checked_time_does_not_go_back_when_the_watcher_wakes_again() {
     // The newest `checkedAt` among the providers of an update.
     fn checked(update: &Update) -> Option<String> {
@@ -314,6 +378,13 @@ async fn a_provider_refreshs_checked_time_does_not_go_back_when_the_watcher_wake
     while rx.try_recv().is_ok() {}
     launched.backend.execute(Command::RefreshProviders);
     let refreshed = next(&rx, |u| checked(u).filter(|at| at > &first)).await;
+    // Finding nothing new still ends the refresh.
+    let ended = next(&rx, |u| match u {
+        Update::ProvidersRefreshed(result) => Some(result.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(ended, Ok(()));
 
     // Another change to the config wakes the watcher, which derives the settings again.
     let on = next(&launched.backend.subscribe(), |u| match u {

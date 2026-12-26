@@ -589,12 +589,15 @@ impl Backend for DemoBackend {
             }
             // The demo runs no CLIs, so no thread runs in one.
             Command::LoadSurface { .. } | Command::ResumeCli { .. } => {}
+            Command::RefreshProviders => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.broadcast(Update::ProvidersRefreshed(Ok(())));
+            }
             // The demo has no server whose providers could change.
             Command::SetTextGenerationModel { .. }
             | Command::MutateProviderInstance { .. }
             | Command::UpdateProvider(_)
             | Command::UpdateAllProviders(_)
-            | Command::RefreshProviders
             | Command::RefreshUsageLimits { .. }
             | Command::UpdateModelFavorites { .. } => {}
             Command::SetWorktrunk { enabled } => {
