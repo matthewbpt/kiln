@@ -131,7 +131,7 @@ pub(super) async fn start(
 ) -> Result<(), StartError> {
     // Held until the CLI runs, so that archiving or deleting the thread cannot miss it, and two
     // clients cannot start two.
-    let _guard = orchestrator.lock_thread(thread_id.as_str()).await;
+    let guard = orchestrator.lock_thread(thread_id.as_str()).await;
     let recordings = &orchestrator.inner.recordings;
     if let Some(launch) = recordings.unfinished(thread_id) {
         return Err(StartError::Busy(launch));
@@ -228,7 +228,11 @@ pub(super) async fn start(
     let mut run = match started {
         Ok(run) => run,
         Err(error) => {
+            // What is still to be recorded needs the thread's lock.
+            let launch = recordings.reserve(thread_id);
+            drop(guard);
             recording.finish(AgentExit::Stopped, false).await;
+            drop(launch);
             return Err(error.to_string().into());
         }
     };

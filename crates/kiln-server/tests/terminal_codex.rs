@@ -523,6 +523,25 @@ async fn when_the_app_server_dies_the_cli_is_closed_and_can_be_resumed() {
     assert_eq!(statuses(&thread)[2], "completed");
 }
 
+#[tokio::test]
+async fn a_cli_that_cannot_start_leaves_its_thread_usable_though_the_conversation_is_lost() {
+    let mut scene = Scene::start().await;
+    scene.types("one").await;
+    scene.after(1).await;
+    scene.types("/quit").await;
+    scene.exited().await;
+    let machine = &scene.cli.machine;
+    std::fs::remove_file(machine.rollout(&scene.cli.launch(1).await.args[1])).unwrap();
+    machine.uninstall();
+
+    let input = json!({"threadId": scene.thread});
+    let refused = scene.rpc.call("kiln.terminalThreads.resume", input).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("no such program"), "{refused}");
+    let archive = json!({"type": "thread.archive", "commandId": "a", "threadId": scene.thread});
+    scene.dispatch(archive).await.unwrap();
+}
+
 /// Answers whatever Codex asks until the thread has `count` finished runs. Returns it with how
 /// many answers were given.
 async fn accepting(scene: &mut Scene, count: usize) -> (Value, usize) {

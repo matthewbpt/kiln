@@ -189,6 +189,11 @@ impl Recordings {
     /// The thread's CLI was started. Called with the thread locked.
     pub(super) fn launched(&self, thread_id: &ThreadId) -> LaunchGuard {
         self.start_failed(thread_id, None);
+        self.reserve(thread_id)
+    }
+
+    /// Until this is dropped no CLI is started for the thread. Called with the thread locked.
+    pub(super) fn reserve(&self, thread_id: &ThreadId) -> LaunchGuard {
         let (guard, launch) = watch::channel(());
         let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         latest.retain(|_, launch| !launch.finished());

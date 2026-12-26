@@ -5,6 +5,7 @@
 //!
 //! The test binary has to have a test `stand_in_codex` that runs it, as `terminal_codex.rs` does.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use super::claude_cli::launch_input;
 use super::fake_provider::FakeProvider;
 use super::{Harness, Rpc, init_repo};
 
+const STAND_IN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/stand-in-codex");
 const DEADLINE: Duration = Duration::from_secs(20);
 
 /// A server whose Codex is the stand-in, with one project (`project-1`) in a git repository.
@@ -29,6 +31,18 @@ pub struct CodexCli {
 pub struct Machine {
     pub repo: tempfile::TempDir,
     codex: tempfile::TempDir,
+}
+
+impl Machine {
+    /// Codex is uninstalled. What runs goes on.
+    pub fn uninstall(&self) {
+        std::fs::remove_file(self.codex.path().join("codex")).unwrap();
+    }
+
+    /// Where Codex keeps the conversation, which exists from its first turn on.
+    pub fn rollout(&self, native_id: &str) -> PathBuf {
+        self.codex.path().join("home/threads").join(native_id)
+    }
 }
 
 /// One launch of the CLI.
@@ -50,7 +64,8 @@ fn instance(codex: &std::path::Path, old: bool) -> Value {
     if old {
         environment.push(variable("KILN_STAND_IN_OLD", "1"));
     }
-    json!({"driver": "codex", "enabled": true, "environment": environment, "config": {}})
+    json!({"driver": "codex", "enabled": true, "environment": environment,
+           "config": {"binaryPath": folder("codex")}})
 }
 
 impl CodexCli {
@@ -73,6 +88,8 @@ impl CodexCli {
         for folder in ["launches", "home"] {
             std::fs::create_dir(codex.path().join(folder)).unwrap();
         }
+        // A link, as macOS takes seconds to vet a new script.
+        std::os::unix::fs::symlink(STAND_IN, codex.path().join("codex")).unwrap();
         let mut instances = json!({"codex": instance(codex.path(), false)});
         if also_old {
             instances["codex-old"] = instance(codex.path(), true);
@@ -106,8 +123,7 @@ impl CodexCli {
         options.providers = ProviderSetup::Drivers(vec![DriverSpec {
             driver: Arc::new(CodexDriver),
             display_name: "Codex".into(),
-            default_binary: concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/stand-in-codex")
-                .into(),
+            default_binary: STAND_IN.into(),
             models: FakeProvider::models(),
             locate: false,
         }]);
