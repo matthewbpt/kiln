@@ -215,9 +215,14 @@ pub(crate) fn request(
 
     // 3. The task is the child's first message; it starts at once.
     let message = delegated_message(command, &child_thread_id)?;
+    // A Chat thread, whatever its parent is.
+    let child_caps = Caps {
+        terminal: false,
+        ..caps.clone()
+    };
     let mut child_ctx = Ctx::new(
         child_projection,
-        caps,
+        &child_caps,
         now,
         Origin::Command(command_id.clone()),
         ids,

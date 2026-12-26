@@ -141,6 +141,12 @@ impl Terminal {
         self.exit.as_ref()
     }
 
+    /// The program runs again after [`Self::exit_status`] said it had ended (a remote terminal
+    /// whose server started it anew).
+    pub fn restarted(&mut self) {
+        self.exit = None;
+    }
+
     /// Write raw bytes to the child (no-op when headless or exited).
     pub fn write(&self, bytes: &[u8]) {
         if self.exit.is_some() || bytes.is_empty() {

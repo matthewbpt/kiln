@@ -117,6 +117,7 @@ impl Scene {
 
 fn detach(session: &str) -> NewEffect {
     NewEffect {
+        command_id: None,
         effect_id: "replayed-detach".into(),
         thread_id: ThreadId::new("t-1"),
         effect_type: "provider-session.detach".into(),

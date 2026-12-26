@@ -21,3 +21,4 @@ pub mod time;
 pub mod usage;
 
 pub mod telegram;
+pub mod terminal_thread;

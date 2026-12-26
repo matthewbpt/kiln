@@ -377,6 +377,13 @@ Total: 261 methods, 33 streams, 254 mobile-reachable.
 | `terminal.resize` | unary | `terminal:operate` | yes | TerminalResizeInput | null | `packages/contracts/src/rpc.ts:1995` |
 | `terminal.write` | unary | `terminal:operate` | yes | TerminalWriteInput | null | `packages/contracts/src/rpc.ts:1990` |
 
+Kiln only: the terminal id `agent` is reserved for a program the server runs itself
+(`TerminalManager::start_agent`). Clients attach, observe, write, resize and clear it as usual.
+`terminal.open` and `terminal.close` on it fail with a defect (`{name, message}`), because T3's
+`TerminalError` has no member for the refusal and its clients could not decode a new one.
+`terminal.close` without a `terminalId` leaves it alone. `terminal.attach` never starts anything
+there: it answers with the last output, or `TerminalSessionLookupError` when there is none.
+
 ## vcs
 
 | method | kind | scope | mobile | payload | success | defined at |

@@ -508,3 +508,44 @@ async fn an_agents_own_merge_stays_quiet_through_failed_reads() {
     );
     harness.stop().await;
 }
+
+#[tokio::test]
+async fn news_for_a_terminal_thread_is_settled_and_not_sent_again() {
+    let (harness, mut rpc, fake, watcher, _repo) = manual(&FakeProvider::new()).await;
+    support::make_terminal(&harness, "t");
+    for number in [7, 8] {
+        rpc.ok("orchestration.dispatchCommand", watch("t", number, true))
+            .await;
+    }
+    let base = Utc::now();
+    let detail = |status| open(vec![check("test", status)]);
+    for pull_request in [PR7, PR8] {
+        fake.set_watch_detail(pull_request, Ok(detail(CheckStatus::Pending)));
+    }
+    watcher.sweep(base).await;
+
+    // News of both comes together, then nothing is left to say or to read again.
+    for pull_request in [PR7, PR8] {
+        fake.set_watch_detail(pull_request, Ok(detail(CheckStatus::Failure)));
+    }
+    watcher.sweep(at(base, 2)).await;
+    for number in [7, 8] {
+        let recorded = link_of(&mut rpc, "t", number).await["watch"].clone();
+        assert_eq!(recorded["failedChecks"], json!(["test"]));
+    }
+    let calls = fake.watch_calls().len();
+    let quiet = watcher.sweep(at(base, 4)).await;
+    assert_eq!((quiet.read, quiet.woke), (0, 0));
+    assert_eq!(fake.watch_calls().len(), calls);
+
+    // A merge ends its watch.
+    fake.set_watch_detail(PR7, Ok(merged()));
+    watcher.sweep(at(base, 13)).await;
+    assert!(link_of(&mut rpc, "t", 7).await.get("watch").is_none());
+    let shown = thread_json(&mut rpc, "t").await;
+    assert_eq!(
+        (&shown["messages"], &shown["runs"]),
+        (&json!([]), &json!([]))
+    );
+    harness.stop().await;
+}

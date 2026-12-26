@@ -52,6 +52,7 @@ pub mod sidebar;
 pub mod snooze;
 pub mod subagent_bar;
 mod tasks;
+pub mod terminal_threads;
 pub mod timeline;
 mod transcript;
 mod types;
@@ -65,6 +66,8 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+
+pub use kiln_protocol::terminal_thread::Surface;
 
 pub use archived::{ArchivedSnapshot, ArchivedView};
 pub use attachments::{ComposerAttachment, ComposerAttachments, ComposerTarget, Preview};
@@ -117,6 +120,7 @@ pub use tasks::{
     RemoteTask, Task, TaskCounts, TaskDetail, TaskStatus, TaskTreeInfo, compact_duration,
     detail_preview, display_title, elapsed_label, summarize_tasks,
 };
+pub use terminal_threads::ProgramStatus;
 pub use transcript::{Transcript, TranscriptChange};
 pub use types::*;
 
@@ -412,6 +416,21 @@ pub enum Update {
     LaunchFailed {
         thread_id: ThreadId,
         message: String,
+    },
+    /// The server created a Terminal thread; `start_error` is why its CLI did not start.
+    CliLaunched {
+        thread_id: ThreadId,
+        start_error: Option<String>,
+    },
+    /// Answers [`Command::ResumeCli`]; `error` is why the CLI did not start.
+    CliResumed {
+        thread_id: ThreadId,
+        error: Option<String>,
+    },
+    /// Answers [`Command::LoadSurface`]; `None` when the server could not be asked.
+    SurfaceLoaded {
+        thread_id: ThreadId,
+        surface: Option<Surface>,
     },
     /// An environment's provider instances and their statuses (Settings → Providers).
     ProviderSettings {
@@ -750,6 +769,17 @@ pub enum Command {
         runtime_mode: RuntimeMode,
         workspace: WorkspacePlan,
         attachments: Vec<kiln_client::attachments::OutgoingAttachment>,
+        /// Terminal: the thread runs in the provider's own CLI, which is given `text` (it may
+        /// be empty) and no attachments.
+        surface: Surface,
+    },
+    /// Read whether a thread is a Terminal thread; answered by [`Update::SurfaceLoaded`].
+    LoadSurface {
+        thread_id: ThreadId,
+    },
+    /// Start a Terminal thread's CLI again; answered by [`Update::CliResumed`].
+    ResumeCli {
+        thread_id: ThreadId,
     },
     /// Read a thread folder's git status (`vcs.refreshStatus`); answered by
     /// [`Update::GitStatusLoaded`].
@@ -1203,6 +1233,8 @@ pub struct AppState {
     /// The provider updates asked for this session (see [`providers`]). They outlive snapshots and
     /// their environment's connection, so a late result still finds its request.
     provider_updates: HashMap<providers::ProviderUpdateTarget, providers::RequestedUpdate>,
+    /// Which threads run in their provider's own CLI (see [`terminal_threads`]).
+    terminal_threads: terminal_threads::TerminalThreads,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1291,6 +1323,9 @@ impl AppState {
                 }
             }
             Update::EnvironmentUpserted(env) => {
+                if env.connection != ConnectionState::Connected {
+                    self.terminal_threads.disconnected();
+                }
                 match self.environments.iter_mut().find(|e| e.id == env.id) {
                     Some(existing) => *existing = env,
                     None => self.environments.push(env),
@@ -1461,7 +1496,25 @@ impl AppState {
                 action_id,
                 result,
             } => self.finish_git_action(thread_id, &action_id, result, &mut out),
-            Update::LaunchFailed { thread_id, message } => self.fail_launch(&thread_id, message),
+            Update::LaunchFailed { thread_id, message } => {
+                // The thread may have been made before its launch failed: it says why.
+                self.terminal_threads
+                    .launched(&thread_id, Some(message.clone()));
+                if !self.threads.contains_key(&thread_id) {
+                    self.terminal_threads.forget(&thread_id);
+                }
+                self.fail_launch(&thread_id, message)
+            }
+            Update::CliLaunched {
+                thread_id,
+                start_error,
+            } => self.terminal_threads.launched(&thread_id, start_error),
+            Update::CliResumed { thread_id, error } => {
+                self.terminal_threads.launched(&thread_id, error)
+            }
+            Update::SurfaceLoaded { thread_id, surface } => {
+                self.terminal_threads.loaded(thread_id, surface)
+            }
             Update::ArchivedLoaded {
                 environment_id,
                 result,
@@ -1716,6 +1769,7 @@ impl AppState {
         self.pending_send.remove(id);
         self.queues.remove(id);
         self.editing_queued.remove(id);
+        self.terminal_threads.forget(id);
         if self.selected.as_ref() == Some(id) {
             self.selected = None;
         }
@@ -2017,6 +2071,7 @@ impl AppState {
         if self.threads.contains_key(id) {
             self.selected = Some(id.clone());
             self.menu = None;
+            self.terminal_threads.ask_again(id);
             self.stash_draft();
             // Opening a thread reads its issues again once the last read is stale.
             self.want_issues(id);
@@ -2249,8 +2304,9 @@ impl AppState {
     }
 
     /// The fetches the model wants made: thumbnails messages need that are not here yet (each
-    /// asked for once), and linked issues not read lately.
+    /// asked for once), linked issues not read lately, and what the open and working threads run in.
     pub fn take_attachment_loads(&mut self) -> Vec<Command> {
+        self.want_surfaces();
         std::mem::take(&mut self.pending_loads)
     }
 
@@ -2659,6 +2715,14 @@ impl AppState {
                     &shortcut("O"),
                 ));
             }
+            if self.runs_in_terminal(thread) {
+                let title = if self.shows_terminal(thread) {
+                    "Show conversation"
+                } else {
+                    "Show agent terminal"
+                };
+                items.push(PaletteItem::action(A::ToggleConversation, title, ""));
+            }
             items.push(PaletteItem::action(
                 A::ToggleTerminal,
                 "Toggle terminal",
@@ -2875,7 +2939,9 @@ impl AppState {
         let Some(shell) = self.threads.get(thread) else {
             return false;
         };
-        if shell.activity.run_active || shell.has_pending_approval {
+        // In a Terminal thread the CLI's own commands do this.
+        if shell.activity.run_active || shell.has_pending_approval || self.runs_in_terminal(thread)
+        {
             return false;
         }
         self.project(&shell.project_id)
@@ -3152,6 +3218,7 @@ impl AppState {
                     ItemKind::Question {
                         state: QuestionState::Pending,
                         by_message: false,
+                        unanswerable: None,
                         ..
                     }
                 )
@@ -3321,7 +3388,16 @@ impl AppState {
             .items()
             .iter()
             .map(Arc::as_ref)
-            .find(|i| i.is_pending_approval())
+            .find(|i| {
+                matches!(
+                    i.kind,
+                    ItemKind::Approval {
+                        state: ApprovalState::Pending,
+                        unanswerable: None,
+                        ..
+                    }
+                )
+            })
     }
 
     /// Resolves a pending approval in the selected thread optimistically.

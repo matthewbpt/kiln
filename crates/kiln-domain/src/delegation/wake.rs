@@ -123,7 +123,14 @@ pub fn wake_settled(
     for task in waiting {
         let snapshot = ctx.projection.clone();
         let current_run = snapshot.runs.iter().find(|run| run.id == cohort_run_id);
-        let plan = plan_delivery(&snapshot, current_run, &task, task.clone(), ctx.ids_mut());
+        let plan = plan_delivery(
+            &snapshot,
+            current_run,
+            &task,
+            task.clone(),
+            caps,
+            ctx.ids_mut(),
+        );
         emit_delivery(&mut ctx, plan)?;
     }
     Ok(ctx.finish())

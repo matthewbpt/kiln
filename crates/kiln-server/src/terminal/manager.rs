@@ -5,6 +5,8 @@
 //! a broadcast channel while the lock is held, and a subscriber takes its snapshot and subscribes
 //! under the same lock, so a stream never misses or repeats an event.
 
+pub mod agent;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -13,13 +15,14 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use kiln_protocol::terminal::{
-    TERMINAL_BRACKETED_PASTE_END, TERMINAL_BRACKETED_PASTE_START, TerminalAttachInput,
-    TerminalAttachStreamEvent as Event, TerminalClearInput, TerminalCloseInput, TerminalError,
-    TerminalMetadataStreamEvent as MetadataEvent, TerminalObserveInput, TerminalOpenInput,
-    TerminalResizeInput, TerminalSessionSnapshot, TerminalSessionStatus, TerminalSummary,
-    TerminalWriteInput, WritePhase,
+    AGENT_TERMINAL_ID, TERMINAL_BRACKETED_PASTE_END, TERMINAL_BRACKETED_PASTE_START,
+    TerminalAttachInput, TerminalAttachStreamEvent as Event, TerminalClearInput,
+    TerminalCloseInput, TerminalError, TerminalMetadataStreamEvent as MetadataEvent,
+    TerminalObserveInput, TerminalOpenInput, TerminalResizeInput, TerminalSessionSnapshot,
+    TerminalSessionStatus, TerminalSummary, TerminalWriteInput, WritePhase,
 };
 use kiln_protocol::time::Timestamp;
+use kiln_providers::process::Supervisor;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -53,6 +56,8 @@ pub struct ManagerOptions {
     pub kill_grace: Duration,
     /// Exited or failed sessions kept for reattaching.
     pub max_inactive: usize,
+    /// Looks after the programs of [`TerminalManager::start_agent`]. The default records nothing.
+    pub processes: Supervisor,
 }
 
 impl Default for ManagerOptions {
@@ -63,6 +68,7 @@ impl Default for ManagerOptions {
             history_bytes: DEFAULT_BYTE_LIMIT,
             kill_grace: Duration::from_secs(1),
             max_inactive: 128,
+            processes: Supervisor::default(),
         }
     }
 }
@@ -87,6 +93,8 @@ struct State {
     closed: HashSet<Key>,
     viewers: HashMap<Key, HashMap<String, Viewer>>,
     next_generation: u64,
+    /// Set by [`TerminalManager::shutdown`]: no agent starts any more.
+    shut_down: bool,
 }
 
 struct Viewer {
@@ -133,6 +141,8 @@ struct Session {
     paste: Option<Paste>,
     /// Closed when its thread settles (`stopOnSettle`, a project script's dev server, say).
     stop_on_settle: bool,
+    /// Set for the terminal the server runs a program in, rather than a shell.
+    agent: Option<agent::Agent>,
 }
 
 fn now() -> String {
@@ -163,10 +173,47 @@ fn default_label(terminal_id: &str) -> String {
 }
 
 impl Session {
+    fn new(
+        key: &Key,
+        cwd: String,
+        worktree_path: Option<String>,
+        grid: Grid,
+        options: &ManagerOptions,
+    ) -> Self {
+        Session {
+            thread_id: key.0.clone(),
+            terminal_id: key.1.clone(),
+            cwd,
+            worktree_path,
+            status: TerminalSessionStatus::Starting,
+            pid: None,
+            history: History::new(options.history_lines, options.history_bytes),
+            sanitizer: Sanitizer::default(),
+            exit_code: None,
+            exit_signal: None,
+            updated_at: now(),
+            sequence: 0,
+            cols: grid.cols,
+            rows: grid.rows,
+            process: None,
+            generation: 0,
+            runtime_env: None,
+            startup_error: None,
+            has_running_subprocess: false,
+            child_label: None,
+            paste: None,
+            stop_on_settle: false,
+            agent: None,
+        }
+    }
+
     fn label(&self) -> String {
         let label = match (&self.child_label, self.has_running_subprocess) {
             (Some(child), true) if !child.trim().is_empty() => child.trim().to_owned(),
-            _ => default_label(&self.terminal_id),
+            _ => match &self.agent {
+                Some(agent) => agent.label.clone(),
+                None => default_label(&self.terminal_id),
+            },
         };
         label.chars().take(128).collect()
     }
@@ -248,6 +295,9 @@ impl TerminalManager {
 
     /// `terminal.open`: the running terminal, started first if needed.
     pub fn open(&self, input: TerminalOpenInput) -> Result<TerminalSessionSnapshot, TerminalError> {
+        if input.terminal_id == AGENT_TERMINAL_ID {
+            return Err(TerminalError::TerminalReserved);
+        }
         assert_valid_cwd(&input.cwd)?;
         let mut state = self.lock();
         let key = key(&input.thread_id, &input.terminal_id);
@@ -273,7 +323,8 @@ impl TerminalManager {
     }
 
     /// `terminal.attach`: opens the terminal when asked to and streams it. `viewer` identifies
-    /// the connection, so its size counts once however many streams it holds.
+    /// the connection, so its size counts once however many streams it holds. Attaching to
+    /// [`AGENT_TERMINAL_ID`] never starts anything.
     pub fn attach(
         &self,
         input: TerminalAttachInput,
@@ -296,10 +347,12 @@ impl TerminalManager {
         };
         guard = self.retain_viewer(&mut state, &key, viewer, requested);
         let grid = shared_grid(&state, &key);
+        let may_start = key.1 != AGENT_TERMINAL_ID;
         let max_history = input.max_history_bytes.map(|bytes| bytes as usize);
 
         let first = if state.sessions.contains_key(&key) {
-            let restart = input.resume != Some(true)
+            let restart = may_start
+                && input.resume != Some(true)
                 && input.restart_if_not_running == Some(true)
                 && state.sessions[&key].process.is_none()
                 && input.cwd.is_some();
@@ -320,7 +373,7 @@ impl TerminalManager {
                 terminal_id: key.1.clone(),
                 sequence: None,
             }
-        } else if let Some(cwd) = input.cwd.clone() {
+        } else if let Some(cwd) = input.cwd.clone().filter(|_| may_start) {
             self.inner
                 .open_locked(&mut state, OpenRequest::attach(&input, cwd, grid))?;
             Event::Snapshot {
@@ -432,6 +485,13 @@ impl TerminalManager {
             return Err(write_error("Invalid split terminal write"));
         }
         let process = session.process.as_ref().expect("running has a process");
+        // Kiln's own keys have no viewer.
+        if let Some(agent) = &session.agent
+            && viewer.is_some()
+            && input.reply != Some(true)
+        {
+            agent.on_input(&input.data);
+        }
 
         // A paste whose sender went quiet ends here, before the next write.
         if let Some(paste) = &session.paste
@@ -566,15 +626,20 @@ impl TerminalManager {
         Ok(())
     }
 
-    /// `terminal.close`: one terminal, or all of the thread's.
+    /// `terminal.close`: one terminal, or all of the thread's but [`AGENT_TERMINAL_ID`].
     pub fn close(&self, input: &TerminalCloseInput) -> Result<(), TerminalError> {
+        if input.terminal_id.as_deref() == Some(AGENT_TERMINAL_ID) {
+            return Err(TerminalError::TerminalReserved);
+        }
         let mut state = self.lock();
         let keys: Vec<Key> = match &input.terminal_id {
             Some(terminal_id) => vec![key(&input.thread_id, terminal_id)],
             None => state
                 .sessions
                 .keys()
-                .filter(|(thread, _)| *thread == input.thread_id)
+                .filter(|(thread, terminal)| {
+                    *thread == input.thread_id && terminal != AGENT_TERMINAL_ID
+                })
                 .cloned()
                 .collect(),
         };
@@ -598,13 +663,12 @@ impl TerminalManager {
         }
     }
 
-    /// Hangs up every shell. Called when the server stops.
+    /// Hangs up every shell and ends every agent. Called when the server stops.
     pub fn shutdown(&self) {
         let mut state = self.lock();
+        state.shut_down = true;
         for (_, mut session) in state.sessions.drain() {
-            if let Some(process) = session.process.take() {
-                process.terminate(self.inner.options.kill_grace);
-            }
+            stop_process(&mut session, self.inner.options.kill_grace);
         }
     }
 
@@ -754,28 +818,15 @@ impl Inner {
             state.sessions.insert(
                 key.clone(),
                 Session {
-                    thread_id: request.thread_id,
-                    terminal_id: request.terminal_id,
-                    cwd: request.cwd.clone(),
-                    worktree_path: worktree,
-                    status: TerminalSessionStatus::Starting,
-                    pid: None,
-                    history: History::new(self.options.history_lines, self.options.history_bytes),
-                    sanitizer: Sanitizer::default(),
-                    exit_code: None,
-                    exit_signal: None,
-                    updated_at: now(),
-                    sequence: 0,
-                    cols,
-                    rows,
-                    process: None,
-                    generation: 0,
                     runtime_env: request.env,
-                    startup_error: None,
-                    has_running_subprocess: false,
-                    child_label: None,
-                    paste: None,
                     stop_on_settle: request.stop_on_settle.unwrap_or(false),
+                    ..Session::new(
+                        &key,
+                        request.cwd.clone(),
+                        worktree,
+                        Grid { cols, rows },
+                        &self.options,
+                    )
                 },
             );
             self.start_session(state, &key);
@@ -833,7 +884,8 @@ impl Inner {
         let mut inactive: Vec<(&String, &String, &String)> = state
             .sessions
             .values()
-            .filter(|s| s.status != TerminalSessionStatus::Running)
+            // An agent's last output stays for as long as its thread wants it.
+            .filter(|s| s.status != TerminalSessionStatus::Running && s.agent.is_none())
             .map(|s| (&s.updated_at, &s.thread_id, &s.terminal_id))
             .collect();
         if inactive.len() <= self.options.max_inactive {
@@ -876,7 +928,11 @@ impl Inner {
                 self.publish(Event::Snapshot {
                     snapshot: session.snapshot(None),
                 });
-                self.spawn_consumer(key.clone(), generation, events);
+                let on_exit = session
+                    .agent
+                    .as_mut()
+                    .and_then(|agent| agent.on_exit.take());
+                self.spawn_consumer(key.clone(), generation, events, on_exit);
                 self.ensure_poller();
             }
             Err(message) => {
@@ -896,8 +952,11 @@ impl Inner {
         }
     }
 
-    /// Starts the first shell candidate that runs.
+    /// Starts the session's agent, or the first shell candidate that runs.
     fn spawn(&self, session: &Session) -> Result<(Pty, UnboundedReceiver<PtyEvent>), String> {
+        if let Some(agent) = &session.agent {
+            return agent.spawn(session, &self.options);
+        }
         let env = spawn_env(
             &self.options.base_env,
             session.runtime_env.as_ref(),
@@ -935,6 +994,7 @@ impl Inner {
         key: Key,
         generation: u64,
         mut events: UnboundedReceiver<PtyEvent>,
+        on_exit: Option<agent::ExitNotice>,
     ) {
         let inner = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -962,12 +1022,18 @@ impl Inner {
                 inner.on_output(&key, generation, text);
                 if let Some((code, signal)) = exit {
                     inner.on_exit(&key, generation, code, signal);
+                    if let Some(notice) = on_exit {
+                        notice.send(code, signal);
+                    }
                     return;
                 }
             }
             // The PTY threads are gone without reporting an exit.
             if let Some(inner) = Weak::upgrade(&inner) {
                 inner.on_exit(&key, generation, 1, 0);
+                if let Some(notice) = on_exit {
+                    notice.send(1, 0);
+                }
             }
         });
     }
@@ -999,7 +1065,7 @@ impl Inner {
             state
                 .sessions
                 .iter()
-                .filter(|(_, session)| session.running())
+                .filter(|(_, session)| session.running() && session.agent.is_none())
                 .map(|(key, session)| {
                     let foreground = session
                         .process
@@ -1057,6 +1123,9 @@ impl Inner {
         if session.generation != generation || session.status != TerminalSessionStatus::Running {
             return;
         }
+        if let Some(agent) = &mut session.agent {
+            agent.on_output(&text);
+        }
         let visible = session.sanitizer.push(&text);
         if !visible.is_empty() {
             session.history.append(&visible);
@@ -1071,6 +1140,8 @@ impl Inner {
     }
 
     fn on_exit(&self, key: &Key, generation: u64, code: i32, signal: i32) {
+        // Dropped after the lock: an agent's looks for what the program left behind.
+        let _ended;
         let mut state = self.state.lock().unwrap();
         {
             let Some(session) = state.sessions.get_mut(key) else {
@@ -1080,7 +1151,7 @@ impl Inner {
             {
                 return;
             }
-            session.process = None;
+            _ended = session.process.take();
             session.pid = None;
             session.paste = None;
             session.has_running_subprocess = false;
@@ -1194,6 +1265,9 @@ fn stop_process(session: &mut Session, grace: Duration) {
         // Whatever the old process still says is for a generation that no longer counts.
         session.generation = 0;
         session.pid = None;
+        if let Some(agent) = &session.agent {
+            agent.mark_stopped();
+        }
         process.terminate(grace);
     }
 }

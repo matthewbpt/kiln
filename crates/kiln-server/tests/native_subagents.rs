@@ -12,10 +12,13 @@ use std::time::Duration;
 
 use kiln_providers::claude::replay::canned_initialize_response;
 use kiln_providers::claude::{ClaudeAdapter, ClaudeAdapterConfig};
+use kiln_providers::codex::replay::SocketReplay;
+use kiln_providers::codex::socket::SocketLauncher;
 use kiln_providers::events::{ItemStatus, NativeSubagent, ProviderEvent};
 use kiln_providers::models::ProviderModel;
 use kiln_providers::provider::{ProviderAdapter, ProviderInstance};
 use kiln_providers::replay::{ReplayScript, ReplayStep};
+use kiln_providers::transport::Launcher;
 use serde_json::{Value, json};
 use support::fake_provider::{FakeProvider, Step, turn_running};
 use support::rpc::Rpc;
@@ -424,6 +427,13 @@ async fn start_codex(script: &ReplayScript) -> Harness {
 }
 
 async fn start_codex_in(home: tempfile::TempDir, script: &ReplayScript) -> Harness {
+    // `native_subagents_socket` includes this file.
+    let launcher: Arc<dyn Launcher> = if env!("CARGO_CRATE_NAME").ends_with("_socket") {
+        let codex = SocketReplay(script.clone());
+        Arc::new(SocketLauncher::new(Arc::new(codex)))
+    } else {
+        Arc::new(script.clone())
+    };
     let mut options = support::options(home.path());
     options.providers = kiln_server::providers::ProviderSetup::Explicit(vec![
         kiln_server::providers::ProviderInstanceSpec {
@@ -431,10 +441,7 @@ async fn start_codex_in(home: tempfile::TempDir, script: &ReplayScript) -> Harne
             driver: "codex".into(),
             display_name: "Codex (replay)".into(),
             instance: Arc::new(CodexReplayInstance(Arc::new(
-                kiln_providers::codex::CodexAdapter::new(
-                    Default::default(),
-                    Arc::new(script.clone()),
-                ),
+                kiln_providers::codex::CodexAdapter::new(Default::default(), launcher),
             ))),
             models: vec![],
             version: None,

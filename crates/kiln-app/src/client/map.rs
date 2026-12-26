@@ -31,6 +31,7 @@ use crate::model::{
 };
 use crate::model::{IssueRef, IssueStatus, IssueTone, ThreadIssues};
 use kiln_protocol::composer_context::Excerpt;
+use kiln_protocol::terminal_thread;
 
 // ---- environments, projects, threads ---------------------------------------------------
 
@@ -58,7 +59,16 @@ pub fn environment(
         scratch_root: None,
         pull_request_watch: false,
         telegram: false,
+        terminal_threads: None,
     }
+}
+
+/// What a server's descriptor says of its Terminal threads (Kiln-only). One it cannot make sense
+/// of counts as none.
+pub fn terminal_threads(
+    capabilities: &std::collections::BTreeMap<String, Value>,
+) -> Option<terminal_thread::Support> {
+    serde_json::from_value(capabilities.get(terminal_thread::CAPABILITY)?.clone()).ok()
 }
 
 pub fn project(environment_id: &EnvironmentId, shell: &wire::ProjectShell) -> Project {
@@ -1524,6 +1534,8 @@ fn transcript_item(
                     questions,
                     state,
                     answers,
+                    unanswerable: request.and_then(unanswerable),
+                    by_subagent: request.is_some_and(|r| by_subagent(projection, r)),
                     by_message: r.response_mode.as_deref() == Some("message")
                         || request.is_some_and(|req| {
                             matches!(req.response_capability, wire::ResponseCapability::Message)
@@ -1539,6 +1551,11 @@ fn transcript_item(
             let state = match request {
                 Some(r) if r.status == wire::RuntimeRequestStatus::Pending => {
                     ApprovalState::Pending
+                }
+                Some(r)
+                    if r.status == wire::RuntimeRequestStatus::Resolved && r.decision.is_none() =>
+                {
+                    ApprovalState::Answered
                 }
                 Some(r) => ApprovalState::Resolved(match r.decision {
                     Some(
@@ -1572,6 +1589,7 @@ fn transcript_item(
                     wire::ProviderRequestKind::McpElicitation => "MCP request".to_owned(),
                     wire::ProviderRequestKind::Permission => "Permission request".to_owned(),
                 });
+            let unanswerable = request.and_then(unanswerable);
             let is_mcp = a.request_kind == wire::ProviderRequestKind::McpElicitation;
             (
                 item.id.as_str(),
@@ -1579,6 +1597,8 @@ fn transcript_item(
                     request_id: RequestId::new(a.request_id.as_str()),
                     summary,
                     detail: a.reason.clone().unwrap_or_default(),
+                    unanswerable,
+                    by_subagent: request.is_some_and(|r| by_subagent(projection, r)),
                     app_name: a.app_name.as_ref().filter(|_| is_mcp).cloned(),
                     options: a
                         .options
@@ -1910,6 +1930,21 @@ fn compaction_tokens(value: u64) -> String {
         unit += 1;
     }
     format!("{}{}", trim(scaled), suffixes[unit])
+}
+
+/// Why nobody can answer the request from a client, if so.
+fn unanswerable(request: &wire::RuntimeRequest) -> Option<String> {
+    match &request.response_capability {
+        wire::ResponseCapability::NotResumable { reason } => Some(reason.clone()),
+        _ => None,
+    }
+}
+
+/// Whether a subagent asks. The request is the thread's all the same; its node is the subagent's.
+fn by_subagent(projection: &wire::ThreadProjection, request: &wire::RuntimeRequest) -> bool {
+    let node = projection.nodes.iter().find(|n| n.id == request.node_id);
+    node.and_then(|node| node.parent_node_id.as_ref())
+        .is_some_and(|parent| projection.subagents.iter().any(|s| s.id == *parent))
 }
 
 fn question(q: &wire::UserInputQuestion) -> Question {
@@ -2327,6 +2362,8 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         Command::AddEnvironment { .. }
         | Command::CreateProject { .. }
         | Command::LaunchThread { .. }
+        | Command::LoadSurface { .. }
+        | Command::ResumeCli { .. }
         | Command::LoadAttachment { .. }
         | Command::LoadIssue { .. }
         | Command::SaveScheduledTask { .. }
@@ -2578,6 +2615,38 @@ pub fn launch_input(
             "attachments": attachments,
         },
     }))
+}
+
+/// The `kiln.terminalThreads.launch` input for a draft whose thread runs in the terminal: as
+/// [`launch_input`], with the first message as the CLI's prompt.
+pub fn terminal_launch_input(
+    command: &Command,
+    project_id: &ProjectId,
+) -> Option<terminal_thread::LaunchInput> {
+    let Command::LaunchThread {
+        thread_id,
+        text,
+        model,
+        runtime_mode,
+        workspace,
+        ..
+    } = command
+    else {
+        return None;
+    };
+    Some(terminal_thread::LaunchInput {
+        command_id: uuid::Uuid::new_v4().to_string(),
+        thread_id: Some(wire_ids::ThreadId::new(thread_id.as_str())),
+        creation_source: Some(wire::CreationSource::Web),
+        project_id: project_id.as_str().to_owned(),
+        title: crate::model::draft::title_from(text),
+        generate_title: Some(true),
+        model_selection: wire_model_selection(model, None),
+        runtime_mode: wire_runtime_mode(*runtime_mode),
+        interaction_mode: wire::InteractionMode::Default,
+        workspace_strategy: wire_workspace_strategy(workspace),
+        initial_message: (!text.is_empty()).then(|| text.clone()),
+    })
 }
 
 pub fn wire_workspace_strategy(plan: &WorkspacePlan) -> wire::WorkspaceStrategy {

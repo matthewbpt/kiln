@@ -8,7 +8,10 @@ use kiln_protocol::{
 };
 use kiln_store::{TelegramMenuAction, TelegramMenuWait, TelegramRoute};
 
-use super::{CHANGED, Committed, Service, client::Text, gate::Grant, notify::Recipient};
+use super::{
+    CHANGED, Committed, Service, client::Text, describe::not_stopped, gate::Grant,
+    notify::Recipient,
+};
 
 pub(super) const THREAD_GONE: &str = "That thread is archived or deleted.";
 pub(super) const COMMAND_FAILED: &str = "Could not act on a Telegram command.";
@@ -207,10 +210,19 @@ impl Service {
         };
         if thread.latest_run_id.as_ref() == Some(&run_id)
             && thread.latest_run_stop_requested == Some(true)
+            && !self.did_not_stop(&thread_id)?
         {
             return say("The current run is already stopping.");
         }
         Ok(TelegramRoute::Stop { thread_id, run_id })
+    }
+
+    /// Whether the thread's provider goes on with a run that was stopped, so that it can be
+    /// stopped again.
+    fn did_not_stop(&self, thread: &ThreadId) -> Result<bool, &'static str> {
+        let projection = self.0.storage.store.thread_projection(thread);
+        let projection = projection.map_err(|_| COMMAND_FAILED)?;
+        Ok(projection.is_some_and(|thread| not_stopped(&thread).is_some()))
     }
 
     pub(super) async fn stop(

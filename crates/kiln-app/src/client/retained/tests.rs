@@ -263,6 +263,7 @@ fn environment(id: &str) -> Update {
         scratch_root: None,
         pull_request_watch: false,
         telegram: false,
+        terminal_threads: None,
     })
 }
 

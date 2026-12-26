@@ -3,14 +3,19 @@
 //! Output and the exit arrive on one channel, with the exit last. Reads and writes run on plain
 //! threads so a program that stops reading cannot block the server.
 
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use kiln_providers::process::{Supervisor, Watched};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::mpsc::UnboundedReceiver;
+
+/// Longer than a supervisor takes to end a program.
+const SUPERVISED_END: Duration = Duration::from_secs(6);
 
 /// What to run.
 #[derive(Debug, Clone)]
@@ -39,6 +44,8 @@ pub struct Pty {
     input: mpsc::Sender<Vec<u8>>,
     pid: u32,
     reaped: Arc<AtomicBool>,
+    /// Set for a provider's program: its supervisor ends it, with its whole tree.
+    watched: Option<Watched>,
 }
 
 impl std::fmt::Debug for Pty {
@@ -53,6 +60,14 @@ fn io_error(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> std::
 
 impl Pty {
     pub fn spawn(spec: &SpawnSpec) -> std::io::Result<(Pty, UnboundedReceiver<PtyEvent>)> {
+        Pty::spawn_reading_after(spec, Duration::ZERO)
+    }
+
+    /// [`Pty::spawn`], where reading starts late, as on a busy machine.
+    fn spawn_reading_after(
+        spec: &SpawnSpec,
+        delay: Duration,
+    ) -> std::io::Result<(Pty, UnboundedReceiver<PtyEvent>)> {
         let pair = native_pty_system()
             .openpty(size(spec.cols, spec.rows))
             .map_err(io_error)?;
@@ -64,8 +79,7 @@ impl Pty {
             command.env(key, value);
         }
         let mut child = pair.slave.spawn_command(command).map_err(io_error)?;
-        // Without our copy of the slave the reader sees EOF when the child is gone.
-        drop(pair.slave);
+        let slave = pair.slave;
         let pid = child
             .process_id()
             .ok_or_else(|| io_error("the child has no process id"))?;
@@ -81,12 +95,16 @@ impl Pty {
         std::thread::Builder::new()
             .name("terminal-reader".into())
             .spawn(move || {
+                std::thread::sleep(delay);
                 let mut buffer = vec![0u8; 64 * 1024];
                 // Linux reports EIO on the master once the child is gone.
                 while let Ok(read) = reader.read(&mut buffer) {
-                    if read == 0 || data.send(PtyEvent::Data(buffer[..read].to_vec())).is_err() {
+                    if read == 0 {
                         break;
                     }
+                    // Read on when nobody listens: on macOS a program cannot exit before its
+                    // output has been read.
+                    let _ = data.send(PtyEvent::Data(buffer[..read].to_vec()));
                 }
                 reader_done.store(true, Ordering::SeqCst);
             })?;
@@ -96,6 +114,10 @@ impl Pty {
             .name("terminal-waiter".into())
             .spawn(move || {
                 let status = child.wait();
+                // Held until now because macOS throws away what is unread shortly after the last
+                // holder closes the PTY; while we hold it, the child's exit waits for the reader.
+                // Without our copy the reader sees EOF.
+                drop(slave);
                 exited.store(true, Ordering::SeqCst);
                 // Output the child wrote last is still in the PTY: give the reader a moment to
                 // drain it (a background job may hold the PTY open for ever).
@@ -136,9 +158,25 @@ impl Pty {
                 input,
                 pid,
                 reaped,
+                watched: None,
             },
             receiver,
         ))
+    }
+
+    /// [`Pty::spawn`], looked after and recorded by `processes` like a provider's process.
+    pub fn spawn_supervised(
+        spec: &SpawnSpec,
+        processes: &Supervisor,
+    ) -> std::io::Result<(Pty, UnboundedReceiver<PtyEvent>)> {
+        let ((mut pty, events), watched) =
+            processes.watch(OsStr::new(&spec.program), &spec.args, || {
+                let spawned = Pty::spawn(spec)?;
+                let pid = spawned.0.pid;
+                Ok((spawned, pid))
+            })?;
+        pty.watched = Some(watched);
+        Ok((pty, events))
     }
 
     pub fn pid(&self) -> u32 {
@@ -177,10 +215,25 @@ impl Pty {
         }
     }
 
-    /// Hangs the process group up now and kills it if it is still there after `grace`.
+    /// Starts to end the program and returns; its exit arrives as usual.
+    pub fn end(&self) {
+        match &self.watched {
+            Some(watched) => watched.end(),
+            None => {
+                self.signal_group(libc::SIGHUP);
+                self.signal_group(libc::SIGCONT);
+            }
+        }
+    }
+
+    /// Hangs the process group up now and kills it if it is still there after `grace`. A
+    /// supervised program is ended by its supervisor, on that one's terms.
     pub fn terminate(self, grace: Duration) {
-        self.signal_group(libc::SIGHUP);
-        self.signal_group(libc::SIGCONT);
+        self.end();
+        let grace = match self.watched {
+            Some(_) => SUPERVISED_END,
+            None => grace,
+        };
         if self.is_reaped() {
             return;
         }
@@ -197,7 +250,10 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        self.signal_group(libc::SIGKILL);
+        // Dropping `watched` ends a supervised one.
+        if self.watched.is_none() {
+            self.signal_group(libc::SIGKILL);
+        }
     }
 }
 
@@ -259,6 +315,22 @@ mod tests {
         let (output, exit) = collect(events).await;
         assert_eq!(output, "hi");
         assert_eq!(exit, PtyEvent::Exit { code: 3, signal: 0 });
+    }
+
+    /// macOS throws away what is still unread 0.6s after the last holder of a PTY closed it.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_late_reader_still_gets_the_last_output() {
+        let direct = SpawnSpec {
+            program: "/usr/bin/printf".into(),
+            args: vec!["hi".into()],
+            ..spec("")
+        };
+        let (_pty, events) =
+            Pty::spawn_reading_after(&direct, Duration::from_millis(1500)).unwrap();
+        let (output, exit) = collect(events).await;
+        assert_eq!(output, "hi");
+        assert_eq!(exit, PtyEvent::Exit { code: 0, signal: 0 });
     }
 
     #[tokio::test]

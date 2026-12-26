@@ -566,3 +566,55 @@ fn commands_share_untouched_timeline_items_in_a_large_thread() {
         assert!(Arc::ptr_eq(before, after));
     }
 }
+
+/// A Terminal thread's work happens in its CLI: the thread is in use before anything is recorded.
+#[test]
+fn a_terminal_thread_takes_no_messages_and_is_never_unused() {
+    let mut h = Harness::with_thread();
+    h.caps.terminal = true;
+    for mode in ["start_immediately", "queue_after_active"] {
+        let refused = h
+            .dispatch(dispatch_message("m1", "hello", json!({"type": mode})))
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "This thread runs in the terminal. Open its terminal to reply."
+        );
+    }
+    let plan = h
+        .dispatch(cmd("thread.delete", json!({"onlyIfUnused": true})))
+        .unwrap();
+    assert!(plan.events.is_empty());
+    let moved = h.dispatch(cmd(
+        "thread.metadata.update",
+        json!({"worktreePath": "/work/elsewhere", "expectedEmpty": true}),
+    ));
+    assert!(matches!(moved, Err(Rejection::ThreadNotEmpty(_))));
+    h.dispatch(cmd("thread.delete", json!({}))).unwrap();
+    assert!(h.shell().deleted_at.is_some());
+}
+
+/// The CLI holds the conversation, so Kiln can neither rewind it nor move it to another model.
+#[test]
+fn a_terminal_thread_is_rewound_and_configured_in_its_terminal_alone() {
+    let mut h = Harness::with_thread();
+    h.caps.terminal = true;
+    let model = json!({"modelSelection": {"instanceId": "codex", "model": "other"}});
+    let rewind = json!({"scopeId": "scope", "checkpointId": "checkpoint"});
+    for (command, why) in [
+        (
+            cmd("checkpoint.rollback", rewind),
+            "This thread runs in the terminal. Open its terminal to rewind the conversation.",
+        ),
+        (
+            cmd("thread.model-selection.set", model.clone()),
+            "This thread runs in the terminal. Open its terminal to change the model. The provider can't be changed.",
+        ),
+        (
+            cmd("provider.switch", model),
+            "This thread runs in the terminal. Open its terminal to change the model. The provider can't be changed.",
+        ),
+    ] {
+        assert_eq!(h.dispatch(command).unwrap_err().to_string(), why);
+    }
+}

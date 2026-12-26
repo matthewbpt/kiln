@@ -80,20 +80,24 @@ impl AppState {
     }
 
     /// Whether the open thread has a field to write a message in: not one read from another
-    /// machine, nor a subagent its provider runs.
+    /// machine, nor a subagent its provider runs, nor one that runs in the terminal.
     pub fn has_message_field(&self) -> bool {
         self.new_draft.is_none()
-            && self
-                .selected
-                .as_ref()
-                .is_some_and(|id| !self.is_linked(id) && self.subagent_bar(id).is_none())
+            && self.selected.as_ref().is_some_and(|id| {
+                !self.is_linked(id) && self.subagent_bar(id).is_none() && !self.runs_in_terminal(id)
+            })
     }
 
     /// Whether "Add to chat" is possible in the selected thread: it has a composer to write in
     /// (the new-thread page has no terminal or diff), and no question is waiting. A question's answer
     /// is plain text, so an excerpt could not ride along with it.
     pub fn can_add_to_message(&self) -> bool {
-        self.new_draft.is_none() && self.selected.is_some() && self.pending_question().is_none()
+        self.new_draft.is_none()
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|id| !self.runs_in_terminal(id))
+            && self.pending_question().is_none()
     }
 
     /// Stores `excerpt` in the selected thread's draft and returns the link to put in its text.

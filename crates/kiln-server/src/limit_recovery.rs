@@ -49,8 +49,9 @@ pub async fn recover_limited_threads(
     now: DateTime<Utc>,
     prefs: LimitRecoveryPrefs,
 ) -> Swept {
-    let snapshot = match orchestrator.blocking(|store| store.shell_snapshot()).await {
-        Ok(snapshot) => snapshot,
+    let read = orchestrator.blocking(|store| Ok((store.shell_snapshot()?, store.terminal_ids()?)));
+    let (snapshot, terminal) = match read.await {
+        Ok(read) => read,
         Err(error) => {
             tracing::warn!(%error, "usage-limit recovery could not read the threads");
             return Swept::default();
@@ -59,6 +60,11 @@ pub async fn recover_limited_threads(
     let now = Timestamp::new(now);
     let mut swept = Swept::default();
     for thread in &snapshot.threads {
+        // Kiln can send nothing to a Terminal thread; snoozing it until the reset still helps.
+        let prefs = LimitRecoveryPrefs {
+            auto_resume: prefs.auto_resume && !terminal.contains(&thread.id),
+            ..prefs
+        };
         let Some(command) = limit_recovery_command(thread, prefs, now) else {
             continue;
         };

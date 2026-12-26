@@ -11,7 +11,7 @@
 //!       [--attach] [--send-attached] [--view-image N] [--compose TEXT] [--send TEXT]... [--queue] [--usage strip]
 //!       [--settings-section usage --usage cost|tokens|limits|day|24h|model:NAME]
 //!       [--import PATH [--import-steps N]] [--cite offer|comment|sent] [--hold SECS]
-//!       [--diff-comment written|added|sent]
+//!       [--diff-comment written|added|sent] [--project PATH] [--terminal-thread choice|TEXT]
 //! `--import PATH` opens the import wizard on a T3 data folder; `--import-steps N` presses
 //! Continue N times (2 s apart) before the capture.
 //! `--settle SECS` waits that long after opening the thread before the shot (default 3; an
@@ -25,6 +25,9 @@
 //! `comment` also cites them, `sent` sends the quote and opens its chip.
 //! `--diff-comment written` (with `--diff --demo`) writes a comment on lines 4 to 6 of the demo's
 //! diff; `added` adds it to the message and opens its chip, `sent` sends it and opens that one.
+//! `--project PATH` adds that folder to the embedded server as a project.
+//! `--terminal-thread choice` picks Terminal on a new thread's page; any other TEXT is its first
+//! message (`""` for none) and starts the thread, `--settle` seconds before the shot.
 //! `--compose TEXT` types TEXT in the composer (`@ma` and `/` open the suggestion popup); `--queue`
 //! shows the thread working with two messages queued behind it.
 //! `--diff` / `--files` / `--tasks` open the right panel on Changes / Files / Subagents;
@@ -133,6 +136,7 @@ fn main() {
     let mut cite = None::<String>;
     let mut diff_comment = None::<String>;
     let mut hold = 0u64;
+    let (mut project, mut terminal_thread) = (None::<String>, None::<String>);
     let mut usage: Vec<String> = Vec::new();
     let (mut open_links, mut expand_tools) = (Vec::<String>::new(), false);
     let mut scroll = None::<f32>;
@@ -181,6 +185,8 @@ fn main() {
             "--compose" => compose = args.next(),
             "--cite" => cite = args.next(),
             "--diff-comment" => diff_comment = args.next(),
+            "--project" => project = args.next(),
+            "--terminal-thread" => terminal_thread = args.next(),
             "--hold" => hold = args.next().and_then(|s| s.parse().ok()).unwrap_or(0),
             "--send" => sends.extend(args.next()),
             "--queue" => queue = true,
@@ -209,7 +215,7 @@ fn main() {
         .enable_all()
         .build()
         .unwrap();
-    let (backend, _launched): (Rc<dyn Backend>, _) = if demo {
+    let (backend, launched): (Rc<dyn Backend>, _) = if demo {
         (Rc::new(DemoBackend::new(runtime.handle().clone())), None)
     } else {
         let launched = runtime
@@ -217,6 +223,20 @@ fn main() {
             .expect("launch");
         (Rc::new(launched.backend.clone()), Some(launched))
     };
+
+    let add_project = project.map(|path| {
+        use kiln_app::model::{Command, EnvironmentId, ProjectId};
+        let launched = launched.as_ref().expect("--project needs a server");
+        let host = launched.host.as_ref().expect("--project needs a server");
+        let title = std::path::Path::new(&path).file_name().unwrap_or_default();
+        let command = Command::CreateProject {
+            environment_id: EnvironmentId::new(host.status().environment_id),
+            project_id: ProjectId::new("screenshot"),
+            title: title.to_string_lossy().into_owned(),
+            workspace_root: path,
+        };
+        (launched.backend.clone(), command)
+    });
 
     gpui_kit::application()
         .with_assets(kiln_app::assets::AppAssets)
@@ -250,6 +270,10 @@ fn main() {
                 cx.background_executor()
                     .timer(Duration::from_secs(wait))
                     .await;
+                if let Some((backend, command)) = add_project {
+                    backend.execute(command);
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                }
                 {
                     let _ = window.update(cx, |_, window, cx| {
                         view.update(cx, |ws, cx| {
@@ -427,6 +451,45 @@ fn main() {
                                 .center();
                             window.drag(chip, chip, cx);
                         });
+                    }
+                }
+                if let Some(text) = &terminal_thread {
+                    use gpui_kit::test::TestWindowExt as _;
+                    let step = |cx: &mut AsyncApp, act: &dyn Fn(&mut Window, &mut App)| {
+                        let _ = window.update(cx, |_, window, cx| {
+                            window.render_frame(cx);
+                            act(window, cx);
+                            window.render_frame(cx);
+                        });
+                    };
+                    step(cx, &|window, cx| window.press("secondary-shift-n", cx));
+                    // With no thread open yet it asks for the project: the first one.
+                    step(cx, &|window, cx| {
+                        if window.try_find("command-palette").is_some() {
+                            window.press("secondary-1", cx);
+                        }
+                    });
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    step(cx, &|window, cx| {
+                        if window.try_find("draft-surface-terminal").is_some() {
+                            window.click("draft-surface-terminal", cx);
+                        } else {
+                            eprintln!("--terminal-thread: the choice is not offered here");
+                        }
+                    });
+                    if text != "choice" {
+                        let _ = window.update(cx, |_, window, cx| {
+                            view.update(cx, |ws, cx| ws.compose_for_screenshot(text, window, cx))
+                        });
+                        step(cx, &|window, cx| window.click("send", cx));
+                        // A window that cannot be seen gets no frames, and the terminal takes its
+                        // size from one: draw while the CLI starts.
+                        for _ in 0..settle * 5 {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(200))
+                                .await;
+                            step(cx, &|_, _| {});
+                        }
                     }
                 }
                 if let Some(until) = &diff_comment {

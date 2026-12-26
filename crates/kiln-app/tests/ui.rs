@@ -11,10 +11,14 @@ use gpui_kit::{
     AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds, WindowHandle,
     WindowOptions, base::Root, px, size,
 };
-use kiln_app::backend::Backend;
+use kiln_app::backend::{Backend, TerminalRequest};
 use kiln_app::demo::demo_snapshot;
 use kiln_app::model::{Command, LimitRecoverySetting, LimitRecoverySettings, ThreadId, Update};
+use kiln_app::terminal::remote::{RemoteCommand, RemoteEvent, RemoteLink};
 use kiln_app::ui::Workspace;
+
+#[path = "ui/terminal_threads.rs"]
+mod terminal_threads;
 
 /// Hands out the demo snapshot and records every command and selection.
 #[derive(Default)]
@@ -35,6 +39,14 @@ thread_local! {
     static ISSUE_READS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
     /// The message searches the palette asks for as the user types.
     static SEARCHES: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
+    /// The server-side terminals attached to: the server's end of each.
+    static TERMINALS: RefCell<Vec<AttachedTerminal>> = const { RefCell::new(Vec::new()) };
+}
+
+struct AttachedTerminal {
+    request: TerminalRequest,
+    events: async_channel::Sender<RemoteEvent>,
+    commands: async_channel::Receiver<RemoteCommand>,
 }
 
 impl Backend for RecordingBackend {
@@ -55,6 +67,19 @@ impl Backend for RecordingBackend {
 
     fn select_thread(&self, thread: Option<ThreadId>) {
         self.selections.borrow_mut().push(thread);
+    }
+
+    fn open_terminal(&self, request: TerminalRequest) -> Option<RemoteLink> {
+        let (event_tx, events) = async_channel::unbounded();
+        let (commands, command_rx) = async_channel::unbounded();
+        TERMINALS.with(|t| {
+            t.borrow_mut().push(AttachedTerminal {
+                request,
+                events: event_tx,
+                commands: command_rx,
+            })
+        });
+        Some(RemoteLink { events, commands })
     }
 
     fn execute(&self, command: Command) {
@@ -1699,6 +1724,7 @@ fn environment(id: &str, kind: kiln_app::model::EnvironmentKind) -> kiln_app::mo
         scratch_root: None,
         pull_request_watch: false,
         telegram: false,
+        terminal_threads: None,
     }
 }
 
@@ -8518,6 +8544,7 @@ mod usage_page {
                 scratch_root: None,
                 pull_request_watch: false,
                 telegram: false,
+                terminal_threads: None,
             })
         };
         page.push(cx, devbox(ConnectionState::Connecting));
@@ -8594,6 +8621,8 @@ fn a_long_approval_request_scrolls_and_keeps_its_buttons_on_screen(cx: &mut Test
                     app_name: None,
                     options: Vec::new(),
                     state: ApprovalState::Pending,
+                    unanswerable: None,
+                    by_subagent: false,
                 },
             }),
         })
@@ -10068,6 +10097,8 @@ fn a_question_asked_by_message_is_answered_from_the_timeline(cx: &mut TestAppCon
                 state: QuestionState::Pending,
                 answers: Vec::new(),
                 by_message: true,
+                unanswerable: None,
+                by_subagent: false,
             },
         })],
     })

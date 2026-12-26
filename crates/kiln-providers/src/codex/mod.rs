@@ -1,5 +1,6 @@
 //! Codex driver: one `codex app-server` per provider instance, serving many threads over
-//! newline-delimited JSON-RPC. See providers.md §3.
+//! JSON-RPC on a private Unix socket, or on standard input and output without one. See
+//! providers.md §3.
 
 mod elicitation;
 mod mcp_sign_in;
@@ -9,18 +10,21 @@ pub mod replay;
 mod reset;
 mod server;
 mod session;
+pub mod socket;
 mod subagents;
 mod turn;
 pub mod usage;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::capabilities::*;
+use crate::cli::{AttachCli, AttachedCli};
 use crate::error::{ProviderError, Result};
 use crate::events::{ProviderEvent, ProviderSessionState, SessionStatus};
 use crate::models::{ProviderModel, ProviderProbe, ProviderSkill, UsageProbe};
@@ -31,6 +35,7 @@ use crate::provider::{
 use crate::skills;
 use crate::transport::{LaunchSpec, Launcher, ProcessLauncher};
 use server::AppServer;
+use socket::SocketLauncher;
 
 #[derive(Debug, Clone)]
 pub struct CodexAdapterConfig {
@@ -56,15 +61,18 @@ pub struct CodexAdapter {
     launcher: Arc<dyn Launcher>,
     /// The shared app-server; replaced when its process has exited.
     server: Mutex<Option<Arc<AppServer>>>,
+    /// The latest app-server listens on a socket.
+    on_socket: AtomicBool,
 }
 
 impl CodexAdapter {
-    /// `launcher` is [`ProcessLauncher`] in production and a replay script in tests.
+    /// `launcher` is [`SocketLauncher`] in production and a replay script in tests.
     pub fn new(config: CodexAdapterConfig, launcher: Arc<dyn Launcher>) -> Self {
         Self {
             config,
             launcher,
             server: Mutex::new(None),
+            on_socket: AtomicBool::new(false),
         }
     }
 
@@ -91,6 +99,7 @@ impl CodexAdapter {
             cwd: cwd.to_path_buf(),
             env,
             env_remove: Vec::new(),
+            socket: None,
         }
     }
 
@@ -101,8 +110,39 @@ impl CodexAdapter {
             return Ok(server.clone());
         }
         let server = AppServer::start(self.launcher.as_ref(), self.launch_spec(cwd)).await?;
+        self.on_socket
+            .store(server.socket.is_some(), Ordering::Relaxed);
         *slot = Some(server.clone());
         Ok(server)
+    }
+
+    /// Whether Codex's own CLI can attach. `false` until an app-server has run.
+    pub fn takes_cli(&self) -> bool {
+        self.on_socket.load(Ordering::Relaxed)
+    }
+
+    /// See [`ProviderInstance::attach_cli`].
+    pub async fn attach_cli(&self, input: AttachCli) -> Result<AttachedCli> {
+        let server = self.server(&input.cwd).await?;
+        let (cwd, prompt) = (input.cwd.clone(), input.first_prompt.clone());
+        let attached = session::attach_cli(server, input).await?;
+        Ok(AttachedCli {
+            launch: LaunchSpec {
+                program: self.config.binary_path.clone(),
+                args: session::cli_arguments(
+                    &attached.native_thread_id,
+                    &attached.socket,
+                    prompt.as_deref(),
+                ),
+                cwd,
+                env: self.config.env.clone(),
+                env_remove: Vec::new(),
+                socket: None,
+            },
+            native_thread_id: attached.native_thread_id,
+            steps: attached.steps,
+            control: attached.control,
+        })
     }
 
     /// The skill folders Codex reads for `cwd`: `$CODEX_HOME/skills` (default `~/.codex`), the
@@ -249,7 +289,9 @@ impl ProviderDriver for CodexDriver {
             id: config.instance_id,
             adapter: Arc::new(CodexAdapter::new(
                 adapter_config,
-                Arc::new(ProcessLauncher::new(config.processes.clone())),
+                Arc::new(SocketLauncher::new(Arc::new(ProcessLauncher::new(
+                    config.processes.clone(),
+                )))),
             )),
         }))
     }
@@ -275,6 +317,18 @@ impl ProviderInstance for CodexInstance {
 
     fn adapter(&self) -> Arc<dyn ProviderAdapter> {
         self.adapter.clone()
+    }
+
+    fn terminal_threads(&self) -> bool {
+        self.adapter.takes_cli()
+    }
+
+    fn cli_attaches(&self) -> bool {
+        true
+    }
+
+    async fn attach_cli(&self, input: AttachCli) -> Result<AttachedCli> {
+        self.adapter.attach_cli(input).await
     }
 
     async fn list_models(&self, cwd: PathBuf) -> Result<Vec<ProviderModel>> {

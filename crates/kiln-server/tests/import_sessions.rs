@@ -405,6 +405,28 @@ async fn a_session_that_another_thread_here_holds_is_never_listed() {
     assert!(scan(&mut rpc).await.is_empty());
 }
 
+#[tokio::test]
+async fn a_session_that_a_terminal_thread_holds_is_never_listed() {
+    let agents = Agents::new();
+    let repo = init_repo();
+    // The one `make_terminal` gives the thread.
+    agents.claude_session("session-1", repo.path(), "cli", "Fix the build");
+    let harness = harness(&FakeProvider::new(), &agents).await;
+    let mut rpc = harness.rpc().await;
+    create_project(&mut rpc, "project-1", repo.path()).await;
+    assert_eq!(scan(&mut rpc).await.len(), 1);
+    let created = json!({
+        "type": "thread.create", "commandId": "c", "threadId": "t-own", "projectId": "project-1",
+        "createdBy": "user", "creationSource": "web", "title": "In the terminal",
+        "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+        "runtimeMode": "full-access", "interactionMode": "default",
+        "branch": null, "worktreePath": null,
+    });
+    rpc.ok("orchestration.dispatchCommand", created).await;
+    support::make_terminal(&harness, "t-own");
+    assert!(scan(&mut rpc).await.is_empty());
+}
+
 /// Open question 2, pinned: a thread the user deleted is listed as new again (it is gone), but an
 /// import never brings it back, as the wizard has always done for any deleted thread: the server
 /// still holds it, so the result says it was already here and nothing is written.

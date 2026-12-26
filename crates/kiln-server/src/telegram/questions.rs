@@ -39,6 +39,14 @@ pub(super) fn pending_questions<'a>(
     {
         return None;
     }
+    questions_of(source, id)
+}
+
+/// The questions of a request, whatever has become of it.
+pub(super) fn questions_of<'a>(
+    source: &'a ThreadProjection,
+    id: &RuntimeRequestId,
+) -> Option<&'a [UserInputQuestion]> {
     source
         .turn_items
         .iter()

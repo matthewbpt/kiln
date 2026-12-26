@@ -219,8 +219,7 @@ impl Orchestrator {
                 command_type: "thread.import".into(),
             }),
             events: events.into_iter().map(NewEvent::Thread).collect(),
-            effects: Vec::new(),
-            cancel_effects: Vec::new(),
+            ..Commit::default()
         };
         let committed = self.commit_quiet(commit).await?;
         let notes: Vec<ImportNote> = prepared.notes;

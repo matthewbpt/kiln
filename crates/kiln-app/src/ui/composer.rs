@@ -17,6 +17,17 @@ use crate::theme::{ActiveTokens as _, Tokens};
 const APPROVAL_MAX_HEIGHT: f32 = 440.;
 
 impl Workspace {
+    /// Stops the open thread's turn.
+    pub(super) fn stop_button(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("stop")
+            .icon(IconName::Square)
+            .small()
+            .danger()
+            .accessibility_label("Stop response")
+            .tooltip("Stop")
+            .on_click(cx.listener(|this, _, _, cx| this.stop_turn(cx)))
+    }
+
     pub(super) fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let tokens = *cx.tokens();
         self.sync_composer_menu(cx);
@@ -31,13 +42,7 @@ impl Workspace {
         let drafting = self.state.is_drafting();
         let mode_picker = runtime_mode_button(mode, entity.clone());
 
-        let stop = Button::new("stop")
-            .icon(IconName::Square)
-            .small()
-            .danger()
-            .accessibility_label("Stop response")
-            .tooltip("Stop")
-            .on_click(cx.listener(|this, _, _, cx| this.stop_turn(cx)));
+        let stop = self.stop_button(cx);
         let editing_queued = self.state.editing_queued().is_some();
         let primary = match action {
             ComposerAction::Stop => stop.into_any_element(),
@@ -178,6 +183,7 @@ impl Workspace {
                     .pb_2()
                     .child(super::attachments::attach_button(cx))
                     .child(model_picker)
+                    .children(self.render_draft_surface(&tokens, cx))
                     .when(!drafting, |d| d.child(mode_picker))
                     .child(div().flex_1())
                     .children(usage_chip)
@@ -274,7 +280,7 @@ impl Workspace {
         )
     }
 
-    fn render_approval_card(
+    pub(super) fn render_approval_card(
         &self,
         tokens: &Tokens,
         window: &Window,

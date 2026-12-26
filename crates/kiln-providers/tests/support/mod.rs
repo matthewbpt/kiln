@@ -211,8 +211,21 @@ pub fn describe(event: &ProviderEvent) -> Option<String> {
 
 pub mod codex {
     use super::*;
-    use kiln_providers::codex::replay::CodexReplay;
+    use kiln_providers::codex::replay::{CodexReplay, SocketReplay};
+    use kiln_providers::codex::socket::SocketLauncher;
     use kiln_providers::codex::{CodexAdapter, CodexAdapterConfig};
+    use kiln_providers::transport::Launcher;
+
+    /// Plays the replay over standard input and output or, in a test binary named `*_socket`,
+    /// through the production launcher and a real Unix socket.
+    pub fn launcher(replay: &CodexReplay) -> Arc<dyn Launcher> {
+        if env!("CARGO_CRATE_NAME").ends_with("_socket") {
+            let codex = SocketReplay(replay.script.clone());
+            Arc::new(SocketLauncher::new(Arc::new(codex)))
+        } else {
+            Arc::new(replay.script.clone())
+        }
+    }
 
     pub fn replay(name: &str) -> CodexReplay {
         let path = format!(
@@ -224,10 +237,7 @@ pub mod codex {
     }
 
     pub fn adapter(replay: &CodexReplay) -> CodexAdapter {
-        CodexAdapter::new(
-            CodexAdapterConfig::default(),
-            Arc::new(replay.script.clone()),
-        )
+        CodexAdapter::new(CodexAdapterConfig::default(), launcher(replay))
     }
 
     /// A second adapter sharing the replay script, as a restarted server would see it.

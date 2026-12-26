@@ -207,7 +207,7 @@ generation, version and usage checks) starts through the registry's `Supervisor`
   `on_app_quit` (macOS quit ends the process inside `run`).
 - `<home>/processes/<pid>-<start>.json` records each one and the server that owns it: pid, group,
   start time (plus boot id on Linux), executable, and a count and hash of the arguments (they can
-  hold tokens). At startup, and before opening a thread's session, records whose owner is gone are
+  hold tokens), and the socket it listens on, if any, which goes with it. At startup, and before opening a thread's session, records whose owner is gone are
   checked: a process is ended only if start time, group and executable or arguments still match.
   Other records are just removed.
 - Not covered: a descendant that left the group and whose parent had already exited, and group
@@ -459,6 +459,23 @@ before the first user message.
   rollback `:16050`), which rewrite transcript files. In Rust, reimplement them with
   `--resume <id> --fork-session --resume-session-at <assistant-msg-uuid>`. **UNVERIFIED** whether the
   CLI flags alone reproduce the SDK helpers; the helpers operate on JSONL files directly.
+- **Turns added outside Kiln** (`claude --resume` in a terminal; `kiln-server/src/terminal_turns.rs`).
+  T3 restarts an open process that missed messages, but never a session with a pinned head
+  (`liveProcessMissedTranscriptMessages`). Kiln checks before every turn it sends, open session or
+  not: if another program's turn follows the thread's `nativeConversationHeadRef` on the
+  transcript's active branch, it reopens there and adds a notice. Seen in CLI 2.1.358:
+  - The active branch is the last user or assistant row, followed back by `parentUuid`. A
+    `compact_boundary` row has no parent, and its `logicalParentUuid` is often a row that was never
+    written: the row before it in the file is the one it follows.
+  - `entrypoint` says who wrote a row: `cli` for the terminal, `sdk-ts` for Kiln and T3.
+  - `--resume-session-at` takes user, compaction-summary and assistant rows, also a `tool_use` with
+    no result. An unknown uuid is an error ("No message found with message.uuid of").
+  - A session that Kiln had open can go on by itself (a wake) from where it was, which puts the turns typed elsewhere on a branch of
+    their own. Kiln says so once, on the thread's next turn (`TERMINAL_TURNS_LEFT_BEHIND`): Claude no longer sees them.
+  - The CLI ignores a rewind, so rows up to the rollback's time that follow the head are undone, and
+    so is all that descends from them.
+  - Reopening ends background work. The first message then fails with a warning, and a person's
+    next message goes ahead (T3 keeps the stale process instead, which loses the turns).
 - **Steer:** write another `user` line with `"priority":"next"` (`:15308-15311`).
 
 ### 2.6 How T3 maps Claude messages to events
@@ -535,6 +552,90 @@ Verified live against `claude` 2.1.333 (Haiku) and T3's recordings
   `result` (`num_turns: 0`). Mapped to a `compaction` item (`Compacting context` → `Context
   compacted`, `beforeTokenCount` / `afterTokenCount`, item id = the status frame's uuid).
 
+### 2.8 Hooks of the interactive CLI (Kiln's Terminal threads, verified with 2.1.358)
+
+Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own `--settings` file, and one `type: "command"`
+hook for `SessionStart`.
+
+- They fire for `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `StopFailure`,
+  `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact` and `SessionEnd`. `SessionStart` never arrived over HTTP.
+- **`SessionStart` does run `type: "command"` hooks.** Its payload has `source` (`startup` at launch, `clear` after `/clear`),
+  `session_id` and `transcript_path`; after `/clear` it comes about 25 ms after `SessionEnd`, and `/resume <id>` runs it too. Claude is given
+  what such a hook prints. Kiln's appends the payload to a file in the launch's private folder, which it polls, so that a
+  conversation entered without a prompt is not forgotten in a crash. A hook command shows in process arguments: no token there.
+- Of several `--settings`, the last replaces the others whole, so Kiln joins an instance's own with its hooks.
+- `prompt_id` names the turn. A prompt typed mid-turn has the running turn's id. If no tool result follows, Claude takes it
+  up after `Stop` as a new turn with a new id and no `UserPromptSubmit`; several are joined into one.
+- Another `Stop` hook can make Claude go on: same `prompt_id`, and the later `Stop` has `stop_hook_active: true`.
+- `/compact` fires only `PreCompact` and `PostCompact`, plus the `SubagentStop` of a hidden helper. `/clear` fires `SessionEnd` with reason
+  `clear`; the process stays and the next prompt has a new `session_id`. `/resume <id>` does the same with reason `resume`.
+- Leaving with `/exit` fires `SessionEnd` with the session the CLI was in then, so it names a new one even if no prompt followed.
+  SIGTERM and SIGHUP fire it too (reason `other`).
+- `<id>.jsonl` exists from a session's first prompt on, or from the `/clear` that began it. Without it `--resume <id>` exits 1 ("No
+  conversation found") and `--session-id <id>` works; with it `--session-id <id>` exits 1 ("already in use"). `--resume` keeps the id.
+- **After Claude was killed mid-turn** (SIGKILL or SIGTERM; during a tool, a reply or a permission prompt, or before any reply),
+  `--resume` opens at an empty prompt and does nothing: no hook, title `✳`. A cut-off call shows as "Interrupted · What should
+  Claude do instead?", text that was streaming is lost, and the next prompt is a normal turn that knows of the earlier one.
+  A background subagent is reported as "didn't finish before the previous session ended", without a turn.
+- With `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1` it goes on by itself instead ("Continue from where you left off.") and **runs the
+  cut-off command again**, with no `UserPromptSubmit`. Kiln takes the variable out of a Terminal thread's environment.
+- Ended by SIGTERM or SIGHUP Claude exits with 143 or 129, not by the signal; by SIGINT with 0. A command it was running can
+  outlive it when only Claude itself is killed.
+- `PermissionRequest` fires when the CLI shows a prompt, beside that prompt: for tools the permission mode doesn't allow, for
+  `AskUserQuestion` (with its questions) and for `ExitPlanMode`. It has no `tool_use_id`; the `PreToolUse` just before it has. What a mode
+  or auto's classifier allows fires none. A subagent's carries its `agent_id`, and can come after the parent's `Stop`.
+- No hook tells of the answer. Approved: `PostToolUse` once the tool is done. Refused with an instruction: only `PostToolBatch`. Refused
+  otherwise, also a question: an interrupt row, no hook; for a subagent, its `SubagentStop`. Web-fetch subagents fire no start or stop.
+- **A held `PermissionRequest` can answer the prompt** (`claude/requests.rs::answer`), which stays usable meanwhile (not a subagent's) and goes away once answered:
+  `{hookSpecificOutput: {hookEventName: "PermissionRequest", decision}}`, where `decision` is as for `can_use_tool` (§2.3).
+  - `allow` with `updatedInput` works for tools, `AskUserQuestion` (`{questions, answers}`) and `ExitPlanMode`. For a plan, `allow`
+    without `updatedInput` changes nothing: the prompt stays. `updatedPermissions` for the session is honoured.
+  - `deny` gives Claude the `message` and it goes on. With `interrupt: true` the turn ends with an interrupt row; a subagent is stopped
+    without a `SubagentStop`.
+  - No body, a lost connection or the hook's timeout: the prompt stays. A hook held for 10 minutes was still obeyed.
+  - Claude decides which answer counts, and doesn't say. Kiln takes back an answer it accepted only when the hook no longer
+    waits for it (`answer_lost`); one sent as the prompt was answered at the terminal can't be told apart.
+  - Esc at the prompt closes the hook's connection; allowing there does not, and a later answer is ignored.
+  - **A subagent's prompt shows only once its hook is over** (they all run in the background, also with `run_in_background: false`):
+    until then the terminal shows nothing of it and the title stays `◐`. So Kiln lets those hooks go when someone types in the
+    terminal; the prompt is there about 0.1 s later. With text in the input Claude has the user clear it before they can answer.
+  - Parallel subagents' hooks are answered independently.
+- The title is `✳` while any prompt waits, whatever else runs, and `◐`/`◑` again when the last one is answered.
+- A refused connection costs no time; a server that hangs costs each hook its `timeout`, then the CLI goes on.
+- The CLI shows a hook's response body after `/compact`, so answer without one.
+- Esc and Ctrl-C fire no hook, and nor does refusing a permission or a question. The transcript (`transcript_path` in each
+  payload) gets a `user` row with the turn's `promptId`, no `origin`, and one text block: `[Request interrupted by user]`,
+  or `[Request interrupted by user for tool use]`.
+- Esc before any reply text shows, with no tool called yet, leaves **neither hook nor row**: Claude puts the prompt back in its
+  input. The same goes for a `/compact` that is stopped. The `Notification` hook with `idle_prompt` did not come either
+  (75 s). Only the terminal's title (OSC 0) shows it: it begins with `◐` or `◑` while Claude works, `✳` when it is idle or
+  asks the user something.
+- **What Esc does, typed by Kiln** (`terminal_threads/watch.rs`). It stops a turn at once while a tool runs or text streams, and closes a
+  permission prompt or a question, which stops the turn too. The first Esc only closes the suggestions for `/` or `@`, `?`, Ctrl-R, Ctrl-O or a
+  dialog like `/help`, or leaves vim's insert mode; the second stops the turn. Typed text stays in the input in all of these. A
+  queued message starts at once as the next turn, so a second Esc would stop that. At an idle prompt one Esc does nothing;
+  two in quick succession are a shortcut: they clear the input, or with nothing in it open the rewind menu.
+- A typed prompt's row is written after its `UserPromptSubmit` hook is answered. It has `origin.kind: "human"`, but not always: the same
+  2.1.358 stopped writing it on 2026-12-25. `!command` and commands like `/model` leave rows of tags (`<bash-input>`,
+  `<command-name>`) without an `origin`, and no prompt hook (`!command` can still start a turn, with a `Stop`).
+- With `disableAllHooks`, `allowedHttpHookUrls` or `--bare` no hook arrives, and the transcript is written as usual.
+- **Subagents** (`claude/hook_subagents.rs`). `PreToolUse` of `Agent` has the description, prompt and `subagent_type`;
+  `SubagentStart` follows at once with only `agent_id` and `agent_type`; `PostToolUse` links them (`tool_response.agentId`,
+  `isAsync: true`, `resolvedModel`). They always ran in the background, also with `run_in_background: false`. Their own tool
+  hooks carry `agent_id`; the `prompt_id` there is the thread's current one, or missing after `/clear`, which leaves them running.
+- `SubagentStop` has the reply, and still lists the subagent in `background_tasks`. Helpers of Claude's own send one with an
+  empty `agent_type` and no start.
+- A **nested** subagent's `Agent` call carries its owner's `agent_id`. The owner stops while it waits, is then missing from
+  `background_tasks`, and gets another `SubagentStart` with the same id when the inner one is done. A finished one that gets a
+  `SendMessage` starts again the same way.
+- One that is stopped (`TaskStop`, or Ctrl-X Ctrl-K) fires **no** `SubagentStop`: the next `Stop` no longer lists it, and a
+  notification with `<status>killed</status>` follows.
+- When background work ends, Claude submits a prompt to itself: `UserPromptSubmit` with one `<task-notification>` (`task-id`,
+  `status`, `summary`, `result`), one turn for each. Mid-turn it comes after a tool result, with the running turn's `prompt_id`.
+  The transcript's row has `origin.kind: "task-notification"`, but is written only after the hook is answered.
+- `Stop.background_tasks` also lists shells (`type: "shell"`).
+- `/model <name>` typed in the CLI saves the user's default model in `settings.json`. Don't script it.
+
 ## 3. Codex driver
 
 ### 3.1 Spawn
@@ -547,10 +648,20 @@ Verified live against `claude` 2.1.333 (Haiku) and T3's recordings
 - There is **one shared app-server per instance**, serving every Codex thread. Each frame is
   routed by `threadId` (`CodexAdapterV2.ts:1849`), with elicitations using `turnId` when supplied
   (§3.3). The process shares its environment, so set per-thread identity in per-thread config.
+- **Kiln's transport differs.** T3 uses stdio. Kiln appends `--listen unix://PATH`, so that Codex's
+  own CLI can attach to the same server (`codex resume <id> --remote unix://PATH`), and falls back to
+  stdio, logging why, when the socket doesn't open (`codex/socket.rs`). Seen with Codex 0.177.4:
+  - The socket speaks WebSocket, one JSON-RPC message in each text message.
+  - Codex makes PATH a symlink to a `0600` socket in `/private/tmp/codex-daemon-<uid>/` (`0700`).
+    It removes both on SIGTERM, but neither when killed.
+  - On SIGTERM it waits for running turns, so Kiln's shutdown kills it after the 2 s grace period.
+  - It hangs up over a frame of more than 16 MiB or a message of more than 64 MiB, and on a client
+    that reads too slowly. A lost connection ends every thread on the instance.
+  - `--stdio` and `--listen` exclude each other, and `--listen` can be given once.
 
 ### 3.2 Wire protocol
 
-The protocol is JSON-RPC over stdio, one JSON object per line (`\n`), **without** the
+The protocol is JSON-RPC, over stdio one JSON object per line (`\n`), **without** the
 `"jsonrpc":"2.0"` member. Recorded frames look like `{"id":1,"method":"initialize","params":{…}}` and
 `{"id":1,"result":{…}}`, and notifications are `{"method":"…","params":{…}}`. Sources:
 `packages/effect-codex-app-server/src/protocol.ts:111` and `:461`, and fixture
@@ -703,6 +814,40 @@ child can wake its idle parent with its result as a new message. A later turn on
 existing child moves the card to the current parent run and clears its previous result.
 Requests from descendants are shown under their top-level ancestor on the root
 thread, and answers use the original Codex JSON-RPC request id.
+
+### 3.5 Codex's CLI on Kiln's app-server (Kiln's Terminal threads, verified with 0.177.4)
+
+`codex resume <thread id> --remote unix://<socket>` attaches the TUI to an app-server that runs with `--listen unix://<path>`.
+Kiln puts a relay between the two (`codex/session/relay.rs`), one per launch, and is itself another client of the same thread.
+
+- **Several clients of one thread.** All that hold it (`thread/start`, `thread/resume`) get its notifications and its server requests.
+  The first answer to a request counts, and nobody is told whose it was, so the relay passes on only one (`Answers`): an answer
+  from elsewhere is claimed before it is recorded, and the TUI's is dropped from then on. The request's `id` is the same for every
+  client. The others get `serverRequest/resolved` and the TUI closes its prompt. `turn/interrupt` from
+  one client stops a turn another began, and the TUI keeps what is typed in its input.
+- **Before the TUI opens**, Kiln starts the thread. A thread without a turn can't be resumed ("no rollout found for thread id …")
+  until it has a name (`thread/name/set`). `thread/settings/update` sets policy, model, effort and plan mode; the TUI follows it.
+- **MCP tools reach typed turns**: the `config` of `thread/start` or `thread/resume` belongs to the thread, not to the client. A
+  thread that is loaded ignores a new `config`. It unloads once every client has unsubscribed or gone and no turn runs, so a new
+  launch waits until `thread/loaded/list` no longer has it, then resumes with its own MCP token.
+- **The update menu** comes before the TUI attaches, when Codex finds a newer version. `-c check_for_update_on_startup=false`
+  turns it off for that launch.
+- **What the TUI sends.** A prompt is `turn/start`, during a turn `turn/steer`; `!command` is `thread/shellCommand`, which makes a turn
+  without a user message. `/new` is `thread/start` (no `config` or `cwd`), then `thread/unsubscribe` of the old thread. `/resume` lists and
+  reads threads, then `thread/resume`; `/fork` is `thread/fork`. `/side` is a fork with `ephemeral: true`.
+- An error answer to any of these is shown, and the TUI goes on as before; a refused `turn/start` puts the prompt back in the input.
+- **The baseline.** `turn/start` waits in the relay until the run and its baseline checkpoint are recorded (8 s at most), so the first
+  run's baseline is the folder as the prompt found it. A later run's is the checkpoint at the end of the run before. A turn
+  that Codex starts by itself (a goal, a queued message) can't wait: if it is the first, its earliest changes may be missing.
+- `/quit` and Ctrl-C at an empty input exit 0. When the app-server dies the TUI stays at "Reconnecting to server…", so Kiln closes it.
+- **One conversation, one writer** (both CLIs, `terminal_threads/conversations.rs`). A conversation another Kiln thread owns stays that
+  thread's: a CLI that goes into it gets a notice and Kiln keeps the thread's own for resuming. While a CLI is in a conversation,
+  another thread's CLI doesn't open it and a Chat thread's message to it fails unsent, saying where it is open. Claude's CLI can't
+  be refused: if another thread is at work there (its CLI, or a Chat turn), Kiln closes the one that came last and never answers
+  its waiting hook, so the prompt doesn't go on. Codex's relay reserves a conversation of nobody's while a CLI opens it.
+- **The first message** is kept until the commit that stores the thread's first user message, and goes with the next launch if the CLI closed before that
+  (at Claude's trust question, for one). Not if Claude's transcript exists: it took the message.
+- Kiln doesn't record `/side`, nor take runs back when a conversation is rolled back in the CLI.
 
 ---
 

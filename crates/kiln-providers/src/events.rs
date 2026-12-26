@@ -90,18 +90,19 @@ pub enum ProviderEvent {
         native_thread_id: String,
         turn_item: TurnItem,
     },
-    /// A child's request takes effect on the owning root run.
-    #[serde(rename = "codex_subagent.request")]
-    CodexSubagentRequest {
+    /// A subagent's request, which waits on the thread itself. `parent_item_id` is the item that
+    /// stands for the subagent, `provider_turn_id` the turn that launched it, over or not.
+    #[serde(rename = "subagent.request")]
+    SubagentRequest {
         parent_item_id: String,
         provider_turn_id: String,
-        event: Box<CodexChildRequestEvent>,
+        event: Box<ChildRequestEvent>,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum CodexChildRequestEvent {
+pub enum ChildRequestEvent {
     Request(RuntimeRequest),
     Item(TurnItem),
 }
@@ -502,6 +503,18 @@ pub enum PrivateDetails {
 }
 
 impl ProviderEvent {
+    /// The permission request or question this is about, the thread's own or a subagent's.
+    pub fn request(&self) -> Option<&RuntimeRequest> {
+        match self {
+            Self::RuntimeRequestUpdated { runtime_request } => Some(runtime_request),
+            Self::SubagentRequest { event, .. } => match &**event {
+                ChildRequestEvent::Request(request) => Some(request),
+                ChildRequestEvent::Item(_) => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Attaches `details` to a request this event opens.
     pub(crate) fn telling(mut self, details: PrivateDetails) -> Self {
         if let Self::RuntimeRequestUpdated { runtime_request } = &mut self {

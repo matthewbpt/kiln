@@ -12,6 +12,7 @@ use crate::log;
 use crate::outbox::{self, EffectCancel, NewEffect};
 use crate::projection;
 use crate::shell;
+use crate::terminal_threads::{self, TerminalThread};
 
 /// Names the command a commit answers, for idempotency.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +32,8 @@ pub struct Commit {
     pub effects: Vec<NewEffect>,
     /// Unsettled effects to cancel in the same transaction (e.g. on `thread.delete`).
     pub cancel_effects: Vec<EffectCancel>,
+    /// The thread these events create runs in its provider's CLI.
+    pub terminal_thread: Option<TerminalThread>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -129,6 +132,7 @@ fn commit_in_tx(conn: &Connection, commit: &Commit, now: &str) -> Result<Committ
     for event in &commit.events {
         let sequence = log::append(conn, event, command_id)?;
         projection::apply(conn, event, &mut touched)?;
+        terminal_threads::apply(conn, event)?;
         logged.push(LoggedEvent {
             sequence,
             command_id: command_id.cloned(),
@@ -136,6 +140,9 @@ fn commit_in_tx(conn: &Connection, commit: &Commit, now: &str) -> Result<Committ
         });
     }
     shell::refresh(conn, &touched)?;
+    if let Some(thread) = &commit.terminal_thread {
+        terminal_threads::insert(conn, thread)?;
+    }
 
     for effect in &commit.effects {
         outbox::enqueue(conn, effect, command_id, now)?;

@@ -14,8 +14,8 @@ use kiln_domain::alerts::{Reason, Target, ThreadState, Watcher, listed_ancestor}
 use kiln_protocol::{
     ids::{RunId, ThreadId},
     orchestration::{
-        ApprovalDecision, EventBody, MessageRole, RunStatus, RuntimeRequestStatus,
-        ThreadProjection, TurnItemBody,
+        ApprovalDecision, EventBody, MessageRole, ResponseCapability, RunStatus, RuntimeRequest,
+        RuntimeRequestStatus, ThreadProjection, TurnItemBody,
     },
     telegram::Mode,
 };
@@ -104,6 +104,7 @@ struct Known {
     answers: Vec<RunId>,
     asks: Vec<Ask>,
     guest: Option<String>,
+    not_stopped: Option<What>,
 }
 
 impl Known {
@@ -125,10 +126,23 @@ impl Known {
             state: ThreadState::from(projection),
             answers,
             asks: asks(projection),
+            not_stopped: describe::not_stopped(projection),
             guest: pending_guest_message(projection)
                 .map(|message| message["id"].as_str().unwrap_or_default().to_owned()),
         }
     }
+}
+
+const NO_LONGER_PENDING: &str = "No longer pending.";
+
+/// Whether the buttons of a request still stand for something. A Terminal thread's request can go
+/// on waiting for its terminal alone.
+fn takes_answers(request: &RuntimeRequest) -> bool {
+    request.status == RuntimeRequestStatus::Pending
+        && !matches!(
+            request.response_capability,
+            ResponseCapability::NotResumable { .. }
+        )
 }
 
 /// Alerts queued and not yet settled, so that none is queued twice.
@@ -244,7 +258,7 @@ impl Service {
                         if projection
                             .runtime_requests
                             .iter()
-                            .any(|request| request.status != RuntimeRequestStatus::Pending)
+                            .any(|request| !takes_answers(request))
                         {
                             let _ = jobs.send(Job::Settle(id));
                         }
@@ -414,6 +428,9 @@ impl Service {
         for (id, known) in &observer.threads {
             if known.state.archived {
                 continue;
+            }
+            if let Some(what) = &known.not_stopped {
+                queue(id, what.clone());
             }
             for run in &known.answers {
                 let what = What::Answer(run.clone());
@@ -964,13 +981,22 @@ impl Service {
                 .iter()
                 .flat_map(|projection| &projection.runtime_requests)
                 .find(|request| request.id == prompt.request_id);
-            let note = match request.map(|request| (request.status, request.decision)) {
-                Some((RuntimeRequestStatus::Pending, _)) => continue,
-                Some((RuntimeRequestStatus::Resolved, Some(ApprovalDecision::Cancel))) => {
-                    "Dismissed."
-                }
-                Some((RuntimeRequestStatus::Resolved, _)) => "Answered.",
-                _ => "No longer pending.",
+            if request.is_some_and(takes_answers) {
+                continue;
+            }
+            let note = match request {
+                Some(request) => match (request.status, &request.response_capability) {
+                    (
+                        RuntimeRequestStatus::Pending,
+                        ResponseCapability::NotResumable { reason },
+                    ) => reason,
+                    (RuntimeRequestStatus::Resolved, _) => match request.decision {
+                        Some(ApprovalDecision::Cancel) => "Dismissed.",
+                        _ => "Answered.",
+                    },
+                    _ => NO_LONGER_PENDING,
+                },
+                None => NO_LONGER_PENDING,
             };
             let Some(edited) = self
                 .rewrite_prompt(recipient, client, &prompt, note)

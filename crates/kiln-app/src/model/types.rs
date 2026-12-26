@@ -86,6 +86,9 @@ pub struct Environment {
     pub pull_request_watch: bool,
     /// Whether this server offers Kiln’s Telegram configuration RPCs.
     pub telegram: bool,
+    /// Which providers' own CLIs this server can run a thread in (Terminal threads). `None` on
+    /// real T3 servers and older Kiln ones.
+    pub terminal_threads: Option<kiln_protocol::terminal_thread::Support>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -537,6 +540,8 @@ pub struct ApprovalOption {
 pub enum ApprovalState {
     Pending,
     Resolved(ApprovalDecision),
+    /// Answered in the provider's own interface, which does not say how.
+    Answered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -593,6 +598,10 @@ pub enum ItemKind {
         app_name: Option<String>,
         options: Vec<ApprovalOption>,
         state: ApprovalState,
+        /// Why it can't be answered from here.
+        unanswerable: Option<String>,
+        /// A subagent asks, not the thread's own agent.
+        by_subagent: bool,
     },
     /// The agent asks the user one or more questions (`user_input_request`).
     Question {
@@ -604,6 +613,10 @@ pub enum ItemKind {
         /// The turn did not wait for the answer (`responseMode: "message"`): the choices sit
         /// in the timeline and the composer stays the user's.
         by_message: bool,
+        /// Why it can't be answered from here.
+        unanswerable: Option<String>,
+        /// A subagent asks, not the thread's own agent.
+        by_subagent: bool,
     },
     Plan {
         steps: Vec<PlanStep>,

@@ -167,7 +167,7 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Session, AuthEr
 }
 
 async fn environment_descriptor(State(state): State<AppState>) -> Response {
-    Json(state.server.descriptor.clone()).into_response()
+    Json(state.server.current_descriptor()).into_response()
 }
 
 async fn auth_session(State(state): State<AppState>, headers: HeaderMap) -> Response {

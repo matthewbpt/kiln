@@ -100,9 +100,38 @@ pub fn descriptor(
                 "fileAttachments".to_owned(),
                 serde_json::json!({"maxUploadBytes": crate::attachments::MAX_FILE_BYTES}),
             )])
+            .chain([(
+                // Kiln-only (#109): threads that run in the provider's own CLI.
+                kiln_protocol::terminal_thread::CAPABILITY.to_owned(),
+                serde_json::json!(terminal_support([])),
+            )])
             .collect(),
         },
     }
+}
+
+/// Where Terminal threads are possible, given each usable instance's id, driver and whether its CLI
+/// can run one. Claude Code always can; another driver is listed once one of its instances can.
+pub fn terminal_support<'a>(
+    instances: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
+) -> kiln_protocol::terminal_thread::Support {
+    let claude = kiln_providers::provider::driver_kind::CLAUDE_AGENT;
+    let instances: Vec<_> = instances
+        .into_iter()
+        .filter(|(_, driver, _)| *driver != claude)
+        .collect();
+    let mut drivers = vec![claude.to_owned()];
+    for (_, driver, can) in &instances {
+        if *can && !drivers.iter().any(|known| known == driver) {
+            drivers.push((*driver).to_owned());
+        }
+    }
+    let except = instances
+        .iter()
+        .filter(|(_, driver, can)| !can && drivers.iter().any(|known| known == driver))
+        .map(|(id, _, _)| (*id).to_owned())
+        .collect();
+    kiln_protocol::terminal_thread::Support { drivers, except }
 }
 
 /// The auth descriptor: bearer tokens from one-time pairing codes.

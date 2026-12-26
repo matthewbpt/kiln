@@ -566,3 +566,16 @@ async fn help_lists_the_same_commands_as_the_paired_chat_menu() {
         .join("\n");
     assert_eq!(help["text"], expected);
 }
+
+#[tokio::test]
+async fn text_for_a_terminal_thread_is_answered_with_where_to_reply() {
+    let mut scene = Scene::paired().await;
+    let (thread, topic) = scene.thread().await;
+    support::make_terminal(&scene.harness, &thread);
+    scene.bot.push(typed(2, topic, "run the tests"));
+    scene
+        .answered("This thread runs in the terminal. Open its terminal to reply.")
+        .await;
+    assert_eq!(scene.messages(&thread).await.len(), 1);
+    assert_eq!(scene.fake.turns().len(), 1);
+}

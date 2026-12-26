@@ -77,6 +77,9 @@ pub enum Capability {
     PullRequests,
     Issues,
     BackgroundWait,
+    /// Kiln-only: the thread's agent runs in a session the server holds, so the server can send
+    /// it messages and move it. The CLI of a Terminal thread does not.
+    LiveSession,
 }
 
 impl Capability {
@@ -87,6 +90,7 @@ impl Capability {
             Capability::Worktree,
             Capability::PullRequests,
             Capability::Issues,
+            Capability::LiveSession,
         ]
         .into()
     }

@@ -184,6 +184,13 @@ pub fn thread_from_provider_thread(
     ))
 }
 
+const SUBAGENT_THREAD: &str = "thread:subagent:";
+
+/// Whether the id is one of [`subagent_thread`]'s.
+pub fn is_subagent_thread(thread_id: &ThreadId) -> bool {
+    thread_id.as_str().starts_with(SUBAGENT_THREAD)
+}
+
 /// The child thread of a provider-native subagent (`deriveSubagentThread`): the legacy
 /// [`thread_from_provider_thread`] id, hashed, since agents quote these ids back to thread tools.
 /// Claude's `native_thread_id` is `<parent provider thread id>:<task id>`.
@@ -192,7 +199,7 @@ pub fn subagent_thread(driver: &ProviderDriverKind, native_thread_id: &str) -> T
     let legacy = thread_from_provider_thread(driver, None, native_thread_id);
     let digest = Sha256::digest(legacy.as_str().as_bytes());
     let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    ThreadId(format!("thread:subagent:{hex}"))
+    ThreadId(format!("{SUBAGENT_THREAD}{hex}"))
 }
 
 /// The session a provider instance shares across threads.

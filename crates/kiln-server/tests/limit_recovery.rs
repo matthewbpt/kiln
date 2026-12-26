@@ -288,3 +288,57 @@ async fn a_resumed_child_wakes_its_parent_once() {
     );
     assert_eq!(turns.len(), 5, "parent, child, wake, resume, wake");
 }
+
+#[tokio::test]
+async fn nothing_resumes_a_terminal_thread() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let mut rpc = harness.rpc().await;
+    let _repo = create_project(&mut rpc).await;
+    let (reset, reset_text) = reset_in_two_hours();
+    let limited = reset_text.clone();
+    fake.script(move |ctx| usage_limited(ctx, &limited));
+    let thread = launch(&mut rpc, "build it").await;
+    until(async || statuses(&projection(&mut rpc, &thread).await) == ["failed"]).await;
+    support::make_terminal(&harness, &thread);
+
+    // Neither the setting nor a client's "resume at the reset" arms it.
+    let orchestrator = harness.server.orchestrator();
+    for at in [Utc::now(), reset + chrono::Duration::minutes(1)] {
+        let swept = recover_limited_threads(orchestrator, at, AUTO).await;
+        assert_eq!((swept.acted, swept.wake_at), (0, None));
+    }
+    let shown = projection(&mut rpc, &thread).await;
+    let refused = rpc
+        .call(
+            "orchestration.dispatchCommand",
+            json!({"type": "thread.metadata.update", "commandId": "resume", "threadId": thread,
+                   "limitRecovery": {"runId": shown["runs"][0]["id"], "resetAt": reset_text,
+                                     "autoResume": true}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused["cause"][0]["error"]["message"],
+        "This thread runs in the terminal. Open its terminal to continue after the limit resets."
+    );
+
+    // With snoozing on too, it is snoozed and still not resumed.
+    let both = LimitRecoveryPrefs {
+        auto_resume: true,
+        snooze: true,
+    };
+    let now = Utc::now();
+    assert_eq!(
+        recover_limited_threads(orchestrator, now, both).await.acted,
+        1
+    );
+    let recovery = projection(&mut rpc, &thread).await["thread"]["limitRecovery"].clone();
+    assert_eq!(
+        (&recovery["snooze"], &recovery["autoResume"]),
+        (&json!(true), &json!(false))
+    );
+    let due = recover_limited_threads(orchestrator, reset + chrono::Duration::minutes(1), both);
+    assert_eq!(due.await.acted, 0);
+    assert_eq!(fake.turns().len(), 1);
+}

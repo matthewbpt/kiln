@@ -70,6 +70,7 @@ impl Workspace {
         self.state.set_follow_up(prefs.follow_up);
         // Watching starts from how the threads stand at launch.
         self.process_notifications(chrono::Utc::now());
+        self.state.restore_default_surfaces(prefs.default_surfaces);
         self.state.restore_last_models(
             prefs
                 .last_models
@@ -108,6 +109,7 @@ impl Workspace {
                 .iter()
                 .map(|(project, model)| (project.as_str().to_owned(), model.clone()))
                 .collect(),
+            default_surfaces: self.state.default_surfaces().clone(),
             workspaces: self.state.workspace_preferences().clone(),
             usage_page: self.usage.preferences().clone(),
         }
@@ -705,7 +707,8 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Threads: the model new threads start with (T3's Threads → Default model).
+    /// Threads: the model new threads start with (T3's Threads → Default model), and Chat or
+    /// Terminal for each provider (Kiln-only).
     fn settings_threads(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = *cx.tokens();
         let default_picker =
@@ -737,6 +740,7 @@ impl Workspace {
                 d.child(div().id("text-generation-model-error").test_support().text_sm()
                     .text_color(tokens.error_foreground).child(error.clone()))
             })
+            .children(self.render_default_surfaces(cx))
             .child(self.render_usage_limit_settings(cx))
             .child(self.render_worktree_settings(cx))
             .into_any_element()
@@ -1201,7 +1205,7 @@ impl Workspace {
 }
 
 /// A section's small uppercase heading.
-fn heading(title: &'static str, tokens: &theme::Tokens) -> Div {
+pub(super) fn heading(title: &'static str, tokens: &theme::Tokens) -> Div {
     div()
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
@@ -1209,7 +1213,7 @@ fn heading(title: &'static str, tokens: &theme::Tokens) -> Div {
         .child(title.to_uppercase())
 }
 
-fn hint(text: &'static str, tokens: &theme::Tokens) -> Div {
+pub(super) fn hint(text: &'static str, tokens: &theme::Tokens) -> Div {
     div()
         .text_xs()
         .text_color(tokens.muted_foreground)

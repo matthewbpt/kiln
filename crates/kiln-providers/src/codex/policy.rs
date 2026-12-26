@@ -139,6 +139,33 @@ pub fn turn_start_params(
     Value::Object(params)
 }
 
+/// The `thread/settings/update` request: what `turn/start` says of the turns, for turns that
+/// Kiln does not start.
+pub fn settings_params(
+    thread_id: &str,
+    selection: &ModelSelection,
+    policy: &TurnPolicy,
+    interaction: InteractionMode,
+) -> Value {
+    let mut params = turn_start_params(
+        thread_id,
+        "",
+        "",
+        selection,
+        policy,
+        interaction,
+        None,
+        None,
+    );
+    if let Some(params) = params.as_object_mut() {
+        // The user's own summary setting stands.
+        for of_a_turn in ["input", "cwd", "summary"] {
+            params.remove(of_a_turn);
+        }
+    }
+    params
+}
+
 pub struct ThreadParams<'a> {
     /// The app thread id; exported to shell commands and stdio MCP servers.
     pub thread_id: &'a str,

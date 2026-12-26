@@ -20,8 +20,8 @@ use crate::provider::{RuntimeRequestResponse, TurnMessage};
 pub(crate) type Events = Vec<ProviderEvent>;
 
 /// Tools T3 intercepts in `can_use_tool`; their runtime requests stand for the tool call.
-const ASK_USER_QUESTION: &str = "AskUserQuestion";
-const EXIT_PLAN_MODE: &str = "ExitPlanMode";
+pub(super) const ASK_USER_QUESTION: &str = "AskUserQuestion";
+pub(super) const EXIT_PLAN_MODE: &str = "ExitPlanMode";
 
 /// What T3 tells Claude when it captures an `ExitPlanMode` plan (`ClaudeAdapterV2.ts:13616`).
 pub const PLAN_CAPTURED_MESSAGE: &str = "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.";
@@ -848,7 +848,7 @@ impl ActiveTurn {
                 },
             )
         } else {
-            let kind = classify_tool(&tool_name).request_kind;
+            let kind = request_kind(&tool_name);
             let prompt = input["command"]
                 .as_str()
                 .filter(|c| !c.trim().is_empty())
@@ -933,14 +933,9 @@ impl ActiveTurn {
             .ok_or_else(|| ProviderError::UnknownRuntimeRequest(response.request_id.clone()))?;
         let result = if entry.kind == RequestKind::UserInput {
             let answers = response.answers.clone().unwrap_or_default();
-            json!({
-                "behavior": "allow",
-                "updatedInput": {
-                    "questions": entry.input["questions"],
-                    "answers": sdk_answers(&answers),
-                },
-                "toolUseID": entry.tool_use_id,
-            })
+            let mut result = question_answer(&entry.input, &answers);
+            result["toolUseID"] = json!(entry.tool_use_id);
+            result
         } else {
             let decision = response.decision.unwrap_or(ApprovalDecision::Decline);
             if decision == ApprovalDecision::Cancel {
@@ -991,20 +986,38 @@ fn permission_result(
     decision: ApprovalDecision,
     feedback: Option<&str>,
 ) -> Value {
+    let suggestions = entry.suggestions.as_ref();
+    let mut result = permission_decision(
+        &entry.tool_name,
+        &entry.input,
+        suggestions,
+        decision,
+        feedback,
+    );
+    result["toolUseID"] = json!(entry.tool_use_id);
+    result["decisionClassification"] = json!(match decision {
+        ApprovalDecision::Accept => "user_temporary",
+        ApprovalDecision::AcceptForSession | ApprovalDecision::AcceptAlways => "user_permanent",
+        ApprovalDecision::Decline | ApprovalDecision::Cancel => "user_reject",
+    });
+    result
+}
+
+/// What Claude is told of a decision, whichever way it takes answers.
+pub(super) fn permission_decision(
+    tool_name: &str,
+    input: &Value,
+    suggestions: Option<&Value>,
+    decision: ApprovalDecision,
+    feedback: Option<&str>,
+) -> Value {
     match decision {
         ApprovalDecision::Accept
         | ApprovalDecision::AcceptForSession
         | ApprovalDecision::AcceptAlways => {
-            let permanent = decision != ApprovalDecision::Accept;
-            let mut result = json!({
-                "behavior": "allow",
-                "updatedInput": entry.input,
-                "toolUseID": entry.tool_use_id,
-                "decisionClassification": if permanent { "user_permanent" } else { "user_temporary" },
-            });
-            if permanent {
-                result["updatedPermissions"] =
-                    session_permission_updates(&entry.tool_name, entry.suggestions.as_ref());
+            let mut result = json!({"behavior": "allow", "updatedInput": input});
+            if decision != ApprovalDecision::Accept {
+                result["updatedPermissions"] = session_permission_updates(tool_name, suggestions);
             }
             result
         }
@@ -1015,12 +1028,7 @@ fn permission_result(
                 (None, ApprovalDecision::Cancel) => "User cancelled tool execution.".into(),
                 (None, _) => "User declined tool execution.".into(),
             };
-            let mut result = json!({
-                "behavior": "deny",
-                "message": message,
-                "toolUseID": entry.tool_use_id,
-                "decisionClassification": "user_reject",
-            });
+            let mut result = json!({"behavior": "deny", "message": message});
             if decision == ApprovalDecision::Cancel {
                 result["interrupt"] = json!(true);
             }
@@ -1049,6 +1057,14 @@ fn session_permission_updates(tool_name: &str, suggestions: Option<&Value>) -> V
     }
 }
 
+/// The answers to the `AskUserQuestion` that has this input.
+pub(super) fn question_answer(input: &Value, answers: &Map<String, Value>) -> Value {
+    json!({
+        "behavior": "allow",
+        "updatedInput": {"questions": input["questions"], "answers": sdk_answers(answers)},
+    })
+}
+
 /// `claudeSdkUserInputAnswers`: every answer becomes a string; multi-select joins with ", ".
 fn sdk_answers(answers: &Map<String, Value>) -> Value {
     let mapped: Map<String, Value> = answers
@@ -1071,7 +1087,7 @@ fn sdk_answers(answers: &Map<String, Value>) -> Value {
 }
 
 /// `claudeUserInputQuestions`: AskUserQuestion input → questions keyed by their text.
-fn user_input_questions(input: &Value) -> Vec<UserInputQuestion> {
+pub(super) fn user_input_questions(input: &Value) -> Vec<UserInputQuestion> {
     let trimmed = |v: &Value| v.as_str().map(str::trim).unwrap_or_default().to_string();
     input["questions"]
         .as_array()
@@ -1152,6 +1168,11 @@ fn classify_tool(name: &str) -> ToolClassification {
         _ => (ToolItem::Dynamic, RequestKind::Command),
     };
     ToolClassification { item, request_kind }
+}
+
+/// What allowing a call of the tool would allow.
+pub(super) fn request_kind(tool: &str) -> RequestKind {
+    classify_tool(tool).request_kind
 }
 
 pub(super) fn tool_item_kind(name: &str, input: &Value) -> TurnItemKind {

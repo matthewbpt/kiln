@@ -113,6 +113,7 @@ mod tests {
                 scratch_root: None,
                 pull_request_watch: false,
                 telegram: false,
+                terminal_threads: None,
             }],
             projects: vec![crate::model::Project {
                 id: ProjectId::new("p"),
@@ -188,6 +189,20 @@ mod tests {
         running.activity.run_active = true;
         s.apply(Update::ThreadUpserted(running));
         assert!(s.revert_point(&thread, &message).is_none());
+    }
+
+    /// The server refuses it there: the CLI holds the conversation.
+    #[test]
+    fn a_terminal_thread_does_not_offer_edit_from_here() {
+        let (thread, message) = ids();
+        let mut s = state(true, None, point(true));
+        s.apply(Update::SurfaceLoaded {
+            thread_id: thread.clone(),
+            surface: Some(crate::model::Surface::Terminal),
+        });
+        assert!(s.revert_point(&thread, &message).is_none());
+        s.begin_revert(&thread, &message);
+        assert!(s.pending_revert().is_none());
     }
 
     #[test]

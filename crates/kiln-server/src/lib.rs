@@ -71,6 +71,10 @@ pub mod settlement;
 pub mod tailnet;
 pub mod telegram;
 pub mod terminal;
+mod terminal_threads;
+mod terminal_turns;
+#[cfg(test)]
+mod terminal_turns_tests;
 mod text_writer;
 mod thread_search;
 mod thread_titles;
@@ -104,6 +108,7 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 pub const DEFAULT_PORT: u16 = 3774;
 pub use home::{HOME_ENV, default_home, env_var};
 pub use tailnet::TailscaleOptions;
+pub use terminal_threads::TerminalWaits;
 
 /// The log filter for Kiln's binaries: `RUST_LOG`, else `default`.
 pub fn log_filter(default: &str) -> tracing_subscriber::EnvFilter {
@@ -193,6 +198,11 @@ pub struct ServerOptions {
     pub telegram: telegram::Options,
     /// How long one settle script holds the server-wide settle slot before the next may start.
     pub settle_script_slot_timeout: Duration,
+    /// How long Kiln and the CLIs of Terminal threads wait for each other.
+    pub terminal_waits: TerminalWaits,
+    /// After a restart, how long the CLI of a Terminal thread is taken to be starting: only a few
+    /// start at the same time.
+    pub terminal_reopen_pause: Duration,
     /// The environment terminal shells start from. `None`: the server's own.
     pub terminal_env: Option<Vec<(String, String)>>,
     /// The transcripts `server.getUsageSummary` reads. `None`: the user's own.
@@ -233,6 +243,8 @@ impl ServerOptions {
             scheduler: None,
             telegram: telegram::Options::default(),
             settle_script_slot_timeout: settle_scripts::SLOT_TIMEOUT,
+            terminal_waits: TerminalWaits::default(),
+            terminal_reopen_pause: terminal_threads::REOPEN_PAUSE,
             terminal_env: None,
             usage_roots: None,
             session_env: None,
@@ -273,6 +285,17 @@ pub(crate) struct ServerState {
 }
 
 impl ServerState {
+    /// [`Self::descriptor`] with what has been learnt of the providers since the start.
+    pub fn current_descriptor(&self) -> ExecutionEnvironmentDescriptor {
+        let mut descriptor = self.descriptor.clone();
+        let support = self.orchestrator.inner.providers.terminal_support();
+        descriptor.capabilities.other.insert(
+            kiln_protocol::terminal_thread::CAPABILITY.to_owned(),
+            serde_json::json!(support),
+        );
+        descriptor
+    }
+
     /// Writes `server-runtime.json` after `change`, and has the auth policy follow: other
     /// machines can reach the server through a host that is not loopback, or the tailnet device.
     fn update_runtime(
@@ -344,6 +367,8 @@ impl App {
         if let Some(env) = &options.terminal_env {
             terminal_options.base_env = env.clone();
         }
+        let providers = ProviderRegistry::new(&options.providers, &options.home);
+        terminal_options.processes = providers.processes().clone();
         let terminals = terminal::TerminalManager::new(terminal_options);
         let orchestrator = Orchestrator::new(crate::orchestrator::OrchestratorParts {
             attachments: attachments.clone(),
@@ -353,7 +378,7 @@ impl App {
             worktrees_dir: options.home.join("worktrees"),
             home: options.home.clone(),
             descriptor: environment::descriptor(&environment_id, &label, &options.version),
-            providers: ProviderRegistry::new(&options.providers, &options.home),
+            providers,
             session_env: options.session_env.clone(),
             terminals: terminals.clone(),
             launch_pauses: options.telegram.pauses.clone(),
@@ -470,6 +495,7 @@ impl App {
         editor::register(&mut registry, self.state.editor.clone());
         access::register(&mut registry, self.state.clone());
         orchestration_rpc::register(&mut registry, &self.state.orchestrator);
+        terminal_threads::register(&mut registry, &self.state.orchestrator);
         secrets::register(&mut registry, &self.state.orchestrator);
         import::register(&mut registry, &self.state.orchestrator);
         thread_search::register(&mut registry, &self.state.orchestrator);
@@ -551,6 +577,14 @@ impl App {
         // Providers that a crash or `kill -9` left running would go on working in the threads'
         // checkouts.
         orchestrator.inner.providers.processes().recover().await;
+        terminal_threads::remove_stale_files(&self.state.home);
+        let hooks = terminal_threads::listen_for_hooks(
+            &orchestrator,
+            self.options.terminal_waits,
+            self.state.shutdown.clone(),
+        )
+        .await
+        .context("listening for the hooks of Terminal threads")?;
         // Settled before the first request can start a run for recovery to interrupt.
         let writer = text_writer::TextWriter {
             settings: self.state.settings.subscribe(),
@@ -631,6 +665,7 @@ impl App {
             effect_handler,
         );
         workers.push(settling);
+        workers.push(hooks);
         workers.push(settlement::spawn(
             orchestrator.clone(),
             self.state.home.clone(),
@@ -683,6 +718,12 @@ impl App {
         );
         workers.extend(self.scheduled_tasks.spawn(self.state.shutdown.clone()));
         workers.push(self.telegram.spawn(self.state.shutdown.clone()));
+        // Recovery is done, so none of them is still in its conversation.
+        workers.push(terminal_threads::reopen_clis(
+            orchestrator.clone(),
+            self.options.terminal_reopen_pause,
+            self.state.shutdown.clone(),
+        ));
         orchestrator.wake_effects();
         // Tasks that were waiting on another environment when the last run stopped.
         self.peer.remote_delegation().resume().await;
@@ -839,7 +880,11 @@ impl RunningServer {
         self.terminals.shutdown();
         // Together, so that one slow session does not keep the others from being closed.
         let mut sessions = sessions::end_all_sessions(&self.orchestrator);
-        let closed = async { while sessions.join_next().await.is_some() {} };
+        let mut clis = terminal_threads::ending(&self.orchestrator);
+        let closed = async {
+            while sessions.join_next().await.is_some() {}
+            while clis.join_next().await.is_some() {}
+        };
         if tokio::time::timeout(SHUTDOWN_WAIT, closed).await.is_err() {
             tracing::warn!("a provider session did not close");
         }
@@ -849,6 +894,11 @@ impl RunningServer {
 
     pub fn orchestrator(&self) -> &Orchestrator {
         &self.orchestrator
+    }
+
+    /// The terminals, for a test or tool that runs a program in one as the server does.
+    pub fn terminals(&self) -> &terminal::TerminalManager {
+        &self.terminals
     }
 
     /// The scheduler, for a test or tool that drives due work itself.

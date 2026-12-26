@@ -8,15 +8,17 @@ use std::collections::HashSet;
 
 use kiln_protocol::ids::{
     CheckpointScopeId, CommandId, NodeId, ProviderSessionId, ProviderTurnId, RunId,
-    RuntimeRequestId, approval_turn_item, run_signal_turn_item, turn_item_from_provider_item,
+    RuntimeRequestId, TurnItemId, approval_turn_item, run_signal_turn_item,
+    turn_item_from_provider_item,
 };
 use kiln_protocol::orchestration::{
     Checkpoint, CheckpointItem, ContextHandoff, ConversationMessage, ErrorItem, EventBody,
-    ExecutionNode, ItemStatus, KnownTurnItem, NativeRefStrength, NodeKind, NodeStatus,
-    ProviderFailure, ProviderFailureClass, ProviderRef, ProviderSession, ProviderSessionDetached,
-    ProviderThread, ProviderThreadStatus, ProviderTurn, ProviderTurnStatus, ProviderTurnTokenUsage,
-    ResponseCapability, Run, RunAttemptStatus, RunInterruptResultItem, RunStatus, RuntimeRequest,
-    RuntimeRequestStatus, StartedModes, ThreadProjection, TurnItem, TurnItemBody,
+    ExecutionNode, ItemStatus, KnownTurnItem, MessageDispatch, NativeRefStrength, NodeKind,
+    NodeStatus, NoticeLevel, ProviderFailure, ProviderFailureClass, ProviderRef, ProviderSession,
+    ProviderSessionDetached, ProviderThread, ProviderThreadStatus, ProviderTurn,
+    ProviderTurnStatus, ProviderTurnTokenUsage, ResponseCapability, Run, RunAttemptStatus,
+    RunInterruptResultItem, RunStatus, RuntimeRequest, RuntimeRequestStatus, StartedModes,
+    SystemNoticeItem, ThreadProjection, TurnItem, TurnItemBody,
 };
 use kiln_protocol::time::Timestamp;
 
@@ -29,6 +31,9 @@ use crate::{Caps, Effect, IdSource, Plan, Rejection};
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)] // short-lived input value; boxing buys nothing
 pub enum ProviderInput {
+    /// The user typed a prompt in the CLI of a Terminal thread. The only way such a thread gets
+    /// a run; a client's `message.dispatch` is refused.
+    PromptTyped(Box<MessageDispatch>),
     /// The provider accepted the run's prompt and began a turn.
     TurnStarted(TurnStarted),
     /// A turn item (assistant text, a tool call, reasoning...) was created or changed. An item
@@ -37,6 +42,19 @@ pub enum ProviderInput {
         run_id: RunId,
         item: TurnItem,
         message: Option<ConversationMessage>,
+    },
+    /// A warning about the thread as a whole, which belongs to no run. Not repeated when it is
+    /// already the last thing in the thread.
+    ThreadNotice {
+        id: TurnItemId,
+        message: String,
+    },
+    /// The provider did not end the run although the user stopped it, and still works on it
+    /// (T3's `thread.interrupt.unresponsive`). `message` tells the user what to do.
+    StopUnanswered {
+        run_id: RunId,
+        notice_id: TurnItemId,
+        message: String,
     },
     /// The provider asks for an approval or an answer. `body` is the matching
     /// `approval_request` or `user_input_request` turn item body.
@@ -48,6 +66,21 @@ pub enum ProviderInput {
     },
     RuntimeRequestCancelled {
         request_id: RuntimeRequestId,
+    },
+    /// The user answered in the provider's own interface, which does not say how.
+    RuntimeRequestAnswered {
+        request_id: RuntimeRequestId,
+    },
+    /// The answer someone gave to a request was recorded, but another had come first where the
+    /// request was raised, and nobody says which.
+    RuntimeRequestAnswerLost {
+        request_id: RuntimeRequestId,
+    },
+    /// The time to answer from here ran out. Only the provider's own interface still takes an
+    /// answer, as `reason` tells the user.
+    RuntimeRequestUnanswerable {
+        request_id: RuntimeRequestId,
+        reason: String,
     },
     /// The provider measured how full the run's context window is. Lands on the turn that is
     /// running (`OrchestrationV2ProviderTurn.tokenUsage`); a measurement with no turn is dropped.
@@ -168,12 +201,19 @@ pub fn ingest(
 ) -> Result<Plan, Rejection> {
     let mut ctx = Ctx::new(thread.clone(), caps, now, Origin::Provider, ids);
     match input {
+        ProviderInput::PromptTyped(message) => crate::decide::typed_in_cli(&mut ctx, message)?,
         ProviderInput::TurnStarted(started) => turn_started(&mut ctx, started)?,
         ProviderInput::ItemUpdated {
             run_id,
             item,
             message,
         } => item_updated(&mut ctx, run_id, item, message.as_ref())?,
+        ProviderInput::ThreadNotice { id, message } => thread_notice(&mut ctx, id, message),
+        ProviderInput::StopUnanswered {
+            run_id,
+            notice_id,
+            message,
+        } => stop_unanswered(&mut ctx, run_id, notice_id, message)?,
         ProviderInput::RuntimeRequestOpened {
             run_id,
             parent_node_id,
@@ -181,7 +221,16 @@ pub fn ingest(
             body,
         } => request_opened(&mut ctx, run_id, parent_node_id.as_ref(), request, body)?,
         ProviderInput::RuntimeRequestCancelled { request_id } => {
-            request_cancelled(&mut ctx, request_id)
+            request_closed(&mut ctx, request_id, false)
+        }
+        ProviderInput::RuntimeRequestAnswered { request_id } => {
+            request_closed(&mut ctx, request_id, true)
+        }
+        ProviderInput::RuntimeRequestAnswerLost { request_id } => {
+            request_answer_lost(&mut ctx, request_id)
+        }
+        ProviderInput::RuntimeRequestUnanswerable { request_id, reason } => {
+            request_unanswerable(&mut ctx, request_id, reason)
         }
         ProviderInput::TokenUsage { run_id, usage } => token_usage(&mut ctx, run_id, usage)?,
         ProviderInput::TurnTokenUsage { run_id, usage } => {
@@ -467,6 +516,80 @@ fn item_updated(
     Ok(())
 }
 
+fn stop_unanswered(
+    ctx: &mut Ctx,
+    run_id: &RunId,
+    notice_id: &TurnItemId,
+    message: &str,
+) -> Result<(), Rejection> {
+    let run = find_run(ctx, run_id)?;
+    let request_id = run_signal_turn_item(run_id, "interrupt-request");
+    let request = ctx
+        .projection
+        .turn_items
+        .iter()
+        .filter_map(TurnItem::known)
+        .find(|item| item.id == request_id)
+        .cloned();
+    // One that ended late needs no telling.
+    if let Some(mut item) = request.filter(|_| is_active(&run))
+        && let TurnItemBody::RunInterruptRequest(request) = &mut item.body
+    {
+        request.unresponsive_at = Some(ctx.now);
+        item.updated_at = ctx.now;
+        ctx.emit(
+            provider_meta(ctx, &run),
+            EventBody::TurnItemUpdated(item.into()),
+        );
+        thread_notice(ctx, notice_id, message);
+    }
+    Ok(())
+}
+
+fn thread_notice(ctx: &mut Ctx, id: &TurnItemId, message: &str) {
+    let last = ctx
+        .projection
+        .turn_items
+        .iter()
+        .filter_map(TurnItem::known)
+        .max_by_key(|item| item.ordinal);
+    if let Some(TurnItemBody::SystemNotice(last)) = last.map(|item| &item.body)
+        && last.message == message
+    {
+        return;
+    }
+    let ordinal = last.map_or(0, |item| item.ordinal) + 1;
+    let now = ctx.now;
+    let item = KnownTurnItem {
+        deferred_work: None,
+        tool_non_execution_kind: None,
+        tool_surface: None,
+        tool_icon: None,
+        tool_source: None,
+        id: id.clone(),
+        thread_id: ctx.projection.thread.id.clone(),
+        run_id: None,
+        node_id: None,
+        provider_thread_id: None,
+        provider_turn_id: None,
+        native_item_ref: None,
+        parent_item_id: None,
+        ordinal,
+        status: ItemStatus::Completed,
+        title: None,
+        started_at: Some(now),
+        completed_at: Some(now),
+        updated_at: now,
+        body: TurnItemBody::SystemNotice(SystemNoticeItem {
+            message: message.to_owned(),
+            level: Some(NoticeLevel::Warning),
+            mcp_sign_in: None,
+        }),
+    };
+    let meta = Meta::thread(&ctx.projection.thread).driver(ctx.caps.driver.clone());
+    ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));
+}
+
 fn request_opened(
     ctx: &mut Ctx,
     run_id: &RunId,
@@ -543,16 +666,93 @@ fn request_opened(
     Ok(())
 }
 
-fn request_cancelled(ctx: &mut Ctx, request_id: &RuntimeRequestId) {
-    let Some(mut request) = ctx
-        .projection
-        .runtime_requests
-        .iter()
-        .find(|request| {
-            &request.id == request_id && request.status == RuntimeRequestStatus::Pending
-        })
+fn pending_request(ctx: &Ctx, id: &RuntimeRequestId) -> Option<RuntimeRequest> {
+    let mut requests = ctx.projection.runtime_requests.iter();
+    requests
+        .find(|request| &request.id == id && request.status == RuntimeRequestStatus::Pending)
         .cloned()
-    else {
+}
+
+/// The request goes on waiting, but not for an answer from here.
+fn request_unanswerable(ctx: &mut Ctx, request_id: &RuntimeRequestId, reason: &str) {
+    let Some(mut request) = pending_request(ctx, request_id) else {
+        return;
+    };
+    let run_id = (ctx.projection.nodes.iter())
+        .find(|node| node.id == request.node_id)
+        .and_then(|node| node.run_id.clone());
+    let meta = Meta {
+        run_id,
+        ..Meta::thread(&ctx.projection.thread)
+            .node(request.node_id.clone())
+            .driver(ctx.caps.driver.clone())
+    };
+    request.response_capability = ResponseCapability::NotResumable {
+        reason: reason.to_owned(),
+    };
+    ctx.emit(meta.clone(), EventBody::RuntimeRequestUpdated(request));
+    // The reason is in the approval as well: T3's clients say why with a text of their own.
+    let item_id = approval_turn_item(request_id);
+    let item = (ctx.projection.turn_items.iter())
+        .filter_map(TurnItem::known)
+        .find(|item| item.id == item_id)
+        .cloned();
+    if let Some(mut item) = item
+        && let TurnItemBody::ApprovalRequest(asked) = &mut item.body
+    {
+        asked.reason = Some(reason.to_owned());
+        item.updated_at = ctx.now;
+        ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));
+    }
+}
+
+/// The answer recorded for a resolved request is not the one that counted.
+fn request_answer_lost(ctx: &mut Ctx, request_id: &RuntimeRequestId) {
+    let mut requests = ctx.projection.runtime_requests.iter();
+    let lost = |request: &&RuntimeRequest| {
+        &request.id == request_id
+            && request.status == RuntimeRequestStatus::Resolved
+            && (request.decision.is_some() || request.answers.is_some())
+    };
+    let Some(mut request) = requests.find(lost).cloned() else {
+        return;
+    };
+    let node = (ctx.projection.nodes.iter())
+        .find(|node| node.id == request.node_id)
+        .cloned();
+    let item_id = approval_turn_item(request_id);
+    let item = (ctx.projection.turn_items.iter())
+        .filter_map(TurnItem::known)
+        .find(|item| item.id == item_id)
+        .cloned();
+    let meta = Meta {
+        run_id: node.as_ref().and_then(|node| node.run_id.clone()),
+        ..Meta::thread(&ctx.projection.thread)
+            .node(request.node_id.clone())
+            .driver(ctx.caps.driver.clone())
+    };
+    request.decision = None;
+    request.feedback = None;
+    request.answers = None;
+    ctx.emit(meta.clone(), EventBody::RuntimeRequestUpdated(request));
+    // A refusal recorded them as cancelled.
+    if let Some(mut node) = node {
+        node.status = NodeStatus::Completed;
+        ctx.emit(meta.clone(), EventBody::NodeUpdated(node));
+    }
+    if let Some(mut item) = item {
+        item.status = ItemStatus::Completed;
+        if let TurnItemBody::UserInputRequest(asked) = &mut item.body {
+            asked.question_answer = None;
+        }
+        item.updated_at = ctx.now;
+        ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));
+    }
+}
+
+/// Closes a request that is still pending: `answered`, or withdrawn.
+fn request_closed(ctx: &mut Ctx, request_id: &RuntimeRequestId, answered: bool) {
+    let Some(mut request) = pending_request(ctx, request_id) else {
         return;
     };
     let node = ctx
@@ -576,16 +776,29 @@ fn request_cancelled(ctx: &mut Ctx, request_id: &RuntimeRequestId) {
             .node(request.node_id.clone())
             .driver(ctx.caps.driver.clone())
     };
-    request.status = RuntimeRequestStatus::Cancelled;
+    let (request_status, node_status, item_status) = if answered {
+        (
+            RuntimeRequestStatus::Resolved,
+            NodeStatus::Completed,
+            ItemStatus::Completed,
+        )
+    } else {
+        (
+            RuntimeRequestStatus::Cancelled,
+            NodeStatus::Cancelled,
+            ItemStatus::Cancelled,
+        )
+    };
+    request.status = request_status;
     request.resolved_at = Some(now);
     ctx.emit(meta.clone(), EventBody::RuntimeRequestUpdated(request));
     if let Some(mut node) = node {
-        node.status = NodeStatus::Cancelled;
+        node.status = node_status;
         node.completed_at = Some(now);
         ctx.emit(meta.clone(), EventBody::NodeUpdated(node));
     }
     if let Some(mut item) = item {
-        item.status = ItemStatus::Cancelled;
+        item.status = item_status;
         item.completed_at = Some(now);
         item.updated_at = now;
         ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));

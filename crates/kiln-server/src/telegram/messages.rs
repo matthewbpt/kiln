@@ -8,6 +8,7 @@ use kiln_protocol::{
     ids::ThreadId,
     orchestration::{Command, ThreadProjection},
     telegram::Mode,
+    terminal_thread::MESSAGE_REFUSED,
 };
 use kiln_store::{Store, TelegramRoute};
 use serde_json::json;
@@ -390,9 +391,11 @@ impl Service {
     }
 
     fn why_not(&self, thread: &ThreadId, rejection: &str) -> String {
-        match self.0.storage.store.thread_shell(thread) {
+        let store = &self.0.storage.store;
+        match store.thread_shell(thread) {
             Ok(None) => DELETED.into(),
             Ok(Some(shell)) if shell.archived_at.is_some() => ARCHIVED.into(),
+            _ if matches!(store.terminal_thread(thread), Ok(Some(_))) => MESSAGE_REFUSED.into(),
             _ => format!("Not sent: {rejection}"),
         }
     }

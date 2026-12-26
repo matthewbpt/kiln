@@ -17,6 +17,7 @@ mod restore_safety;
 mod streams;
 
 pub(crate) use ingest_map::{EventMapper, failure};
+pub(crate) use launch::NewTerminal;
 pub use launch::{InitialMessage, LaunchError, LaunchInput, LaunchOutcome};
 pub(crate) use prepare::{settle_script, setup_script};
 pub use projects::ProjectError;
@@ -37,7 +38,7 @@ use kiln_protocol::server_config::ExecutionEnvironmentDescriptor;
 use kiln_protocol::time::Timestamp;
 use kiln_store::{
     AggregateKind, Clock, CommandReceipt, Commit, Committed, EffectCancel, LoggedEvent, NewEffect,
-    NewEvent, Store, StoreError,
+    NewEvent, Store, StoreError, TerminalThread,
 };
 use serde_json::Value;
 use tokio::sync::{Notify, broadcast};
@@ -108,6 +109,8 @@ pub(crate) struct Inner {
     pub terminals: crate::terminal::TerminalManager,
     pub launch_pauses: crate::telegram::pauses::Pauses,
     pub sessions: Sessions,
+    /// The Terminal threads' CLIs that run.
+    pub recordings: crate::terminal_threads::Recordings,
     pub mcp_tokens: McpTokens,
     /// Answers to `request_secret` cards, until the asking call takes them.
     pub secrets: crate::secrets::SecretRequests,
@@ -183,6 +186,7 @@ impl Orchestrator {
                 terminals: parts.terminals,
                 launch_pauses: parts.launch_pauses,
                 sessions: Sessions::default(),
+                recordings: Default::default(),
                 mcp_tokens: McpTokens::new(),
                 secrets: crate::secrets::SecretRequests::new(&parts.home),
                 home: parts.home,
@@ -241,12 +245,17 @@ impl Orchestrator {
     }
 
     /// What `decide`/`ingest` need to know about the thread's provider and workspace.
-    pub(crate) fn caps(
+    pub(crate) async fn caps(
         &self,
         thread_id: &ThreadId,
         instance_id: &str,
         workspace_root: String,
-    ) -> Caps {
+    ) -> Result<Caps, DispatchError> {
+        let id = thread_id.clone();
+        let terminal = self
+            .blocking(move |store| store.terminal_thread(&id))
+            .await?
+            .is_some();
         let (driver, turns, can_rollback_thread) = match self.inner.providers.get(instance_id) {
             Some(spec) => {
                 let capabilities = spec.instance.adapter().capabilities().clone();
@@ -266,7 +275,7 @@ impl Orchestrator {
             }
             None => ("unknown".to_owned(), TurnCaps::default(), false),
         };
-        Caps {
+        Ok(Caps {
             driver: driver.into(),
             provider_session_id: Self::provider_session_id(thread_id, instance_id),
             workspace_root,
@@ -274,6 +283,7 @@ impl Orchestrator {
             can_rollback_thread,
             checkpoint_restore_isolated: false,
             session_busy: false,
+            terminal,
             instances: self
                 .inner
                 .providers
@@ -294,7 +304,7 @@ impl Orchestrator {
                     (id.as_str().into(), caps)
                 })
                 .collect(),
-        }
+        })
     }
 
     /// Whether the thread's open session still runs background agents or commands. A roster left
@@ -370,6 +380,7 @@ impl Orchestrator {
         if committed.replayed {
             return;
         }
+        crate::terminal_threads::after_commit(self, &committed.events);
         // A run created `preparing` is waiting for its workspace: prepare it.
         let preparing: Vec<(ThreadId, kiln_protocol::ids::RunId)> = committed
             .events
@@ -435,8 +446,8 @@ impl Orchestrator {
         };
         if let Some(parent_id) = parent_id
             && let Ok(Some(parent)) = self.projection(&parent_id).await
+            && let Ok(caps) = self.caps_of(&parent).await
         {
-            let caps = self.caps_of(&parent).await;
             match kiln_domain::child_settled(&parent, &thread, &caps, self.now(), &mut UuidIds) {
                 Ok(plan) if !plan.events.is_empty() || !plan.effects.is_empty() => {
                     if let Err(error) = self.commit(Self::plan_commit(plan, &parent_id, None)).await
@@ -451,7 +462,9 @@ impl Orchestrator {
             }
         }
         drop(parent_guard);
-        let caps = self.caps_of(&thread).await;
+        let Ok(caps) = self.caps_of(&thread).await else {
+            return;
+        };
         let wakes: Vec<_> = thread
             .runs
             .iter()
@@ -508,19 +521,21 @@ impl Orchestrator {
     }
 
     /// The domain context for a thread as it stands.
-    async fn caps_of(&self, projection: &ThreadProjection) -> Caps {
+    async fn caps_of(&self, projection: &ThreadProjection) -> Result<Caps, DispatchError> {
         let root = self
             .workspace_root_of(projection.thread.project_id.as_str())
             .await
             .unwrap_or_default();
-        Caps {
+        Ok(Caps {
             session_busy: self.session_busy(projection),
-            ..self.caps(
-                &projection.thread.id,
-                projection.thread.provider_instance_id.as_str(),
-                root,
-            )
-        }
+            ..self
+                .caps(
+                    &projection.thread.id,
+                    projection.thread.provider_instance_id.as_str(),
+                    root,
+                )
+                .await?
+        })
     }
 
     /// What the provider told only this server about a request a live session waits on.
@@ -536,9 +551,10 @@ impl Orchestrator {
         else {
             return None;
         };
-        self.inner
-            .sessions
+        let session = &self.inner.sessions;
+        session
             .private_details(provider_session_id, &request.id)
+            .or_else(|| self.inner.recordings.private_details(&request.id))
     }
 
     /// Runs a blocking store call off the async threads.
@@ -562,6 +578,7 @@ impl Orchestrator {
             command_receipt: receipt,
             events: plan.events.into_iter().map(NewEvent::Thread).collect(),
             effects: plan.effects.iter().map(new_effect).collect(),
+            terminal_thread: None,
             cancel_effects: plan
                 .cancel_unsettled
                 .map(|cancel| {
@@ -587,8 +604,19 @@ impl Orchestrator {
 
     pub(crate) async fn dispatch_if(
         &self,
+        command: Command,
+        precondition: Option<CommitPrecondition>,
+    ) -> Result<Dispatched, DispatchError> {
+        self.dispatch_creating(command, precondition, None).await
+    }
+
+    /// [`Self::dispatch_if`]; with `terminal`, the thread this creates is a Terminal
+    /// thread (see `crate::terminal_threads`) from the start.
+    async fn dispatch_creating(
+        &self,
         mut command: Command,
         precondition: Option<CommitPrecondition>,
+        terminal: Option<NewTerminal>,
     ) -> Result<Dispatched, DispatchError> {
         let wire = serde_json::to_value(&command).unwrap_or(Value::Null);
         let command_id = wire["commandId"].as_str().unwrap_or_default().to_owned();
@@ -700,11 +728,13 @@ impl Orchestrator {
             Ok(paths) => paths,
             Err(message) => return self.reject(&receipt, message, precondition).await,
         };
-        let mut caps = self.caps(
-            &thread_id,
-            &instance_id,
-            self.workspace_root_of(&project_id).await?,
-        );
+        let mut caps = self
+            .caps(
+                &thread_id,
+                &instance_id,
+                self.workspace_root_of(&project_id).await?,
+            )
+            .await?;
         caps.session_busy = projection.as_ref().is_some_and(|p| self.session_busy(p));
         if let (
             Command::CheckpointRollback {
@@ -724,6 +754,18 @@ impl Orchestrator {
                 .isolated_restore_cwd(&projection.thread, &scope.cwd)
                 .await?
                 .is_some();
+        }
+        // The CLI has moved on, which is about to be recorded.
+        if let Command::RuntimeRequestRespond { request_id, .. } = &command
+            && caps.terminal
+            && projection
+                .as_ref()
+                .is_some_and(|p| takes_answers(p, request_id))
+            && !self.inner.recordings.takes_answer(request_id)
+        {
+            crate::attachments::release(&claimed);
+            let message = format!("Runtime request {request_id} is no longer pending.");
+            return self.reject(&receipt, message, precondition).await;
         }
         let plan = kiln_domain::decide(
             &command,
@@ -755,16 +797,35 @@ impl Orchestrator {
             }
             _ => plan,
         };
+        // Last, as from now on the terminal's own answer no longer counts.
+        let answers = match &command {
+            Command::RuntimeRequestRespond { request_id, .. } if caps.terminal => Some(request_id),
+            _ => None,
+        };
+        if let Some(request_id) = answers
+            && !self.inner.recordings.claim_answer(request_id)
+        {
+            crate::attachments::release(&claimed);
+            let message = format!("Runtime request {request_id} is no longer pending.");
+            return self.reject(&receipt, message, precondition).await;
+        }
         let guarded = precondition.is_some();
-        let committed = self
-            .commit_with(
-                Self::plan_commit(plan, &thread_id, Some(receipt)),
-                true,
-                precondition,
-            )
-            .await;
+        let commit = Commit {
+            terminal_thread: terminal.map(|terminal| TerminalThread {
+                thread_id: thread_id.clone(),
+                native_session_id: terminal.native_session_id,
+                first_message: terminal.first_message,
+            }),
+            ..Self::plan_commit(plan, &thread_id, Some(receipt))
+        };
+        let committed = self.commit_with(commit, true, precondition).await;
         if guarded && committed.is_err() {
             crate::attachments::release(&claimed);
+        }
+        if let Some(request_id) = answers
+            && committed.is_err()
+        {
+            self.inner.recordings.release_answer(request_id);
         }
         let committed = committed?;
         Ok(Dispatched {
@@ -913,12 +974,14 @@ impl Orchestrator {
             .ok_or_else(|| DispatchError::Rejected(format!("Thread {thread_id} was not found.")))?;
         let caps = Caps {
             session_busy: self.session_busy(&projection),
-            ..self.caps(
-                thread_id,
-                projection.thread.provider_instance_id.as_str(),
-                self.workspace_root_of(projection.thread.project_id.as_str())
-                    .await?,
-            )
+            ..self
+                .caps(
+                    thread_id,
+                    projection.thread.provider_instance_id.as_str(),
+                    self.workspace_root_of(projection.thread.project_id.as_str())
+                        .await?,
+                )
+                .await?
         };
         let plan = kiln_domain::ingest(&input, &projection, &caps, self.now(), &mut UuidIds)
             .map_err(|rejection| DispatchError::Rejected(rejection.to_string()))?;
@@ -958,12 +1021,14 @@ impl Orchestrator {
             .blocking(move |store| store.thread_projection(&id))
             .await?
             .ok_or_else(|| DispatchError::Rejected(format!("Thread {thread_id} was not found.")))?;
-        let caps = self.caps(
-            thread_id,
-            parent.thread.provider_instance_id.as_str(),
-            self.workspace_root_of(parent.thread.project_id.as_str())
-                .await?,
-        );
+        let caps = self
+            .caps(
+                thread_id,
+                parent.thread.provider_instance_id.as_str(),
+                self.workspace_root_of(parent.thread.project_id.as_str())
+                    .await?,
+            )
+            .await?;
         let child_id =
             kiln_domain::subagent_child_thread(input, &parent, &caps).ok_or_else(|| {
                 DispatchError::Rejected(format!(
@@ -1158,8 +1223,22 @@ fn new_effect(effect: &PendingEffect) -> NewEffect {
     let payload = serde_json::to_value(&effect.request).unwrap_or(Value::Null);
     NewEffect {
         effect_id: effect.id.clone(),
+        command_id: effect.command_id.clone(),
         thread_id: effect.thread_id.clone(),
         effect_type: payload["type"].as_str().unwrap_or_default().to_owned(),
         payload,
     }
+}
+
+/// Whether the request shows as waiting for an answer from a client.
+fn takes_answers(
+    projection: &ThreadProjection,
+    request_id: &kiln_protocol::ids::RuntimeRequestId,
+) -> bool {
+    use kiln_protocol::orchestration::{ResponseCapability, RuntimeRequestStatus};
+    projection.runtime_requests.iter().any(|request| {
+        request.id == *request_id
+            && request.status == RuntimeRequestStatus::Pending
+            && matches!(request.response_capability, ResponseCapability::Live { .. })
+    })
 }

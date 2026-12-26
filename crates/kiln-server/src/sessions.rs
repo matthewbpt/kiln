@@ -20,11 +20,12 @@ use kiln_protocol::ids::{
     self, ProviderInstanceId, ProviderSessionId, ProviderTurnId, RunId, RuntimeRequestId, ThreadId,
 };
 use kiln_protocol::orchestration::{
-    ChatAttachment, ContextHandoff, CreationSource, HandoffStrategy, ProviderRef,
+    Actor, AppThread, ChatAttachment, ContextHandoff, CreationSource, HandoffStrategy, ProviderRef,
     ProviderSessionStatus, Run, ThreadProjection,
 };
+use kiln_protocol::time::Timestamp;
 use kiln_providers::error::{ProviderError, Result};
-use kiln_providers::events::{CodexChildRequestEvent, PrivateDetails, ProviderEvent};
+use kiln_providers::events::{PrivateDetails, ProviderEvent};
 use kiln_providers::models::ModelSelection;
 use kiln_providers::provider::{
     McpServerConfig, NativeThread, OpenSessionInput, ProviderSession, RuntimePolicy,
@@ -35,9 +36,18 @@ use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 
 use crate::orchestrator::{EventMapper, Orchestrator, failure};
+use crate::terminal_turns::Outside;
+use crate::{terminal_threads, terminal_turns};
 
 /// What the runs of a provider that ended by itself fail with.
 const ENDED_MID_TURN: &str = "The provider session ended before the turn finished.";
+
+const TERMINAL_TURNS_INCLUDED: &str = "Turns added to this conversation outside Kiln, for example in a terminal, were included. They are not shown in this thread.";
+
+const TERMINAL_TURNS_LEFT_BEHIND: &str = "Turns added to this conversation outside Kiln, for example in a terminal, are not part of it any more: Claude went on here without them, for example when background work reported back. It does not know what was said in them.";
+
+/// What a message fails with when the reopen it needs would end background work.
+const TERMINAL_TURNS_WOULD_END_WORK: &str = "This was not sent. Turns were added to this conversation outside Kiln, for example in a terminal, and including them would end the background work still running here. Send your message again to end it and carry on with those turns.";
 
 struct LiveSession {
     instance_id: String,
@@ -47,6 +57,8 @@ struct LiveSession {
     mapper: Mutex<EventMapper>,
     /// The model and options the session runs with.
     selection: Mutex<ModelSelection>,
+    /// When the thread was told that reopening this session would end its background work.
+    warned_at: Mutex<Option<Timestamp>>,
     session: RwLock<Option<Box<dyn ProviderSession>>>,
     pump: Mutex<Option<tokio::task::AbortHandle>>,
 }
@@ -67,6 +79,7 @@ impl LiveSession {
             native_thread_id: session.native_thread_id().to_owned(),
             mapper: Mutex::new(mapper),
             selection: Mutex::new(selection),
+            warned_at: Mutex::new(None),
             session: RwLock::new(Some(session)),
             pump: Mutex::new(None),
         }
@@ -207,13 +220,8 @@ impl Sessions {
 
     /// Keeps what `event` says privately about a request, if anything.
     fn remember(&self, session: &ProviderSessionId, event: &ProviderEvent) {
-        let request = match event {
-            ProviderEvent::RuntimeRequestUpdated { runtime_request } => runtime_request,
-            ProviderEvent::CodexSubagentRequest { event, .. } => match &**event {
-                CodexChildRequestEvent::Request(request) => request,
-                CodexChildRequestEvent::Item(_) => return,
-            },
-            _ => return,
+        let Some(request) = event.request() else {
+            return;
         };
         if let Some(details) = &request.private {
             self.private.lock().unwrap().insert(
@@ -433,7 +441,46 @@ pub(crate) async fn run_turn(
     } else {
         projection
     };
-    let live = session_for(orchestrator, for_session, run, cwd, wake).await?;
+    // A wake shows what the open session already did, so it stays as it is.
+    let Outside {
+        resume_at: terminal_head,
+        left_behind,
+    } = if wake {
+        Outside::default()
+    } else {
+        terminal_turns::find(orchestrator, for_session, run).await
+    };
+    if !wake
+        && let Some(session) = native_session_id(for_session, run)
+        && let Some(visitor) =
+            terminal_threads::open_elsewhere(orchestrator, thread_id, &session).await
+    {
+        let why = format!(
+            "This was not sent. This conversation is open in the terminal of the thread \
+             “{visitor}”, and what it does there would be lost. Exit the CLI there, or open \
+             another conversation in it, then send your message again."
+        );
+        return orchestrator
+            .fail_run(thread_id, run_id.clone(), &why)
+            .await
+            .map_err(|error| error.to_string());
+    }
+    let ends_work = terminal_head.is_some() && open_session_works(orchestrator, for_session, run);
+    if ends_work && !warned(orchestrator, for_session, run) {
+        return orchestrator
+            .fail_run(thread_id, run_id.clone(), TERMINAL_TURNS_WOULD_END_WORK)
+            .await
+            .map_err(|error| error.to_string());
+    }
+    let live = session_for(
+        orchestrator,
+        for_session,
+        run,
+        cwd,
+        wake,
+        terminal_head.as_deref(),
+    )
+    .await?;
     let handoffs = if wake {
         None
     } else {
@@ -508,7 +555,56 @@ pub(crate) async fn run_turn(
         .map_err(|error| error.to_string())?;
 
     if session_gone {
-        say_session_gone(orchestrator, thread_id, run).await;
+        notice(
+            orchestrator,
+            thread_id,
+            run,
+            "import:session-gone",
+            "warning",
+            SESSION_GONE,
+        )
+        .await;
+    }
+    if left_behind {
+        notice(
+            orchestrator,
+            thread_id,
+            run,
+            terminal_turns::LEFT_BEHIND_NOTICE,
+            "warning",
+            TERMINAL_TURNS_LEFT_BEHIND,
+        )
+        .await;
+    }
+    if let Some(head) = terminal_head {
+        // The conversation stands there from now on, even if this turn adds nothing to it.
+        let input = ProviderInput::TurnCursor {
+            run_id: run_id.clone(),
+            native_turn_ref: ProviderRef {
+                driver: driver.as_str().into(),
+                native_id: Some(head),
+                strength: kiln_protocol::orchestration::NativeRefStrength::Weak,
+                fingerprint: None,
+                ordinal: None,
+            },
+        };
+        if let Err(error) = orchestrator.ingest(thread_id, input).await {
+            tracing::warn!(%thread_id, %error, "could not record where the conversation stands");
+        }
+        let message = if ends_work {
+            format!("{TERMINAL_TURNS_INCLUDED} The background work that was running was ended.")
+        } else {
+            TERMINAL_TURNS_INCLUDED.to_owned()
+        };
+        notice(
+            orchestrator,
+            thread_id,
+            run,
+            terminal_turns::INCLUDED_NOTICE,
+            "info",
+            &message,
+        )
+        .await;
     }
 
     // Written before the prompt goes out: whatever happens to this process then, a delivery
@@ -746,7 +842,7 @@ async fn record_session_end(
         .mapper
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .ended_session(status, error, orchestrator.now());
+        .session_is(status, error, orchestrator.now());
     if let Some(input) = input
         && let Err(error) = orchestrator.ingest(thread_id, input).await
     {
@@ -800,18 +896,26 @@ async fn imported_session_gone(
     .await
 }
 
-/// A notice in the run that the session it continues is not on this computer any more.
-async fn say_session_gone(orchestrator: &Orchestrator, thread_id: &ThreadId, run: &Run) {
+const SESSION_GONE: &str = "The original session is no longer on this computer, so this message starts a new session. It was given the earlier conversation.";
+
+/// A notice in the run, one of each `kind`.
+async fn notice(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    run: &Run,
+    kind: &str,
+    level: &str,
+    message: &str,
+) {
     let now = orchestrator.now();
     let item = serde_json::from_value(json!({
-        "id": format!("import:session-gone:{}", run.id),
+        "id": format!("{kind}:{}", run.id),
         "threadId": thread_id, "runId": run.id, "nodeId": run.root_node_id,
         "providerThreadId": run.provider_thread_id, "providerTurnId": null,
         "nativeItemRef": null, "parentItemId": null, "ordinal": 0,
         "status": "completed", "title": null,
         "startedAt": now, "completedAt": now, "updatedAt": now,
-        "type": "system_notice", "level": "warning",
-        "message": "The original session is no longer on this computer, so this message starts a new session. It was given the earlier conversation.",
+        "type": "system_notice", "level": level, "message": message,
     }));
     let Ok(item) = item else { return };
     let input = ProviderInput::ItemUpdated {
@@ -820,24 +924,85 @@ async fn say_session_gone(orchestrator: &Orchestrator, thread_id: &ThreadId, run
         message: None,
     };
     if let Err(error) = orchestrator.ingest(thread_id, input).await {
-        tracing::warn!(%thread_id, %error, "could not note that the session is gone");
+        tracing::warn!(%thread_id, %error, kind, "could not add a notice to the run");
     }
 }
 
-/// The thread's live session, opening (or reopening) it when needed.
+/// Whether reopening the thread's session for `run` would end background work in it.
+fn open_session_works(
+    orchestrator: &Orchestrator,
+    projection: &ThreadProjection,
+    run: &Run,
+) -> bool {
+    is_open_on(
+        orchestrator,
+        &projection.thread.id,
+        &run.provider_instance_id,
+    ) && has_background_work(projection, run.provider_instance_id.as_str())
+}
+
+/// Whether `run` answers the warning that its session's background work would end: a person's
+/// message, sent since. If not, the thread is being warned now.
+fn warned(orchestrator: &Orchestrator, projection: &ThreadProjection, run: &Run) -> bool {
+    let Ok(live) = live_session(orchestrator, &projection.thread.id) else {
+        return true;
+    };
+    let mut warned_at = live.warned_at.lock().unwrap_or_else(|e| e.into_inner());
+    // From the first warning on: a message queued before it was not sent knowing of it.
+    let since = *warned_at.get_or_insert_with(|| orchestrator.now());
+    projection
+        .messages
+        .iter()
+        .find(|message| message.id == run.user_message_id)
+        .is_some_and(|message| message.created_by == Actor::User && message.created_at > since)
+}
+
+/// What the MCP token of the thread's own agent may do.
+pub(crate) fn mcp_grant(
+    orchestrator: &Orchestrator,
+    thread: &AppThread,
+    provider_session_id: &str,
+) -> kiln_mcp::TokenGrant {
+    let grant = kiln_mcp::TokenGrant::new(
+        orchestrator.environment_id(),
+        kiln_mcp::ThreadCaller {
+            thread_id: thread.id.clone(),
+            project_id: thread.project_id.clone(),
+            provider_session_id: provider_session_id.to_owned(),
+        },
+        kiln_mcp::Modes {
+            runtime_mode: thread.runtime_mode,
+            interaction_mode: thread.interaction_mode,
+        },
+    );
+    // An agent in a thread a peer link started stays within that link's fence.
+    match &thread.link_origin {
+        Some(origin) => grant.with_link_origin(origin.clone()),
+        None => grant,
+    }
+}
+
+/// The thread's live session, opening (or reopening) it when needed. `terminal_head` is where
+/// another program left the conversation: the open session does not know, so it is replaced.
 async fn session_for(
     orchestrator: &Orchestrator,
     projection: &ThreadProjection,
     run: &Run,
     cwd: &std::path::Path,
     wake: bool,
+    terminal_head: Option<&str>,
 ) -> std::result::Result<Arc<LiveSession>, String> {
     let thread = &projection.thread;
+    // Its CLI holds the conversation, which must never have two writers.
+    if terminal_threads::is_terminal(orchestrator, &thread.id).await? {
+        return Err(kiln_protocol::terminal_thread::MESSAGE_REFUSED.into());
+    }
     let instance_id = run.provider_instance_id.to_string();
     if let Some(live) = orchestrator.inner.sessions.get(thread.id.as_str()) {
         // A wake shows what the open session already did: reopening would lose it.
         if live.instance_id == instance_id
             && live.cwd == cwd
+            && terminal_head.is_none()
             && (wake || follow_selection(&live, projection, &run.model_selection).await?)
         {
             return Ok(live);
@@ -865,30 +1030,16 @@ async fn session_for(
             .provider_threads
             .iter()
             .filter(|pt| Some(&pt.id) == run.provider_thread_id.as_ref())
-            .find_map(|pt| pt.native_conversation_head_ref.as_ref()?.native_id.clone()),
+            .find_map(|pt| pt.native_conversation_head_ref.as_ref()?.native_id.clone())
+            .map(|head| terminal_head.map_or(head, str::to_owned)),
         _ => None,
     };
     let mcp = orchestrator.inner.mcp_endpoint.get().map(|endpoint| {
         orchestrator.inner.mcp_tokens.revoke_thread(&thread.id);
-        let mut grant = kiln_mcp::TokenGrant::new(
-            orchestrator.environment_id(),
-            kiln_mcp::ThreadCaller {
-                thread_id: thread.id.clone(),
-                project_id: thread.project_id.clone(),
-                provider_session_id: provider_session_id.to_string(),
-            },
-            kiln_mcp::Modes {
-                runtime_mode: thread.runtime_mode,
-                interaction_mode: thread.interaction_mode,
-            },
-        );
+        let mut grant = mcp_grant(orchestrator, thread, provider_session_id.as_str());
         // Claude can hold its thread in Working for background work (`t3_background_wait`).
         if spec.driver == "claudeAgent" {
             grant = grant.with_capability(kiln_mcp::Capability::BackgroundWait);
-        }
-        // An agent in a thread a peer link started stays within that link's fence.
-        if let Some(origin) = &thread.link_origin {
-            grant = grant.with_link_origin(origin.clone());
         }
         let issued = orchestrator.inner.mcp_tokens.issue(grant);
         McpServerConfig {
@@ -1042,7 +1193,7 @@ async fn is_current(orchestrator: &Orchestrator, thread_id: &ThreadId, live: &Li
 
 /// A provider session's record, as attached to a thread.
 #[allow(clippy::too_many_arguments)]
-fn session_record(
+pub(crate) fn session_record(
     instance: &dyn kiln_providers::provider::ProviderInstance,
     driver: &str,
     id: &kiln_protocol::ids::ProviderSessionId,
@@ -1149,7 +1300,7 @@ async fn dispatch_wake(
     }
 }
 
-fn runtime_mode(
+pub(crate) fn runtime_mode(
     mode: kiln_protocol::orchestration::RuntimeMode,
 ) -> kiln_providers::provider::RuntimeMode {
     use kiln_protocol::orchestration::RuntimeMode as Wire;
@@ -1162,7 +1313,7 @@ fn runtime_mode(
     }
 }
 
-fn interaction_mode(
+pub(crate) fn interaction_mode(
     mode: kiln_protocol::orchestration::InteractionMode,
 ) -> kiln_providers::provider::InteractionMode {
     use kiln_protocol::orchestration::InteractionMode as Wire;
@@ -1171,6 +1322,16 @@ fn interaction_mode(
         Wire::Default => Provider::Default,
         Wire::Plan => Provider::Plan,
     }
+}
+
+fn has_background_work(projection: &ThreadProjection, instance_id: &str) -> bool {
+    projection.provider_threads.iter().any(|provider| {
+        provider.provider_instance_id.as_str() == instance_id
+            && provider
+                .pending_background_tasks
+                .as_ref()
+                .is_some_and(|tasks| !tasks.is_empty())
+    })
 }
 
 /// Brings the open session to the run's model and options. `false`: it must be reopened.
@@ -1187,14 +1348,7 @@ async fn follow_selection(
     match live.apply_model_selection(wanted.clone()).await {
         Ok(()) => Ok(true),
         Err(ProviderError::Unsupported { .. }) => {
-            let working = projection.provider_threads.iter().any(|provider| {
-                provider.provider_instance_id.as_str() == live.instance_id
-                    && provider
-                        .pending_background_tasks
-                        .as_ref()
-                        .is_some_and(|tasks| !tasks.is_empty())
-            });
-            if !working {
+            if !has_background_work(projection, &live.instance_id) {
                 return Ok(false);
             }
             // Reopening would end the background work: the old options stay for this turn, with
@@ -1219,7 +1373,7 @@ async fn follow_selection(
     }
 }
 
-fn provider_model_selection(
+pub(crate) fn provider_model_selection(
     selection: &kiln_protocol::orchestration::ModelSelection,
 ) -> kiln_providers::models::ModelSelection {
     let mut out = kiln_providers::models::ModelSelection::new(selection.model.clone());

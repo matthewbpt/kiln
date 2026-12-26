@@ -28,7 +28,7 @@ use crate::sessions::{
 };
 
 /// Asks the module to run `run_id`, as the effect handler does for a run that is starting.
-async fn request(
+pub(crate) async fn request(
     harness: &SessionHarness,
     thread_id: &str,
     run_id: &RunId,
@@ -72,7 +72,11 @@ async fn request_of(
 }
 
 /// Runs a turn to its end and settles what it queued.
-async fn finish(harness: &SessionHarness, thread_id: &str, run_id: &RunId) -> ThreadProjection {
+pub(crate) async fn finish(
+    harness: &SessionHarness,
+    thread_id: &str,
+    run_id: &RunId,
+) -> ThreadProjection {
     finish_in(harness, thread_id, run_id, harness.workspace()).await
 }
 
@@ -93,7 +97,7 @@ async fn finish_in(
 }
 
 /// A thread with one finished turn, so with a live session.
-async fn thread_with_session(harness: &SessionHarness, thread_id: &str) {
+pub(crate) async fn thread_with_session(harness: &SessionHarness, thread_id: &str) {
     harness.create_thread(thread_id).await;
     let run_id = harness.send(thread_id, "first").await;
     finish(harness, thread_id, &run_id).await;
@@ -1000,4 +1004,36 @@ async fn a_session_that_ends_after_it_was_replaced_leaves_its_replacement() {
     let second = harness.send("t-1", "second").await;
     finish(&harness, "t-1", &second).await;
     assert_eq!(harness.fake.opened().len(), 2);
+}
+
+#[tokio::test]
+async fn no_session_is_opened_for_a_terminal_thread() {
+    let harness = SessionHarness::new().await;
+    harness.create_thread("thread-1").await;
+    let run_id = harness.send("thread-1", "hello").await;
+    // No message reaches such a thread, so its surface is set behind the run's back.
+    harness
+        .orchestrator
+        .commit(kiln_store::Commit {
+            terminal_thread: Some(kiln_store::TerminalThread {
+                thread_id: "thread-1".into(),
+                native_session_id: Some("session-1".into()),
+                first_message: None,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let refused = request(
+        &harness,
+        "thread-1",
+        &run_id,
+        harness.workspace(),
+        false,
+        async { panic!("no turn is prepared") },
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("runs in the terminal"), "{refused}");
+    assert!(harness.fake.opened().is_empty());
 }

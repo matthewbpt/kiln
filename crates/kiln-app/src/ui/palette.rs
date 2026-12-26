@@ -533,6 +533,13 @@ impl Workspace {
             PaletteTarget::Action(action) => match action {
                 PaletteAction::NewThread => self.new_thread(&NewThread, window, cx),
                 PaletteAction::ToggleTerminal => self.toggle_terminal(&ToggleTerminal, window, cx),
+                PaletteAction::ToggleConversation => {
+                    let terminal = self
+                        .state
+                        .selected()
+                        .is_some_and(|id| self.state.shows_terminal(id));
+                    self.show_conversation(terminal, window, cx)
+                }
                 PaletteAction::ToggleDiff => self.toggle_diff(&ToggleDiff, window, cx),
                 PaletteAction::OpenEditor => {
                     self.open_preferred_editor(&super::OpenEditor, window, cx)
@@ -543,9 +550,11 @@ impl Workspace {
                 PaletteAction::ImportFromT3 => self.open_import_wizard(window, cx),
                 PaletteAction::ArchiveThread => {
                     if let Some(id) = self.state.selected().cloned() {
-                        let command = self.state.archive_thread(&id);
-                        self.execute(command);
-                        self.selection_changed(window, cx);
+                        if self.state.cli_is_working(&id) {
+                            self.request_archive_thread(&id, window, cx);
+                        } else {
+                            self.archive_thread(&id, window, cx);
+                        }
                     }
                 }
                 PaletteAction::UnarchiveThread => {

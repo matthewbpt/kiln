@@ -17,7 +17,7 @@ impl Orchestrator {
     ) -> Result<(), DispatchError> {
         let _guard = self.lock_thread(parent_id.as_str()).await;
         let parent = self.require_projection(parent_id).await?;
-        let caps = self.caps_of(&parent).await;
+        let caps = self.caps_of(&parent).await?;
         let plan = remote_request(&parent, &request, &caps, self.now(), &mut UuidIds)
             .map_err(|rejection| DispatchError::Rejected(rejection.to_string()))?;
         if !plan.events.is_empty() || !plan.effects.is_empty() {
@@ -39,7 +39,7 @@ impl Orchestrator {
     ) -> Result<(), DispatchError> {
         let _guard = self.lock_thread(parent_id.as_str()).await;
         let parent = self.require_projection(parent_id).await?;
-        let caps = self.caps_of(&parent).await;
+        let caps = self.caps_of(&parent).await?;
         let command_id = CommandId::new(format!(
             "command:system:remote-task-completion:{}",
             kiln_protocol::ids::encode_part(task_id.as_str())

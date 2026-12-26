@@ -376,7 +376,7 @@ impl Workspace {
 
 /// A bar standing where the composer would (T3's `ReadOnlyComposerBar`): a bordered strip, as
 /// wide as the composer, holding `parts` in a row.
-fn read_only_composer_bar(
+pub(super) fn read_only_composer_bar(
     id: &'static str,
     tokens: &Tokens,
     parts: impl IntoIterator<Item = AnyElement>,

@@ -3,11 +3,17 @@
 //! relaxes the fields the recordings pin through an explicit approval/sandbox override that
 //! `OpenSessionInput` does not carry (those mappings have their own literal tests).
 
+use async_trait::async_trait;
+use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use tokio::net::UnixListener;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
 
 use super::CodexAdapter;
 use crate::error::{ProviderError, Result};
 use crate::replay::{ReplayScript, ReplayStep, Transcript, TranscriptEntry};
+use crate::transport::{LaunchSpec, Launcher, Transport};
 
 pub struct CodexReplay {
     pub transcript: Transcript,
@@ -163,4 +169,64 @@ fn relax(mut frame: Value, metadata: &Value) -> Value {
         _ => {}
     }
     frame
+}
+
+/// Plays a script the way `codex app-server --listen unix://PATH` does: one JSON-RPC message in
+/// each WebSocket text message, and nothing on standard input and output. A launch that doesn't
+/// ask for a socket fails, so a test can't fall back to the other transport unnoticed.
+pub struct SocketReplay(pub ReplayScript);
+
+#[async_trait]
+impl Launcher for SocketReplay {
+    async fn launch(&self, mut spec: LaunchSpec) -> Result<Transport> {
+        let url = spec.args.pop().unwrap_or_default();
+        let (Some("--listen"), Some(path)) =
+            (spec.args.pop().as_deref(), url.strip_prefix("unix://"))
+        else {
+            return Err(ProviderError::Spawn("not asked for a socket".into()));
+        };
+        let listener = UnixListener::bind(path).map_err(|e| ProviderError::Spawn(e.to_string()))?;
+        spec.socket = None;
+        let (to_script, mut from_script, script) = self.0.launch(spec).await?.into_parts();
+        let (stdin, no_input) = mpsc::channel(1);
+        let (no_output, stdout) = mpsc::channel(1);
+        let path = std::path::PathBuf::from(path);
+        tokio::spawn(async move {
+            // Held until the "process" ends.
+            let _process = (script, no_input, no_output);
+            let accepted = listener.accept().await;
+            let _ = std::fs::remove_file(&path);
+            let _ = path.parent().map(std::fs::remove_dir);
+            let Ok((stream, _)) = accepted else { return };
+            let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut sink, mut source) = socket.split();
+            let read = async move {
+                while let Some(Ok(message)) = source.next().await {
+                    if let Message::Text(text) = message
+                        && let Ok(frame) = serde_json::from_str(&text)
+                        && to_script.send(frame).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                // Tells the script that the connection has closed.
+                drop(to_script);
+                std::future::pending::<()>().await;
+            };
+            let write = async {
+                while let Some(frame) = from_script.recv().await {
+                    if sink.send(Message::text(frame.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                () = read => {}
+                () = write => {}
+            }
+        });
+        Ok(Transport::new(stdin, stdout, Box::new(())))
+    }
 }

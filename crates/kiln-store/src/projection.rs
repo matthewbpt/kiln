@@ -732,19 +732,24 @@ impl Store {
         self.read(|conn| project_shells(conn))
     }
 
-    /// The native session id of every provider thread of a live thread, with the thread, its
-    /// last update and how many runs it has had (spec IMP2: which CLI sessions a thread owns).
+    /// The native session id of every provider thread of a live thread, and of its CLI if it is a
+    /// Terminal thread, with the thread, its last update and how many runs it has had (spec IMP2:
+    /// which CLI sessions a thread owns).
     pub fn native_session_owners(&self) -> Result<Vec<NativeSessionOwner>> {
         self.read(|conn| {
             let mut statement = conn.prepare(
-                "SELECT json_extract(pt.payload_json, '$.nativeThreadRef.nativeId'),
+                "SELECT owned.native_id,
                         t.thread_id,
                         json_extract(t.payload_json, '$.updatedAt'),
                         (SELECT COUNT(*) FROM projection_runs r WHERE r.thread_id = t.thread_id)
-                   FROM projection_provider_threads AS pt
-                   JOIN projection_threads AS t ON t.thread_id = pt.thread_id
-                  WHERE t.deleted_at IS NULL
-                    AND json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') IS NOT NULL",
+                   FROM (SELECT thread_id,
+                                json_extract(payload_json, '$.nativeThreadRef.nativeId') AS native_id
+                           FROM projection_provider_threads
+                         UNION
+                         SELECT thread_id, NULLIF(native_session_id, '') FROM terminal_threads
+                        ) AS owned
+                   JOIN projection_threads AS t ON t.thread_id = owned.thread_id
+                  WHERE t.deleted_at IS NULL AND owned.native_id IS NOT NULL",
             )?;
             let rows = statement.query_map([], |row| {
                 Ok(NativeSessionOwner {

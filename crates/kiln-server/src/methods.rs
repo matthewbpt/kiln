@@ -177,6 +177,8 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
             settings.mark_unchanged();
             let editors = config_state.editor_discovery.editors();
             let targets = config_state.editor_discovery.targets();
+            let changes = config_state.orchestrator.inner.providers.changes();
+            let support = config_state.orchestrator.inner.providers.terminal_support();
             let initial = discovery_snapshot(&config_state, usage_command);
             refresh_editor_discovery(&config_state);
             let discovery = stream::unfold(
@@ -204,11 +206,20 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
                     },
                 })
             });
-            let changes = state.orchestrator.inner.providers.changes();
-            let updates = stream::unfold(changes, |mut changes| async move {
-                changes.changed().await.ok().map(|()| ((), changes))
+            // The snapshot says where Terminal threads are possible, so another one follows when
+            // that changes.
+            let snapshots = state.clone();
+            let updates = stream::unfold((changes, support), move |(mut changes, support)| {
+                let state = snapshots.clone();
+                async move {
+                    changes.changed().await.ok()?;
+                    let now = state.orchestrator.inner.providers.terminal_support();
+                    let snapshot =
+                        (now != support).then(|| discovery_snapshot(&state, usage_command));
+                    Some((snapshot, (changes, now)))
+                }
             })
-            .map(move |()| {
+            .flat_map(move |snapshot| {
                 let mut providers = state
                     .orchestrator
                     .inner
@@ -217,12 +228,13 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
                 if usage_command {
                     crate::providers::with_usage_limits_command(&mut providers);
                 }
-                RpcResult::Ok(ServerConfigStreamEvent {
+                let statuses = ServerConfigStreamEvent {
                     version: 1,
                     event: ServerConfigEvent::ProviderStatuses {
                         payload: serde_json::json!({"providers": providers}),
                     },
-                })
+                };
+                stream::iter(snapshot.into_iter().chain([statuses]).map(RpcResult::Ok))
             });
             stream::iter([RpcResult::Ok(initial)])
                 .chain(stream::select(
@@ -244,7 +256,7 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
                 sequence: 1,
                 event: ServerLifecycleEvent::Welcome {
                     payload: ServerLifecycleWelcome {
-                        environment: state.descriptor.clone(),
+                        environment: state.current_descriptor(),
                         cwd: state.cwd.clone(),
                         project_name: project_name(&state.cwd),
                         other: Default::default(),
@@ -257,7 +269,7 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
                 event: ServerLifecycleEvent::Ready {
                     payload: ServerLifecycleReady {
                         at: Timestamp::from(state.started_at).to_string(),
-                        environment: state.descriptor.clone(),
+                        environment: state.current_descriptor(),
                         update_outcome: None,
                     },
                 },
@@ -296,7 +308,7 @@ fn server_config(state: &ServerState) -> ServerConfig {
     settings["sidebarAutoSettleOnMerge"] = serde_json::json!(settle.on_merge);
     settings["sidebarAutoSettleKeepPullRequests"] = serde_json::json!(settle.keep_pull_requests);
     ServerConfig {
-        environment: state.descriptor.clone(),
+        environment: state.current_descriptor(),
         auth: state.auth.read().unwrap().clone(),
         cwd: state.cwd.clone(),
         keybindings_config_path: format!("{home}/keybindings.json"),

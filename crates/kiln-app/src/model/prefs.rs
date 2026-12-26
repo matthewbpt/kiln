@@ -4,8 +4,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 
+use super::Surface;
 use super::notifications::{NotificationMode, NotificationSettings};
 use super::queue::FollowUp;
 use super::types::{ModelSelection, OptionValue, ProviderKind};
@@ -123,6 +125,8 @@ pub struct Preferences {
     pub default_model: Option<ModelSelection>,
     /// Project id → the model last picked there.
     pub last_models: BTreeMap<String, ModelSelection>,
+    /// Provider driver → what this app starts its new threads as (Kiln-only).
+    pub default_surfaces: BTreeMap<String, Surface>,
     pub workspaces: WorkspacePreferences,
     /// Settings → Usage: its metric, period and hidden providers.
     pub usage_page: UsagePagePreferences,
@@ -255,6 +259,7 @@ impl Preferences {
             "lastModels": self.last_models.iter()
                 .map(|(project, model)| (project.clone(), model_json(model)))
                 .collect::<serde_json::Map<_, _>>(),
+            "defaultSurfaces": self.default_surfaces,
             "workspaces": self.workspaces.ordered,
             "activeWorkspace": self.workspaces.active,
             "projectWorkspaces": self.workspaces.assignments,
@@ -311,6 +316,17 @@ impl Preferences {
                 .map(|map| {
                     map.iter()
                         .filter_map(|(k, v)| Some((k.clone(), model_from_json(v)?)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            default_surfaces: value
+                .get("defaultSurfaces")
+                .and_then(Value::as_object)
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(driver, surface)| {
+                            Some((driver.clone(), Surface::deserialize(surface).ok()?))
+                        })
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -384,6 +400,7 @@ mod tests {
                 ),
             )]
             .into(),
+            default_surfaces: [("claudeAgent".to_owned(), Surface::Terminal)].into(),
             workspaces: WorkspacePreferences::default(),
             usage_page: UsagePagePreferences {
                 metric: crate::model::usage_page::UsageMetric::Tokens,
@@ -449,7 +466,8 @@ mod tests {
         let partial = Preferences::from_json(&json!({
             "theme": "neon",
             "defaultModel": {"model": "x"},
-            "lastModels": {"p": {"instanceId": "codex", "model": "m"}, "q": 3}
+            "lastModels": {"p": {"instanceId": "codex", "model": "m"}, "q": 3},
+            "defaultSurfaces": {"claudeAgent": "terminal", "codex": "hologram", "vibe": 1}
         }));
         assert_eq!(partial.theme, ThemePreference::System);
         assert_eq!(partial.sidebar_mode, SidebarListMode::Merged);
@@ -457,6 +475,10 @@ mod tests {
         assert_eq!(unknown.sidebar_mode, SidebarListMode::Merged);
         assert_eq!(partial.default_model, None);
         assert_eq!(partial.last_models.len(), 1);
+        assert_eq!(
+            partial.default_surfaces,
+            [("claudeAgent".to_owned(), Surface::Terminal)].into()
+        );
         assert_eq!(partial.last_models["p"].provider, ProviderKind::Codex);
     }
 

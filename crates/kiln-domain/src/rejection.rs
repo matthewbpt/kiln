@@ -65,6 +65,9 @@ pub enum Rejection {
         "This subagent is run by its provider and cannot take messages. Message the parent thread instead."
     )]
     SubagentReadOnly(ThreadId),
+    /// A Terminal thread does this in its terminal alone; the string tells the user so.
+    #[error("{0}")]
+    TerminalThread(&'static str),
     /// A command, mode or field this build does not implement yet.
     #[error("{0} is not supported yet.")]
     Unsupported(String),

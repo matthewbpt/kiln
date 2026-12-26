@@ -1,5 +1,8 @@
 //! The per-thread Codex session: an actor over one native thread on the shared app-server.
 
+mod cli;
+mod relay;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,10 +18,11 @@ use super::reset::{is_sharing_cap_code, message_reset_at, usage_limit_reset_at};
 use super::server::{AppServer, Routed};
 use super::subagents::{self, Subagents};
 use super::turn::{ActiveTurn, Events, RequestAction, RequestPolicy};
+use crate::cli::{Reported, Step};
 use crate::error::{ProviderError, Result};
 use crate::events::{
     ApprovalDecision, FailureClass, ProviderEvent, ProviderFailure, ProviderSessionState,
-    RequestKind, SessionStatus, SteerStatus,
+    RequestKind, SessionStatus, SteerStatus, TurnStatus,
 };
 use crate::jsonrpc::CallError;
 use crate::models::{ModelSelection, ProviderModel};
@@ -27,6 +31,7 @@ use crate::provider::{
     RuntimeRequestResponse, SteerInput, TurnInput, TurnMessage, image_mime_from_bytes,
 };
 use base64::Engine as _;
+pub(super) use cli::{arguments as cli_arguments, attach as attach_cli};
 
 /// Session setup and turn start answer promptly; silence this long means a wedged app-server.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(120);
@@ -58,6 +63,38 @@ enum Command {
     Respond(RuntimeRequestResponse, oneshot::Sender<Result<()>>),
     ApplyPolicy(RuntimePolicy, oneshot::Sender<Result<()>>),
     ApplyModel(ModelSelection, oneshot::Sender<Result<()>>),
+    /// From a conversation that Codex's CLI holds.
+    Cli(cli::CliCommand),
+}
+
+/// Who hears what happens in the thread.
+enum Sink {
+    Chat(mpsc::UnboundedSender<ProviderEvent>),
+    Cli(mpsc::UnboundedSender<Reported>),
+}
+
+impl Sink {
+    fn send(&self, event: ProviderEvent) {
+        match self {
+            Sink::Chat(events) => {
+                let _ = events.send(event);
+            }
+            Sink::Cli(_) => match event {
+                // The recorder keeps the session, and nobody is to be woken: the CLI decides.
+                ProviderEvent::SessionUpdated { .. } | ProviderEvent::CodexSubagentWake { .. } => {}
+                event => self.report(Reported {
+                    step: Step::Event(Box::new(event)),
+                    recorded: None,
+                }),
+            },
+        }
+    }
+
+    fn report(&self, reported: Reported) {
+        if let Sink::Cli(steps) = self {
+            let _ = steps.send(reported);
+        }
+    }
 }
 
 impl CodexSession {
@@ -102,7 +139,8 @@ impl CodexSession {
             additional_directories: input.additional_directories.clone(),
             instructions: input.append_system_prompt.clone(),
             title: input.title.clone(),
-            events,
+            events: Sink::Chat(events),
+            cli: None,
             turn: None,
             turn_usage: Default::default(),
             subagents: Subagents::default(),
@@ -261,7 +299,9 @@ struct Actor {
     instructions: Option<String>,
     /// The thread name, applied once before the first turn.
     title: Option<String>,
-    events: mpsc::UnboundedSender<ProviderEvent>,
+    events: Sink,
+    /// The conversation is one that Codex's CLI holds.
+    cli: Option<cli::Following>,
     turn: Option<ActiveTurn>,
     turn_usage: super::usage::TurnUsage,
     subagents: Subagents,
@@ -359,6 +399,15 @@ impl Actor {
                             }
                         }
                         self.on_closed().await;
+                        if self.cli.is_some() {
+                            // It closes with that, so that the next launch can configure it.
+                            let params = json!({"threadId": self.native_thread_id});
+                            if let Err(error) =
+                                self.control_call("thread/unsubscribe", params).await
+                            {
+                                tracing::debug!(%error, "could not let go of a Codex thread");
+                            }
+                        }
                         return;
                     }
                 },
@@ -387,12 +436,13 @@ impl Actor {
             out.push(ProviderEvent::TurnTerminal(terminal));
             self.emit(out);
         }
+        self.never_began(TurnStatus::Interrupted, None);
         self.session_status(SessionStatus::Stopped, None);
     }
 
     fn emit(&self, events: Events) {
         for event in events {
-            let _ = self.events.send(event);
+            self.events.send(event);
         }
     }
 
@@ -444,6 +494,7 @@ impl Actor {
                 self.runtime_policy = policy;
                 let _ = reply.send(Ok(()));
             }
+            Command::Cli(command) => self.on_cli(command),
         }
     }
 
@@ -501,6 +552,10 @@ impl Actor {
 
     /// Shows the turn the sign-ins its MCP servers wait for.
     fn announce_mcp_sign_ins(&mut self, out: &mut Vec<ProviderEvent>) {
+        if self.cli.is_some() {
+            // The CLI says so itself, and Kiln signs in for sessions of its own.
+            return;
+        }
         let Some(turn) = self.turn.as_mut() else {
             return;
         };
@@ -550,7 +605,7 @@ impl Actor {
         let native_turn_id = self.active_turn(turn_id)?.native_turn_id.clone();
         self.subagents
             .non_completed_turns
-            .insert(turn_id.into(), crate::events::TurnStatus::Interrupted);
+            .insert(turn_id.into(), TurnStatus::Interrupted);
         self.interrupt_lineage(Some(&native_turn_id), Some(turn_id))
             .await?;
         let processes = match self.turn.as_mut() {
@@ -717,12 +772,20 @@ impl Actor {
                     self.emit(out);
                     return;
                 }
-                self.on_subagent_notification(&method, &params, &mut out);
-                if params["threadId"]
+                let of_child = params["threadId"]
                     .as_str()
-                    .is_some_and(|id| id != self.native_thread_id)
-                {
-                    self.emit(out);
+                    .is_some_and(|id| id != self.native_thread_id);
+                if !of_child {
+                    self.follow(&method, &params);
+                }
+                let settled = self.cli.is_some() && method == "serverRequest/resolved";
+                self.on_subagent_notification(&method, &params, &mut out);
+                if of_child {
+                    if settled {
+                        self.settled_elsewhere(out);
+                    } else {
+                        self.emit(out);
+                    }
                     return;
                 }
                 self.turn_usage.notify(
@@ -734,6 +797,10 @@ impl Actor {
                     .turn
                     .as_mut()
                     .and_then(|turn| turn.on_notification(&method, &params, &mut out));
+                if settled {
+                    self.settled_elsewhere(out);
+                    return;
+                }
                 if let Some(mut terminal) = terminal {
                     if let Some(failure) = terminal.failure.as_mut()
                         && failure.class == FailureClass::UsageLimit
@@ -747,12 +814,12 @@ impl Actor {
                         .filter(|f| f.class == FailureClass::UsageLimit && f.reset_at.is_none())
                         .filter(|f| !is_sharing_cap_code(f.code.as_deref()))
                         .map(|_| terminal.provider_turn_id.clone());
-                    if terminal.status != crate::events::TurnStatus::Completed {
+                    if terminal.status != TurnStatus::Completed {
                         self.subagents
                             .non_completed_turns
                             .insert(terminal.provider_turn_id.clone(), terminal.status);
                     }
-                    if terminal.status == crate::events::TurnStatus::Interrupted {
+                    if terminal.status == TurnStatus::Interrupted {
                         self.finish_children(
                             Some(&terminal.provider_turn_id),
                             crate::events::ItemStatus::Interrupted,
@@ -771,8 +838,7 @@ impl Actor {
             Routed::Request { id, method, params } => self.on_request(id, &method, &params).await,
             Routed::Usage(windows) => {
                 if !windows.is_empty() {
-                    let _ = self
-                        .events
+                    self.events
                         .send(ProviderEvent::UsageLimitsUpdated { windows });
                 }
                 // A run's first request can 429 before Codex pushes its allowance; the reset
@@ -781,7 +847,7 @@ impl Actor {
                     in_future(usage_limit_reset_at(self.server.rate_limits().as_ref()))
                 }) && let Some(provider_turn_id) = self.unreset_limit.take()
                 {
-                    let _ = self.events.send(ProviderEvent::UsageLimitResetKnown {
+                    self.events.send(ProviderEvent::UsageLimitResetKnown {
                         provider_turn_id,
                         reset_at,
                     });
@@ -886,7 +952,7 @@ impl Actor {
                         self.server.set_active_turn(thread, None);
                     }
                     if let Some((native_turn, status)) = ended {
-                        if status != crate::events::TurnStatus::Completed {
+                        if status != TurnStatus::Completed {
                             self.subagents
                                 .non_completed_turns
                                 .insert(native_turn, status);
@@ -945,9 +1011,14 @@ impl Actor {
 
     async fn on_request(&mut self, id: Value, method: &str, params: &Value) {
         let mut out = Vec::new();
+        if params["threadId"].as_str() == Some(&self.native_thread_id) {
+            self.report_turn(None);
+        }
         if method == elicitation::METHOD {
             let result = self.on_elicitation(&id, params, &mut out);
-            self.emit(out);
+            self.emit_request(&id, out);
+            // One Kiln can't show is still the CLI's to answer.
+            let result = result.filter(|r| self.cli.is_none() || *r != elicitation::cancel());
             if let Some(result) = result {
                 let _ = self.server.peer.respond(id, result).await;
             }
@@ -992,17 +1063,26 @@ impl Actor {
                 _ => RequestAction::Unsupported,
             }
         };
-        self.emit(out);
+        self.emit_request(&id, out);
         let peer = &self.server.peer;
         let _ = match action {
             RequestAction::Reply(result) => peer.respond(id, result).await,
             RequestAction::Wait => Ok(()),
+            RequestAction::Unsupported if self.cli.is_some() => Ok(()),
             RequestAction::Unsupported => {
                 tracing::debug!(method, "refusing an unsupported Codex request");
                 peer.respond_error(id, -32601, "T3 Code does not handle this request.")
                     .await
             }
         };
+    }
+
+    /// Emits what Codex's request `rpc_id` gave rise to.
+    fn emit_request(&self, rpc_id: &Value, events: Events) {
+        if let Some(cli) = &self.cli {
+            cli.answers.asked(rpc_id, &events);
+        }
+        self.emit(events);
     }
 
     /// An elicitation either returns an MCP result or opens a request for the person.
@@ -1066,6 +1146,9 @@ impl Actor {
     fn on_exit(&mut self) {
         self.finish_children(None, crate::events::ItemStatus::Cancelled);
         let diagnostics = self.server.peer.diagnostics();
+        let why = diagnostics.clone();
+        let why = why.unwrap_or_else(|| "Codex's app-server exited before the turn began.".into());
+        self.never_began(TurnStatus::Failed, Some(why));
         let Some(mut turn) = self.turn.take() else {
             self.session_status(SessionStatus::Stopped, None);
             return;
@@ -1152,20 +1235,20 @@ fn wrap_child_requests(owner: Option<&(String, String)>, out: &mut Events) {
     let Some((owner, turn_id)) = owner else {
         return;
     };
-    use crate::events::CodexChildRequestEvent;
+    use crate::events::ChildRequestEvent;
     for event in out {
         let request = match event {
             ProviderEvent::RuntimeRequestUpdated { runtime_request } => {
-                CodexChildRequestEvent::Request(runtime_request.clone())
+                ChildRequestEvent::Request(runtime_request.clone())
             }
             ProviderEvent::TurnItemUpdated { turn_item }
                 if subagents::is_request_item(&turn_item.kind) =>
             {
-                CodexChildRequestEvent::Item(turn_item.clone())
+                ChildRequestEvent::Item(turn_item.clone())
             }
             _ => continue,
         };
-        *event = ProviderEvent::CodexSubagentRequest {
+        *event = ProviderEvent::SubagentRequest {
             parent_item_id: owner.clone(),
             provider_turn_id: turn_id.clone(),
             event: Box::new(request),
@@ -1257,7 +1340,8 @@ mod tests {
             additional_directories: Vec::new(),
             instructions: None,
             title: None,
-            events: mpsc::unbounded_channel().0,
+            events: Sink::Chat(mpsc::unbounded_channel().0),
+            cli: None,
             turn: None,
             turn_usage: Default::default(),
             subagents: Subagents::default(),

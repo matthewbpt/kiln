@@ -15,6 +15,7 @@ fn env(id: &str, kind: EnvironmentKind) -> Environment {
         scratch_root: None,
         pull_request_watch: false,
         telegram: false,
+        terminal_threads: None,
     }
 }
 
@@ -86,6 +87,8 @@ fn approval(id: &str, request: &str) -> TranscriptItem {
             app_name: None,
             options: Vec::new(),
             state: ApprovalState::Pending,
+            unanswerable: None,
+            by_subagent: false,
         },
     )
 }
@@ -897,6 +900,8 @@ fn question_item(id: &str, request: &str) -> TranscriptItem {
             state: QuestionState::Pending,
             answers: Vec::new(),
             by_message: false,
+            unanswerable: None,
+            by_subagent: false,
         },
     )
 }

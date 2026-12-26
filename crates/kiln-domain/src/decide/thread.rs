@@ -7,6 +7,7 @@ use kiln_protocol::orchestration::{
     ResponseCapability, RunStatus, RuntimeMode, RuntimeRequestKind, RuntimeRequestStatus,
     SettledOverride, ThreadChange, ThreadLineage, ThreadProjection, ThreadVisit, TitleRegeneration,
 };
+use kiln_protocol::terminal_thread::RESUME_REFUSED;
 use kiln_protocol::time::Timestamp;
 
 use crate::ctx::{Ctx, Meta, Origin};
@@ -158,11 +159,16 @@ pub(super) fn unarchive(ctx: &mut Ctx) -> Result<(), Rejection> {
     Ok(())
 }
 
+/// Whether anything happened in the thread. A Terminal thread's CLI works in it from the start.
+fn is_used(ctx: &Ctx) -> bool {
+    ctx.caps.terminal || !ctx.projection.runs.is_empty() || !ctx.projection.messages.is_empty()
+}
+
 /// Soft delete. Live work is cancelled first: queued runs end `cancelled`, and a running turn
 /// gets an interrupt effect. Cleanup effects (terminals, previews, attachments, purge) belong
 /// to the effect worker and are not decided here yet.
 pub(super) fn delete(ctx: &mut Ctx, only_if_unused: bool) -> Result<(), Rejection> {
-    if only_if_unused && (!ctx.projection.runs.is_empty() || !ctx.projection.messages.is_empty()) {
+    if only_if_unused && is_used(ctx) {
         return Ok(());
     }
     super::queue::cancel_all_queued(ctx);
@@ -613,9 +619,7 @@ pub(super) fn metadata_update(ctx: &mut Ctx, command: &Command) -> Result<(), Re
     {
         return Err(Rejection::BranchChanged(id));
     }
-    if *expected_empty == Some(true)
-        && (!ctx.projection.messages.is_empty() || !ctx.projection.runs.is_empty())
-    {
+    if *expected_empty == Some(true) && is_used(ctx) {
         return Err(Rejection::ThreadNotEmpty(id));
     }
     let now = ctx.now;
@@ -699,6 +703,9 @@ pub(super) fn title_complete(ctx: &mut Ctx, command: &Command) {
 /// The checks T3 makes before a `limitRecovery` change: it must name the thread's current
 /// usage-limit failure and reset, on a thread that can still resume.
 fn check_limit_recovery(ctx: &Ctx, update: &LimitRecoveryUpdate) -> Result<(), Rejection> {
+    if update.auto_resume == Some(true) {
+        super::refuse_in_terminal(ctx.caps, RESUME_REFUSED)?;
+    }
     if update.auto_resume.is_none() && update.snooze.is_none() {
         return Err(Rejection::Invalid(
             "A recovery update must include autoResume or snooze.".into(),

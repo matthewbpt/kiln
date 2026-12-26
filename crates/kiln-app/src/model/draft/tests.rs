@@ -17,6 +17,7 @@ fn env(id: &str, label: &str, kind: EnvironmentKind, scratch: Option<&str>) -> E
         scratch_root: scratch.map(str::to_owned),
         pull_request_watch: false,
         telegram: false,
+        terminal_threads: None,
     }
 }
 

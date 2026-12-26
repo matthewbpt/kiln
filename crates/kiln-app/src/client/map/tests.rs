@@ -787,6 +787,56 @@ fn a_resolved_runtime_request_shows_its_decision() {
         state("cancelled", None),
         ApprovalState::Resolved(ApprovalDecision::Deny)
     );
+    // Answered in a CLI, which does not say how.
+    assert_eq!(state("resolved", None), ApprovalState::Answered);
+}
+
+#[test]
+fn a_request_that_takes_no_answer_from_here_keeps_the_reason() {
+    let mut value = serde_json::to_value(approval_projection("pending", None)).unwrap();
+    value["runtimeRequests"][0]["responseCapability"] =
+        json!({"type": "not_resumable", "reason": "Answer it there."});
+    let items = transcript(&serde_json::from_value(value).unwrap());
+    let ItemKind::Approval {
+        unanswerable,
+        state,
+        ..
+    } = &items[0].kind
+    else {
+        panic!("{items:?}")
+    };
+    assert_eq!(*state, ApprovalState::Pending);
+    assert_eq!(unanswerable.as_deref(), Some("Answer it there."));
+}
+
+#[test]
+fn a_request_tells_whether_a_subagent_asks() {
+    let asked_under = |parent: &str| {
+        let mut value = serde_json::to_value(approval_projection("pending", None)).unwrap();
+        let thread = value["thread"]["id"].clone();
+        value["nodes"] = json!([{
+            "id": "node-1", "threadId": thread, "runId": null, "parentNodeId": parent,
+            "rootNodeId": "root", "kind": "approval_request", "status": "waiting",
+            "countsForRun": false, "providerThreadId": null, "providerTurnId": null,
+            "nativeItemRef": null, "runtimeRequestId": "req-1", "checkpointScopeId": null,
+            "startedAt": null, "completedAt": null,
+        }]);
+        value["subagents"] = json!([{
+            "id": "helper", "threadId": thread, "runId": null, "parentNodeId": "root",
+            "origin": "provider_native", "createdBy": "agent", "driver": "claudeAgent",
+            "providerInstanceId": "claudeAgent", "providerThreadId": null, "childThreadId": null,
+            "nativeTaskRef": null, "prompt": "", "title": null, "model": null,
+            "status": "running", "result": null, "startedAt": null, "completedAt": null,
+            "updatedAt": "2026-11-28T20:37:23.185Z",
+        }]);
+        let items = transcript(&serde_json::from_value(value).unwrap());
+        match &items[0].kind {
+            ItemKind::Approval { by_subagent, .. } => *by_subagent,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(asked_under("helper"));
+    assert!(!asked_under("root"));
 }
 
 // ---- commands ----------------------------------------------------------------------------
@@ -909,6 +959,7 @@ fn launch(workspace: WorkspacePlan) -> Command {
         runtime_mode: RuntimeMode::ApprovalRequired,
         workspace,
         attachments: Vec::new(),
+        surface: Surface::Chat,
     }
 }
 
@@ -975,6 +1026,46 @@ fn the_workspace_choices_map_to_the_three_launch_strategies() {
         }),
         json!({"type": "worktree", "baseRef": "main", "branch": "fix/NT1"})
     );
+}
+
+#[test]
+fn a_terminal_threads_first_send_becomes_kilns_own_launch_input() {
+    let mut command = launch(WorkspacePlan::Worktree {
+        base_ref: "main".into(),
+        branch: None,
+        start_from_origin: false,
+    });
+    let input = |command: &Command| {
+        serde_json::to_value(terminal_launch_input(command, &ProjectId::new("p1")).unwrap())
+            .unwrap()
+    };
+    let sent = input(&command);
+    assert_eq!(sent["threadId"], "t9");
+    assert_eq!(sent["title"], "fix the sidebar");
+    assert_eq!(sent["initialMessage"], "fix the sidebar\nplease");
+    assert_eq!(sent["runtimeMode"], "approval-required");
+    assert_eq!(
+        sent["workspaceStrategy"],
+        json!({"type": "worktree", "baseRef": "main"})
+    );
+
+    // The first message is optional.
+    if let Command::LaunchThread { text, .. } = &mut command {
+        text.clear();
+    }
+    assert_eq!(input(&command).get("initialMessage"), None);
+}
+
+#[test]
+fn a_servers_terminal_threads_are_read_from_its_capabilities() {
+    let support = |capabilities: serde_json::Value| {
+        terminal_threads(&serde_json::from_value(capabilities).unwrap())
+    };
+    let kiln = support(json!({"kilnTerminalThreads": {"drivers": ["claudeAgent"]}}));
+    assert_eq!(kiln.unwrap().drivers, ["claudeAgent"]);
+    // A real T3 server, and an older Kiln.
+    assert_eq!(support(json!({"repositoryIdentity": true})), None);
+    assert_eq!(support(json!({"kilnTerminalThreads": true})), None);
 }
 
 #[test]
@@ -1128,6 +1219,8 @@ fn a_pending_user_input_request_is_a_question_with_its_options() {
         state,
         answers,
         by_message,
+        unanswerable: None,
+        by_subagent: false,
     } = &item.kind
     else {
         panic!("{item:?}")

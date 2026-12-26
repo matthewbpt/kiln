@@ -24,7 +24,7 @@ use crate::{Caps, IdSource, Plan, Rejection};
 pub use checkpoint::{
     OTHER_CONVERSATION_MESSAGE, PROVIDER_CHANGED_MESSAGE, SHARED_WORKSPACE_RESTORE_MESSAGE,
 };
-pub(crate) use message::dispatch as dispatch_message;
+pub(crate) use message::{dispatch as dispatch_message, typed_in_cli};
 pub(crate) use queue::cancel as cancel_queued_run_by_id;
 pub(crate) use queue::{hold_queue, start_next_queued};
 
@@ -264,6 +264,16 @@ pub fn decide(
         link::close_pending(&mut ctx);
     }
     Ok(ctx.finish())
+}
+
+/// Refuses, with `why`, a command that Kiln can't carry out in a Terminal thread's CLI: messages
+/// (every way to one passes `message::dispatch`, so none is queued either), rewinding, another
+/// model, going on by itself after a usage limit, and stopping a turn that has not begun.
+pub(crate) fn refuse_in_terminal(caps: &Caps, why: &'static str) -> Result<(), Rejection> {
+    if caps.terminal {
+        return Err(Rejection::TerminalThread(why));
+    }
+    Ok(())
 }
 
 /// The idempotency key and thread of the commands this build decides.

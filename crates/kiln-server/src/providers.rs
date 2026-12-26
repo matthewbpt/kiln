@@ -559,6 +559,14 @@ impl ProviderRegistry {
             .collect()
     }
 
+    /// Where Terminal threads are possible now. [`Self::changes`] tells when that changes.
+    pub fn terminal_support(&self) -> kiln_protocol::terminal_thread::Support {
+        let instances = self.usable_instances();
+        crate::environment::terminal_support(instances.iter().map(|(id, driver, instance)| {
+            (id.as_str(), driver.as_str(), instance.terminal_threads())
+        }))
+    }
+
     /// The instance, if new work may start on it.
     pub fn usable(&self, instance_id: &str) -> Result<ProviderInstanceSpec, Unavailable> {
         let entries = self.entries.read().unwrap();
@@ -776,6 +784,7 @@ impl ProviderRegistry {
     async fn probe(&self, cwd: PathBuf, installation: Option<&Installation>) {
         let _gate = self.probe_gate.lock().await;
         let mut changed = false;
+        let support = self.terminal_support();
         let entries: Vec<Entry> = self.entries.read().unwrap().clone();
         for entry in entries.iter().filter(|entry| entry.enabled) {
             let include = match installation {
@@ -845,7 +854,8 @@ impl ProviderRegistry {
                 }
             }
         }
-        if changed {
+        // Codex's is known once its app-server runs, which the probe starts.
+        if changed || support != self.terminal_support() {
             self.changes.send_modify(|revision| *revision += 1);
         }
     }

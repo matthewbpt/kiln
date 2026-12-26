@@ -1002,10 +1002,7 @@ async fn limit_terminal_with_config(
     replay: &kiln_providers::codex::replay::CodexReplay,
     config: kiln_providers::codex::CodexAdapterConfig,
 ) -> Value {
-    let adapter = kiln_providers::codex::CodexAdapter::new(
-        config,
-        std::sync::Arc::new(replay.script.clone()),
-    );
+    let adapter = kiln_providers::codex::CodexAdapter::new(config, codex::launcher(replay));
     let (session, mut events) = adapter
         .open_session(codex::session_input(replay, RuntimeMode::FullAccess))
         .await

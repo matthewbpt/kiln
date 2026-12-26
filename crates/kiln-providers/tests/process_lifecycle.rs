@@ -30,6 +30,7 @@ async fn launch(supervisor: &Supervisor, dir: &Path) -> (Transport, Vec<i32>) {
         cwd: dir.into(),
         env: Vec::new(),
         env_remove: Vec::new(),
+        socket: None,
     };
     let mut transport = ProcessLauncher::new(supervisor.clone())
         .launch(spec)
@@ -161,13 +162,17 @@ async fn recovery_leaves_the_processes_of_a_running_server() {
     let supervisor = Supervisor::persistent(registry.clone());
     let (_transport, pids) = launch(&supervisor, dir.path()).await;
 
-    let ended = Supervisor::persistent(registry.clone()).recover().await;
+    let other = Supervisor::persistent(registry.clone());
+    let ended = other.recover().await;
 
     assert_eq!(ended, 0);
     assert!(pids.iter().all(|pid| alive(*pid)));
     assert_eq!(records(&registry).len(), 1);
+    assert!(other.others_running().await);
+    assert!(!supervisor.others_running().await, "its own");
     supervisor.shutdown().await;
     assert_gone(&pids).await;
+    assert!(!other.others_running().await);
 }
 
 /// A reused pid: the number is recorded, but the process now holding it is another one.

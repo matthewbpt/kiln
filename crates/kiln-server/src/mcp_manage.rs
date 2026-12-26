@@ -130,6 +130,7 @@ impl OrchestratorApi {
                 }),
                 link_origin: caller.link_origin(),
                 delegated_from: None,
+                terminal: None,
             };
             let outcome = self
                 .orchestrator

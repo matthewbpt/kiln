@@ -3,11 +3,16 @@
 
 pub mod args;
 mod auth;
+mod hook_subagents;
+pub mod hooks;
 mod mcp;
 pub mod models;
 pub mod replay;
+mod requests;
 mod session;
 mod subagents;
+mod terminal;
+pub mod transcript;
 mod turn;
 mod usage;
 
@@ -25,10 +30,15 @@ use crate::events::{ProviderEvent, ProviderSessionState, SessionStatus};
 use crate::models::{ProviderModel, ProviderProbe, ProviderSkill, UsageProbe};
 use crate::provider::{
     EventStream, InstanceConfig, NativeThread, OpenSessionInput, ProviderAdapter, ProviderDriver,
-    ProviderInstance, ProviderSession, driver_kind,
+    ProviderInstance, ProviderSession, TerminalLaunch, driver_kind,
 };
 use crate::skills;
-use crate::transport::{Launcher, ProcessLauncher};
+use crate::transport::{LaunchSpec, Launcher, ProcessLauncher};
+
+/// The text under `key` of a hook's payload or a transcript's row.
+fn text(value: &serde_json::Value, key: &str) -> Option<String> {
+    value[key].as_str().map(str::to_owned)
+}
 
 pub use turn::{AUTH_FAILURE_MESSAGE, PLAN_CAPTURED_MESSAGE};
 
@@ -260,6 +270,14 @@ impl ProviderInstance for ClaudeInstance {
 
     async fn probe(&self, cwd: PathBuf) -> Result<ProviderProbe> {
         self.adapter.probe(cwd).await
+    }
+
+    fn terminal_threads(&self) -> bool {
+        true
+    }
+
+    fn terminal_launch(&self, input: &TerminalLaunch) -> Result<LaunchSpec> {
+        terminal::launch_spec(&self.adapter.config, input)
     }
 }
 

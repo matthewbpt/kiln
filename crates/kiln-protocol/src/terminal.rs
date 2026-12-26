@@ -12,6 +12,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 /// The terminal id a thread's first terminal gets (`DEFAULT_TERMINAL_ID`).
 pub const DEFAULT_TERMINAL_ID: &str = "term-1";
+/// The terminal of a thread that the server runs a program in itself (Kiln only). Clients attach
+/// to it, type in it and resize it like any other, but only the server starts, restarts or
+/// closes it.
+pub const AGENT_TERMINAL_ID: &str = "agent";
 /// Longest `data` one `terminal.write` carries, in UTF-16 code units.
 pub const TERMINAL_WRITE_MAX_LENGTH: usize = 65_536;
 pub const TERMINAL_BRACKETED_PASTE_START: &str = "\x1b[200~";
@@ -556,6 +560,11 @@ pub enum TerminalError {
         rows: u16,
         cause: String,
     },
+    /// A client asked to open or close [`AGENT_TERMINAL_ID`]. Kiln only: T3's clients could not
+    /// decode another error, so this one has no encoding and is sent as a defect with its text.
+    #[error("This terminal runs the thread's agent. Only Kiln can start, restart or close it.")]
+    #[serde(skip)]
+    TerminalReserved,
 }
 
 #[cfg(test)]

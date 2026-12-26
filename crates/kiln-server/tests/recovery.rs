@@ -98,6 +98,7 @@ fn provider_effect(
         _ => {}
     }
     NewEffect {
+        command_id: None,
         effect_id: id.to_owned(),
         thread_id: ThreadId::new(thread),
         effect_type: kind.to_owned(),
@@ -230,6 +231,7 @@ fn commit_as_crashed_process(store: &Store, thread: &str, input: ProviderInput) 
         can_rollback_thread: false,
         checkpoint_restore_isolated: false,
         session_busy: false,
+        terminal: false,
         instances: Default::default(),
     };
     struct Ids;
@@ -252,6 +254,7 @@ fn commit_as_crashed_process(store: &Store, thread: &str, input: ProviderInput) 
             events: plan.events.into_iter().map(NewEvent::Thread).collect(),
             effects: vec![],
             cancel_effects: vec![],
+            terminal_thread: None,
         })
         .unwrap();
 }
@@ -287,6 +290,7 @@ fn enqueue_crashed_capture(store: &Store, projection: &Value) -> RunId {
     );
     store
         .enqueue_effect(&NewEffect {
+            command_id: None,
             effect_id: format!("effect:checkpoint.capture:{run_id}"),
             thread_id: ThreadId::new("capture"),
             effect_type: "checkpoint.capture".into(),

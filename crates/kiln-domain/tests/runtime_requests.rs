@@ -376,3 +376,103 @@ fn a_question_the_turn_waits_on_cannot_be_dismissed() {
         "This question needs an answer. Answer it or stop the turn."
     );
 }
+
+#[test]
+fn a_request_out_of_time_still_waits_but_takes_no_answer() {
+    let mut h = running_thread();
+    h.ingest(approval_opened(1, "rr-1", live_capability()))
+        .unwrap();
+    let out_of_time = || kiln_domain::ProviderInput::RuntimeRequestUnanswerable {
+        request_id: "rr-1".into(),
+        reason: "Answer it there.".into(),
+    };
+    h.ingest(out_of_time()).unwrap();
+    let request = &h.projection().runtime_requests[0];
+    assert_eq!(request.status, RuntimeRequestStatus::Pending);
+    let item = h.item_of(|b| matches!(b, TurnItemBody::ApprovalRequest(_)))[0];
+    assert_eq!(item.status, ItemStatus::Waiting);
+    let TurnItemBody::ApprovalRequest(asked) = &item.body else {
+        unreachable!()
+    };
+    assert_eq!(asked.reason.as_deref(), Some("Answer it there."));
+    assert!(h.shell().pending_runtime_request.is_some());
+    assert_eq!(
+        h.dispatch(respond("rr-1", json!({"decision": "accept"}))),
+        Err(Rejection::RequestNotResumable("Answer it there.".into()))
+    );
+
+    // One that was answered in time stays so.
+    h.ingest(approval_opened(1, "rr-2", live_capability()))
+        .unwrap();
+    h.dispatch(respond("rr-2", json!({"decision": "accept"})))
+        .unwrap();
+    let late = kiln_domain::ProviderInput::RuntimeRequestUnanswerable {
+        request_id: "rr-2".into(),
+        reason: "Answer it there.".into(),
+    };
+    assert!(h.ingest(late).unwrap().events.is_empty());
+}
+
+fn answer_lost(request: &str) -> kiln_domain::ProviderInput {
+    kiln_domain::ProviderInput::RuntimeRequestAnswerLost {
+        request_id: request.into(),
+    }
+}
+
+/// It shows as `request_closed` leaves one answered in the provider's own interface: resolved,
+/// and with no word of how.
+#[test]
+fn an_answer_that_did_not_count_is_taken_back() {
+    let mut h = running_thread();
+    h.ingest(approval_opened(1, "rr-1", live_capability()))
+        .unwrap();
+    h.dispatch(respond("rr-1", json!({"decision": "decline"})))
+        .unwrap();
+    h.ingest(answer_lost("rr-1")).unwrap();
+
+    let request = &h.projection().runtime_requests[0];
+    assert_eq!(request.status, RuntimeRequestStatus::Resolved);
+    assert_eq!(request.decision, None);
+    let node = h.projection().nodes.iter();
+    let node = node
+        .clone()
+        .find(|node| node.id == request.node_id)
+        .unwrap();
+    assert_eq!(node.status, NodeStatus::Completed);
+    let item = h.item_of(|b| matches!(b, TurnItemBody::ApprovalRequest(_)))[0];
+    assert_eq!(item.status, ItemStatus::Completed);
+    // Once is enough.
+    assert!(h.ingest(answer_lost("rr-1")).unwrap().events.is_empty());
+}
+
+#[test]
+fn the_answers_to_a_question_that_did_not_count_are_not_shown() {
+    let mut h = running_thread();
+    h.ingest(question_opened(1, "rr-1", live_capability()))
+        .unwrap();
+    h.dispatch(respond("rr-1", json!({"answers": {"q": "A"}})))
+        .unwrap();
+    h.ingest(answer_lost("rr-1")).unwrap();
+
+    assert_eq!(h.projection().runtime_requests[0].answers, None);
+    let item = h.item_of(|b| matches!(b, TurnItemBody::UserInputRequest(_)))[0];
+    let TurnItemBody::UserInputRequest(asked) = &item.body else {
+        unreachable!()
+    };
+    assert_eq!(asked.question_answer, None);
+}
+
+#[test]
+fn only_a_recorded_answer_can_be_lost() {
+    let mut h = running_thread();
+    h.ingest(approval_opened(1, "rr-1", live_capability()))
+        .unwrap();
+    // Still waiting, unknown, and answered where nobody says how.
+    assert!(h.ingest(answer_lost("rr-1")).unwrap().events.is_empty());
+    assert!(h.ingest(answer_lost("rr-9")).unwrap().events.is_empty());
+    h.ingest(kiln_domain::ProviderInput::RuntimeRequestAnswered {
+        request_id: "rr-1".into(),
+    })
+    .unwrap();
+    assert!(h.ingest(answer_lost("rr-1")).unwrap().events.is_empty());
+}

@@ -16,10 +16,11 @@ use kiln_terminal::{
     SpawnOptions, Terminal, TerminalEvent, Underline as CellUnderline,
 };
 
+use crate::model::ProgramStatus;
 use crate::terminal::boxdraw;
 use crate::terminal::keys::{KeyAction, classify};
 use crate::terminal::paint::{RenderCache, RowPaint};
-use crate::terminal::remote::{RemoteCommand, RemoteLink, apply as apply_remote};
+use crate::terminal::remote::{RemoteCommand, RemoteEvent, RemoteLink, apply as apply_remote};
 use crate::terminal::select::word_range;
 use crate::terminal::theme::{paint_style, terminal_theme};
 use crate::theme::Appearance;
@@ -37,6 +38,8 @@ pub enum PaneEvent {
     Exited {
         success: bool,
     },
+    /// [`TerminalPane::status`] may have changed.
+    StatusChanged,
     /// "Add to chat" was chosen from the selection menu. `text` is the selection the menu was
     /// opened on: the owner re-reads the selection and goes on only if it still says this (output
     /// may have moved it while the menu was open).
@@ -71,6 +74,8 @@ pub struct TerminalPane {
     scroll_remainder: f32,
     /// Set for a terminal whose process runs on a server.
     remote: Option<RemoteSide>,
+    status: ProgramStatus,
+    add_to_chat: bool,
     _reader: Task<()>,
     _input: Option<Task<()>>,
 }
@@ -146,6 +151,8 @@ impl TerminalPane {
             bounds: Rc::default(),
             scroll_remainder: 0.,
             remote: None,
+            status: ProgramStatus::default(),
+            add_to_chat: true,
             _reader: reader,
             _input: None,
         };
@@ -212,16 +219,32 @@ impl TerminalPane {
         }
     }
 
-    fn handle_remote(
-        &mut self,
-        batch: Vec<kiln_protocol::terminal::TerminalAttachStreamEvent>,
-        cx: &mut Context<Self>,
-    ) {
-        let mut events = Vec::new();
+    fn handle_remote(&mut self, batch: Vec<RemoteEvent>, cx: &mut Context<Self>) {
         for event in &batch {
-            events.extend(apply_remote(&mut self.term, event));
+            let events = match event {
+                RemoteEvent::Missing => Vec::new(),
+                RemoteEvent::Stream(event) => apply_remote(&mut self.term, event),
+            };
+            if let Some(status) = status_after(event) {
+                if status == ProgramStatus::Running {
+                    self.exited = None;
+                }
+                self.status = status;
+                cx.emit(PaneEvent::StatusChanged);
+            }
+            self.process(events, cx);
         }
-        self.process(events, cx);
+    }
+
+    /// How the program of a server-side terminal is doing.
+    pub fn status(&self) -> ProgramStatus {
+        self.status
+    }
+
+    /// Leaves "Add to chat" out of the menu: this terminal's thread has no message to add to.
+    pub fn without_add_to_chat(mut self) -> Self {
+        self.add_to_chat = false;
+        self
     }
 
     pub fn title(&self) -> &str {
@@ -295,20 +318,22 @@ impl TerminalPane {
         cx: &App,
     ) -> gpui_kit::component::menu::PopupMenu {
         let selection = pane.read(cx).term.selection_snapshot();
+        let add_to_chat = pane.read(cx).add_to_chat;
         let mut menu = menu;
         if let Some(selection) = selection {
             let (add, copy) = (pane.clone(), pane.clone());
             let quoted = selection.text;
-            menu = menu
-                .item(PopupMenuItem::new("Add to chat").on_click(move |_, _, cx| {
+            if add_to_chat {
+                menu = menu.item(PopupMenuItem::new("Add to chat").on_click(move |_, _, cx| {
                     let text = quoted.clone();
                     add.update(cx, |_, cx| cx.emit(PaneEvent::AddToChat { text }));
-                }))
-                .item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
-                    if let Some(text) = copy.read(cx).term.selection_text() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    }
                 }));
+            }
+            menu = menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
+                if let Some(text) = copy.read(cx).term.selection_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }));
         }
         let paste = pane.clone();
         menu.item(PopupMenuItem::new("Paste").on_click(move |_, _, cx| {
@@ -506,6 +531,36 @@ impl TerminalPane {
 impl Focusable for TerminalPane {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+/// What an event says of the program, if anything.
+fn status_after(event: &RemoteEvent) -> Option<ProgramStatus> {
+    use kiln_protocol::terminal::{
+        TerminalAttachStreamEvent as Event, TerminalSessionStatus as Status,
+    };
+    let ended = |code: Option<i32>, signal: Option<i32>| ProgramStatus::Exited {
+        failed: code.unwrap_or(0) != 0 || signal.unwrap_or(0) != 0,
+    };
+    let RemoteEvent::Stream(event) = event else {
+        return Some(ProgramStatus::Missing);
+    };
+    match &**event {
+        Event::Snapshot { snapshot } | Event::Restarted { snapshot } => {
+            Some(match snapshot.status {
+                Status::Starting | Status::Running => ProgramStatus::Running,
+                Status::Exited => ended(snapshot.exit_code, snapshot.exit_signal),
+                Status::Error => ProgramStatus::Failed,
+            })
+        }
+        Event::Exited {
+            exit_code,
+            exit_signal,
+            ..
+        } => Some(ended(*exit_code, *exit_signal)),
+        Event::Closed { .. } => Some(ProgramStatus::Exited { failed: false }),
+        Event::Error { .. } => Some(ProgramStatus::Failed),
+        Event::Output { .. } | Event::Cleared { .. } | Event::Activity { .. } => None,
     }
 }
 

@@ -7,6 +7,7 @@ use kiln_protocol::orchestration::{
     InputIntent, MessageDispatch, ProviderThread, ProviderTurnStatus, Run, RunStatus,
     SettledOverride, ThreadChange, ThreadProjection,
 };
+use kiln_protocol::terminal_thread::MESSAGE_REFUSED;
 
 use crate::build::{
     RunIds, new_attempt, new_message, new_root_node, new_run, placeholder_provider_thread,
@@ -38,6 +39,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), R
     if crate::is_provider_native_subagent_thread(thread) {
         return Err(Rejection::SubagentReadOnly(thread.id.clone()));
     }
+    super::refuse_in_terminal(ctx.caps, MESSAGE_REFUSED)?;
     reject_unsupported(message)?;
     if thread.archived_at.is_some() {
         return Err(Rejection::ThreadArchived(thread.id.clone()));
@@ -57,6 +59,38 @@ pub(crate) fn dispatch(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), R
         Mode::Steer(target) => steer(ctx, message, &target),
         Mode::Start | Mode::Queue => start_or_queue(ctx, message),
     }
+}
+
+/// A prompt the user typed in the thread's own CLI, as its hooks reported it. The CLI has it
+/// already: a run starts for it, or it joins the turn it names, and nothing is sent.
+///
+/// It never queues, as the CLI does not wait: the caller lets the run before it finish first.
+pub(crate) fn typed_in_cli(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Rejection> {
+    let thread = &ctx.projection.thread;
+    if !ctx.caps.terminal {
+        return Err(Rejection::Invalid(format!(
+            "Thread {} does not run in a terminal.",
+            thread.id
+        )));
+    }
+    if thread.archived_at.is_some() {
+        return Err(Rejection::ThreadArchived(thread.id.clone()));
+    }
+    prelude(ctx, message);
+    if let DispatchMode::SteerActive { target_run_id } = &message.dispatch_mode {
+        steer(ctx, message, target_run_id)?;
+    } else if let Some(run) = blocking_run(&ctx.projection) {
+        return Err(Rejection::Invalid(format!("Run {} is not over.", run.id)));
+    } else {
+        start_or_queue(ctx, message)?;
+    }
+    ctx.retain_effects(|effect| {
+        !matches!(
+            effect,
+            Effect::ProviderTurnStart { .. } | Effect::ProviderTurnSteer { .. }
+        )
+    });
+    Ok(())
 }
 
 fn reject_unsupported(message: &MessageDispatch) -> Result<(), Rejection> {
@@ -267,7 +301,8 @@ fn prelude(ctx: &mut Ctx, message: &MessageDispatch) {
                 }));
             thread.updated_at = now;
         });
-        ctx.enqueue(
+        ctx.enqueue_as(
+            Some(message.command_id.clone()),
             format!("effect:{}:thread-title.generate", message.command_id),
             Effect::ThreadTitleGenerate {
                 kind: TitleKind::Initial {

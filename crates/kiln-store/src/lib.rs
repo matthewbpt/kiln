@@ -18,6 +18,7 @@ mod schema;
 mod search;
 mod shell;
 mod telegram;
+mod terminal_threads;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use commit::{CommandReceipt, Commit, Committed};
@@ -40,6 +41,8 @@ pub use search::{
     ThreadUse,
 };
 pub use shell::SHELL_SCHEMA_VERSION;
+
+pub use terminal_threads::{SessionClaim, TerminalThread};
 
 pub use telegram::{
     TelegramAccount, TelegramBot, TelegramButton, TelegramChoice, TelegramConfiguration,

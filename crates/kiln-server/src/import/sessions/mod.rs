@@ -89,6 +89,17 @@ impl Inputs {
         })
     }
 
+    /// Enough to find a session's transcript.
+    fn for_transcripts(o: &Orchestrator) -> Self {
+        Self {
+            instances: o.inner.providers.enabled_environments(),
+            env: o.inner.session_env.clone(),
+            kiln_home: o.inner.home.clone(),
+            projects: Vec::new(),
+            owners: Vec::new(),
+        }
+    }
+
     fn home(&self) -> PathBuf {
         self.env
             .as_ref()
@@ -324,17 +335,46 @@ pub(crate) async fn transcript_exists(
     instance_id: &str,
     session_id: &str,
 ) -> bool {
-    let inputs = Inputs {
-        instances: o.inner.providers.enabled_environments(),
-        env: o.inner.session_env.clone(),
-        kiln_home: o.inner.home.clone(),
-        projects: Vec::new(),
-        owners: Vec::new(),
-    };
+    let inputs = Inputs::for_transcripts(o);
     let (instance, session) = (instance_id.to_owned(), session_id.to_owned());
     tokio::task::spawn_blocking(move || transcript_exists_blocking(&inputs, &instance, &session))
         .await
         .unwrap_or(true)
+}
+
+/// The transcript of a Claude session.
+pub(crate) struct ClaudeTranscript {
+    pub path: PathBuf,
+    /// What the instance's own sessions sign their rows with.
+    pub entrypoint: String,
+}
+
+/// The newest transcript of `session_id` in any Claude config folder: an instance whose folder
+/// another one owns reads the same transcripts.
+pub(crate) async fn claude_transcript(
+    o: &Orchestrator,
+    instance_id: &str,
+    session_id: &str,
+) -> Option<ClaudeTranscript> {
+    let inputs = Inputs::for_transcripts(o);
+    let (_, _, env) = inputs
+        .instances
+        .iter()
+        .find(|(id, _, _)| id == instance_id)?;
+    let entrypoint = kiln_providers::claude::args::entrypoint(env).to_owned();
+    let session = session_id.to_owned();
+    let path = tokio::task::spawn_blocking(move || {
+        inputs
+            .roots()
+            .iter()
+            .filter(|root| root.provider == parse::Provider::Claude)
+            .filter_map(|root| scan::claude_transcript(root, &session))
+            .max_by_key(|(modified, _)| *modified)
+    })
+    .await
+    .ok()??
+    .1;
+    Some(ClaudeTranscript { path, entrypoint })
 }
 
 /// Whether this computer holds a Claude Code or Codex transcript from the last 30 days, judged by

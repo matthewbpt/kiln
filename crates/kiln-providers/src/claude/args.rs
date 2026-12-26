@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::models::ModelSelection;
 use crate::provider::{
-    InteractionMode, NativeThread, OpenSessionInput, RuntimeMode, RuntimePolicy,
+    InteractionMode, McpServerConfig, NativeThread, OpenSessionInput, RuntimeMode, RuntimePolicy,
 };
 use crate::transport::LaunchSpec;
 
@@ -16,6 +16,19 @@ pub const T3_MCP_SERVER: &str = "t3-code";
 pub const T3_MCP_TOOL_WILDCARD: &str = "mcp__t3-code__*";
 /// `request_secret` can wait an hour; exceed Claude's default 60 s tool timeout.
 pub const T3_MCP_TOOL_TIMEOUT_MS: u64 = 65 * 60 * 1000;
+
+const ENTRYPOINT_VARIABLE: &str = "CLAUDE_CODE_ENTRYPOINT";
+/// The SDK sets this unless the caller did; Claude Code tailors its behaviour to it.
+const ENTRYPOINT: &str = "sdk-ts";
+
+/// What the sessions of an instance sign their transcript rows with (`entrypoint`).
+pub fn entrypoint(instance_env: &[(String, String)]) -> &str {
+    instance_env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == ENTRYPOINT_VARIABLE)
+        .map_or(ENTRYPOINT, |(_, value)| value)
+}
 
 /// Claude `permissionMode` for a runtime policy (`permissionModeForClaudeRuntimePolicy`).
 pub fn permission_mode(policy: RuntimePolicy) -> &'static str {
@@ -46,7 +59,7 @@ pub fn effort(selection: &ModelSelection) -> Option<&str> {
     }
 }
 
-fn thinking_enabled(selection: &ModelSelection) -> bool {
+pub(super) fn thinking_enabled(selection: &ModelSelection) -> bool {
     selection.flag_option("thinking") != Some(false)
 }
 
@@ -87,17 +100,7 @@ pub fn cli_args(input: &OpenSessionInput) -> Vec<String> {
     }
     push(&["--tools", "default"]);
     if let Some(mcp) = &input.mcp {
-        let config = json!({
-            "mcpServers": {
-                T3_MCP_SERVER: {
-                    "type": "http",
-                    "url": mcp.endpoint,
-                    "headers": { "Authorization": mcp.authorization_header },
-                    "timeout": T3_MCP_TOOL_TIMEOUT_MS,
-                }
-            }
-        });
-        push(&["--mcp-config", &config.to_string()]);
+        push(&["--mcp-config", &mcp_config(mcp).to_string()]);
     }
     let mode = permission_mode(input.runtime_policy);
     push(&["--permission-mode", mode]);
@@ -117,6 +120,20 @@ pub fn cli_args(input: &OpenSessionInput) -> Vec<String> {
     args
 }
 
+/// What `--mcp-config` takes, inline or in a file: T3's own server, with the thread's token.
+pub(super) fn mcp_config(mcp: &McpServerConfig) -> Value {
+    json!({
+        "mcpServers": {
+            T3_MCP_SERVER: {
+                "type": "http",
+                "url": mcp.endpoint,
+                "headers": { "Authorization": mcp.authorization_header },
+                "timeout": T3_MCP_TOOL_TIMEOUT_MS,
+            }
+        }
+    })
+}
+
 /// Flag settings (`options.settings`): thinking summaries on, or thinking off.
 fn settings(thinking: bool) -> Value {
     if thinking {
@@ -133,8 +150,7 @@ pub fn launch_spec(
     instance_env: &[(String, String)],
 ) -> LaunchSpec {
     let mut env = vec![
-        // The SDK sets this unless the caller did; Claude Code tailors its behaviour to it.
-        ("CLAUDE_CODE_ENTRYPOINT".to_string(), "sdk-ts".to_string()),
+        (ENTRYPOINT_VARIABLE.to_string(), ENTRYPOINT.to_string()),
         ("T3CODE_THREAD_ID".to_string(), input.thread_id.clone()),
     ];
     env.extend(instance_env.iter().cloned());
@@ -144,6 +160,7 @@ pub fn launch_spec(
         cwd: input.cwd.clone(),
         env,
         env_remove: vec!["NODE_OPTIONS".into(), "DEBUG".into()],
+        socket: None,
     }
 }
 
@@ -153,7 +170,7 @@ pub fn probe_launch_spec(
     cwd: &Path,
     instance_env: &[(String, String)],
 ) -> LaunchSpec {
-    let mut env = vec![("CLAUDE_CODE_ENTRYPOINT".to_string(), "sdk-ts".to_string())];
+    let mut env = vec![(ENTRYPOINT_VARIABLE.to_string(), ENTRYPOINT.to_string())];
     env.extend(instance_env.iter().cloned());
     LaunchSpec {
         program: binary.to_path_buf(),
@@ -172,5 +189,6 @@ pub fn probe_launch_spec(
         cwd: cwd.to_path_buf(),
         env,
         env_remove: vec!["NODE_OPTIONS".into(), "DEBUG".into()],
+        socket: None,
     }
 }

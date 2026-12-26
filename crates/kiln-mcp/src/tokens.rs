@@ -31,6 +31,8 @@ pub struct TokenGrant {
     pub capabilities: BTreeSet<Capability>,
     /// The link that started the thread, when one did: the agent is fenced by it too.
     pub link_origin: Option<LinkOrigin>,
+    /// Whether the token stops working after [`LIVENESS_WINDOW_MS`] without a request.
+    pub expires_when_idle: bool,
 }
 
 impl TokenGrant {
@@ -46,6 +48,7 @@ impl TokenGrant {
             limits,
             capabilities: Capability::defaults(),
             link_origin: None,
+            expires_when_idle: true,
         }
     }
 
@@ -57,6 +60,17 @@ impl TokenGrant {
 
     pub fn with_capability(mut self, capability: Capability) -> Self {
         self.capabilities.insert(capability);
+        self
+    }
+
+    pub fn without_capability(mut self, capability: Capability) -> Self {
+        self.capabilities.remove(&capability);
+        self
+    }
+
+    /// The token works until it is revoked, however long its agent makes no request.
+    pub fn until_revoked(mut self) -> Self {
+        self.expires_when_idle = false;
         self
     }
 }
@@ -74,6 +88,7 @@ struct Record {
     context: CallerContext,
     last_wall_ms: u64,
     last_monotonic_ms: u64,
+    expires_when_idle: bool,
     expired: bool,
 }
 
@@ -126,6 +141,7 @@ impl McpTokens {
             context,
             last_wall_ms: self.clock.now_ms(),
             last_monotonic_ms: self.clock.monotonic_ms(),
+            expires_when_idle: grant.expires_when_idle,
             expired: false,
         };
         self.store
@@ -157,7 +173,7 @@ impl McpTokens {
         let idle = wall
             .saturating_sub(record.last_wall_ms)
             .max(monotonic.saturating_sub(record.last_monotonic_ms));
-        if idle > LIVENESS_WINDOW_MS {
+        if record.expires_when_idle && idle > LIVENESS_WINDOW_MS {
             record.expired = true;
             return None;
         }
@@ -177,6 +193,11 @@ impl McpTokens {
                 record.expired = false;
             }
         }
+    }
+
+    /// Ends one token, leaving any other its thread has.
+    pub fn revoke(&self, token: &str) {
+        self.store.lock().unwrap().records.remove(&hash(token));
     }
 
     pub fn revoke_provider_session(&self, provider_session_id: &str) {
@@ -318,6 +339,21 @@ mod tests {
             Ordering::SeqCst,
         );
         assert!(tokens.resolve(&issued.token).is_none());
+    }
+
+    #[test]
+    fn one_token_can_outlast_silence_and_be_revoked_alone() {
+        let clock = Arc::new(Manual::default());
+        let tokens = McpTokens::with_clock(clock.clone());
+        let kept = tokens.issue(grant("t1", "s1").until_revoked());
+        let other = tokens.issue(grant("t1", "s1"));
+        clock.0.store(LIVENESS_WINDOW_MS + 1, Ordering::SeqCst);
+        assert!(tokens.resolve(&other.token).is_none());
+        assert!(tokens.resolve(&kept.token).is_some());
+        let next = tokens.issue(grant("t1", "s1"));
+        tokens.revoke(&kept.token);
+        assert!(tokens.resolve(&kept.token).is_none());
+        assert!(tokens.resolve(&next.token).is_some());
     }
 
     #[test]

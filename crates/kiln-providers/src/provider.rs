@@ -2,15 +2,18 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
 use crate::capabilities::ProviderCapabilities;
+use crate::cli::{AttachCli, AttachedCli};
 use crate::error::{ProviderError, Result};
 use crate::events::{ApprovalDecision, ProviderEvent};
 use crate::models::{ModelSelection, ProviderModel, ProviderProbe};
+use crate::transport::LaunchSpec;
 
 /// Driver kind slugs (`ProviderDriverKind`).
 pub mod driver_kind {
@@ -69,6 +72,67 @@ pub trait ProviderInstance: Send + Sync {
     async fn usage_limits(&self, cwd: PathBuf) -> Result<Option<crate::models::UsageProbe>> {
         Ok(self.probe(cwd).await?.usage)
     }
+
+    /// Whether the provider's own CLI can run a Terminal thread. For one that attaches to the
+    /// provider's server, only once that is known to take it.
+    fn terminal_threads(&self) -> bool {
+        false
+    }
+
+    /// Whether the CLI attaches to the provider's server ([`Self::attach_cli`]), rather than
+    /// reporting through hooks ([`Self::terminal_launch`]).
+    fn cli_attaches(&self) -> bool {
+        false
+    }
+
+    /// Opens a Terminal thread's conversation and prepares the CLI that is to attach to it.
+    async fn attach_cli(&self, _input: AttachCli) -> Result<AttachedCli> {
+        Err(ProviderError::Unsupported {
+            driver: self.adapter().driver(),
+            operation: "terminal threads",
+        })
+    }
+
+    /// How to start the provider's own CLI for a Terminal thread, reporting through hooks.
+    fn terminal_launch(&self, _input: &TerminalLaunch) -> Result<LaunchSpec> {
+        Err(ProviderError::Unsupported {
+            driver: self.adapter().driver(),
+            operation: "terminal threads",
+        })
+    }
+}
+
+/// One launch of a provider's own CLI.
+#[derive(Debug, Clone)]
+pub struct TerminalLaunch {
+    pub cwd: PathBuf,
+    pub model_selection: ModelSelection,
+    pub runtime_policy: RuntimePolicy,
+    pub native_thread: NativeThread,
+    /// What the user typed before the CLI opened.
+    pub first_prompt: Option<String>,
+    /// T3's own MCP server for this thread, with this launch's token.
+    pub mcp: Option<McpServerConfig>,
+    /// Text appended to the provider's system prompt.
+    pub append_system_prompt: Option<String>,
+    /// An empty folder of this launch alone, which only the user can read. Tokens and settings
+    /// for the CLI go in files there; it is removed once the CLI has ended.
+    pub private_dir: PathBuf,
+    /// Where the CLI reports what it does.
+    pub hooks: HookEndpoint,
+}
+
+/// Where a CLI's hooks go. It is made for one launch, and stops working when that ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookEndpoint {
+    pub url: String,
+    /// The full header value, `"Bearer <token>"`. It must not show in the process arguments.
+    pub authorization_header: String,
+    /// The longest the server keeps a hook waiting before a turn may go on.
+    pub hold: Duration,
+    /// How long a permission request can be answered through its hook. The CLI's own prompt can
+    /// be used meanwhile, and after.
+    pub answer_hold: Duration,
 }
 
 /// Opens sessions for one instance.

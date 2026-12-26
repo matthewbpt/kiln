@@ -17,6 +17,7 @@ use kiln_store::{AggregateKind, CommandReceipt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::prepare::run_setup_script;
 use super::{CommitPrecondition, DispatchError, Orchestrator};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -41,6 +42,19 @@ pub struct LaunchInput {
     /// `link_origin`, so a client cannot claim a remote parent.
     #[serde(default)]
     pub delegated_from: Option<LinkedThread>,
+    /// Makes the new thread a Terminal thread (see `crate::terminal_threads`). Not on the wire:
+    /// neither T3's launch nor an agent's tools can ask for one.
+    #[serde(skip)]
+    pub terminal: Option<NewTerminal>,
+}
+
+/// What a new Terminal thread's CLI starts with.
+#[derive(Debug, Clone)]
+pub struct NewTerminal {
+    /// `None`: the provider names it once the CLI starts.
+    pub native_session_id: Option<String>,
+    /// The CLI is given it, not the thread: the thread records what the CLI reports.
+    pub first_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -246,6 +260,19 @@ impl Orchestrator {
             }
         };
 
+        // A Chat thread's worktree is set up before its first run; a CLI has no run to wait for.
+        if input.terminal.is_some()
+            && matches!(strategy, WorkspaceStrategy::Worktree { .. })
+            && let (Some(branch), Some(path)) = (&branch, &worktree_path)
+        {
+            let root = Path::new(&project.workspace_root);
+            if let Err(message) = run_setup_script(root, Path::new(path), &project).await {
+                self.remove_new_worktree(&thread_id, root, Path::new(path), branch)
+                    .await;
+                return Err(fail(message));
+            }
+        }
+
         let created: Command = serde_json::from_value(json!({
             "type": "thread.create",
             "createdBy": created_by,
@@ -264,7 +291,10 @@ impl Orchestrator {
             "delegatedFrom": input.delegated_from,
         }))
         .map_err(|e| fail(e.to_string()))?;
-        let mut sequence = match self.dispatch_if(created, precondition.clone()).await {
+        let mut sequence = match self
+            .dispatch_creating(created, precondition.clone(), input.terminal.clone())
+            .await
+        {
             Ok(done) => done.sequence,
             Err(error) => {
                 release_claimed_folder(claimed_folder.as_deref()).await;

@@ -76,8 +76,8 @@ impl EventMapper {
         self.session = Some(session);
     }
 
-    /// The record as it stands now, with the status and error a session end carries.
-    pub fn ended_session(
+    /// The record as it stands now, with this status and error.
+    pub fn session_is(
         &mut self,
         status: ProviderSessionStatus,
         last_error: Option<String>,
@@ -397,7 +397,7 @@ impl EventMapper {
                 native_thread_id,
                 turn_item,
             } => self.codex_subagent_item(&native_thread_id, &turn_item, now),
-            ProviderEvent::CodexSubagentRequest {
+            ProviderEvent::SubagentRequest {
                 parent_item_id,
                 provider_turn_id,
                 event,
@@ -406,9 +406,7 @@ impl EventMapper {
                     return vec![];
                 };
                 let mut inputs = match *event {
-                    kiln_providers::events::CodexChildRequestEvent::Request(
-                        mut runtime_request,
-                    ) => {
+                    kiln_providers::events::ChildRequestEvent::Request(mut runtime_request) => {
                         if runtime_request.status
                             == kiln_providers::events::RuntimeRequestStatus::Cancelled
                         {
@@ -419,7 +417,7 @@ impl EventMapper {
                         runtime_request.provider_turn_id = provider_turn_id;
                         self.request(&runtime_request, now, Some(run_id))
                     }
-                    kiln_providers::events::CodexChildRequestEvent::Item(mut turn_item) => {
+                    kiln_providers::events::ChildRequestEvent::Item(mut turn_item) => {
                         turn_item.provider_turn_id = provider_turn_id;
                         self.item(&turn_item, now, Some(run_id))
                     }
@@ -440,7 +438,8 @@ impl EventMapper {
         }
     }
 
-    fn run_of(&self, provider_turn_id: &str) -> Option<RunId> {
+    /// The run of a turn that has not reported its end.
+    pub fn run_of(&self, provider_turn_id: &str) -> Option<RunId> {
         let run = self.runs.get(provider_turn_id).cloned();
         if run.is_none() {
             tracing::debug!(

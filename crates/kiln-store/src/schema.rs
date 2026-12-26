@@ -188,6 +188,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         crate::telegram::DELIVERY_MIGRATION.to_owned(),
         // Version 13 adds the alert title if a previous migration run did not add it.
         String::new(),
+        crate::terminal_threads::MIGRATION.to_owned(),
+        crate::terminal_threads::MEANT_TO_RUN_MIGRATION.to_owned(),
+        crate::terminal_threads::FIRST_MESSAGE_MIGRATION.to_owned(),
     ];
     let applied = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? as usize;
     if applied > migrations.len() {

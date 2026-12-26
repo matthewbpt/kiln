@@ -25,6 +25,9 @@ use crate::rejection::request_status_name;
 
 /// What the transcript says when a user stops a run.
 const USER_STOP_REASON: &str = "Stopped by user";
+/// The CLI has a prompt that Kiln is still recording. It takes the turn up whatever Kiln says, so
+/// the run must not be shown as stopped before it began.
+const NOT_YET_BEGUN: &str = "This turn is only just starting. Try again in a moment.";
 
 pub(super) fn interrupt(
     ctx: &mut Ctx,
@@ -66,6 +69,10 @@ pub(super) fn interrupt(
                 && (run.status == RunStatus::Running || turn.status == ProviderTurnStatus::Running)
         })
         .cloned();
+
+    if provider_turn.is_none() && is_active(&run) {
+        super::refuse_in_terminal(ctx.caps, NOT_YET_BEGUN)?;
+    }
 
     let now = ctx.now;
     let meta = Meta::run(&run);

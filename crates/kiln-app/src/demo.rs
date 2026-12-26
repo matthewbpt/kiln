@@ -587,6 +587,8 @@ impl Backend for DemoBackend {
                     });
                 }
             }
+            // The demo runs no CLIs, so no thread runs in one.
+            Command::LoadSurface { .. } | Command::ResumeCli { .. } => {}
             // The demo has no server whose providers could change.
             Command::SetTextGenerationModel { .. }
             | Command::MutateProviderInstance { .. }
@@ -904,6 +906,7 @@ impl Backend for DemoBackend {
                 runtime_mode,
                 workspace,
                 attachments,
+                surface: _,
             } => {
                 let project_id = match target {
                     LaunchTarget::Project(project) => project,
@@ -1694,6 +1697,8 @@ async fn fake_turn(
                     app_name: None,
                     options: Vec::new(),
                     state: ApprovalState::Pending,
+                    unanswerable: None,
+                    by_subagent: false,
                 },
             }),
         });
@@ -2123,6 +2128,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 app_name: None,
                 options: Vec::new(),
                 state: ApprovalState::Pending,
+                unanswerable: None,
+                by_subagent: false,
             },
         ),
     ];
@@ -2152,6 +2159,8 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 request_id: RequestId::new("req-question"),
                 state: QuestionState::Pending,
                 by_message: false,
+                unanswerable: None,
+                by_subagent: false,
                 answers: Vec::new(),
                 questions: vec![
                     Question {
@@ -2547,6 +2556,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 scratch_root: None,
                 pull_request_watch: true,
                 telegram: false,
+                terminal_threads: None,
             },
             Environment {
                 id: EnvironmentId::new("env-devbox"),
@@ -2556,6 +2566,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 scratch_root: None,
                 pull_request_watch: false,
                 telegram: false,
+                terminal_threads: None,
             },
         ],
         project_lists: vec![
