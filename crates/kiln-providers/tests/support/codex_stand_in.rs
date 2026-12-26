@@ -958,11 +958,14 @@ impl Cli {
                 let params = serde_json::from_str(params).expect("JSON");
                 self.call(method, params, out).await
             }
-            "yes" | "no" if self.asked.is_some() => {
-                let decision = if verb == "yes" { "accept" } else { "decline" };
-                let id = self.asked.take();
-                self.send(json!({"id": id, "result": {"decision": decision}}))
-                    .await;
+            // With no prompt open these do nothing: an answer can lose to one from elsewhere and
+            // arrive once the prompt is gone, and it must not become a prompt of its own.
+            "yes" | "no" => {
+                if let Some(id) = self.asked.take() {
+                    let decision = if verb == "yes" { "accept" } else { "decline" };
+                    self.send(json!({"id": id, "result": {"decision": decision}}))
+                        .await;
+                }
                 return;
             }
             "esc" => {

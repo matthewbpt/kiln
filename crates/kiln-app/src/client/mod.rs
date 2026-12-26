@@ -1258,28 +1258,30 @@ impl ClientBackend {
     }
 
     /// Settings → Providers' refresh: the server looks for the CLIs again and re-checks them.
+    /// Always ends with [`Update::ProvidersRefreshed`], which ends the page's "refreshing" state.
     fn refresh_providers(&self) {
         let shared = self.shared.clone();
         let client = self.local_client();
         self.shared.handle.spawn(async move {
-            let Some(client) = client else {
-                return;
-            };
-            // As the config stream is subscribed, so the answer's providers list the same
-            // commands.
-            let input = serde_json::json!({"usageLimitsCommand": true});
-            match client.call("server.refreshProviders", input).await {
-                // The answer's arrival is what ends the page's "refreshing" state.
-                Ok(answer) => {
-                    if let Some(providers) = answer["providers"].as_array() {
-                        client.apply_refreshed_providers(providers);
-                        shared.reassert_provider_settings(&client);
-                    }
+            let result = async {
+                let client = client.ok_or("this computer's server is not connected")?;
+                // As the config stream is subscribed, so the answer's providers list the same
+                // commands.
+                let input = serde_json::json!({"usageLimitsCommand": true});
+                let answer = client
+                    .call("server.refreshProviders", input)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if let Some(providers) = answer["providers"].as_array() {
+                    client.apply_refreshed_providers(providers);
+                    shared.reassert_provider_settings(&client);
                 }
-                Err(error) => shared.broadcast(Update::ActionFailed {
-                    message: format!("Could not refresh providers: {error}"),
-                }),
+                Ok::<_, String>(())
             }
+            .await;
+            shared.broadcast(Update::ProvidersRefreshed(
+                result.map_err(|error| format!("Could not refresh providers: {error}")),
+            ));
         });
     }
 

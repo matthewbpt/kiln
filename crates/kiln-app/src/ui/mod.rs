@@ -680,14 +680,8 @@ impl Workspace {
             other => other,
         };
         let is_snapshot = matches!(update, Update::Snapshot(_));
-        if let Update::ProviderSettings { environment_id, .. } = &update
-            && self
-                .state
-                .environments()
-                .iter()
-                .any(|e| e.id == *environment_id && e.kind == crate::model::EnvironmentKind::Local)
-        {
-            self.providers_refreshed();
+        if let Update::ProvidersRefreshed(result) = &update {
+            self.providers_refreshed(result.as_ref().err().cloned());
         }
         let environments_changed =
             matches!(update, Update::Snapshot(_) | Update::EnvironmentUpserted(_));

@@ -7367,6 +7367,85 @@ fn the_providers_page_lists_instances_and_switches_refreshes_and_deletes(cx: &mu
 }
 
 #[gpui_kit::test]
+fn a_failed_provider_refresh_shows_its_error_and_the_checked_time_again(cx: &mut TestAppContext) {
+    let (window, _, commands, _, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    let settings = open_updatable_provider(cx, window, &tx);
+    let shows = |cx: &mut TestAppContext, message: &str| {
+        let mut found = false;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            found = gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|entry| entry.visible() && entry.text().contains(message));
+        })
+        .unwrap();
+        found
+    };
+    let refresh = |cx: &mut TestAppContext| {
+        step_in(cx, window, &|window, cx| {
+            window.click("providers-refresh", cx);
+        });
+    };
+    // The refresh button's accessible name, which is what it says.
+    let button = |cx: &mut TestAppContext| {
+        let mut name = String::new();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            name = window.find("providers-refresh").label().unwrap().to_owned();
+        })
+        .unwrap();
+        name
+    };
+    refresh(cx);
+    assert!(commands.borrow().contains(&Command::RefreshProviders));
+    assert!(button(cx) == "Refreshing providers");
+    // One at a time, so an answer is never taken for another refresh's.
+    commands.borrow_mut().clear();
+    refresh(cx);
+    assert!(!commands.borrow().contains(&Command::RefreshProviders));
+
+    // Another change to the config is not the refresh's answer.
+    tx.try_send(Update::ProviderSettings {
+        environment_id: kiln_app::model::EnvironmentId::new("env-local"),
+        settings,
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(button(cx) == "Refreshing providers");
+
+    let error = "Could not refresh providers: Connection lost";
+    tx.try_send(Update::ProvidersRefreshed(Err(error.into())))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(button(cx).starts_with("Checked"));
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("providers-refresh-error").is_some());
+    });
+    assert!(shows(cx, error));
+
+    // Trying again clears the old error.
+    refresh(cx);
+    assert!(!shows(cx, error));
+    tx.try_send(Update::ProvidersRefreshed(Err(error.into())))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(shows(cx, error));
+
+    // An error does not wait for the next visit to Settings.
+    step_in(cx, window, &|window, cx| {
+        window.click("settings-close", cx);
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-providers", cx);
+    });
+    assert!(button(cx).starts_with("Checked"));
+    assert!(!shows(cx, error));
+}
+
+#[gpui_kit::test]
 fn the_providers_page_adds_an_instance_and_saves_typed_fields(cx: &mut TestAppContext) {
     let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
     let tx = pushed.borrow().clone().unwrap();

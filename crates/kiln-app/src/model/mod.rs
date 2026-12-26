@@ -279,6 +279,8 @@ pub enum Update {
     /// The local server's text generation model and its available choices.
     TextGenerationSettings(Option<TextGenerationSettings>),
     TextGenerationModelSaveFailed(String),
+    /// A [`Command::RefreshProviders`] ended. Every one gets this answer, however it went.
+    ProvidersRefreshed(Result<(), String>),
     TitleRegenerationNotice(String),
     /// The answer to a [`Command::CreatePairingLink`].
     PairingLinkCreated(Result<CreatedPairing, String>),
@@ -1682,6 +1684,7 @@ impl AppState {
                 self.text_generation_error = Some(error)
             }
             Update::TitleRegenerationNotice(message) => out.action_error = Some(message),
+            Update::ProvidersRefreshed(result) => out.action_error = result.err(),
             Update::ProviderSettings {
                 environment_id,
                 settings,
