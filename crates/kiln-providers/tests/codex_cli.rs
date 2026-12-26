@@ -541,6 +541,28 @@ async fn an_answer_given_in_the_cli_first_leaves_none_to_give_from_elsewhere() {
 }
 
 #[tokio::test]
+async fn an_answer_typed_after_the_prompt_is_gone_is_not_a_prompt() {
+    let codex = Codex::new();
+    let mut terminal = codex.open().await;
+
+    terminal.types("ask echo one");
+    let request = terminal.asks().await;
+    terminal.shows("asks").await;
+    terminal
+        .control
+        .respond(terminal.accept(&request))
+        .await
+        .unwrap();
+    terminal.shows("prompt gone").await;
+    terminal.ends().await;
+
+    // The loser of two answers at once, too late.
+    terminal.types("no");
+    terminal.types("next");
+    assert_eq!(terminal.turn().await.prompt, "next");
+}
+
+#[tokio::test]
 async fn once_an_answer_from_elsewhere_is_on_its_way_the_clis_does_not_count() {
     let codex = Codex::new();
     let mut terminal = codex.open().await;
