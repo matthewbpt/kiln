@@ -122,8 +122,8 @@ async fn live_codex_reports_a_native_child_and_its_result() {
     session.close().await;
 }
 
-/// A plain image named `name`, whatever its extension says.
-fn image(dir: &std::path::Path, name: &str, png: &[u8]) -> TurnAttachment {
+/// Saves `png` as `name` and attaches it as a JPEG, which Codex must not mind.
+fn mislabelled_image(dir: &std::path::Path, name: &str, png: &[u8]) -> TurnAttachment {
     let path = dir.join(name);
     std::fs::write(&path, png).unwrap();
     TurnAttachment {
@@ -154,7 +154,7 @@ async fn live_codex_sees_the_images_of_a_new_turn_and_of_a_steer() {
                 "msg-1",
                 "Without opening any file, name the colour of each image I send, also in later \
                  messages.",
-                image(
+                mislabelled_image(
                     files.path(),
                     "first.png",
                     include_bytes!("fixtures/red.png"),
@@ -169,7 +169,7 @@ async fn live_codex_sees_the_images_of_a_new_turn_and_of_a_steer() {
             message: message(
                 "msg-2",
                 "Here is the second image.",
-                image(
+                mislabelled_image(
                     files.path(),
                     "second.jpg",
                     include_bytes!("fixtures/blue.png"),

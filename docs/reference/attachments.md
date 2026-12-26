@@ -115,7 +115,7 @@ Behaviour notes:
 - **Codex gets image paths**, `{type:"localImage",path:"/abs/path"}`, where T3 sends data URLs: over
   Codex's socket a message holds 64 MB, about 48 MB of images as base64, and the composer allows 80.
   Checked with codex-cli 0.177.4: Codex reads the file as it takes the turn or steer (deleting it
-  afterwards is harmless) and goes by its contents, not its extension; 64 MB of images reached the
+  afterwards is harmless) and goes by its contents, not its extension; 80 MB of images reached the
   model. A file it can't read doesn't fail the turn, only the model is told, so Kiln tries each file
   first and fails the turn itself.
 - **Classification** (`classifyComposerAttachmentFile`): a supported image type, or an untyped /

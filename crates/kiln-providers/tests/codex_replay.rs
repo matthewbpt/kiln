@@ -1281,6 +1281,24 @@ fn message_with(id: &str, text: &str, attachments: Vec<TurnAttachment>) -> TurnM
     }
 }
 
+/// What Codex is sent for `text` and the [`image_at`] each path.
+fn input_with(text: &str, images: &[&std::path::Path]) -> Value {
+    let mut text = text.to_owned();
+    for path in images {
+        text += &format!(
+            "\n\n[Attached image \"shot.png\" is saved at: {}]",
+            path.display()
+        );
+    }
+    let mut input = vec![json!({"type": "text", "text": text})];
+    input.extend(
+        images
+            .iter()
+            .map(|path| json!({"type": "localImage", "path": path})),
+    );
+    input.into()
+}
+
 /// The recording `name`, with `input` expected in its `method` request.
 fn replay_expecting(name: &str, method: &str, input: &Value) -> CodexReplay {
     let mut frames = native_fixture(name);
@@ -1296,24 +1314,18 @@ fn replay_expecting(name: &str, method: &str, input: &Value) -> CodexReplay {
 #[tokio::test]
 async fn a_turn_with_fifty_megabytes_of_images_reaches_codex() {
     let dir = tempfile::tempdir().unwrap();
-    let mut attachments = Vec::new();
-    let mut text = "look".to_owned();
-    let mut images = Vec::new();
-    for n in 0..5 {
-        let path = dir.path().join(format!("{n}.png"));
-        std::fs::write(&path, PNG).unwrap();
-        let file = std::fs::File::options().write(true).open(&path).unwrap();
+    let paths: Vec<_> = (0..5)
+        .map(|n| dir.path().join(format!("{n}.png")))
+        .collect();
+    for path in &paths {
+        std::fs::write(path, PNG).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
         file.set_len(10 << 20).unwrap();
-        text += &format!(
-            "\n\n[Attached image \"shot.png\" is saved at: {}]",
-            path.display()
-        );
-        images.push(json!({"type": "localImage", "path": path}));
-        attachments.push(image_at(&path, "image/png"));
     }
-    let mut input = vec![json!({"type": "text", "text": text})];
-    input.extend(images);
-    let replay = replay_expecting("simple", "turn/start", &input.into());
+    let paths: Vec<_> = paths.iter().map(|path| path.as_path()).collect();
+    let attachments = paths.iter().map(|path| image_at(path, "image/png"));
+    let attachments = attachments.collect();
+    let replay = replay_expecting("simple", "turn/start", &input_with("look", &paths));
     let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
 
     session
@@ -1335,11 +1347,7 @@ async fn an_image_with_the_wrong_type_and_extension_is_steered_to_codex_by_path(
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("shot.jpg");
     std::fs::write(&path, PNG).unwrap();
-    let input = json!([
-        {"type": "text", "text": format!(
-            "and this\n\n[Attached image \"shot.png\" is saved at: {}]", path.display())},
-        {"type": "localImage", "path": path},
-    ]);
+    let input = input_with("and this", &[&path]);
     let replay = replay_expecting("message_steering", "turn/steer", &input);
     let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
     session

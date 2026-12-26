@@ -3,7 +3,7 @@
 mod cli;
 mod relay;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1267,7 +1267,7 @@ async fn codex_input(message: &TurnMessage) -> Result<Value> {
         items.push(json!({"type": "text", "text": text}));
     }
     for attachment in message.attachments.iter().filter(|a| a.is_native_image()) {
-        let path = readable_file(&attachment.path).await.map_err(|error| {
+        let path = readable_path(&attachment.path).await.map_err(|error| {
             ProviderError::Protocol(format!(
                 "Failed to read attachment '{}': {error}",
                 attachment.id
@@ -1285,11 +1285,14 @@ async fn codex_input(message: &TurnMessage) -> Result<Value> {
 
 /// `path` as Codex, which runs in another folder, can open it. Codex only tells the model about a
 /// file it can't read, so that is found out here.
-async fn readable_file(path: &Path) -> std::io::Result<PathBuf> {
-    let mut file = tokio::fs::File::open(path).await?;
+async fn readable_path(path: &Path) -> std::io::Result<String> {
+    let file = tokio::fs::File::open(path).await?;
     // A folder opens, but can't be read.
-    file.read(&mut [0]).await?;
-    std::path::absolute(path)
+    file.take(1).read_to_end(&mut Vec::new()).await?;
+    std::path::absolute(path)?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| std::io::Error::other("its path isn't UTF-8"))
 }
 
 #[cfg(test)]
