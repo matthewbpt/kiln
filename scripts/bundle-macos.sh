@@ -6,7 +6,7 @@
 #   scripts/bundle-macos.sh --install-dir DIR   …and copy it to DIR instead
 #   scripts/bundle-macos.sh --skip-build        reuse target/release/kiln
 #
-# No notarisation: an ad-hoc signature is enough for a bundle built on this Mac.
+# For a bundle to run on this Mac. One to give to other people: scripts/release-macos.sh.
 set -eu
 
 die() { echo "bundle-macos: $*" >&2; exit 1; }
@@ -83,6 +83,8 @@ cat > "$app/Contents/Info.plist" <<EOF
 	<string>public.app-category.developer-tools</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>A program running in Kiln wants to control another app.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>

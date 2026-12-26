@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The release's whole set: scripts/check-macos-release.sh rejects any other. Add one only when
+	     the signed app demonstrably needs it, and say why here. -->
+
+	<!-- Programs run from Kiln's terminals and agents count as Kiln. Without this the hardened
+	     runtime refuses their Apple events (`osascript` driving another app) without asking the
+	     user; with it, and NSAppleEventsUsageDescription, macOS asks. -->
+	<key>com.apple.security.automation.apple-events</key>
+	<true/>
+</dict>
+</plist>
