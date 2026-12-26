@@ -202,7 +202,7 @@ impl Machine {
             .collect()
     }
 
-    /// The interactive launches so far. Every one made earlier than an awaited one is here.
+    /// The interactive launches that are up so far. One made earlier may still be missing.
     pub fn launches(&self) -> Vec<Launch> {
         let mut launched = self.launched();
         launched.retain(|launch| !launch.structured());
@@ -217,7 +217,8 @@ impl Machine {
             .count()
     }
 
-    /// The `n`th interactive launch (from 1), once it is running.
+    /// The `n`th interactive launch (from 1), once it is running. Of several made at the same time,
+    /// await the last first: then all are up, and each has its number.
     pub async fn launch(&self, n: usize) -> Launch {
         let started = Instant::now();
         loop {
@@ -357,6 +358,12 @@ impl Launch {
         ));
         self.finished(step).await;
         let status = std::fs::read_to_string(file("status")).unwrap();
+        if status.is_empty() {
+            // curl always writes one, unless it is killed: the CLI was closed while it waited, and
+            // the shell got this far before it went too. To a test that is still no answer.
+            tokio::time::sleep(DEADLINE).await;
+            panic!("the CLI was closed while it waited for a hook");
+        }
         status.parse().unwrap()
     }
 

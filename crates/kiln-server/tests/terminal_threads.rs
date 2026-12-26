@@ -141,7 +141,7 @@ async fn without_a_message_the_cli_opens_at_its_prompt() {
     cli.create(&mut rpc, "none", json!({})).await;
     cli.create(&mut rpc, "blank", json!({"initialMessage": " \n "}))
         .await;
-    let (first, second) = (cli.launch(1).await, cli.launch(2).await);
+    let (second, first) = (cli.launch(2).await, cli.launch(1).await);
     assert_eq!((prompt(&first), prompt(&second)), (None, None));
     assert_ne!(
         first.option("--session-id"),
@@ -582,7 +582,7 @@ async fn the_cli_is_given_kilns_tools_with_a_token_of_its_own() {
     let mut rpc = cli.harness.rpc().await;
     let thread = id(&cli.create(&mut rpc, "a", json!({})).await);
     cli.create(&mut rpc, "b", json!({})).await;
-    let (first, second) = (cli.launch(1).await, cli.launch(2).await);
+    let (second, first) = (cli.launch(2).await, cli.launch(1).await);
     let (url, token) = mcp_server(&first);
     let (_, other) = mcp_server(&second);
     assert_ne!(token, other);
@@ -958,7 +958,8 @@ async fn a_conversation_of_another_terminal_thread_stays_that_threads() {
     second.gone().await;
     after(&mut rpc, &visitor, 3).await;
     let cli = cli.restart().await;
-    let mut resumed = [cli.launch(4).await, cli.launch(5).await]
+    // The last first: of two that start at once, either may be up before the other.
+    let mut resumed = [cli.launch(5).await, cli.launch(4).await]
         .map(|launch| launch.option("--resume").map(str::to_owned));
     resumed.sort();
     let mut expected = [Some(session), Some(own)];
