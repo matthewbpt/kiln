@@ -26,8 +26,7 @@ const PATIENCE: Duration = Duration::from_secs(15);
 /// Codex hangs up, on every thread, over a frame of 16 MiB or a message of 64 MiB.
 const FRAME_BYTES: usize = 8 << 20;
 const MESSAGE_BYTES: usize = 64 << 20;
-const TOO_LARGE: &str =
-    "This message is too large for Codex, which takes 64 MB. Attach fewer or smaller images.";
+const TOO_LARGE: &str = "This message is too large for Codex, which takes 64 MB. Shorten its text.";
 const RETRY: Duration = Duration::from_millis(20);
 
 /// Starts `codex app-server` with `--listen unix://PATH` and connects to it.

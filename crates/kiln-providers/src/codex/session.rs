@@ -3,11 +3,13 @@
 mod cli;
 mod relay;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -28,9 +30,8 @@ use crate::jsonrpc::CallError;
 use crate::models::{ModelSelection, ProviderModel};
 use crate::provider::{
     NativeThread, OpenSessionInput, ProviderSession, RuntimeMode, RuntimePolicy,
-    RuntimeRequestResponse, SteerInput, TurnInput, TurnMessage, image_mime_from_bytes,
+    RuntimeRequestResponse, SteerInput, TurnInput, TurnMessage,
 };
-use base64::Engine as _;
 pub(super) use cli::{arguments as cli_arguments, attach as attach_cli};
 
 /// Session setup and turn start answer promptly; silence this long means a wedged app-server.
@@ -1256,8 +1257,9 @@ fn wrap_child_requests(owner: Option<&(String, String)>, out: &mut Events) {
     }
 }
 
-/// `turn/start` input: the text (with the saved paths), then each native image as a data URL
-/// (`toCodexInput`).
+/// `turn/start` and `turn/steer` input: the text (with the saved paths), then the path of each
+/// native image, which Codex reads itself. T3 sends their bytes (`toCodexInput`), but a message to
+/// Codex holds less than the composer allows.
 async fn codex_input(message: &TurnMessage) -> Result<Value> {
     let mut items = Vec::new();
     let text = message.text_with_attachment_paths();
@@ -1265,18 +1267,13 @@ async fn codex_input(message: &TurnMessage) -> Result<Value> {
         items.push(json!({"type": "text", "text": text}));
     }
     for attachment in message.attachments.iter().filter(|a| a.is_native_image()) {
-        let bytes = tokio::fs::read(&attachment.path).await.map_err(|error| {
+        let path = readable_file(&attachment.path).await.map_err(|error| {
             ProviderError::Protocol(format!(
                 "Failed to read attachment '{}': {error}",
                 attachment.id
             ))
         })?;
-        let mime = image_mime_from_bytes(&bytes)
-            .map_or_else(|| attachment.mime_type.to_ascii_lowercase(), str::to_owned);
-        items.push(json!({
-            "type": "image",
-            "url": format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)),
-        }));
+        items.push(json!({"type": "localImage", "path": path}));
     }
     if items.is_empty() {
         return Err(ProviderError::Protocol(
@@ -1284,6 +1281,15 @@ async fn codex_input(message: &TurnMessage) -> Result<Value> {
         ));
     }
     Ok(Value::Array(items))
+}
+
+/// `path` as Codex, which runs in another folder, can open it. Codex only tells the model about a
+/// file it can't read, so that is found out here.
+async fn readable_file(path: &Path) -> std::io::Result<PathBuf> {
+    let mut file = tokio::fs::File::open(path).await?;
+    // A folder opens, but can't be read.
+    file.read(&mut [0]).await?;
+    std::path::absolute(path)
 }
 
 #[cfg(test)]

@@ -96,7 +96,7 @@ directory as an extra root). On top of that:
 | provider | native images |
 |---|---|
 | Claude (stream-json) | the user message `content` becomes an array: a `{type:"image",source:{type:"base64",media_type,data}}` block per native image (type sniffed from the bytes, falling back to the declared one), then one `text` block. PDFs also go as `document` blocks within a page/byte budget (not done here). Unsupported image types fail the turn. |
-| Codex (app-server) | `turn/start.input` = `[{type:"text",text}, {type:"image",url:"data:<mime>;base64,…"}…]` |
+| Codex (app-server) | `turn/start.input` and `turn/steer.input` = `[{type:"text",text}, {type:"image",url:"data:<mime>;base64,…"}…]`; Kiln sends paths instead (§3) |
 | ACP (Antigravity, …) | `session/prompt.prompt` = text block, then `{type:"image",data,mimeType}` blocks — only when the agent's `promptCapabilities.image` is true (a flavor may force it) |
 
 ## 3. Kiln
@@ -112,6 +112,12 @@ directory as an extra root). On top of that:
 
 Behaviour notes:
 
+- **Codex gets image paths**, `{type:"localImage",path:"/abs/path"}`, where T3 sends data URLs: over
+  Codex's socket a message holds 64 MB, about 48 MB of images as base64, and the composer allows 80.
+  Checked with codex-cli 0.177.4: Codex reads the file as it takes the turn or steer (deleting it
+  afterwards is harmless) and goes by its contents, not its extension; 64 MB of images reached the
+  model. A file it can't read doesn't fail the turn, only the model is told, so Kiln tries each file
+  first and fails the turn itself.
 - **Classification** (`classifyComposerAttachmentFile`): a supported image type, or an untyped /
   `application/octet-stream` file with an image extension, is an image; SVG is a file; any other
   `image/*` is refused ("cannot be sent"); everything else is a file. Empty files are refused.

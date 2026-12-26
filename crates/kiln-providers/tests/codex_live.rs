@@ -10,6 +10,7 @@ use kiln_providers::events::{ProviderEvent, TurnItemKind, TurnStatus};
 use kiln_providers::models::ModelSelection;
 use kiln_providers::provider::{
     EventStream, InstanceConfig, NativeThread, ProviderDriver, ProviderSession, RuntimeMode,
+    SteerInput, TurnAttachment, TurnInput, TurnMessage,
 };
 use support::{collect_turn, describe_all, policy, session_input, turn};
 
@@ -43,6 +44,22 @@ async fn open_live(cwd: &std::path::Path) -> (Box<dyn ProviderSession>, EventStr
     instance.adapter().open_session(input).await.unwrap()
 }
 
+fn reply(seen: &[ProviderEvent]) -> String {
+    seen.iter()
+        .filter_map(|e| match e {
+            ProviderEvent::TurnItemUpdated { turn_item } => match &turn_item.kind {
+                TurnItemKind::AssistantMessage {
+                    text,
+                    streaming: false,
+                    ..
+                } => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test]
 #[ignore = "spawns the real codex CLI and makes a model call"]
 async fn live_codex_completes_a_trivial_turn() {
@@ -64,20 +81,7 @@ async fn live_codex_completes_a_trivial_turn() {
         panic!("no terminal");
     };
     assert_eq!(terminal.status, TurnStatus::Completed, "{terminal:?}");
-    let reply: String = seen
-        .iter()
-        .filter_map(|e| match e {
-            ProviderEvent::TurnItemUpdated { turn_item } => match &turn_item.kind {
-                TurnItemKind::AssistantMessage {
-                    text,
-                    streaming: false,
-                    ..
-                } => Some(text.clone()),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
+    let reply = reply(&seen);
     assert!(reply.contains("kiln live ok"), "reply: {reply}");
     session.close().await;
 }
@@ -115,5 +119,72 @@ async fn live_codex_reports_a_native_child_and_its_result() {
             .await
             .expect("parent finished in time");
     }
+    session.close().await;
+}
+
+/// A plain image named `name`, whatever its extension says.
+fn image(dir: &std::path::Path, name: &str, png: &[u8]) -> TurnAttachment {
+    let path = dir.join(name);
+    std::fs::write(&path, png).unwrap();
+    TurnAttachment {
+        kind: "image".into(),
+        id: name.into(),
+        name: "picture".into(),
+        mime_type: "image/jpeg".into(),
+        path,
+    }
+}
+
+#[tokio::test]
+#[ignore = "spawns the real codex CLI and makes a model call"]
+async fn live_codex_sees_the_images_of_a_new_turn_and_of_a_steer() {
+    let cwd = tempfile::tempdir().unwrap();
+    // Outside the workspace, as Kiln's attachments are.
+    let files = tempfile::tempdir().unwrap();
+    let (session, mut events) = open_live(cwd.path()).await;
+    let message = |id: &str, text: &str, image| TurnMessage {
+        message_id: id.into(),
+        text: text.into(),
+        attachments: vec![image],
+    };
+    session
+        .start_turn(TurnInput {
+            provider_turn_id: "live-1".into(),
+            message: message(
+                "msg-1",
+                "Without opening any file, name the colour of each image I send, also in later \
+                 messages.",
+                image(
+                    files.path(),
+                    "first.png",
+                    include_bytes!("fixtures/red.png"),
+                ),
+            ),
+        })
+        .await
+        .unwrap();
+    session
+        .steer_turn(SteerInput {
+            provider_turn_id: "live-1".into(),
+            message: message(
+                "msg-2",
+                "Here is the second image.",
+                image(
+                    files.path(),
+                    "second.jpg",
+                    include_bytes!("fixtures/blue.png"),
+                ),
+            ),
+        })
+        .await
+        .unwrap();
+
+    let seen = tokio::time::timeout(Duration::from_secs(180), collect_turn(&mut events))
+        .await
+        .expect("turn finished in time");
+
+    let reply = reply(&seen).to_lowercase();
+    println!("{reply}");
+    assert!(reply.contains("red") && reply.contains("blue"), "{reply}");
     session.close().await;
 }
