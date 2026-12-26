@@ -15,7 +15,7 @@ use kiln_client::registry::EnvironmentRegistry;
 use kiln_client::supervisor::BackoffPolicy;
 use kiln_protocol::auth::AuthScope;
 use kiln_server::auth::{PairingOptions, issue_pairing_credential};
-use kiln_server::{App, ServerOptions};
+use kiln_server::{App, RunningServer, ServerOptions};
 
 /// Tests never take the app's real port: each server listens on a free one.
 fn local_options(home: &std::path::Path) -> LaunchOptions {
@@ -192,11 +192,25 @@ async fn a_late_subscriber_receives_scheduled_tasks_and_access_requests() {
     launched.shutdown().await;
 }
 
-/// The switch moves before the server answers, so a refusal has to put it back: the watcher only
-/// has the value it already sent. The refusal is real: this window's session may read access
-/// requests but not change them.
-#[tokio::test]
-async fn a_refused_allow_access_requests_change_puts_the_switch_back() {
+fn refresh_ended(update: &Update) -> Option<Result<(), String>> {
+    match update {
+        Update::ProvidersRefreshed(result) => Some(result.clone()),
+        _ => None,
+    }
+}
+
+/// A backend paired with a real server, named as this computer's own. The homes live as long as
+/// it does.
+struct PairedBackend {
+    server: RunningServer,
+    registry: Arc<EnvironmentRegistry>,
+    backend: ClientBackend,
+    environment_id: String,
+    _homes: (tempfile::TempDir, tempfile::TempDir),
+}
+
+/// Paired with `scopes`, or with a pairing's usual ones.
+async fn paired_backend(scopes: Option<Vec<AuthScope>>) -> PairedBackend {
     let server_home = tempfile::tempdir().unwrap();
     let mut options = ServerOptions::new(server_home.path().to_path_buf());
     options.host = "127.0.0.1".into();
@@ -209,7 +223,7 @@ async fn a_refused_allow_access_requests_change_puts_the_switch_back() {
     let code = issue_pairing_credential(
         server_home.path(),
         PairingOptions {
-            scopes: Some(vec![AuthScope::OrchestrationRead, AuthScope::AccessRead]),
+            scopes,
             ..PairingOptions::default()
         },
     )
@@ -228,12 +242,38 @@ async fn a_refused_allow_access_requests_change_puts_the_switch_back() {
         .pair(&target, &ClientIdentity::default())
         .await
         .unwrap();
-    // Named as this computer's own server, which is the one access requests are read from.
+    let environment_id = paired.record().environment_id;
     let backend = ClientBackend::new(
         tokio::runtime::Handle::current(),
         registry.clone(),
-        Some(paired.record().environment_id),
+        Some(environment_id.clone()),
     );
+    PairedBackend {
+        server,
+        registry,
+        backend,
+        environment_id,
+        _homes: (server_home, client_home),
+    }
+}
+
+/// The switch moves before the server answers, so a refusal has to put it back: the watcher only
+/// has the value it already sent. The refusal is real: this window's session may read access
+/// requests but not change them.
+#[tokio::test]
+async fn a_refused_allow_access_requests_change_puts_the_switch_back() {
+    let paired = paired_backend(Some(vec![
+        AuthScope::OrchestrationRead,
+        AuthScope::AccessRead,
+    ]))
+    .await;
+    let PairedBackend {
+        server,
+        registry,
+        backend,
+        environment_id,
+        ..
+    } = paired;
     let rx = backend.subscribe();
     let held = next(&rx, |u| match u {
         Update::AccessRequestsChanged(requests) => Some(requests.clone()),
@@ -264,7 +304,7 @@ async fn a_refused_allow_access_requests_change_puts_the_switch_back() {
     assert_eq!(window.access_requests(), &held);
 
     // With no server to ask, the switch goes back the same way.
-    registry.remove(&paired.record().environment_id).unwrap();
+    registry.remove(&environment_id).unwrap();
     backend.execute(window.set_access_requests_enabled(!held.enabled));
     let error = next(&rx, |u| match u {
         Update::ActionFailed { message } => Some(message.clone()),
@@ -285,40 +325,13 @@ async fn a_refused_allow_access_requests_change_puts_the_switch_back() {
 
 #[tokio::test]
 async fn a_provider_refresh_that_cannot_reach_a_server_says_it_has_ended() {
-    let refreshed = |u: &Update| match u {
-        Update::ProvidersRefreshed(result) => Some(result.clone()),
-        _ => None,
-    };
-    let server_home = tempfile::tempdir().unwrap();
-    let mut options = ServerOptions::new(server_home.path().to_path_buf());
-    options.host = "127.0.0.1".into();
-    options.port = 0;
-    let app = App::open(options).unwrap();
-    let providers = app.default_registry();
-    let server = within("starting the server", app.serve(providers))
-        .await
-        .unwrap();
-    let code = issue_pairing_credential(server_home.path(), PairingOptions::default())
-        .unwrap()
-        .credential;
-
-    let client_home = tempfile::tempdir().unwrap();
-    let registry = Arc::new(EnvironmentRegistry::new(
-        Arc::new(FileCredentialStore::new(client_home.path().to_path_buf())),
-        Arc::new(WsConnector::default()),
-        BackoffPolicy::default(),
-    ));
-    let target =
-        PairingTarget::from_host_and_code(&server.local_addr().to_string(), &code).unwrap();
-    let paired = registry
-        .pair(&target, &ClientIdentity::default())
-        .await
-        .unwrap();
-    let backend = ClientBackend::new(
-        tokio::runtime::Handle::current(),
-        registry.clone(),
-        Some(paired.record().environment_id),
-    );
+    let PairedBackend {
+        server,
+        registry,
+        backend,
+        environment_id,
+        ..
+    } = paired_backend(None).await;
     let rx = backend.subscribe();
     next(&rx, |u| match u {
         Update::EnvironmentUpserted(env) if env.connection == ConnectionState::Connected => {
@@ -331,16 +344,16 @@ async fn a_provider_refresh_that_cannot_reach_a_server_says_it_has_ended() {
     // The server is gone, so the call fails.
     server.shutdown().await;
     backend.execute(Command::RefreshProviders);
-    let error = next(&rx, refreshed).await.unwrap_err();
+    let error = next(&rx, refresh_ended).await.unwrap_err();
     assert!(
         error.starts_with("Could not refresh providers: "),
         "{error}"
     );
 
     // With no server to ask at all.
-    registry.remove(&paired.record().environment_id).unwrap();
+    registry.remove(&environment_id).unwrap();
     backend.execute(Command::RefreshProviders);
-    let error = next(&rx, refreshed).await.unwrap_err();
+    let error = next(&rx, refresh_ended).await.unwrap_err();
     assert_eq!(
         error,
         "Could not refresh providers: this computer's server is not connected"
@@ -379,11 +392,7 @@ async fn a_provider_refreshs_checked_time_does_not_go_back_when_the_watcher_wake
     launched.backend.execute(Command::RefreshProviders);
     let refreshed = next(&rx, |u| checked(u).filter(|at| at > &first)).await;
     // Finding nothing new still ends the refresh.
-    let ended = next(&rx, |u| match u {
-        Update::ProvidersRefreshed(result) => Some(result.clone()),
-        _ => None,
-    })
-    .await;
+    let ended = next(&rx, refresh_ended).await;
     assert_eq!(ended, Ok(()));
 
     // Another change to the config wakes the watcher, which derives the settings again.

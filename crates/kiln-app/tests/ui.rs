@@ -7400,6 +7400,10 @@ fn a_failed_provider_refresh_shows_its_error_and_the_checked_time_again(cx: &mut
     refresh(cx);
     assert!(commands.borrow().contains(&Command::RefreshProviders));
     assert!(button(cx) == "Refreshing providers");
+    // One at a time, so an answer is never taken for another refresh's.
+    commands.borrow_mut().clear();
+    refresh(cx);
+    assert!(!commands.borrow().contains(&Command::RefreshProviders));
 
     // Another change to the config is not the refresh's answer.
     tx.try_send(Update::ProviderSettings {
@@ -7424,9 +7428,21 @@ fn a_failed_provider_refresh_shows_its_error_and_the_checked_time_again(cx: &mut
     // Trying again clears the old error.
     refresh(cx);
     assert!(!shows(cx, error));
-    tx.try_send(Update::ProvidersRefreshed(Ok(()))).unwrap();
+    tx.try_send(Update::ProvidersRefreshed(Err(error.into())))
+        .unwrap();
     cx.run_until_parked();
+    assert!(shows(cx, error));
+
+    // An error does not wait for the next visit to Settings.
+    step_in(cx, window, &|window, cx| {
+        window.click("settings-close", cx);
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-providers", cx);
+    });
     assert!(button(cx).starts_with("Checked"));
+    assert!(!shows(cx, error));
 }
 
 #[gpui_kit::test]

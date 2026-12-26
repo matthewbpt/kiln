@@ -8,10 +8,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::base::TestTextExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -555,6 +555,8 @@ impl Workspace {
                     .xsmall()
                     .icon(IconName::Redo)
                     .tooltip("Refresh provider status")
+                    // As T3's: one at a time, so an answer is this refresh's.
+                    .disabled(refreshing)
                     .label(if refreshing {
                         "Refreshing providers".to_owned()
                     } else {
@@ -1529,6 +1531,13 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, _, cx| this.submit_add_provider(cx))),
                     ),
             )
+    }
+
+    /// Closing Settings drops the last refresh's error.
+    pub(super) fn clear_refresh_error(&mut self) {
+        if let Some(ui) = self.providers_ui.as_mut() {
+            ui.refresh_error = None;
+        }
     }
 
     /// The refresh ended: the label shows the time again, and a failure shows on the page,

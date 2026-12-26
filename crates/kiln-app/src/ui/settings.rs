@@ -312,6 +312,7 @@ impl Workspace {
         self.telegram = None;
         self.settings_rename = None;
         self.settings_link_notice = None;
+        self.clear_refresh_error();
         // A pairing link is a credential: it does not linger behind a closed card.
         self.state.clear_created_pairing();
         self.focus.focus(window, cx);
