@@ -4,12 +4,13 @@
 
 mod support;
 
+use kiln_providers::codex::replay::CodexReplay;
 use kiln_providers::events::{
     ApprovalDecision, ProviderEvent, RequestKind, TurnItemKind, TurnStatus,
 };
 use kiln_providers::provider::{
     InteractionMode, NativeThread, ProviderAdapter, RuntimeMode, RuntimeRequestResponse,
-    SteerInput, TurnMessage,
+    SteerInput, TurnAttachment, TurnInput, TurnMessage,
 };
 use serde_json::{Value, json};
 use support::codex;
@@ -290,10 +291,7 @@ async fn full_access_approves_commands_without_asking() {
     session.close().await;
 }
 
-fn elicitation_replay(
-    edit: impl FnOnce(&mut Value),
-    expected: Value,
-) -> kiln_providers::codex::replay::CodexReplay {
+fn elicitation_replay(edit: impl FnOnce(&mut Value), expected: Value) -> CodexReplay {
     elicitation_transcript(edit, |entries, _| {
         entries.push(
             json!({"type": "expect_outbound", "frame": {"id": 0, "result": expected}}).to_string(),
@@ -306,7 +304,7 @@ fn elicitation_replay(
 fn elicitation_transcript(
     edit: impl FnOnce(&mut Value),
     after_request: impl FnOnce(&mut Vec<String>, &mut Value),
-) -> kiln_providers::codex::replay::CodexReplay {
+) -> CodexReplay {
     let source = include_str!("fixtures/codex/tool_call_restricted_granular.ndjson");
     let (startup, rest) = source.split_once("\n").unwrap();
     let mut entries = vec![startup.to_owned()];
@@ -343,7 +341,7 @@ fn elicitation_transcript(
     after_request(&mut entries, &mut completion);
     entries.push(completion.to_string());
     entries.push(lines.next().unwrap().to_owned());
-    kiln_providers::codex::replay::CodexReplay::parse(&entries.join("\n"), WORKSPACE).unwrap()
+    CodexReplay::parse(&entries.join("\n"), WORKSPACE).unwrap()
 }
 
 #[tokio::test]
@@ -660,8 +658,7 @@ async fn closing_a_session_cancels_an_elicitation_arriving_during_interrupt() {
         json!({"type": "emit_inbound", "frame": {"id": 7, "result": {}}}).to_string(),
     ];
     entries.extend(close.iter().map(String::as_str));
-    let replay =
-        kiln_providers::codex::replay::CodexReplay::parse(&entries.join("\n"), WORKSPACE).unwrap();
+    let replay = CodexReplay::parse(&entries.join("\n"), WORKSPACE).unwrap();
     let (session, _events) = codex::open(&replay, RuntimeMode::FullAccess).await;
     session
         .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
@@ -969,7 +966,7 @@ fn limit_replay(
     before_error: Vec<Value>,
     after_completed: Vec<Value>,
     detail: &str,
-) -> kiln_providers::codex::replay::CodexReplay {
+) -> CodexReplay {
     let source =
         include_str!("fixtures/codex/usage_limit.ndjson").replace("Try again at 4:15 PM.", detail);
     let mut entries = Vec::new();
@@ -982,7 +979,7 @@ fn limit_replay(
             entries.extend(after_completed.iter().map(Value::to_string));
         }
     }
-    kiln_providers::codex::replay::CodexReplay::parse(&entries.join("\n"), WORKSPACE).unwrap()
+    CodexReplay::parse(&entries.join("\n"), WORKSPACE).unwrap()
 }
 
 fn rate_limits_read(result: Value) -> Vec<Value> {
@@ -1264,57 +1261,163 @@ async fn closing_a_session_mid_turn_stops_the_turn_and_reports_it() {
     );
 }
 
-#[tokio::test]
-async fn a_message_with_an_image_reaches_codex_as_a_text_item_and_a_data_url() {
-    use base64::Engine as _;
-    use kiln_providers::codex::replay::CodexReplay;
-    use kiln_providers::provider::{TurnAttachment, TurnInput};
-    let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("shot.png");
-    let png: &[u8] = b"\x89PNG\r\n\x1a\nrest";
-    std::fs::write(&image, png).unwrap();
-    let want = json!([
-        {"type": "text", "text": format!(
-            "look\n\n[Attached image \"shot.png\" is saved at: {}]", image.display())},
-        {"type": "image", "url": format!(
-            "data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))},
-    ]);
-    let path = format!(
-        "{}/tests/fixtures/codex/simple.ndjson",
-        env!("CARGO_MANIFEST_DIR")
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
+
+fn image_at(path: &std::path::Path, mime_type: &str) -> TurnAttachment {
+    TurnAttachment {
+        kind: "image".into(),
+        id: "image-id".into(),
+        name: "shot.png".into(),
+        mime_type: mime_type.into(),
+        path: path.into(),
+    }
+}
+
+fn message_with(id: &str, text: &str, attachments: Vec<TurnAttachment>) -> TurnMessage {
+    TurnMessage {
+        message_id: id.into(),
+        text: text.into(),
+        attachments,
+    }
+}
+
+/// What Codex is sent for `text` and the [`image_at`] each path.
+fn input_with(text: &str, images: &[&std::path::Path]) -> Value {
+    let mut text = text.to_owned();
+    for path in images {
+        text += &format!(
+            "\n\n[Attached image \"shot.png\" is saved at: {}]",
+            path.display()
+        );
+    }
+    let mut input = vec![json!({"type": "text", "text": text})];
+    input.extend(
+        images
+            .iter()
+            .map(|path| json!({"type": "localImage", "path": path})),
     );
-    let patched: Vec<String> = std::fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let mut entry: Value = serde_json::from_str(line).unwrap();
-            if entry["label"] == "turn/start" && entry["type"] == "expect_outbound" {
-                entry["frame"]["params"]["input"] = want.clone();
-            }
-            entry.to_string()
-        })
+    input.into()
+}
+
+/// The recording `name`, with `input` expected in its `method` request.
+fn replay_expecting(name: &str, method: &str, input: &Value) -> CodexReplay {
+    let mut frames = native_fixture(name);
+    let request = frames
+        .iter_mut()
+        .find(|entry| entry["type"] == "expect_outbound" && entry["label"] == method)
+        .unwrap();
+    request["frame"]["params"]["input"] = input.clone();
+    replay_frames(&frames)
+}
+
+/// More than fits in one message to Codex as base64 (64 MB), and less than the composer allows.
+#[tokio::test]
+async fn a_turn_with_fifty_megabytes_of_images_reaches_codex() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (0..5)
+        .map(|n| dir.path().join(format!("{n}.png")))
         .collect();
-    let replay = CodexReplay::parse(&patched.join("\n"), WORKSPACE).unwrap();
+    for path in &paths {
+        std::fs::write(path, PNG).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_len(10 << 20).unwrap();
+    }
+    let paths: Vec<_> = paths.iter().map(|path| path.as_path()).collect();
+    let attachments = paths.iter().map(|path| image_at(path, "image/png"));
+    let attachments = attachments.collect();
+    let replay = replay_expecting("simple", "turn/start", &input_with("look", &paths));
     let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+
     session
         .start_turn(TurnInput {
             provider_turn_id: "turn-1".into(),
-            message: TurnMessage {
-                message_id: "msg-1".into(),
-                text: "look".into(),
-                attachments: vec![TurnAttachment {
-                    kind: "image".into(),
-                    id: "a".into(),
-                    name: "shot.png".into(),
-                    mime_type: "image/png".into(),
-                    path: image,
-                }],
-            },
+            message: message_with("msg-1", "look", attachments),
         })
         .await
         .unwrap();
+
     collect_turn(&mut events).await;
     replay.script.finished().await.unwrap();
+    session.close().await;
+}
+
+/// Codex goes by the contents, so the path is sent whatever the file is called.
+#[tokio::test]
+async fn an_image_with_the_wrong_type_and_extension_is_steered_to_codex_by_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shot.jpg");
+    std::fs::write(&path, PNG).unwrap();
+    let input = input_with("and this", &[&path]);
+    let replay = replay_expecting("message_steering", "turn/steer", &input);
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+    session
+        .start_turn(turn("turn-1", "msg-1", &replay.prompts()[0]))
+        .await
+        .unwrap();
+
+    session
+        .steer_turn(SteerInput {
+            provider_turn_id: "turn-1".into(),
+            message: message_with("msg-2", "and this", vec![image_at(&path, "image/jpeg")]),
+        })
+        .await
+        .unwrap();
+
+    let seen = describe_all(&collect_turn(&mut events).await);
+    assert!(seen.contains(&"steer msg-2 completed".to_string()));
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}
+
+/// `KILN_HOME` may be relative, and Codex runs in the thread's folder, not in Kiln's.
+#[tokio::test]
+async fn a_relative_attachment_path_is_made_absolute_for_codex() {
+    let relative = "tests/fixtures/red.png";
+    let input = json!([
+        {"type": "text", "text": format!("look\n\n[Attached image \"shot.png\" is saved at: {relative}]")},
+        {"type": "localImage", "path": format!("{}/{relative}", env!("CARGO_MANIFEST_DIR"))},
+    ]);
+    let replay = replay_expecting("simple", "turn/start", &input);
+    let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+
+    session
+        .start_turn(TurnInput {
+            provider_turn_id: "turn-1".into(),
+            message: message_with(
+                "msg-1",
+                "look",
+                vec![image_at(relative.as_ref(), "image/png")],
+            ),
+        })
+        .await
+        .unwrap();
+
+    collect_turn(&mut events).await;
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}
+
+/// Codex itself would run the turn and only tell the model.
+#[tokio::test]
+async fn an_unreadable_image_fails_the_turn_and_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let replay = codex::replay("simple");
+    let (session, _events) = codex::open(&replay, RuntimeMode::FullAccess).await;
+
+    for unreadable in [dir.path().join("gone.png"), dir.path().into()] {
+        let error = session
+            .start_turn(TurnInput {
+                provider_turn_id: "turn-1".into(),
+                message: message_with("msg-1", "look", vec![image_at(&unreadable, "image/png")]),
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Failed to read attachment 'image-id'"),
+            "{error}"
+        );
+    }
     session.close().await;
 }
 
@@ -1350,13 +1453,13 @@ fn native_fixture(name: &str) -> Vec<Value> {
         .collect()
 }
 
-fn replay_frames(frames: &[Value]) -> kiln_providers::codex::replay::CodexReplay {
+fn replay_frames(frames: &[Value]) -> CodexReplay {
     let transcript = frames
         .iter()
         .map(Value::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    kiln_providers::codex::replay::CodexReplay::parse(&transcript, WORKSPACE).unwrap()
+    CodexReplay::parse(&transcript, WORKSPACE).unwrap()
 }
 
 #[tokio::test]
@@ -1755,8 +1858,7 @@ async fn a_new_model_and_effort_ride_the_next_turn_start() {
             entry.to_string()
         })
         .collect();
-    let replay =
-        kiln_providers::codex::replay::CodexReplay::parse(&lines.join("\n"), WORKSPACE).unwrap();
+    let replay = CodexReplay::parse(&lines.join("\n"), WORKSPACE).unwrap();
     let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
     let prompts = replay.prompts();
 
