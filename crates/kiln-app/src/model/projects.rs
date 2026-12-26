@@ -189,7 +189,9 @@ impl AppState {
     pub(super) fn refresh_snapshot_project_workspaces(&mut self, projects: &[Project]) -> bool {
         let mut changed = false;
         for project in projects {
-            let reconnect = self.project_snapshots.contains(&project.environment_id);
+            let reconnect = self
+                .received_project_lists
+                .contains(&project.environment_id);
             changed |= self.observe_project_membership(project, reconnect);
         }
         let updates = projects.iter().filter_map(|next| {

@@ -130,14 +130,20 @@ impl Workspace {
                     list.child(self.thread_row(row, selected.as_ref(), indent, now, &tokens, cx));
             }
             if indent && !group.collapsed && group.rows.is_empty() {
-                list = list.child(
-                    div()
-                        .pl(px(30.))
-                        .py_1()
-                        .text_xs()
-                        .text_color(tokens.sidebar_muted_foreground)
-                        .child("No threads yet"),
-                );
+                let line = div()
+                    .pl(px(30.))
+                    .py_1()
+                    .text_xs()
+                    .text_color(tokens.sidebar_muted_foreground)
+                    .child("No threads yet");
+                match &group.key {
+                    GroupKey::Machine(env_id) if self.state.projects_loaded(env_id) => {
+                        let id = format!("no-threads-{}", env_id.as_str());
+                        list = list.child(line.id(SharedString::from(id)).test_support());
+                    }
+                    GroupKey::Machine(_) => {}
+                    _ => list = list.child(line),
+                }
             }
             if let (GroupKey::Machine(env_id), false) = (&group.key, group.collapsed) {
                 if group.archived_projects > 0 {
@@ -153,18 +159,20 @@ impl Workspace {
                             )),
                     );
                 }
-                list = list.child(add_project_entry(
-                    Some(env_id),
-                    group.projects.is_empty(),
-                    &tokens,
-                    cx,
-                ));
+                if self.state.projects_loaded(env_id) {
+                    list = list.child(add_project_entry(
+                        Some(env_id),
+                        group.projects.is_empty(),
+                        &tokens,
+                        cx,
+                    ));
+                }
             }
         }
         if mode != SidebarListMode::ByMachine {
             // A machine with no project at all says how to add one; otherwise one quiet row.
             for env in self.state.environments() {
-                if !self.state.has_projects_on(&env.id) {
+                if self.state.projects_loaded(&env.id) && !self.state.has_projects_on(&env.id) {
                     list = list.child(add_project_entry(Some(&env.id), true, &tokens, cx));
                 }
             }

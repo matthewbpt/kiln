@@ -2569,6 +2569,10 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 terminal_threads: None,
             },
         ],
+        project_lists: vec![
+            EnvironmentId::new("env-local"),
+            EnvironmentId::new("env-devbox"),
+        ],
         projects: vec![
             Project {
                 id: ProjectId::new("p-kiln"),

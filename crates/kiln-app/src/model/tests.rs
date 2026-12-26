@@ -2975,12 +2975,14 @@ fn first_project_snapshots_stay_unassigned_and_reconnect_files_only_new_ids() {
     let first = project("existing", "local");
     let out = s.apply(Update::Snapshot(Snapshot {
         environments: vec![local_env.clone()],
+        project_lists: vec![local()],
         projects: vec![first.clone()],
         ..Default::default()
     }));
     assert!(!out.workspace_membership_changed);
     let out = s.apply(Update::Snapshot(Snapshot {
         environments: vec![local_env, remote_env],
+        project_lists: vec![local(), EnvironmentId::new("remote")],
         projects: vec![
             first,
             project("offline", "local"),
@@ -2992,6 +2994,26 @@ fn first_project_snapshots_stay_unassigned_and_reconnect_files_only_new_ids() {
     assert_eq!(s.project_workspace("title:existing"), None);
     assert_eq!(s.project_workspace("title:offline"), Some(work.as_str()));
     assert_eq!(s.project_workspace("title:remote-existing"), None);
+}
+
+#[test]
+fn a_snapshot_listing_an_unreported_environment_does_not_make_its_first_projects_new() {
+    let mut s = AppState::default();
+    let work = s.create_workspace("Work").unwrap();
+    s.set_active_workspace(Some(&work));
+    let environments = vec![env("local", EnvironmentKind::Local)];
+    s.apply(Update::Snapshot(Snapshot {
+        environments: environments.clone(),
+        ..Default::default()
+    }));
+    let out = s.apply(Update::Snapshot(Snapshot {
+        environments,
+        project_lists: vec![local()],
+        projects: vec![project("existing", "local")],
+        ..Default::default()
+    }));
+    assert!(!out.workspace_membership_changed);
+    assert_eq!(s.project_workspace("title:existing"), None);
 }
 
 #[test]

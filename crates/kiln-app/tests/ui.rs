@@ -1740,6 +1740,10 @@ fn empty_world(
             .iter()
             .map(|(id, kind)| environment(id, *kind))
             .collect(),
+        project_lists: machines
+            .iter()
+            .map(|(id, _)| kiln_app::model::EnvironmentId::new(*id))
+            .collect(),
         ..Default::default()
     }))
     .unwrap();
@@ -1926,6 +1930,84 @@ fn a_remote_environment_gets_a_path_dialog_that_completes_folders_from_its_serve
     step(cx, &|window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("add-project").is_some(), "stays open");
+    });
+}
+
+#[gpui_kit::test]
+fn a_reconnecting_environment_does_not_claim_no_projects_yet(cx: &mut TestAppContext) {
+    use kiln_app::model::{
+        ConnectionState, EnvironmentId, EnvironmentKind, Project, ProjectId, Update,
+    };
+    let (window, workspace, _commands, _selections, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    // The way the client builds the world: an environment appears as soon as its watcher
+    // starts, and its projects arrive later, in InitialProjects. A reconnecting environment
+    // has not delivered its projects yet.
+    let mut local = environment("local", EnvironmentKind::Local);
+    local.connection = ConnectionState::Connected;
+    let mut yoga = environment("matthew-yoga", EnvironmentKind::Remote);
+    yoga.connection = ConnectionState::Backoff;
+    tx.try_send(Update::EnvironmentUpserted(local)).unwrap();
+    tx.try_send(Update::EnvironmentUpserted(yoga)).unwrap();
+    tx.try_send(Update::InitialProjects {
+        environment_id: EnvironmentId::new("local"),
+        projects: vec![Project {
+            id: ProjectId::new("p-local"),
+            environment_id: EnvironmentId::new("local"),
+            name: "app".into(),
+            workspace_root: "/Users/me/code/app".into(),
+            archived: false,
+            repository_key: None,
+            repository_name: None,
+            repository_at_root: false,
+            default_workspace: None,
+            pinned: false,
+            settings: Default::default(),
+        }],
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // One environment has projects, the other is reconnecting with none loaded yet:
+        // a single "Add project" row, and no "No projects yet" claim about the reconnecting one.
+        assert!(
+            window.try_find("add-project").is_some(),
+            "the quiet row shows"
+        );
+        assert!(
+            window.try_find("no-projects-matthew-yoga").is_none(),
+            "a reconnecting environment's projects are not known to be empty"
+        );
+        assert!(window.try_find("add-project-matthew-yoga").is_none());
+    })
+    .unwrap();
+
+    // By machine, the reconnecting machine's header claims nothing about what is under it.
+    step_in(cx, window, &|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.set_list_mode(kiln_app::model::SidebarListMode::ByMachine, cx)
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("add-project-local").is_some());
+        assert!(window.try_find("no-threads-local").is_some());
+        assert!(window.try_find("no-projects-matthew-yoga").is_none());
+        assert!(window.try_find("add-project-matthew-yoga").is_none());
+        assert!(window.try_find("no-threads-matthew-yoga").is_none());
+    });
+
+    // Its project list arrives empty: now it is known to have none.
+    tx.try_send(Update::InitialProjects {
+        environment_id: EnvironmentId::new("matthew-yoga"),
+        projects: Vec::new(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("no-projects-matthew-yoga").is_some());
+        assert!(window.try_find("add-project-matthew-yoga").is_some());
+        assert!(window.try_find("no-threads-matthew-yoga").is_some());
     });
 }
 
@@ -2227,6 +2309,54 @@ fn the_empty_main_pane_has_a_button_that_starts_adding_a_project(cx: &mut TestAp
         window.click("empty-state-action", cx);
     });
     assert!(cx.did_prompt_for_paths(), "the folder picker opens");
+}
+
+#[gpui_kit::test]
+fn the_empty_main_pane_does_not_claim_no_projects_before_a_machine_reports(
+    cx: &mut TestAppContext,
+) {
+    use kiln_app::model::{ConnectionState, EnvironmentId, EnvironmentKind, Snapshot, Update};
+    let (window, _workspace, _commands, _selections, pushed) = open_with_hooks(cx);
+    let tx = pushed.borrow().clone().unwrap();
+    let mut yoga = environment("yoga", EnvironmentKind::Local);
+    yoga.connection = ConnectionState::Backoff;
+    tx.try_send(Update::Snapshot(Snapshot {
+        environments: vec![yoga.clone()],
+        ..Default::default()
+    }))
+    .unwrap();
+    cx.run_until_parked();
+
+    let shows = |cx: &mut TestAppContext, message: &str, button: &str| {
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            let said = window.find("empty-state-message");
+            assert!(said.label().unwrap().starts_with(message), "{said:?}");
+            assert_eq!(window.find("empty-state-action").label(), Some(button));
+        });
+    };
+    shows(cx, "Waiting for projects", "Add project");
+
+    // A connected machine that can start a thread without a project: the button opens the
+    // chooser, so it says "New thread".
+    yoga.connection = ConnectionState::Connected;
+    yoga.scratch_root = Some("/tmp/scratch".into());
+    tx.try_send(Update::EnvironmentUpserted(yoga)).unwrap();
+    cx.run_until_parked();
+    shows(cx, "Waiting for projects", "New thread");
+    step_in(cx, window, &|window, cx| {
+        window.click("empty-state-action", cx);
+    });
+    assert!(!cx.did_prompt_for_paths(), "the chooser opens instead");
+    step_in(cx, window, &|window, cx| window.press("escape", cx));
+
+    tx.try_send(Update::InitialProjects {
+        environment_id: EnvironmentId::new("yoga"),
+        projects: Vec::new(),
+    })
+    .unwrap();
+    cx.run_until_parked();
+    shows(cx, "Add a project to get started", "Add project");
 }
 
 #[gpui_kit::test]
