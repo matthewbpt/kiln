@@ -55,12 +55,15 @@ struct Relay {
     tracked: Mutex<HashMap<String, Tracked>>,
 }
 
-#[derive(Clone, Copy)]
 enum Tracked {
     /// Begins a turn that has been reported.
     Turn,
     /// Opens a conversation for the thread to go on with.
-    Conversation(SessionChange),
+    Conversation {
+        why: SessionChange,
+        /// It was [reserved](crate::cli::Owners::reserve).
+        reserved: Option<String>,
+    },
     /// Opens one that is not kept.
     Aside,
 }
@@ -192,10 +195,16 @@ impl Relay {
                     self.session.server.leave_to_cli(id);
                 }
             }
-            Tracked::Conversation(why) => {
-                if !opened.is_null()
-                    && let Err(error) = self.session.go_to(opened, why).await
-                {
+            Tracked::Conversation { why, reserved } => {
+                let release = || {
+                    if let Some(id) = &reserved {
+                        self.session.input.owners.release(id);
+                    }
+                };
+                if opened.is_null() {
+                    release();
+                } else if let Err(error) = self.session.go_to(opened, why).await {
+                    release();
                     tracing::warn!(%error, "can't follow Codex's CLI to another conversation");
                     let why = format!("Kiln can't follow this conversation: {error}");
                     return refusal(&frame["id"], &why).to_string().into();
@@ -238,11 +247,14 @@ impl Relay {
                 if resumes && ours {
                     return Ok(None);
                 }
+                let owners = &self.session.input.owners;
+                let mut nobodys = None;
                 if !ours && let Some(thread) = &thread {
-                    match self.session.input.owners.owner(thread).await {
+                    match owners.owner(thread).await {
                         Owner::AnotherThread => return Err(refusal(&id, ANOTHER_THREADS)),
                         // Only to look at it.
                         Owner::Subagent if resumes => return Ok(None),
+                        Owner::Nobody if resumes => nobodys = Some(thread.clone()),
                         _ => {}
                     }
                 }
@@ -254,14 +266,22 @@ impl Relay {
                 if busy {
                     return Err(refusal(&id, BUSY));
                 }
+                if let Some(thread) = &nobodys
+                    && !owners.reserve(thread).await
+                {
+                    return Err(refusal(&id, ANOTHER_THREADS));
+                }
                 self.configure(&method, params, &settings);
                 self.track(
                     &id,
-                    Tracked::Conversation(match method.as_str() {
-                        "thread/start" => SessionChange::Cleared,
-                        "thread/resume" => SessionChange::Resumed,
-                        _ => SessionChange::Other,
-                    }),
+                    Tracked::Conversation {
+                        why: match method.as_str() {
+                            "thread/start" => SessionChange::Cleared,
+                            "thread/resume" => SessionChange::Resumed,
+                            _ => SessionChange::Other,
+                        },
+                        reserved: nobodys,
+                    },
                 );
                 Ok(Some(frame))
             }

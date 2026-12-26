@@ -576,6 +576,55 @@ async fn of_two_answers_at_the_same_time_the_one_recorded_is_the_one_codex_got()
     println!("{here} answers of the terminal counted, and {there} from elsewhere");
 }
 
+#[tokio::test]
+async fn two_clis_that_open_the_same_unowned_conversation_do_not_both_get_it() {
+    let mut scene = Scene::start().await;
+    let second = scene.cli.create(&mut scene.rpc, "d", json!({})).await;
+    scene.cli.launch(2).await;
+    let threads = [scene.thread.clone(), second];
+    for thread in &threads {
+        scene.thread.clone_from(thread);
+        scene.shows("resumed ").await;
+    }
+    let mut other = scene.cli.harness.rpc().await;
+    let mut refusals = 0;
+    for _ in 0..8 {
+        let nobodys = uuid::Uuid::new_v4().to_string();
+        std::fs::write(scene.cli.machine.rollout(&nobodys), "").unwrap();
+        let [one, two] = [0, 1].map(|n| {
+            json!({"threadId": threads[n], "terminalId": "agent",
+                   "data": format!("/resume {nobodys}\r")})
+        });
+        tokio::join!(
+            scene.rpc.ok("terminal.write", one),
+            other.ok("terminal.write", two)
+        );
+        let started = Instant::now();
+        let (opened, refused) = loop {
+            let (mut opened, mut refused) = (0, 0);
+            for thread in &threads {
+                scene.thread.clone_from(thread);
+                let shown = scene.terminal().await["history"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                opened += shown.matches(&format!("opened {nobodys}")).count();
+                refused += shown.matches("belongs to another Kiln thread").count();
+            }
+            if opened + refused == refusals + 2 {
+                break (opened, refused);
+            }
+            assert!(
+                started.elapsed() < DEADLINE,
+                "{opened} opened, {refused} refused"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!((opened, refused), (1, refusals + 1));
+        refusals = refused;
+    }
+}
+
 /// Answers whatever Codex asks until the thread has `count` finished runs. Returns it with how
 /// many answers were given.
 async fn accepting(scene: &mut Scene, count: usize) -> (Value, usize) {

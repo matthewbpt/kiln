@@ -842,7 +842,9 @@ Kiln puts a relay between the two (`codex/session/relay.rs`), one per launch, an
 - `/quit` and Ctrl-C at an empty input exit 0. When the app-server dies the TUI stays at "Reconnecting to server…", so Kiln closes it.
 - **One conversation, one writer** (both CLIs, `terminal_threads/conversations.rs`). A conversation another Kiln thread owns stays that
   thread's: a CLI that goes into it gets a notice and Kiln keeps the thread's own for resuming. While a CLI is in a conversation,
-  another thread's CLI doesn't open it and a Chat thread's message to it fails unsent, saying where it is open.
+  another thread's CLI doesn't open it and a Chat thread's message to it fails unsent, saying where it is open. Claude's CLI can't
+  be refused: if another thread is at work there (its CLI, or a Chat turn), Kiln closes the one that came last and never answers
+  its waiting hook, so the prompt doesn't go on. Codex's relay reserves a conversation of nobody's while a CLI opens it.
 - **The first message** is kept until the commit that stores the thread's first user message, and goes with the next launch if the CLI closed before that
   (at Claude's trust question, for one). Not if Claude's transcript exists: it took the message.
 - Kiln doesn't record `/side`, nor take runs back when a conversation is rolled back in the CLI.

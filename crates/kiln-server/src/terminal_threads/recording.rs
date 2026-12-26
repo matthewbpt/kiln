@@ -94,6 +94,8 @@ pub(crate) struct Recordings {
     latest: Mutex<HashMap<ThreadId, Unfinished>>,
     /// Why the first start of a thread's CLI failed, until one succeeds.
     start_errors: Mutex<HashMap<ThreadId, String>>,
+    /// See [`conversations::Reserved`].
+    pub(super) reserved: conversations::Reserved,
     /// The launches being carried out for clients.
     pub(super) launching: Launching,
 }
@@ -696,6 +698,10 @@ pub(super) struct Recorder {
     mapper: EventMapper,
     /// The CLI is in a conversation of another thread.
     elsewhere: bool,
+    /// The CLI was closed because its conversation is in use elsewhere.
+    closed: bool,
+    /// The hooks the CLI then still waits on: it must not go on with them.
+    unanswered: Vec<oneshot::Sender<()>>,
 }
 
 impl Recorder {
@@ -717,6 +723,8 @@ impl Recorder {
             cwd,
             mapper: EventMapper::new(thread.id.clone(), driver.into(), session_id),
             elsewhere: false,
+            closed: false,
+            unanswered: Vec::new(),
         }
     }
 
@@ -767,8 +775,10 @@ impl Recorder {
                     tracing::warn!(thread_id = %self.thread_id, %error, "a hook was not recorded");
                 }
             }
-            if let Some(done) = work.done {
-                let _ = done.send(());
+            match work.done {
+                Some(done) if self.closed => self.unanswered.push(done),
+                Some(done) => drop(done.send(())),
+                None => {}
             }
         }
         self.session_is(ProviderSessionStatus::Stopped).await;
@@ -829,6 +839,7 @@ impl Recorder {
                 // First, as it is what a later launch resumes. Until it is known to be the
                 // thread's, it is not.
                 self.elsewhere = true;
+                let id = native_thread_id.clone();
                 let (ours, notice) = conversations::claim(
                     &self.orchestrator,
                     &self.thread_id,
@@ -838,7 +849,14 @@ impl Recorder {
                 )
                 .await?;
                 self.elsewhere = !ours;
-                self.notice(&notice).await
+                let user = conversations::in_use(&self.orchestrator, &self.thread_id, &id).await;
+                let Some(user) = user else {
+                    return self.notice(&notice).await;
+                };
+                self.closed = true;
+                let terminals = &self.orchestrator.inner.terminals;
+                terminals.stop_agent(self.thread_id.as_str());
+                self.notice(&notices::in_use(&self.driver, &user)).await
             }
             Step::Event(event) => {
                 let ended = match &*event {

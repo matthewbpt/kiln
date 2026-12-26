@@ -717,6 +717,11 @@ fn a_turn(session: &str, prompt_id: &str) -> [Value; 2] {
     ]
 }
 
+fn session_starts(session: &str, source: &str) -> Value {
+    json!({"hook_event_name": "SessionStart", "session_id": session, "source": source,
+           "transcript_path": "/nowhere.jsonl"})
+}
+
 async fn resume(rpc: &mut Rpc, thread_id: &str) -> Result<Value, String> {
     rpc.call(
         "kiln.terminalThreads.resume",
@@ -944,7 +949,13 @@ async fn a_conversation_of_another_terminal_thread_stays_that_threads() {
     assert_eq!(said, 2, "that it is back is said too");
     resume(&mut rpc, &owner).await.unwrap();
     assert_eq!(cli.launch(3).await.option("--resume"), Some(&*session));
-    goes_to(&second, &own, &session, "p4").await;
+    // Where its owner is now at work, it is closed. It is still one to start again, in its own.
+    let left = json!({"hook_event_name": "SessionEnd", "session_id": own, "reason": "resume"});
+    second.hook(&left).await;
+    let [prompt, _] = a_turn(&session, "p4");
+    let answered = tokio::time::timeout(Duration::from_secs(3), second.hook(&prompt)).await;
+    assert!(answered.is_err(), "the prompt went on: {answered:?}");
+    second.gone().await;
     after(&mut rpc, &visitor, 3).await;
     let cli = cli.restart().await;
     let mut resumed = [cli.launch(4).await, cli.launch(5).await]
@@ -953,6 +964,87 @@ async fn a_conversation_of_another_terminal_thread_stays_that_threads() {
     let mut expected = [Some(session), Some(own)];
     expected.sort();
     assert_eq!(resumed, expected);
+}
+
+#[tokio::test]
+async fn a_cli_that_enters_a_conversation_in_use_is_closed_before_its_prompt_goes_on() {
+    let cli = ClaudeCli::start().await;
+    let mut rpc = cli.harness.rpc().await;
+    let owner = id(&cli.create(&mut rpc, "a", json!({"title": "Owner"})).await);
+    let first = cli.launch(1).await;
+    let session = first.option("--session-id").unwrap().to_owned();
+    for hook in a_turn(&session, "p1") {
+        first.hook(&hook).await;
+    }
+    cli.save_session(&session);
+    let visitor = id(&cli.create(&mut rpc, "b", json!({"title": "Visitor"})).await);
+    let second = cli.launch(2).await;
+    let own = second.option("--session-id").unwrap().to_owned();
+    cli.save_session(&own);
+
+    let left = json!({"hook_event_name": "SessionEnd", "session_id": own, "reason": "resume"});
+    second.hook(&left).await;
+    let [prompt, _] = a_turn(&session, "p2");
+    // Claude would go on with the prompt once this is answered, so that never comes.
+    let answered = tokio::time::timeout(Duration::from_secs(3), second.hook(&prompt)).await;
+    assert!(answered.is_err(), "the prompt went on: {answered:?}");
+    second.gone().await;
+    assert!(first.alive());
+
+    // What was typed is still there to be read.
+    let shown = after(&mut rpc, &visitor, 1).await;
+    assert_eq!(shown["runs"][0]["status"], "interrupted");
+    let said = notices(&shown);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("Owner") && said[0].contains("closed"),
+        "{said:?}"
+    );
+    let shown = after(&mut rpc, &owner, 1).await;
+    assert_eq!(notices(&shown).len(), 0);
+    resume(&mut rpc, &visitor).await.unwrap();
+    assert_eq!(cli.launch(3).await.option("--resume"), Some(&*own));
+}
+
+#[tokio::test]
+async fn a_cli_that_enters_the_conversation_of_a_chat_at_work_is_closed() {
+    let codex = FakeProvider::new();
+    codex.script(|ctx| hold_at(ctx, "work", "done"));
+    let cli = ClaudeCli::start_with(|options| {
+        if let kiln_server::providers::ProviderSetup::Drivers(drivers) = &mut options.providers {
+            drivers.pop();
+            drivers.push(codex.driver_spec("codex"));
+        }
+    })
+    .await;
+    let mut rpc = cli.harness.rpc().await;
+    let chat = launch_input(
+        "chat",
+        json!({"threadId": "chat-1", "title": "Chat",
+               "modelSelection": {"instanceId": "codex", "model": "fake-model"},
+               "initialMessage": {"text": "work", "attachments": []}}),
+    );
+    rpc.ok("orchestration.launchThread", chat).await;
+    let mut session = Value::Null;
+    for _ in 0..500 {
+        let shown = projection(&mut rpc, "chat-1").await;
+        session = shown["providerThreads"][0]["nativeThreadRef"]["nativeId"].clone();
+        if session.is_string() && shown["runs"][0]["status"] == "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let session = session.as_str().unwrap();
+    cli.create(&mut rpc, "b", json!({"title": "Visitor"})).await;
+    let launch = cli.launch(1).await;
+    let own = launch.option("--session-id").unwrap().to_owned();
+    let left = json!({"hook_event_name": "SessionEnd", "session_id": own, "reason": "resume"});
+    launch.hook(&left).await;
+    // It is told of the conversation as it opens, so nothing has to be typed there.
+    launch.hook(&session_starts(session, "resume")).await;
+    launch.gone().await;
+    let shown = projection(&mut rpc, "chat-1").await;
+    assert_eq!(shown["runs"][0]["status"], "running");
 }
 
 #[tokio::test]

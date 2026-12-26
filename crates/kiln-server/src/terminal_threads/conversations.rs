@@ -3,15 +3,21 @@
 //! two writers, and what one of them says would be lost.
 //!
 //! Codex's CLI asks before it opens one ([`Conversations`]), and is refused. Claude Code's can only
-//! be followed there ([`claim`]): the thread is told, and keeps its own conversation. Until that CLI
-//! leaves, the owner neither starts a CLI nor sends a turn ([`open_elsewhere`]).
+//! be followed there ([`claim`]): the thread is told, and keeps its own conversation. If another
+//! thread is at work in it, the CLI that came last is closed ([`in_use`]). Otherwise it may stay, and
+//! until it leaves, the owner neither starts a CLI nor sends a turn ([`open_elsewhere`]).
+
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use kiln_protocol::ids::{self, ThreadId};
+use kiln_protocol::orchestration::Run;
 use kiln_providers::cli::{Owner, Owners, SessionChange};
 use kiln_store::SessionClaim;
 
 use super::notices;
+use crate::effects::run_is_open;
 use crate::orchestrator::Orchestrator;
 
 /// Has the thread go on in the conversation its CLI is in now, if it may. Returns whether it does,
@@ -50,6 +56,43 @@ pub(crate) async fn open_elsewhere(
     Some(title(orchestrator, &visitor).await)
 }
 
+/// The thread that is at work in this conversation, if that is not `thread_id`, by its title: its CLI
+/// is there, or a turn of a Chat thread runs.
+pub(super) async fn in_use(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    native_thread_id: &str,
+) -> Option<String> {
+    if let Some(title) = open_elsewhere(orchestrator, thread_id, native_thread_id).await {
+        return Some(title);
+    }
+    let id = native_thread_id.to_owned();
+    let owners = orchestrator.blocking(move |store| store.threads_in_conversation(&id));
+    for owner in owners.await.ok()? {
+        if owner == *thread_id {
+            continue;
+        }
+        let Ok(Some(projection)) = orchestrator.projection(&owner).await else {
+            continue;
+        };
+        let there = |run: &Run| {
+            projection.provider_threads.iter().any(|thread| {
+                Some(&thread.id) == run.provider_thread_id.as_ref()
+                    && (thread.native_thread_ref.as_ref())
+                        .is_some_and(|native| native.native_id.as_deref() == Some(native_thread_id))
+            })
+        };
+        if projection
+            .runs
+            .iter()
+            .any(|run| run_is_open(run) && there(run))
+        {
+            return Some(projection.thread.title);
+        }
+    }
+    None
+}
+
 async fn title(orchestrator: &Orchestrator, thread_id: &ThreadId) -> String {
     let id = thread_id.clone();
     let shell = orchestrator
@@ -61,8 +104,42 @@ async fn title(orchestrator: &Orchestrator, thread_id: &ThreadId) -> String {
 
 /// Whose conversations the native ids are, for a thread's CLI.
 pub(super) struct Conversations {
-    pub orchestrator: Orchestrator,
-    pub thread_id: ThreadId,
+    orchestrator: Orchestrator,
+    thread_id: ThreadId,
+    /// Names the launch.
+    launch: uuid::Uuid,
+}
+
+/// Conversations of nobody that a CLI is opening, by the launch. They are the thread's once that is
+/// recorded; until then this keeps another CLI out.
+#[derive(Default)]
+pub(super) struct Reserved(Mutex<HashMap<String, uuid::Uuid>>);
+
+impl Reserved {
+    fn locked(&self) -> MutexGuard<'_, HashMap<String, uuid::Uuid>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Conversations {
+    pub(super) fn new(orchestrator: &Orchestrator, thread_id: &ThreadId) -> Self {
+        Conversations {
+            orchestrator: orchestrator.clone(),
+            thread_id: thread_id.clone(),
+            launch: uuid::Uuid::new_v4(),
+        }
+    }
+
+    fn reserved(&self) -> &Reserved {
+        &self.orchestrator.inner.recordings.reserved
+    }
+}
+
+impl Drop for Conversations {
+    fn drop(&mut self) {
+        let mut reserved = self.reserved().locked();
+        reserved.retain(|_, launch| *launch != self.launch);
+    }
 }
 
 #[async_trait]
@@ -96,5 +173,27 @@ impl Owners for Conversations {
             tracing::warn!(%error, "can't tell whose conversation the CLI wants to open");
             Owner::AnotherThread
         })
+    }
+
+    async fn reserve(&self, native_thread_id: &str) -> bool {
+        let launch = *(self.reserved().locked())
+            .entry(native_thread_id.to_owned())
+            .or_insert(self.launch);
+        if launch != self.launch {
+            return false;
+        }
+        // The last to have it reserved may have made it its own since the caller looked.
+        if self.owner(native_thread_id).await == Owner::AnotherThread {
+            self.release(native_thread_id);
+            return false;
+        }
+        true
+    }
+
+    fn release(&self, native_thread_id: &str) {
+        let mut reserved = self.reserved().locked();
+        if reserved.get(native_thread_id) == Some(&self.launch) {
+            reserved.remove(native_thread_id);
+        }
     }
 }

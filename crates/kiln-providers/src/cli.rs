@@ -101,6 +101,11 @@ pub enum Owner {
 #[async_trait]
 pub trait Owners: Send + Sync {
     async fn owner(&self, native_thread_id: &str) -> Owner;
+    /// The CLI is about to go on in a conversation that is nobody's: no other thread's may until
+    /// this is dropped, or [`Self::release`]d. `false`: another thread's came first.
+    async fn reserve(&self, native_thread_id: &str) -> bool;
+    /// The CLI did not go there.
+    fn release(&self, native_thread_id: &str);
 }
 
 /// One launch of a CLI that attaches to the server Kiln already runs for the provider.

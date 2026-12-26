@@ -188,10 +188,7 @@ pub(super) async fn start(
             instructions,
             private_dir: files.path().to_owned(),
             hold: recordings.waits().start,
-            owners: Arc::new(Conversations {
-                orchestrator: orchestrator.clone(),
-                thread_id: thread.id.clone(),
-            }),
+            owners: Arc::new(Conversations::new(orchestrator, &thread.id)),
         };
         let (recording, spec) =
             attached::begin(orchestrator, &thread, &provider, cwd.into(), input).await?;

@@ -60,6 +60,12 @@ impl Owners for Known {
             .copied()
             .unwrap_or(Owner::Nobody)
     }
+
+    async fn reserve(&self, _: &str) -> bool {
+        true
+    }
+
+    fn release(&self, _: &str) {}
 }
 
 struct Codex {

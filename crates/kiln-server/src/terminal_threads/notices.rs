@@ -85,7 +85,17 @@ pub(super) fn belongs_elsewhere(driver: &str, owner: &str) -> String {
         "The conversation opened in {cli} belongs to the thread “{owner}”. Turns you add to it \
          here are shown here, but this thread keeps its own conversation and goes back to it when \
          the CLI is resumed. Until you leave that conversation ({clear} or /resume) or exit \
-         {cli}, “{owner}” can't go on with it. If it is at work there now, turns may be lost."
+         {cli}, “{owner}” can't go on with it."
+    )
+}
+
+/// The CLI was closed: the thread called `user` is at work in the conversation it opened.
+pub(super) fn in_use(driver: &str, user: &str) -> String {
+    let cli = cli_name(driver);
+    format!(
+        "The conversation opened in {cli} is in use by the thread “{user}”, so {cli} was closed \
+         here: with two in it, turns would be lost. Resume this thread to go on in its own \
+         conversation."
     )
 }
 
