@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use kiln_protocol::ids::ThreadId;
-use kiln_protocol::orchestration::{EventBody, ThreadChange};
+use kiln_protocol::orchestration::{EventBody, MessageRole, ThreadChange};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{NewEvent, Result, Store};
@@ -118,7 +118,9 @@ fn find(conn: &Connection, thread_id: &ThreadId) -> Result<Option<TerminalThread
         .optional()?)
 }
 
-/// The CLI of a thread that is archived or deleted is not started again.
+/// The CLI of a thread that is archived or deleted is not started again. One whose thread has a
+/// message of the user has taken the first: with the same commit, so that a crash neither loses it
+/// nor has it sent twice.
 pub(crate) fn apply(conn: &Connection, event: &NewEvent) -> Result<()> {
     let NewEvent::Thread(event) = event else {
         return Ok(());
@@ -130,6 +132,9 @@ pub(crate) fn apply(conn: &Connection, event: &NewEvent) -> Result<()> {
         EventBody::ThreadChanged(ThreadChange::Deleted, thread) => {
             forget_first_message(conn, &thread.id)?;
             set_meant_to_run(conn, &thread.id, false)
+        }
+        EventBody::MessageUpdated(message) if message.role == MessageRole::User => {
+            forget_first_message(conn, &message.thread_id)
         }
         _ => Ok(()),
     }
@@ -206,7 +211,8 @@ impl Store {
         self.read(|conn| threads_in(conn, native_id))
     }
 
-    /// The thread's CLI has its first message, so it is not given it again.
+    /// The thread's CLI has its first message although the thread could not record it, so it is not
+    /// given it again.
     pub fn first_message_taken(&self, thread_id: &ThreadId) -> Result<()> {
         self.write(|conn| forget_first_message(conn, thread_id))
     }

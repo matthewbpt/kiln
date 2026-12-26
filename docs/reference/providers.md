@@ -834,7 +834,7 @@ Kiln puts a relay between the two (`codex/session/relay.rs`), one per launch, an
 - **One conversation, one writer** (both CLIs, `terminal_threads/conversations.rs`). A conversation another Kiln thread owns stays that
   thread's: a CLI that goes into it gets a notice and Kiln keeps the thread's own for resuming. While a CLI is in a conversation,
   another thread's CLI doesn't open it and a Chat thread's message to it fails unsent, saying where it is open.
-- **The first message** is kept until the CLI's first prompt is reported, and goes with the next launch if the CLI closed before that
+- **The first message** is kept until the commit that stores the thread's first user message, and goes with the next launch if the CLI closed before that
   (at Claude's trust question, for one). Not if Claude's transcript exists: it took the message.
 - Kiln doesn't record `/side`, nor take runs back when a conversation is rolled back in the CLI.
 

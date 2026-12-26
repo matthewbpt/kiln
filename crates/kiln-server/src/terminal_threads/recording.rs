@@ -652,8 +652,6 @@ pub(super) struct Recorder {
     mapper: EventMapper,
     /// The CLI is in a conversation of another thread.
     elsewhere: bool,
-    /// The CLI may not have taken the thread's first message yet.
-    first_message: bool,
 }
 
 impl Recorder {
@@ -675,7 +673,6 @@ impl Recorder {
             cwd,
             mapper: EventMapper::new(thread.id.clone(), driver.into(), session_id),
             elsewhere: false,
-            first_message: true,
         }
     }
 
@@ -737,10 +734,12 @@ impl Recorder {
                 prompt,
                 wake,
             } => {
-                if wake.is_none() {
+                let by_user = wake.is_none();
+                let typed = self.typed(&prompt, None, wake).await;
+                if by_user && typed.is_err() {
                     self.first_message_taken().await;
                 }
-                let run = self.typed(&prompt, None, wake).await?;
+                let run = typed?;
                 self.mapper.register_turn(&provider_turn_id, run.id.clone());
                 let started = self
                     .turn_started(&run, provider_turn_id, native_thread_id, until)
@@ -826,12 +825,9 @@ impl Recorder {
         }
     }
 
-    /// The CLI has a prompt, so it is not given the thread's first message again. Stored before
-    /// anything else: that message must never be sent twice.
-    async fn first_message_taken(&mut self) {
-        if !std::mem::take(&mut self.first_message) {
-            return;
-        }
+    /// The CLI goes on with a prompt that could not be recorded, so it is not given the thread's
+    /// first message again. Recording the prompt says so otherwise.
+    async fn first_message_taken(&self) {
         let id = self.thread_id.clone();
         let stored = self
             .orchestrator
