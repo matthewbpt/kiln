@@ -542,6 +542,40 @@ async fn a_cli_that_cannot_start_leaves_its_thread_usable_though_the_conversatio
     scene.dispatch(archive).await.unwrap();
 }
 
+#[tokio::test]
+async fn of_two_answers_at_the_same_time_the_one_recorded_is_the_one_codex_got() {
+    let mut scene = Scene::start().await;
+    let mut other = scene.cli.harness.rpc().await;
+    let (mut here, mut there) = (0, 0);
+    for n in 1..=24 {
+        scene.types(&format!("ask touch f{n}")).await;
+        let request = scene.asked(n).await;
+        scene.shows(&format!("asks \"touch f{n}\"")).await;
+        let write = json!({"threadId": scene.thread, "terminalId": "agent", "data": "no\r"});
+        let accept = json!({"type": "runtime-request.respond", "commandId": format!("r{n}"),
+            "threadId": scene.thread, "requestId": request["id"], "decision": "accept"});
+        // Either may come first.
+        let wait = |ms: usize| tokio::time::sleep(Duration::from_millis(ms as u64));
+        let (_, told) = tokio::join!(
+            async {
+                wait(n % 6).await;
+                scene.rpc.ok("terminal.write", write).await
+            },
+            async {
+                wait(n / 6).await;
+                other.call("orchestration.dispatchCommand", accept).await
+            }
+        );
+        let thread = scene.after(n).await;
+        let ran = scene.cli.machine.repo.path().join(format!("f{n}")).exists();
+        let decision = &thread["runtimeRequests"][n - 1]["decision"];
+        assert_eq!(told.is_ok(), ran, "round {n}: {told:?}");
+        assert_eq!(*decision == "accept", ran, "round {n}: {decision}");
+        *(if ran { &mut there } else { &mut here }) += 1;
+    }
+    println!("{here} answers of the terminal counted, and {there} from elsewhere");
+}
+
 /// Answers whatever Codex asks until the thread has `count` finished runs. Returns it with how
 /// many answers were given.
 async fn accepting(scene: &mut Scene, count: usize) -> (Value, usize) {

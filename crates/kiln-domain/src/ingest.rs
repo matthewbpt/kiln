@@ -71,6 +71,11 @@ pub enum ProviderInput {
     RuntimeRequestAnswered {
         request_id: RuntimeRequestId,
     },
+    /// The answer someone gave to a request was recorded, but another had come first where the
+    /// request was raised, and nobody says which.
+    RuntimeRequestAnswerLost {
+        request_id: RuntimeRequestId,
+    },
     /// The time to answer from here ran out. Only the provider's own interface still takes an
     /// answer, as `reason` tells the user.
     RuntimeRequestUnanswerable {
@@ -220,6 +225,9 @@ pub fn ingest(
         }
         ProviderInput::RuntimeRequestAnswered { request_id } => {
             request_closed(&mut ctx, request_id, true)
+        }
+        ProviderInput::RuntimeRequestAnswerLost { request_id } => {
+            request_answer_lost(&mut ctx, request_id)
         }
         ProviderInput::RuntimeRequestUnanswerable { request_id, reason } => {
             request_unanswerable(&mut ctx, request_id, reason)
@@ -693,6 +701,50 @@ fn request_unanswerable(ctx: &mut Ctx, request_id: &RuntimeRequestId, reason: &s
         && let TurnItemBody::ApprovalRequest(asked) = &mut item.body
     {
         asked.reason = Some(reason.to_owned());
+        item.updated_at = ctx.now;
+        ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));
+    }
+}
+
+/// The answer recorded for a resolved request is not the one that counted.
+fn request_answer_lost(ctx: &mut Ctx, request_id: &RuntimeRequestId) {
+    let mut requests = ctx.projection.runtime_requests.iter();
+    let lost = |request: &&RuntimeRequest| {
+        &request.id == request_id
+            && request.status == RuntimeRequestStatus::Resolved
+            && (request.decision.is_some() || request.answers.is_some())
+    };
+    let Some(mut request) = requests.find(lost).cloned() else {
+        return;
+    };
+    let node = (ctx.projection.nodes.iter())
+        .find(|node| node.id == request.node_id)
+        .cloned();
+    let item_id = approval_turn_item(request_id);
+    let item = (ctx.projection.turn_items.iter())
+        .filter_map(TurnItem::known)
+        .find(|item| item.id == item_id)
+        .cloned();
+    let meta = Meta {
+        run_id: node.as_ref().and_then(|node| node.run_id.clone()),
+        ..Meta::thread(&ctx.projection.thread)
+            .node(request.node_id.clone())
+            .driver(ctx.caps.driver.clone())
+    };
+    request.decision = None;
+    request.feedback = None;
+    request.answers = None;
+    ctx.emit(meta.clone(), EventBody::RuntimeRequestUpdated(request));
+    // A refusal recorded them as cancelled.
+    if let Some(mut node) = node {
+        node.status = NodeStatus::Completed;
+        ctx.emit(meta.clone(), EventBody::NodeUpdated(node));
+    }
+    if let Some(mut item) = item {
+        item.status = ItemStatus::Completed;
+        if let TurnItemBody::UserInputRequest(asked) = &mut item.body {
+            asked.question_answer = None;
+        }
         item.updated_at = ctx.now;
         ctx.emit(meta, EventBody::TurnItemUpdated(item.into()));
     }

@@ -140,6 +140,11 @@ pub struct AttachedCli {
 #[async_trait]
 pub trait CliControl: Send + Sync {
     async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<()>;
+    /// An answer to this request is on its way, so the CLI's own no longer counts. `false`: that
+    /// one came first.
+    fn claim_answer(&self, request_id: &str) -> bool;
+    /// It is not, after all.
+    fn release_answer(&self, request_id: &str);
     async fn respond(&self, response: RuntimeRequestResponse) -> Result<()>;
     /// The CLI is gone: stops a turn still running and lets go of the conversation.
     async fn close(&self);

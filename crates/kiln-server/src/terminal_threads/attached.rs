@@ -62,11 +62,22 @@ impl Attached {
         locked(&self.requests).get(request_id)?.clone()
     }
 
+    /// See [`CliControl::claim_answer`].
+    pub(super) fn claim(&self, request_id: &str) -> bool {
+        self.control.claim_answer(request_id)
+    }
+
+    pub(super) fn release(&self, request_id: &str) {
+        self.control.release_answer(request_id);
+    }
+
     pub(super) fn answer(self: Arc<Self>, response: RuntimeRequestResponse) {
-        locked(&self.requests).remove(&response.request_id);
+        let request_id = response.request_id.clone();
+        locked(&self.requests).remove(&request_id);
         tokio::spawn(async move {
             if let Err(error) = self.control.respond(response).await {
-                tracing::info!(%error, "a request was answered in the terminal, or its CLI ended, first");
+                tracing::info!(%error, "a request was over before its answer came");
+                let _ = self.work.send(Work::AnswerLost { request_id });
             }
         });
     }
@@ -262,5 +273,55 @@ impl Recording {
         recordings.attached(&self.thread_id, None);
         let _ = self.attached.work.send(Work::Over);
         let _ = self.recorder.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use kiln_providers::error::{ProviderError, Result};
+
+    use super::*;
+
+    /// A CLI whose turn is over before the answer gets there.
+    struct Over;
+
+    #[async_trait]
+    impl CliControl for Over {
+        async fn interrupt_turn(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn claim_answer(&self, _: &str) -> bool {
+            true
+        }
+        fn release_answer(&self, _: &str) {}
+        async fn respond(&self, response: RuntimeRequestResponse) -> Result<()> {
+            Err(ProviderError::UnknownRuntimeRequest(response.request_id))
+        }
+        async fn close(&self) {}
+    }
+
+    #[tokio::test]
+    async fn an_answer_the_provider_refuses_is_reported_as_lost() {
+        let (work, mut queue) = mpsc::unbounded_channel();
+        let attached = Arc::new(Attached {
+            control: Arc::new(Over),
+            work,
+            stop_limit: Duration::ZERO,
+            requests: Mutex::default(),
+            turn: watch::Sender::new(None),
+            stopping: Mutex::default(),
+        });
+        attached.answer(RuntimeRequestResponse {
+            request_id: "rr-1".into(),
+            decision: None,
+            answers: None,
+            feedback: None,
+        });
+        let lost = tokio::time::timeout(Duration::from_secs(20), queue.recv()).await;
+        assert!(matches!(
+            lost,
+            Ok(Some(Work::AnswerLost { request_id })) if request_id == "rr-1"
+        ));
     }
 }

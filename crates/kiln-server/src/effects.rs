@@ -816,7 +816,10 @@ impl OrchestratorEffects {
         };
         // A Terminal thread has no session: the hook its CLI waits on takes the answer.
         if crate::terminal_threads::is_terminal(&self.orchestrator, thread_id).await? {
-            self.orchestrator.inner.recordings.answer(response);
+            if !self.orchestrator.inner.recordings.answer(response) {
+                let id = request_id.as_str();
+                crate::terminal_threads::answer_lost(&self.orchestrator, thread_id, id).await;
+            }
             return Ok(());
         }
         sessions::respond_to_request(&self.orchestrator, thread_id, response)

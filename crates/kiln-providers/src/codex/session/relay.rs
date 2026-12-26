@@ -6,6 +6,7 @@
 //!   configuration, and is the thread's from then on. While a turn runs it is refused, as the
 //!   rest of the turn would be lost.
 //! - The conversation of another Kiln thread is refused: its turns are not this thread's.
+//! - Of an answer given here and one given elsewhere, only the first is passed on ([`Answers`]).
 //! - One that isn't kept (`/side`) is the CLI's own, and not recorded.
 
 use std::collections::HashMap;
@@ -23,6 +24,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
 use super::super::socket::{connect, fragments, refusal};
+#[cfg(doc)]
+use super::cli::Answers;
 use super::cli::{Session, user_text};
 use crate::cli::{Owner, SessionChange};
 
@@ -107,6 +110,9 @@ impl Relay {
             () = async {
                 while let Some(Ok(message)) = from_cli.next().await {
                     let Message::Text(text) = message else { continue };
+                    if !relay.counts(&text) {
+                        continue;
+                    }
                     match relay.cli_says(&text).await {
                         Ok(changed) => {
                             let text = changed.map_or_else(|| text.to_string(), |f| f.to_string());
@@ -122,6 +128,22 @@ impl Relay {
                     }
                 }
             } => {}
+        }
+    }
+
+    /// `false`: the CLI answers a request that was answered elsewhere first.
+    fn counts(&self, text: &str) -> bool {
+        #[derive(Deserialize)]
+        struct Head {
+            id: Option<Value>,
+            method: Option<serde::de::IgnoredAny>,
+        }
+        match serde_json::from_str(text) {
+            Ok(Head {
+                id: Some(id),
+                method: None,
+            }) => self.session.answers.cli_answers(&id),
+            _ => true,
         }
     }
 

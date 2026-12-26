@@ -588,6 +588,8 @@ Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own
   - `deny` gives Claude the `message` and it goes on. With `interrupt: true` the turn ends with an interrupt row; a subagent is stopped
     without a `SubagentStop`.
   - No body, a lost connection or the hook's timeout: the prompt stays. A hook held for 10 minutes was still obeyed.
+  - Claude decides which answer counts, and doesn't say. Kiln takes back an answer it accepted only when the hook no longer
+    waits for it (`answer_lost`); one sent as the prompt was answered at the terminal can't be told apart.
   - Esc at the prompt closes the hook's connection; allowing there does not, and a later answer is ignored.
   - **A subagent's prompt shows only once its hook is over** (they all run in the background, also with `run_in_background: false`):
     until then the terminal shows nothing of it and the title stays `◐`. So Kiln lets those hooks go when someone types in the
@@ -814,7 +816,9 @@ thread, and answers use the original Codex JSON-RPC request id.
 Kiln puts a relay between the two (`codex/session/relay.rs`), one per launch, and is itself another client of the same thread.
 
 - **Several clients of one thread.** All that hold it (`thread/start`, `thread/resume`) get its notifications and its server requests.
-  The first answer to a request counts; the others get `serverRequest/resolved` and the TUI closes its prompt. `turn/interrupt` from
+  The first answer to a request counts, and nobody is told whose it was, so the relay passes on only one (`Answers`): an answer
+  from elsewhere is claimed before it is recorded, and the TUI's is dropped from then on. The request's `id` is the same for every
+  client. The others get `serverRequest/resolved` and the TUI closes its prompt. `turn/interrupt` from
   one client stops a turn another began, and the TUI keeps what is typed in its input.
 - **Before the TUI opens**, Kiln starts the thread. A thread without a turn can't be resumed ("no rollout found for thread id …")
   until it has a name (`thread/name/set`). `thread/settings/update` sets policy, model, effort and plan mode; the TUI follows it.

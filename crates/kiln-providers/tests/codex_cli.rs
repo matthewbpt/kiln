@@ -491,6 +491,115 @@ async fn an_approval_can_be_answered_on_either_side_and_the_other_is_told() {
     assert_eq!(terminal.ends().await.status, TurnStatus::Completed);
 }
 
+impl Terminal {
+    /// Answers the prompt at the terminal, and returns once that has reached Kiln and whatever
+    /// Kiln passed on of it has reached Codex.
+    async fn answers(&mut self, answer: &str) {
+        self.types(answer);
+        // Refused by Codex, which takes what one client says in order.
+        self.types("/raw turn/interrupt {}");
+        self.shows("error:").await;
+    }
+
+    async fn asks_in_a_subagent(&mut self) -> RuntimeRequest {
+        self.until(|step| match step {
+            Step::Event(event) => match &**event {
+                ProviderEvent::SubagentRequest { event, .. } => match &**event {
+                    ChildRequestEvent::Request(request)
+                        if request.status == RuntimeRequestStatus::Pending =>
+                    {
+                        Some(request.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        })
+        .await
+    }
+}
+
+#[tokio::test]
+async fn an_answer_given_in_the_cli_first_leaves_none_to_give_from_elsewhere() {
+    let codex = Codex::new();
+    let mut terminal = codex.open().await;
+
+    terminal.types("ask echo one");
+    let request = terminal.asks().await;
+    terminal.shows("asks").await;
+    terminal.types("yes");
+    assert_eq!(terminal.over().await, (request.id.clone(), true));
+
+    assert!(!terminal.control.claim_answer(&request.id));
+}
+
+#[tokio::test]
+async fn once_an_answer_from_elsewhere_is_on_its_way_the_clis_does_not_count() {
+    let codex = Codex::new();
+    let mut terminal = codex.open().await;
+
+    terminal.types("ask echo one");
+    let request = terminal.asks().await;
+    terminal.shows("asks").await;
+    assert!(terminal.control.claim_answer(&request.id));
+    terminal.answers("yes").await;
+    let mut declined = terminal.accept(&request);
+    declined.decision = Some(ApprovalDecision::Decline);
+    terminal.control.respond(declined).await.unwrap();
+
+    terminal.shows("said \"declined\"").await;
+}
+
+#[tokio::test]
+async fn the_clis_answer_counts_again_when_the_one_from_elsewhere_is_given_up() {
+    let codex = Codex::new();
+    let mut terminal = codex.open().await;
+
+    terminal.types("ask echo one");
+    let request = terminal.asks().await;
+    terminal.shows("asks").await;
+    assert!(terminal.control.claim_answer(&request.id));
+    terminal.control.release_answer(&request.id);
+    terminal.types("yes");
+
+    assert_eq!(terminal.over().await, (request.id, true));
+}
+
+#[tokio::test]
+async fn of_two_answers_to_what_a_subagent_asks_the_first_counts_as_well() {
+    let codex = Codex::new();
+    let mut terminal = codex.open().await;
+
+    terminal.types("spawn ask echo one;spawn ask echo two");
+    let first = terminal.asks_in_a_subagent().await;
+    terminal.shows("asks").await;
+    terminal.types("yes");
+    assert_eq!(terminal.over().await, (first.id.clone(), true));
+    assert!(!terminal.control.claim_answer(&first.id));
+
+    let second = terminal.asks_in_a_subagent().await;
+    terminal.shows("asks").await;
+    assert!(terminal.control.claim_answer(&second.id));
+}
+
+#[tokio::test]
+async fn what_the_same_item_asks_again_can_be_answered_on_either_side() {
+    let codex = Codex::new();
+    let mut terminal = codex.open().await;
+
+    terminal.types("twice echo one");
+    let first = terminal.asks().await;
+    terminal.shows("asks").await;
+    terminal.types("yes");
+    assert_eq!(terminal.over().await, (first.id.clone(), true));
+
+    let again = terminal.asks().await;
+    terminal.shows("asks").await;
+    assert_eq!(again.id, first.id);
+    assert!(terminal.control.claim_answer(&again.id));
+}
+
 #[tokio::test]
 async fn a_turn_can_be_stopped_from_elsewhere() {
     let codex = Codex::new();

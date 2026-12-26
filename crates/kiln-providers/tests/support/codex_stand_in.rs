@@ -511,6 +511,12 @@ impl Server {
                     self.say(thread, turn, "declined").await;
                 }
             }
+            // The same item asks again once it has its first answer.
+            "twice" => {
+                let id = format!("exec-{}", uuid::Uuid::new_v4());
+                self.ask(thread, turn, &id, rest).await;
+                self.ask(thread, turn, &id, rest).await;
+            }
             "wait" => std::future::pending().await,
             "crash" => {
                 self.end();

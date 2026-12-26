@@ -8,8 +8,9 @@
 //! start is recorded, and its baseline taken, before Codex does anything. A turn that begins
 //! without the CLI asking (a goal, a queued message) is reported once its first item is there.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -39,6 +40,63 @@ const WENT_ON: &str = "Codex went on by itself";
 /// How long a conversation may take to close after the CLI that held it.
 const UNLOADED_WITHIN: Duration = Duration::from_secs(3);
 
+/// Which answer to each of Codex's requests counts. Codex takes the first and does not say whose
+/// that was, so Kiln passes on only one: whoever is first here.
+#[derive(Default)]
+pub(super) struct Answers(Mutex<Given>);
+
+#[derive(Default)]
+struct Given {
+    /// Codex's id for the latest request with this id of Kiln's, as JSON.
+    ids: HashMap<String, String>,
+    /// Who answered, by Codex's id for the request.
+    by: HashMap<String, By>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    Cli,
+    Elsewhere,
+}
+
+impl Answers {
+    fn given(&self) -> MutexGuard<'_, Given> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Codex's request `rpc_id` is about to be reported with these events.
+    pub(super) fn asked(&self, rpc_id: &Value, events: &Events) {
+        let requests = events.iter().filter_map(ProviderEvent::request);
+        for request in requests.filter(|r| r.status == RuntimeRequestStatus::Pending) {
+            let mut given = self.given();
+            given.ids.insert(request.id.clone(), rpc_id.to_string());
+        }
+    }
+
+    /// The CLI answers Codex's request. Returns whether that counts.
+    pub(super) fn cli_answers(&self, rpc_id: &Value) -> bool {
+        let mut given = self.given();
+        *given.by.entry(rpc_id.to_string()).or_insert(By::Cli) == By::Cli
+    }
+
+    fn claim(&self, request_id: &str) -> bool {
+        let mut given = self.given();
+        let Some(rpc_id) = given.ids.get(request_id).cloned() else {
+            return false;
+        };
+        *given.by.entry(rpc_id).or_insert(By::Elsewhere) == By::Elsewhere
+    }
+
+    fn release(&self, request_id: &str) {
+        let mut given = self.given();
+        if let Some(rpc_id) = given.ids.get(request_id).cloned()
+            && given.by.get(&rpc_id) == Some(&By::Elsewhere)
+        {
+            given.by.remove(&rpc_id);
+        }
+    }
+}
+
 /// What an [`Actor`] keeps of a conversation the CLI holds.
 pub(super) struct Following {
     /// The mode the thread was started in.
@@ -51,6 +109,7 @@ pub(super) struct Following {
     unreported: bool,
     /// The turn's own prompt is still to come among its items.
     prompt_due: bool,
+    pub(super) answers: Arc<Answers>,
 }
 
 struct Asked {
@@ -360,6 +419,7 @@ pub(super) fn user_text(content: &Value) -> String {
 pub(super) struct Session {
     pub server: Arc<AppServer>,
     pub input: AttachCli,
+    pub answers: Arc<Answers>,
     stdio_mcp_servers: Vec<String>,
     /// The actor that follows the conversation has the strong one: without it, or the
     /// app-server, there is nothing more to report.
@@ -403,6 +463,7 @@ pub(crate) async fn attach(server: Arc<AppServer>, input: AttachCli) -> Result<A
     let session = Arc::new(Session {
         server,
         input,
+        answers: Arc::default(),
         stdio_mcp_servers,
         steps: strong.downgrade(),
         current: Default::default(),
@@ -539,6 +600,7 @@ impl Session {
                 asked: None,
                 unreported: false,
                 prompt_due: false,
+                answers: self.answers.clone(),
             }),
             turn: None,
             turn_usage: Default::default(),
@@ -673,6 +735,14 @@ impl CliControl for Control {
     async fn interrupt_turn(&self, provider_turn_id: &str) -> Result<()> {
         let id = provider_turn_id.to_owned();
         self.call(|reply| Command::Interrupt(id, reply)).await
+    }
+
+    fn claim_answer(&self, request_id: &str) -> bool {
+        self.session.answers.claim(request_id)
+    }
+
+    fn release_answer(&self, request_id: &str) {
+        self.session.answers.release(request_id);
     }
 
     async fn respond(&self, response: RuntimeRequestResponse) -> Result<()> {

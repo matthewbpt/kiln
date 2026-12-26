@@ -42,6 +42,10 @@ or allowedHttpHookUrls, or --bare in the provider's launch arguments.";
 pub(super) const SERVER_GONE: &str = "Codex's app-server stopped, so its CLI was closed. Resume \
 this thread to go on.";
 
+/// An answer given elsewhere was accepted, but did not count.
+pub(super) const ANSWER_LOST: &str = "An answer given outside the terminal came too late: the \
+request had already been answered in the terminal, or its turn was over.";
+
 /// The CLI goes on with a turn that was stopped from elsewhere.
 pub(super) fn not_stopped(driver: &str, limit: Duration) -> String {
     format!(

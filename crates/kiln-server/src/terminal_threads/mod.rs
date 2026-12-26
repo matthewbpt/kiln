@@ -16,6 +16,8 @@ mod cli;
 mod conversations;
 mod held;
 mod launches;
+#[cfg(test)]
+mod lost_answer_tests;
 mod notices;
 mod recording;
 mod reopen;
@@ -38,7 +40,7 @@ use cli::StartError;
 pub(crate) use cli::{ending, remove_stale_files};
 pub(crate) use conversations::open_elsewhere;
 pub use recording::TerminalWaits;
-pub(crate) use recording::{Recordings, serve as listen_for_hooks};
+pub(crate) use recording::{Recordings, answer_lost, serve as listen_for_hooks};
 pub(crate) use reopen::{PAUSE as REOPEN_PAUSE, cut_short, spawn as reopen_clis};
 
 const UNSUPPORTED: &str = "Terminal threads are not available for this provider.";

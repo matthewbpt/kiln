@@ -151,6 +151,10 @@ pub(super) enum Work {
         provider_turn_id: String,
         limit: Duration,
     },
+    /// An answer given elsewhere was recorded, but did not reach the CLI.
+    AnswerLost {
+        request_id: String,
+    },
     /// Kiln's own end interrupted this turn, which is recorded as over.
     CutShort {
         provider_turn_id: String,
@@ -266,16 +270,31 @@ impl Recordings {
         self.holding(request_id).is_some() || self.waiting(request_id).is_some()
     }
 
-    /// Gives the CLI an answer.
-    pub(crate) fn answer(&self, response: RuntimeRequestResponse) {
+    /// An answer from elsewhere is about to be recorded: the terminal's no longer counts, where
+    /// Kiln has a say in that. `false`: the terminal's came first.
+    pub(crate) fn claim_answer(&self, request_id: &RuntimeRequestId) -> bool {
+        let request_id = request_id.as_str();
+        match self.waiting(request_id) {
+            Some(cli) => cli.claim(request_id),
+            None => self.holding(request_id).is_some(),
+        }
+    }
+
+    /// The answer of [`Self::claim_answer`] was not recorded after all.
+    pub(crate) fn release_answer(&self, request_id: &RuntimeRequestId) {
+        if let Some(cli) = self.waiting(request_id.as_str()) {
+            cli.release(request_id.as_str());
+        }
+    }
+
+    /// Gives the CLI an answer. `false`: it no longer waits for one ([`answer_lost`]).
+    pub(crate) fn answer(&self, response: RuntimeRequestResponse) -> bool {
         if let Some(cli) = self.waiting(&response.request_id) {
             cli.answer(response);
-            return;
+            return true;
         }
         let launch = self.holding(&response.request_id);
-        if !launch.is_some_and(|launch| launch.held.answer(response)) {
-            tracing::info!("a request was answered in the terminal, or its CLI ended, first");
-        }
+        launch.is_some_and(|launch| launch.held.answer(response))
     }
 
     pub(crate) fn private_details(&self, request_id: &RuntimeRequestId) -> Option<PrivateDetails> {
@@ -304,6 +323,29 @@ impl Recordings {
     fn revoke(&self, token: &TokenHash) {
         let mut launches = self.launches.lock().unwrap_or_else(|e| e.into_inner());
         launches.remove(token);
+    }
+}
+
+/// An answer given elsewhere was recorded, but the request had been answered in the terminal, or
+/// its turn was over, before the CLI got it. Takes it back, and says so.
+pub(crate) async fn answer_lost(
+    orchestrator: &Orchestrator,
+    thread_id: &ThreadId,
+    request_id: &str,
+) {
+    let inputs = [
+        ProviderInput::RuntimeRequestAnswerLost {
+            request_id: request_id.into(),
+        },
+        ProviderInput::ThreadNotice {
+            id: format!("cli-answer-lost:{request_id}").into(),
+            message: notices::ANSWER_LOST.into(),
+        },
+    ];
+    for input in inputs {
+        if let Err(error) = orchestrator.ingest(thread_id, input).await {
+            tracing::warn!(%thread_id, %error, "an answer shows as given although the CLI never got it");
+        }
     }
 }
 
@@ -705,6 +747,10 @@ impl Recorder {
                     if let Err(error) = self.not_stopped(&provider_turn_id, limit).await {
                         tracing::warn!(thread_id = %self.thread_id, %error, "a stop that failed was not recorded");
                     }
+                    continue;
+                }
+                Work::AnswerLost { request_id } => {
+                    answer_lost(&self.orchestrator, &self.thread_id, &request_id).await;
                     continue;
                 }
                 Work::CutShort { provider_turn_id } => {

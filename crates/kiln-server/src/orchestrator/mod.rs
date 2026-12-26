@@ -797,6 +797,18 @@ impl Orchestrator {
             }
             _ => plan,
         };
+        // Last, as from now on the terminal's own answer no longer counts.
+        let answers = match &command {
+            Command::RuntimeRequestRespond { request_id, .. } if caps.terminal => Some(request_id),
+            _ => None,
+        };
+        if let Some(request_id) = answers
+            && !self.inner.recordings.claim_answer(request_id)
+        {
+            crate::attachments::release(&claimed);
+            let message = format!("Runtime request {request_id} is no longer pending.");
+            return self.reject(&receipt, message, precondition).await;
+        }
         let guarded = precondition.is_some();
         let commit = Commit {
             terminal_thread: terminal.map(|terminal| TerminalThread {
@@ -809,6 +821,11 @@ impl Orchestrator {
         let committed = self.commit_with(commit, true, precondition).await;
         if guarded && committed.is_err() {
             crate::attachments::release(&claimed);
+        }
+        if let Some(request_id) = answers
+            && committed.is_err()
+        {
+            self.inner.recordings.release_answer(request_id);
         }
         let committed = committed?;
         Ok(Dispatched {

@@ -1016,7 +1016,7 @@ impl Actor {
         }
         if method == elicitation::METHOD {
             let result = self.on_elicitation(&id, params, &mut out);
-            self.emit(out);
+            self.emit_request(&id, out);
             // One Kiln can't show is still the CLI's to answer.
             let result = result.filter(|r| self.cli.is_none() || *r != elicitation::cancel());
             if let Some(result) = result {
@@ -1063,7 +1063,7 @@ impl Actor {
                 _ => RequestAction::Unsupported,
             }
         };
-        self.emit(out);
+        self.emit_request(&id, out);
         let peer = &self.server.peer;
         let _ = match action {
             RequestAction::Reply(result) => peer.respond(id, result).await,
@@ -1075,6 +1075,14 @@ impl Actor {
                     .await
             }
         };
+    }
+
+    /// Emits what Codex's request `rpc_id` gave rise to.
+    fn emit_request(&self, rpc_id: &Value, events: Events) {
+        if let Some(cli) = &self.cli {
+            cli.answers.asked(rpc_id, &events);
+        }
+        self.emit(events);
     }
 
     /// An elicitation either returns an MCP result or opens a request for the person.
