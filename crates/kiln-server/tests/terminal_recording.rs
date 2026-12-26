@@ -2420,6 +2420,44 @@ async fn after_clear_the_thread_follows_the_new_conversation_and_says_so() {
 }
 
 #[tokio::test]
+async fn an_unused_new_conversation_is_the_one_reopened_after_kiln_ends() {
+    let mut scene = Scene::start().await;
+    let first = scene.launch.option("--session-id").unwrap().to_owned();
+    let starts = |session: &str, source: &str| {
+        in_session(
+            session,
+            payload("SessionStart", "p0", json!({"source": source})),
+        )
+    };
+    scene.play(&[starts(&first, "startup")]).await;
+    for hook in [typed("p1", "one"), stop("p1", "1")] {
+        scene.play(&[in_session(&first, hook)]).await;
+    }
+    scene.cli.save_session(&first);
+    let cleared = "00000000-0000-4000-8000-000000000004";
+    scene.cli.save_session(cleared);
+    scene
+        .play(&[session_ends(&first, "clear"), starts(cleared, "clear")])
+        .await;
+    let thread = scene
+        .when("told", |thread| !notices(thread).is_empty())
+        .await;
+    assert!(notices(&thread)[0].contains("/clear"));
+
+    // The CLI ends without a word, as when both are killed.
+    let cli = scene.cli.restart().await;
+    let launch = cli.launch(2).await;
+    assert_eq!(launch.option("--resume"), Some(cleared));
+    // Its next prompt says nothing new.
+    let mut rpc = cli.harness.rpc().await;
+    launch.hook(&starts(cleared, "resume")).await;
+    launch.hook(&in_session(cleared, typed("p2", "two"))).await;
+    let input = json!({"threadId": scene.thread});
+    let thread = rpc.ok("orchestration.getThreadProjection", input).await;
+    assert_eq!(notices(&thread).len(), 1, "{:?}", notices(&thread));
+}
+
+#[tokio::test]
 async fn a_conversation_picked_with_resume_is_followed_without_a_prompt_in_it() {
     let mut scene = Scene::start().await;
     let first = scene.launch.option("--session-id").unwrap().to_owned();

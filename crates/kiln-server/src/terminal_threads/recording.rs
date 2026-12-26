@@ -617,6 +617,7 @@ impl Recording {
         news: mpsc::UnboundedReceiver<AgentNews>,
         instance_id: String,
         session_id: String,
+        sessions: PathBuf,
     ) {
         let Some(stops) = self.stops.take() else {
             return;
@@ -628,6 +629,7 @@ impl Recording {
             stops,
             instance_id,
             session_id,
+            sessions,
             stop_limit: self.waits.stop,
         };
         self.watch.spawn(watch.run());

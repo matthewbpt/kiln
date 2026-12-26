@@ -554,10 +554,15 @@ Verified live against `claude` 2.1.333 (Haiku) and T3's recordings
 
 ### 2.8 Hooks of the interactive CLI (Kiln's Terminal threads, verified with 2.1.358)
 
-Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own `--settings` file.
+Kiln records a Terminal thread from `type: "http"` hooks set in the launch's own `--settings` file, and one `type: "command"`
+hook for `SessionStart`.
 
 - They fire for `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `StopFailure`,
   `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact` and `SessionEnd`. `SessionStart` never arrived over HTTP.
+- **`SessionStart` does run `type: "command"` hooks.** Its payload has `source` (`startup` at launch, `clear` after `/clear`),
+  `session_id` and `transcript_path`; after `/clear` it comes about 25 ms after `SessionEnd`, and `/resume <id>` runs it too. Claude is given
+  what such a hook prints. Kiln's appends the payload to a file in the launch's private folder, which it polls, so that a
+  conversation entered without a prompt is not forgotten in a crash. A hook command shows in process arguments: no token there.
 - Of several `--settings`, the last replaces the others whole, so Kiln joins an instance's own with its hooks.
 - `prompt_id` names the turn. A prompt typed mid-turn has the running turn's id. If no tool result follows, Claude takes it
   up after `Stop` as a new turn with a new id and no `UserPromptSubmit`; several are joined into one.

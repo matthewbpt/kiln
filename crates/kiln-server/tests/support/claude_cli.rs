@@ -319,8 +319,9 @@ impl Launch {
             .collect()
     }
 
-    /// Has the CLI post `payload` as Claude Code does: to the hooks set for its event, giving up
-    /// after their timeout. Returns the answers' statuses (0: none came) once they are in.
+    /// Has the CLI pass `payload` on as Claude Code does, to the hooks set for its event: it runs
+    /// their commands, and posts to the others, giving up after their timeout. Returns the
+    /// statuses of the answers (0: none came) once they are in.
     pub async fn hook(&self, payload: &Value) -> Vec<u16> {
         let event = payload["hook_event_name"].as_str().unwrap();
         let mut statuses = Vec::new();
@@ -328,6 +329,12 @@ impl Launch {
             if hook["type"] == "http" {
                 let token = hook["headers"]["Authorization"].as_str().unwrap();
                 statuses.push(self.post(&hook, Some(token), &payload.to_string()).await);
+            } else {
+                let file = self.dir.join("stdin").display().to_string();
+                std::fs::write(&file, payload.to_string()).unwrap();
+                let command = hook["command"].as_str().unwrap();
+                let step = self.tell(&format!("( {command} ) < '{file}'"));
+                self.finished(step).await;
             }
         }
         statuses

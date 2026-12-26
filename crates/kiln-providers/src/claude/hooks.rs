@@ -10,7 +10,8 @@
 //! terminal's title ([`HookReader::title`]). Both only add to the hooks: if Claude changes them,
 //! an interrupted run ends with the next prompt or the CLI instead.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -45,6 +46,10 @@ const REPORTING: [&str; 8] = [
     "PostCompact",
     "SessionEnd",
 ];
+/// The file in the launch's own folder where the CLI notes each session it goes to, for
+/// [`HookReader::sessions`]. Claude runs only commands for that hook, and one that posted it would
+/// show the token among its arguments.
+pub const SESSIONS: &str = "sessions.ndjson";
 /// How long the CLI waits for an answer that Kiln does not hold.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How much longer than a request can be answered the CLI waits for the answer: one given at the
@@ -58,7 +63,7 @@ const HOLD_MARGIN: Duration = Duration::from_secs(2);
 
 /// The `hooks` of the settings for one launch. If Kiln refuses a hook, is gone or takes too long,
 /// Claude carries on.
-pub(super) fn settings(endpoint: &HookEndpoint) -> Map<String, Value> {
+pub(super) fn settings(endpoint: &HookEndpoint, private_dir: &Path) -> Map<String, Value> {
     let hook = |timeout: Duration| {
         json!([{"hooks": [{
             "type": "http",
@@ -70,10 +75,19 @@ pub(super) fn settings(endpoint: &HookEndpoint) -> Map<String, Value> {
     let held = HELD.map(|event| (event, endpoint.hold + HOLD_MARGIN));
     let reporting = REPORTING.map(|event| (event, REPORT_TIMEOUT));
     let asking = ("PermissionRequest", endpoint.answer_hold + ANSWER_MARGIN);
+    let sessions = private_dir.join(SESSIONS).to_string_lossy().into_owned();
+    // It must say nothing: that would be given to Claude.
+    let note = format!("{{ cat; echo; }} >> '{}'", sessions.replace('\'', r"'\''"));
+    let note = json!([{"hooks": [{
+        "type": "command",
+        "command": note,
+        "timeout": REPORT_TIMEOUT.as_secs(),
+    }]}]);
     held.into_iter()
         .chain(reporting)
         .chain([asking])
         .map(|(event, timeout)| (event.to_owned(), hook(timeout)))
+        .chain([("SessionStart".to_owned(), note)])
         .collect()
 }
 
@@ -127,6 +141,8 @@ pub struct HookReader {
     session_id: String,
     /// It has left that one, for another that no hook has named yet.
     between: bool,
+    /// The ones it has left, so that an old line of [`SESSIONS`] is told from a new one.
+    gone_from: HashSet<String>,
     /// Why it last left one, as its `SessionEnd` hook says.
     left: SessionChange,
     /// A hook has arrived.
@@ -165,6 +181,7 @@ impl HookReader {
             launched,
             session_id,
             between: false,
+            gone_from: HashSet::new(),
             left: SessionChange::Other,
             heard: false,
             told: false,
@@ -200,6 +217,31 @@ impl HookReader {
     /// The hook of this request was let go without an answer.
     pub fn let_go(&mut self, request_id: &str) {
         self.requests.let_go(request_id);
+    }
+
+    /// Reads new lines of [`SESSIONS`]. They say nothing of whether the other hooks reach Kiln.
+    pub fn sessions(&mut self, lines: &[u8]) -> Vec<Step> {
+        let mut out = Vec::new();
+        // The CLI has left the ones before.
+        let last = lines.split(|byte| *byte == b'\n').rev();
+        let last = last.filter_map(|line| serde_json::from_slice::<Value>(line).ok());
+        let Some(payload) = last.into_iter().next() else {
+            return out;
+        };
+        // One it left before the hooks named its present one is read too late to say anything.
+        let noted = payload["session_id"].as_str().unwrap_or_default();
+        if !self.between && noted != self.session_id && self.gone_from.contains(noted) {
+            return out;
+        }
+        match payload["source"].as_str() {
+            Some("clear") => self.left = SessionChange::Cleared,
+            Some("resume") => self.left = SessionChange::Resumed,
+            _ => {}
+        }
+        self.follow_session(&payload, &mut out);
+        self.left = SessionChange::Other;
+        self.between = false;
+        out
     }
 
     /// Reads new lines of the transcript. A line may be given twice.
@@ -455,10 +497,11 @@ impl HookReader {
         }
     }
 
-    /// `/clear` and `/resume` are only seen in the next hook, which may be that of the exit.
+    /// `/clear` and `/resume` are seen in [`SESSIONS`], or in the next hook if that comes first.
     fn follow_session(&mut self, payload: &Value, out: &mut Vec<Step>) {
         if let Some(id) = text(payload, "session_id").filter(|id| *id != self.session_id) {
-            self.session_id.clone_from(&id);
+            let left = std::mem::replace(&mut self.session_id, id.clone());
+            self.gone_from.insert(left);
             out.push(Step::SessionChanged {
                 native_thread_id: id,
                 why: std::mem::replace(&mut self.left, SessionChange::Other),

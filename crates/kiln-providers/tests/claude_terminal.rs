@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kiln_providers::claude::ClaudeDriver;
+use kiln_providers::claude::hooks::{HookReader, SESSIONS};
+use kiln_providers::cli::{SessionChange, Step};
 use kiln_providers::error::ProviderError;
 use kiln_providers::models::{ModelSelection, OptionValue};
 use kiln_providers::provider::{
@@ -237,5 +239,80 @@ async fn a_resumed_session_in_plan_mode() {
             "--add-dir",
             "/shared",
         ]
+    );
+}
+
+#[tokio::test]
+async fn the_cli_notes_each_session_it_goes_to_without_a_word_to_claude() {
+    let folder = tempfile::tempdir().unwrap();
+    let private = folder.path().join("Kim's folder");
+    std::fs::create_dir(&private).unwrap();
+    let spec = launch(&input(&private)).await;
+    let at = spec
+        .args
+        .iter()
+        .position(|arg| arg == "--settings")
+        .unwrap();
+    let file = std::fs::read_to_string(&spec.args[at + 1]).unwrap();
+    let settings: Value = serde_json::from_str(&file).unwrap();
+    let hook = &settings["hooks"]["SessionStart"][0]["hooks"][0];
+    let command = hook["command"].as_str().unwrap();
+    assert_eq!(hook["type"], "command");
+    assert!(!command.contains("secret"), "{command}");
+
+    for session in ["session-1", "session-2"] {
+        let mut run = std::process::Command::new("/bin/sh")
+            .args(["-c", command])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let payload = json!({"session_id": session}).to_string();
+        std::io::Write::write_all(&mut run.stdin.take().unwrap(), payload.as_bytes()).unwrap();
+        let output = run.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"");
+    }
+
+    let noted = std::fs::read_to_string(private.join(SESSIONS)).unwrap();
+    assert_eq!(
+        noted,
+        "{\"session_id\":\"session-1\"}\n{\"session_id\":\"session-2\"}\n"
+    );
+}
+
+/// The conversations the steps say the CLI went to.
+fn went_to(steps: Vec<Step>) -> Vec<(String, SessionChange)> {
+    let changes = steps.into_iter().filter_map(|step| match step {
+        Step::SessionChanged {
+            native_thread_id,
+            why,
+        } => Some((native_thread_id, why)),
+        _ => None,
+    });
+    changes.collect()
+}
+
+#[test]
+fn a_noted_session_that_the_cli_has_left_since_does_not_take_it_back() {
+    let mut reader = HookReader::new(chrono::Utc::now(), "a".into());
+    let leaves = |session: &str| json!({"hook_event_name": "SessionEnd", "session_id": session, "reason": "resume"});
+    let noted = |session: &str| format!("{}\n", json!({"session_id": session, "source": "resume"}));
+    // `/clear` to "b", whose line is not read before the CLI is in "c".
+    reader.read(&leaves("a"));
+    reader.read(&leaves("b"));
+    reader.read(
+        &json!({"hook_event_name": "UserPromptSubmit", "session_id": "c",
+                        "prompt_id": "p", "prompt": "go"}),
+    );
+
+    assert_eq!(went_to(reader.sessions(noted("b").as_bytes())), []);
+    assert_eq!(reader.session(), Some("c"));
+
+    // It may well go back there.
+    reader.read(&leaves("c"));
+    assert_eq!(
+        went_to(reader.sessions(noted("b").as_bytes())),
+        [("b".to_owned(), SessionChange::Resumed)]
     );
 }

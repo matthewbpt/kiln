@@ -98,7 +98,7 @@ fn settings(input: &TerminalLaunch, mut settings: Map<String, Value>) -> Map<Str
     if !hooks.is_object() {
         *hooks = json!({});
     }
-    for (event, ours) in hooks::settings(&input.hooks) {
+    for (event, ours) in hooks::settings(&input.hooks, &input.private_dir) {
         match &mut hooks[&event] {
             Value::Array(theirs) => theirs.extend(ours.as_array().cloned().unwrap_or_default()),
             empty => *empty = ours,

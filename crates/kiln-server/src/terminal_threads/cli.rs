@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use kiln_protocol::ids::ThreadId;
 use kiln_protocol::orchestration::AppThread;
+use kiln_providers::claude::hooks::SESSIONS;
 use kiln_providers::cli::AttachCli;
 use kiln_providers::provider::{McpServerConfig, NativeThread, RuntimePolicy, TerminalLaunch};
 use tokio::task::JoinSet;
@@ -239,7 +240,8 @@ pub(super) async fn start(
     if let Recording::Hooks(recording) = &mut recording
         && let Some(news) = run.news()
     {
-        recording.watch(news, instance_id.to_owned(), session_id);
+        let sessions = files.path().join(SESSIONS);
+        recording.watch(news, instance_id.to_owned(), session_id, sessions);
     }
     reopen::set_meant_to_run(orchestrator, thread_id, true).await;
     let thread_id = thread_id.clone();

@@ -1,6 +1,6 @@
-//! What Kiln learns of a CLI without its hooks: the titles it gives its terminal, and new rows
-//! of its session's transcript. The [`HookReader`] says when a transcript is wanted and what the
-//! rows mean, so nothing is read while the CLI sits unused.
+//! What Kiln learns of a CLI besides the hooks it posts: the titles it gives its terminal, the
+//! sessions it goes to, and new rows of its session's transcript. The [`HookReader`] says when a
+//! transcript is wanted and what the rows mean, so none is read while the CLI sits unused.
 //!
 //! It also stops a turn for someone who is not at the terminal, with Esc ([`Stopping`]), as what
 //! it learns is what tells whether that worked.
@@ -40,6 +40,8 @@ pub(super) struct Watch {
     pub instance_id: String,
     /// The session the CLI was started with.
     pub session_id: String,
+    /// Where the CLI notes each session it goes to (`hooks::SESSIONS`).
+    pub sessions: PathBuf,
     pub stop_limit: Duration,
 }
 
@@ -80,6 +82,7 @@ impl Watch {
         let mut look = Instant::now();
         let mut tail = Tail::default();
         let mut stopping: Option<Stopping> = None;
+        let mut noted = Tail::default();
         loop {
             tokio::select! {
                 news = self.news.recv(), if open => match news {
@@ -109,6 +112,11 @@ impl Watch {
                 }
                 _ = poll.tick() => {
                     self.launch.observe(|reader| reader.check());
+                    let lines;
+                    (noted, lines) = read(noted, self.sessions.clone()).await;
+                    if !lines.is_empty() {
+                        self.launch.observe(|reader| reader.sessions(&lines));
+                    }
                     let path = match self.launch.wanted() {
                         Wanted::Nothing => None,
                         Wanted::File(path) => Some(path),
