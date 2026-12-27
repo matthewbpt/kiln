@@ -334,6 +334,30 @@ async fn the_probe_lists_the_models_the_catalog_reports_once_it_lands() {
 }
 
 #[tokio::test]
+async fn an_agent_that_exits_right_after_its_last_handshake_answer_has_still_answered() {
+    // The probe recording cut off after the mode write's response and closed with its last
+    // line, the process exit, so the answer and the end of the connection reach the
+    // session together. Which one it saw first was a coin toss, hence the repeats.
+    let text = fixture("probe");
+    let lines: Vec<&str> = text.lines().collect();
+    let answer = lines
+        .iter()
+        .position(|l| l.contains(r#""kind":"response","method":"session/set_config_option""#))
+        .expect("the mode write is answered");
+    let cut = format!("{}\n{}", lines[..=answer].join("\n"), lines.last().unwrap());
+
+    for attempt in 0..100 {
+        let replay = replay_text(&cut);
+        if let Err(error) = adapter(&replay)
+            .open_session(input(RuntimeMode::ApprovalRequired))
+            .await
+        {
+            panic!("attempt {attempt}: {error:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn resume_reopens_the_session_with_session_load() {
     let replay = replay_text(&fixture("resume"));
     let native = replay.native_session_id();
