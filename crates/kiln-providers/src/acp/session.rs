@@ -315,7 +315,9 @@ impl Actor {
                 result = &mut response => return result,
                 message = self.inbound.recv() => match message {
                     Some(message) => self.backlog.push_back(message),
-                    None => return Err(CallError::Closed),
+                    // The answer may have raced the end of the stream. The reader hands it
+                    // over before the stream ends, so it is here by now if it ever came.
+                    None => return response.try_response().unwrap_or(Err(CallError::Closed)),
                 },
             }
         }
