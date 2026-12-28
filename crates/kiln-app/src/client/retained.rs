@@ -390,6 +390,7 @@ fn classify(update: &Update) -> Class<'_> {
         | Update::ProvidersRefreshed(_)
         | Update::TitleRegenerationNotice(_)
         | Update::PairingLinkCreated(_)
+        | Update::ServerStopped(_)
         | Update::MachinesDiscovered(_)
         | Update::LinkEnvironmentFinished { .. }
         | Update::DraftWorktreesRead { .. }

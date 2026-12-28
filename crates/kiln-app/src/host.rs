@@ -20,9 +20,9 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use kiln_server::control::{self, NetworkWatch, Reply, Request};
 use kiln_server::detached::{self, DetachedServer, StartOptions};
-use kiln_server::home_lock::{self, HomeInUse, HomeLock, LockError};
+use kiln_server::home_lock::{self, Holder, HomeInUse, HomeLock, LockError};
 use kiln_server::network::{NetworkChange, NetworkChanges, NetworkState};
-use kiln_server::{App, RunningServer, ServerOptions, environment, runtime_state};
+use kiln_server::{App, RunningServer, ServerOptions, environment, runtime_state, stop};
 use tokio::sync::watch;
 
 use crate::network::{self, DesktopSettings, Endpoint, Exposure, PortProbe};
@@ -57,6 +57,8 @@ pub struct HostStatus {
     pub hosting: Hosting,
     /// The server is a process of its own that this app, or an earlier one, started.
     pub started_by_app: bool,
+    /// It stops when this app quits, however that quits ([`SeparateServer::stop_on_quit`]).
+    pub stops_on_quit: bool,
     pub environment_id: String,
     pub port: u16,
     /// What the server is doing now, not what is saved.
@@ -194,6 +196,9 @@ impl ServerControl {
         let mut status = HostStatus {
             hosting: Hosting::Stopped,
             started_by_app: false,
+            stops_on_quit: started
+                .as_ref()
+                .is_some_and(DetachedServer::ends_with_starter),
             environment_id,
             port: options.port,
             exposure,
@@ -395,6 +400,10 @@ impl ServerControl {
         *shown = state.revision;
         let addresses = self.tailscale.lock().unwrap().clone();
         self.status.send_if_modified(|status| {
+            // Said before it stopped, or by a server that this app doesn't use.
+            if status.hosting == Hosting::Stopped {
+                return false;
+            }
             let before = status.clone();
             status.port = state.port;
             status.exposure = state.exposure;
@@ -442,6 +451,46 @@ impl ServerControl {
             Some(mut requests) => requests.requested().await,
             None => std::future::pending().await,
         }
+    }
+
+    /// Stops the server that an app started as a process of its own, and returns once it has
+    /// stopped. An error says why it goes on. The user's own `kiln-server` is never stopped.
+    pub async fn stop_server(&self) -> Result<(), String> {
+        self.stop_server_within(stop::PATIENCE).await
+    }
+
+    pub async fn stop_server_within(&self, patience: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + patience;
+        // Whose server has the home now, once it says where it listens: not always the one this
+        // app found at its start. One that is stopping leaves the home free.
+        while let Some(in_use) = home_lock::in_use(&self.home).map_err(|error| error.to_string())? {
+            match in_use.holder {
+                Some(Holder {
+                    port: Some(port), ..
+                }) if attached_to_an_apps(&self.home, port) => break,
+                Some(Holder { port: Some(_), .. }) => {
+                    return Err(
+                        "The server was not started by the app: stop it where it was \
+                                started, or with `kiln-server stop`."
+                            .to_owned(),
+                    );
+                }
+                _ if Instant::now() >= deadline => {
+                    return Err("The server is still starting or stopping.".to_owned());
+                }
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        stop::stop(&self.home, patience)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        self.status.send_modify(|status| {
+            status.hosting = Hosting::Stopped;
+            status.notice = None;
+            status.tailscale.status = None;
+            status.endpoints = Vec::new();
+        });
+        Ok(())
     }
 
     /// Stops the in-process server (if any) and its providers, or the separate one that this app
@@ -550,7 +599,7 @@ async fn follow_embedded(control: Weak<ServerControl>, mut changes: NetworkChang
     }
 }
 
-/// Goes on with the next server of the home when this one is gone.
+/// Goes on with the next server of the home when this one is gone, unless the app has stopped it.
 async fn follow_attached(control: Weak<ServerControl>, mut watch: Option<NetworkWatch>) {
     loop {
         if let Some(following) = &mut watch {
@@ -565,7 +614,10 @@ async fn follow_attached(control: Weak<ServerControl>, mut watch: Option<Network
         let Some(control) = control.upgrade() else {
             return;
         };
-        watch = control.watch_attached().await;
+        watch = match control.status().hosting {
+            Hosting::Stopped => None,
+            _ => control.watch_attached().await,
+        };
     }
 }
 

@@ -26,6 +26,8 @@ pub enum PaletteAction {
     OpenSettings,
     OpenScheduledTasks,
     OpenUsage,
+    /// Only for a server that an app started.
+    QuitAndStopServer,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

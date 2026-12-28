@@ -73,6 +73,7 @@ mod sessions;
 pub mod settings_store;
 pub mod settle_scripts;
 pub mod settlement;
+pub mod stop;
 pub mod tailnet;
 pub mod telegram;
 pub mod terminal;

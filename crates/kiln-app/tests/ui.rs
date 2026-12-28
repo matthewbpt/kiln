@@ -17,6 +17,8 @@ use kiln_app::model::{Command, LimitRecoverySetting, LimitRecoverySettings, Thre
 use kiln_app::terminal::remote::{RemoteCommand, RemoteEvent, RemoteLink};
 use kiln_app::ui::Workspace;
 
+#[path = "ui/quit.rs"]
+mod quit;
 #[path = "ui/terminal_threads.rs"]
 mod terminal_threads;
 
@@ -1420,6 +1422,7 @@ fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut
     let network = |remote_access: bool| NetworkAccess {
         hosting: Hosting::Embedded,
         started_by_app: false,
+        stops_on_quit: false,
         port: 3774,
         remote_access,
         switching: false,
@@ -1558,6 +1561,7 @@ fn a_server_that_could_not_start_is_reported_with_its_reason(cx: &mut TestAppCon
     let network = |hosting: Hosting| NetworkAccess {
         hosting,
         started_by_app: false,
+        stops_on_quit: false,
         port: 3774,
         remote_access: false,
         switching: false,
@@ -1602,6 +1606,7 @@ fn network_settings_of_a_separate_server_are_switched_only_if_an_app_started_it(
         let network = NetworkAccess {
             hosting: Hosting::Attached,
             started_by_app,
+            stops_on_quit: false,
             port: 3774,
             remote_access: false,
             switching: false,
@@ -1674,6 +1679,7 @@ fn settings_show_built_in_tailscale_with_its_sign_in_link_and_address(cx: &mut T
     let network = |state: TailnetState, enabled: bool| NetworkAccess {
         hosting: Hosting::Embedded,
         started_by_app: false,
+        stops_on_quit: false,
         port: 3774,
         remote_access: false,
         switching: false,

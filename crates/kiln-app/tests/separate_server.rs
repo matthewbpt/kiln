@@ -7,8 +7,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kiln_app::backend::Backend as _;
 use kiln_app::host::{HostOptions, HostStatus, Hosting, ServerControl};
 use kiln_app::launch::{LaunchOptions, launch};
+use kiln_app::model::{Command, Update};
 use kiln_app::network::{DESKTOP_SETTINGS_FILE, DesktopSettings, EndpointKind, Exposure};
 use kiln_server::control::{self, Request};
 use kiln_server::{App, RunningServer, ServerOptions, detached, home_lock};
@@ -377,4 +379,109 @@ async fn a_flag_is_ignored_with_a_notice_for_the_users_own_server() {
         );
         server.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn the_app_stops_a_server_that_an_earlier_app_started() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    drop(start(options(home.path(), false)).await);
+    let host = start(options(home.path(), false)).await;
+    runs(&host.status());
+
+    within("the stop", host.stop_server()).await.unwrap();
+
+    assert_eq!(home_lock::in_use(home.path()).unwrap(), None);
+    let status = host.status();
+    assert_eq!(status.hosting, Hosting::Stopped);
+    assert_eq!(status.notice, None);
+    // One that has stopped already is what was asked for.
+    within("stopping again", host.stop_server()).await.unwrap();
+}
+
+/// Also when it took the place of the app's own since.
+#[tokio::test]
+async fn the_app_does_not_stop_a_server_the_user_started() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let host = start(options(home.path(), false)).await;
+    within("the stop", host.stop_server()).await.unwrap();
+    let mut server_options = ServerOptions::new(home.path().to_path_buf());
+    server_options.host = "127.0.0.1".into();
+    server_options.port = 0;
+    let app = App::open(server_options).unwrap();
+    let registry = app.default_registry();
+    let server = app.serve(registry).await.unwrap();
+
+    let refused = within("the refusal", host.stop_server()).await.unwrap_err();
+
+    assert!(refused.contains("was not started by the app"), "{refused}");
+    let mut asked = server.stop_requests();
+    let asked = tokio::time::timeout(Duration::from_millis(300), asked.requested()).await;
+    assert!(asked.is_err(), "the app stopped it");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_stop_is_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let host = start(options(home.path(), false)).await;
+    let server = holder(home.path()).unwrap() as i32;
+    // SAFETY: plain syscall, on the process this test started.
+    unsafe { libc::kill(server, libc::SIGSTOP) };
+
+    let stopped = within("the wait", host.stop_server_within(Duration::from_secs(1))).await;
+
+    // SAFETY: as above.
+    unsafe { libc::kill(server, libc::SIGCONT) };
+    let error = stopped.unwrap_err();
+    assert!(error.contains("did not stop within 1 second"), "{error}");
+    assert_eq!(host.status().hosting, Hosting::Attached);
+}
+
+/// What the window's Quit and Stop Server asks for, and waits for.
+#[tokio::test]
+async fn the_window_hears_once_the_server_has_stopped() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    // For its settings: no provider.
+    options(home.path(), false);
+    let mut options = LaunchOptions::new(home.path().to_path_buf());
+    options.port = 0;
+    options.separate = Some(separate::server(false));
+    let launching = launch(tokio::runtime::Handle::current(), options);
+    let app = within("the launch", launching).await.unwrap();
+    let updates = app.backend.subscribe();
+
+    app.backend.execute(Command::StopServer);
+
+    let answer = within("the answer", async {
+        loop {
+            if let Update::ServerStopped(result) = updates.recv().await.unwrap() {
+                return result;
+            }
+        }
+    })
+    .await;
+    assert_eq!(answer, Ok(()));
+    assert_eq!(home_lock::in_use(home.path()).unwrap(), None);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stopped_servers_addresses_stay_away_and_its_settings_are_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let host = start(options(home.path(), false)).await;
+    host.stop_server().await.unwrap();
+    // Another server, which this app was not told to use.
+    let other = start(options(home.path(), false)).await;
+    runs(&other.status());
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let status = host.status();
+    assert_eq!(status.hosting, Hosting::Stopped);
+    assert!(status.endpoints.is_empty(), "{:?}", status.endpoints);
+    let refused = host.set_remote_access(true).await;
+    assert!(refused.unwrap_err().contains("not running"));
 }
