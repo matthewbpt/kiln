@@ -124,7 +124,16 @@ cargo run -p kiln-server --bin kiln-server -- auth pairing create   # QR + pairi
 Scan the QR code with the T3 Code mobile app (or enter the host and token by hand). The default port
 is **3774**, so a real T3 Code install on 3773 is unaffected. `--base-url http://<host>:<port>`
 overrides the address put in the link (e.g. a Tailscale name). Home directory contents:
-`environment-id`, `auth.sqlite` (pairing codes, sessions, signing key), `server-runtime.json`.
+`environment-id`, `auth.sqlite` (pairing codes, sessions, signing key), `server-runtime.json`,
+`server.lock`, `control.sock`.
+
+A home has one server. While it runs it holds a lock on `server.lock`; a second `kiln-server serve`
+is refused with the first one's process ID and port, and the app uses the running server, whatever
+port it is on. The lock ends with the process, so there is nothing to clean up after a crash.
+
+`kiln-server stop` stops the home's server as SIGTERM does and waits until it has stopped (30 s, or
+`--timeout <seconds>`). A server running inside the app takes the app with it. The command uses
+`control.sock`, a Unix socket that only your account can open; paired devices can't reach it.
 
 ### Built-in Tailscale
 

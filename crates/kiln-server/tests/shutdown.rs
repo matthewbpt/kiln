@@ -143,6 +143,31 @@ fn sighup_ends_the_providers() {
     ends_its_providers_on(libc::SIGHUP);
 }
 
+/// They have ended by the time `kiln-server stop` returns.
+#[test]
+fn kiln_server_stop_ends_the_providers() {
+    let world = World::new();
+    let mut server = world.serve();
+    let started = world.started();
+
+    let stopped = Command::new(env!("CARGO_BIN_EXE_kiln-server"))
+        .env("KILN_HOME", world.dir.path().join("kiln"))
+        .env("HOME", world.dir.path())
+        .env("SHELL", "/bin/sh")
+        .arg("stop")
+        .output()
+        .unwrap();
+
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert!(left(&started).is_empty(), "outlived: {:?}", left(&started));
+    let mut status = None;
+    wait_until("the server to exit", || {
+        status = server.0.try_wait().unwrap();
+        status.is_some()
+    });
+    assert!(status.unwrap().success(), "{status:?}");
+}
+
 #[test]
 fn a_restart_ends_the_providers_a_killed_server_left() {
     let world = World::new();
@@ -164,5 +189,28 @@ fn a_restart_ends_the_providers_a_killed_server_left() {
     unsafe { libc::kill(next.0.id() as libc::pid_t, libc::SIGTERM) };
     wait_until("the server to exit", || {
         next.0.try_wait().unwrap().is_some()
+    });
+}
+
+/// A start that finds the home in use ends none of the running server's providers.
+#[test]
+fn a_refused_start_leaves_the_providers_running() {
+    let world = World::new();
+    let mut server = world.serve();
+    let started = world.started();
+
+    let mut refused = world.serve();
+    let mut status = None;
+    wait_until("the second server to be refused", || {
+        status = refused.0.try_wait().unwrap();
+        status.is_some()
+    });
+    assert!(!status.unwrap().success());
+    assert_eq!(left(&started).len(), started.len());
+
+    // SAFETY: signals the server this test started.
+    unsafe { libc::kill(server.0.id() as libc::pid_t, libc::SIGTERM) };
+    wait_until("the server to exit", || {
+        server.0.try_wait().unwrap().is_some()
     });
 }

@@ -20,6 +20,7 @@ pub mod auth;
 mod branch_names;
 mod capability_models;
 pub mod cli;
+pub mod control;
 pub mod editor;
 #[cfg(test)]
 mod effect_result_tests;
@@ -27,6 +28,7 @@ pub mod effects;
 pub mod environment;
 pub mod git_actions;
 pub mod home;
+pub mod home_lock;
 mod http;
 pub mod import;
 pub mod issues;
@@ -325,9 +327,13 @@ impl ServerState {
 
 /// A server that has loaded its home directory but is not listening yet.
 pub struct App {
+    /// Shared with whoever ends the providers after the server is gone; see [`App::home_lock`].
+    home_lock: Arc<home_lock::HomeLock>,
     state: Arc<ServerState>,
     options: ServerOptions,
     shutdown: watch::Sender<bool>,
+    /// Set by the control socket.
+    stop_requested: watch::Sender<bool>,
     /// Routes of other crates (such as `/mcp`), served beside the built-in ones.
     extra_routes: Option<axum::Router>,
     peer: Arc<peer::PeerSupport>,
@@ -339,10 +345,20 @@ pub struct App {
 }
 
 impl App {
+    /// Fails with a [`home_lock::HomeInUse`] in the error, having changed nothing, when another
+    /// server runs on the home.
     pub fn open(options: ServerOptions) -> anyhow::Result<App> {
         if let Some(user_home) = std::env::home_dir() {
             home::refuse_t3_home(&options.home, &user_home).map_err(anyhow::Error::msg)?;
         }
+        // Before anything else: all that follows belongs to the one server of this home.
+        let home_lock = Arc::new(match home_lock::HomeLock::acquire(&options.home) {
+            Ok(lock) => lock,
+            Err(home_lock::LockError::InUse(in_use)) => return Err(in_use.into()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("in {}", options.home.display()));
+            }
+        });
         let environment_id = environment::load_or_create_environment_id(&options.home)
             .with_context(|| format!("reading environment id in {}", options.home.display()))?;
         let label = options
@@ -464,9 +480,11 @@ impl App {
         let telegram =
             telegram::Service::new(state.clone(), &options.home, options.telegram.clone());
         Ok(App {
+            home_lock,
             state,
             options,
             shutdown,
+            stop_requested: watch::channel(false).0,
             extra_routes: None,
             peer,
             pull_requests,
@@ -558,6 +576,18 @@ impl App {
         &self.state.orchestrator
     }
 
+    /// The home stays locked while a copy of this is held, for a caller that still has the
+    /// server's processes to end once the server itself is dropped.
+    pub fn home_lock(&self) -> Arc<home_lock::HomeLock> {
+        self.home_lock.clone()
+    }
+
+    /// Asks over the control socket to stop this server. Whoever runs it acts on them, as on a
+    /// signal; the socket takes them from the start of [`App::serve`].
+    pub fn stop_requests(&self) -> control::StopRequests {
+        control::StopRequests(self.stop_requested.subscribe())
+    }
+
     /// Binds and starts serving in the background.
     pub async fn serve(self, registry: Registry) -> anyhow::Result<RunningServer> {
         let listener =
@@ -565,9 +595,18 @@ impl App {
                 .await
                 .with_context(|| format!("binding {}:{}", self.options.host, self.options.port))?;
         let addr = listener.local_addr()?;
+        // Before the port is published: whoever finds that can use the socket.
+        let stop_requests = self.stop_requests();
+        let control = control::ControlSocket::listen(&self.state.home, self.stop_requested)
+            // It serves anyway: signals still stop it.
+            .inspect_err(|error| tracing::error!(%error, "the control socket did not open"))
+            .ok();
         self.state
             .update_runtime(|runtime| runtime.port = addr.port())
             .context("writing runtime state")?;
+        self.home_lock
+            .listening_on(addr.port())
+            .context("writing the home's lock")?;
         let orchestrator = self.state.orchestrator.clone();
         let _ = orchestrator
             .inner
@@ -732,6 +771,9 @@ impl App {
         let cwd = PathBuf::from(&self.state.cwd);
         tokio::spawn(async move { probe.inner.providers.probe_models(cwd).await });
         Ok(RunningServer {
+            control,
+            stop_requests,
+            home_lock: self.home_lock,
             addr: std::sync::Mutex::new(addr),
             rebinder,
             tailnet,
@@ -750,6 +792,10 @@ impl App {
 }
 
 pub struct RunningServer {
+    /// Before the lock, as fields are dropped in order. `None`: it could not be opened.
+    control: Option<control::ControlSocket>,
+    stop_requests: control::StopRequests,
+    home_lock: Arc<home_lock::HomeLock>,
     addr: std::sync::Mutex<SocketAddr>,
     rebinder: listener::RebindHandle,
     tailnet: Arc<tailnet::Tailnet>,
@@ -855,9 +901,18 @@ impl RunningServer {
         self.state.tailnet_status.subscribe()
     }
 
+    /// See [`App::stop_requests`].
+    pub fn stop_requests(&self) -> control::StopRequests {
+        self.stop_requests.clone()
+    }
+
     /// Closes every RPC socket, stops listening, and ends every provider process. Bounded: a
     /// request or an effect that does not finish cannot keep the providers running.
     pub async fn shutdown(self) {
+        let home_lock = self.home_lock;
+        if let Err(error) = home_lock.stopping() {
+            tracing::warn!(%error, "writing the home's lock");
+        }
         let processes = self.orchestrator.inner.providers.processes().clone();
         if tokio::time::timeout(SHUTDOWN_WAIT, self.tailnet.set(None))
             .await
@@ -891,6 +946,9 @@ impl RunningServer {
         }
         // Whatever is left: probes and one-shot calls in flight, and stragglers of the above.
         processes.shutdown().await;
+        drop(self.control);
+        // Only now may the next server have the home.
+        drop(home_lock);
     }
 
     pub fn orchestrator(&self) -> &Orchestrator {
@@ -920,6 +978,12 @@ impl RunningServer {
     pub async fn wait(self) {
         let _ = self.task.await;
     }
+}
+
+pub(crate) fn process_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn is_loopback_host(host: &str) -> bool {
