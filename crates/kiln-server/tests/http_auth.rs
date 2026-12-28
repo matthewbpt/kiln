@@ -289,10 +289,11 @@ async fn tokens_and_environment_id_survive_a_restart() {
         .await
         .unwrap();
 
-    let restarted = support::serve(harness.home.path(), |_| {}).await;
+    let http = harness.http.clone();
+    let home = harness.stop().await;
+    let restarted = support::serve(home.path(), |_| {}).await;
     let base = format!("http://{}", restarted.local_addr());
-    let after: Value = harness
-        .http
+    let after: Value = http
         .get(format!("{base}/.well-known/t3/environment"))
         .send()
         .await
@@ -301,8 +302,7 @@ async fn tokens_and_environment_id_survive_a_restart() {
         .await
         .unwrap();
     assert_eq!(after["environmentId"], before["environmentId"]);
-    let ticket = harness
-        .http
+    let ticket = http
         .post(format!("{base}/api/auth/websocket-ticket/rpc"))
         .bearer_auth(&token)
         .send()

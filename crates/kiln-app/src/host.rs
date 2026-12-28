@@ -503,7 +503,7 @@ async fn settle(
     })
 }
 
-/// How long another server of this home, which may be starting too, has to answer.
+/// How long another server of this home has to answer, if it is starting, or to end, if stopping.
 const HOLDER_WAIT: Duration = Duration::from_secs(30);
 /// How long a server that says it listens may refuse connections, as it does for a moment while
 /// it switches network access.

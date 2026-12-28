@@ -774,7 +774,6 @@ impl App {
 }
 
 pub struct RunningServer {
-    /// Dropped last by [`RunningServer::shutdown`], when nothing of the server runs any more.
     home_lock: Arc<home_lock::HomeLock>,
     addr: std::sync::Mutex<SocketAddr>,
     rebinder: listener::RebindHandle,
@@ -884,7 +883,10 @@ impl RunningServer {
     /// Closes every RPC socket, stops listening, and ends every provider process. Bounded: a
     /// request or an effect that does not finish cannot keep the providers running.
     pub async fn shutdown(self) {
-        let _home_lock = self.home_lock;
+        let home_lock = self.home_lock;
+        if let Err(error) = home_lock.stopping() {
+            tracing::warn!(%error, "writing the home's lock");
+        }
         let processes = self.orchestrator.inner.providers.processes().clone();
         if tokio::time::timeout(SHUTDOWN_WAIT, self.tailnet.set(None))
             .await
@@ -918,6 +920,8 @@ impl RunningServer {
         }
         // Whatever is left: probes and one-shot calls in flight, and stragglers of the above.
         processes.shutdown().await;
+        // Only now may the next server have the home.
+        drop(home_lock);
     }
 
     pub fn orchestrator(&self) -> &Orchestrator {

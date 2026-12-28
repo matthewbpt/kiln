@@ -270,11 +270,12 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// How long a start waits to learn which server has the home, when that one is starting too.
-const HOLDER_WAIT: Duration = Duration::from_secs(10);
+/// How long a start waits for a server that has the home but is itself starting or stopping.
+/// Longer than a shutdown takes.
+const HOLDER_WAIT: Duration = Duration::from_secs(30);
 
 /// [`App::open`], except that a home in use is only refused once the other server says where it
-/// listens, so that the message can. One that goes away meanwhile leaves the home to this one.
+/// listens, so that the message can. One that was stopping leaves the home to this one.
 async fn open(options: ServerOptions) -> anyhow::Result<App> {
     let deadline = tokio::time::Instant::now() + HOLDER_WAIT;
     loop {
@@ -282,10 +283,10 @@ async fn open(options: ServerOptions) -> anyhow::Result<App> {
             Ok(app) => return Ok(app),
             Err(error) => error,
         };
-        let starting = error
+        let unsettled = error
             .downcast_ref::<HomeInUse>()
             .is_some_and(|in_use| in_use.holder.and_then(|holder| holder.port).is_none());
-        if !starting || tokio::time::Instant::now() >= deadline {
+        if !unsettled || tokio::time::Instant::now() >= deadline {
             return Err(error);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

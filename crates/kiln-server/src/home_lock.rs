@@ -16,7 +16,7 @@ pub const LOCK_FILE: &str = "server.lock";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Holder {
     pub pid: u32,
-    /// `None` until it listens.
+    /// `None` until it listens, and again once it is stopping.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
 }
@@ -39,7 +39,7 @@ impl std::fmt::Display for HomeInUse {
                 port: Some(port),
             }) => write!(f, "the server with process ID {pid} on port {port}"),
             Some(Holder { pid, port: None }) => {
-                write!(f, "the server with process ID {pid} (still starting)")
+                write!(f, "the server with process ID {pid} (starting or stopping)")
             }
             None => write!(f, "another server"),
         }
@@ -95,6 +95,12 @@ impl HomeLock {
     /// Tells other starts where this server listens.
     pub fn listening_on(&self, port: u16) -> std::io::Result<()> {
         self.write(Some(port))
+    }
+
+    /// Tells other starts that this server is ending: they wait for the home rather than look for
+    /// it on its port.
+    pub fn stopping(&self) -> std::io::Result<()> {
+        self.write(None)
     }
 
     fn write(&self, port: Option<u16>) -> std::io::Result<()> {
