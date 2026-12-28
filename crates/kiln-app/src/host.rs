@@ -54,6 +54,8 @@ pub struct HostStatus {
     pub hosting: Hosting,
     /// The server is a process of its own that this app, or an earlier one, started.
     pub started_by_app: bool,
+    /// It stops when this app quits, however that quits ([`SeparateServer::stop_on_quit`]).
+    pub stops_on_quit: bool,
     pub environment_id: String,
     pub port: u16,
     /// What the server is doing now, not what is saved.
@@ -181,6 +183,9 @@ impl ServerControl {
         let mut status = HostStatus {
             hosting: Hosting::Stopped,
             started_by_app: false,
+            stops_on_quit: started
+                .as_ref()
+                .is_some_and(DetachedServer::ends_with_starter),
             environment_id,
             port: options.port,
             exposure,

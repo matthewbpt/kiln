@@ -130,6 +130,8 @@ pub struct Preferences {
     pub workspaces: WorkspacePreferences,
     /// Settings → Usage: its metric, period and hidden providers.
     pub usage_page: UsagePagePreferences,
+    /// Quit no longer says that the server goes on ("Don't show again").
+    pub quit_notice_dismissed: bool,
 }
 
 /// A named group of projects in this client.
@@ -264,6 +266,7 @@ impl Preferences {
             "activeWorkspace": self.workspaces.active,
             "projectWorkspaces": self.workspaces.assignments,
             "usagePage": self.usage_page.to_json(),
+            "quitNoticeDismissed": self.quit_notice_dismissed,
         })
     }
 
@@ -332,6 +335,7 @@ impl Preferences {
                 .unwrap_or_default(),
             workspaces: WorkspacePreferences::from_json(value),
             usage_page: UsagePagePreferences::from_json(&value["usagePage"]),
+            quit_notice_dismissed: value["quitNoticeDismissed"].as_bool().unwrap_or_default(),
         }
     }
 
@@ -406,6 +410,7 @@ mod tests {
                 metric: crate::model::usage_page::UsageMetric::Tokens,
                 ..Default::default()
             },
+            quit_notice_dismissed: true,
         };
         assert_eq!(Preferences::from_json(&prefs.to_json()), prefs);
 

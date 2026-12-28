@@ -53,6 +53,7 @@ fn sample(kind: Kind, environment: &str, value: u16) -> Update {
         Kind::NetworkAccess => Update::NetworkAccessChanged(Box::new(NetworkAccess {
             hosting: network::Hosting::Embedded,
             started_by_app: false,
+            stops_on_quit: false,
             port: value,
             remote_access: false,
             switching: false,

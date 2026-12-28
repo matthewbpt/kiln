@@ -274,6 +274,7 @@ fn main() {
                     if let Some(appearance) = theme::forced_appearance() {
                         theme::apply(appearance, cx);
                     }
+                    kiln_app::ui::install_quit(&workspace, window.window_handle(), cx);
                     workspace
                 },
             )
