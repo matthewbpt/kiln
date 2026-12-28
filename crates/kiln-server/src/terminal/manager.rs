@@ -417,6 +417,23 @@ impl TerminalManager {
         })
     }
 
+    /// The commands that run in shells, by name.
+    pub fn running_commands(&self) -> Vec<String> {
+        let state = self.lock();
+        let mut commands: Vec<String> = state
+            .sessions
+            .values()
+            .filter(|session| session.running() && session.agent.is_none())
+            .filter(|session| {
+                let foreground = session.process.as_ref().and_then(Pty::foreground_group);
+                foreground.is_some_and(|group| Some(group) != session.pid)
+            })
+            .map(Session::label)
+            .collect();
+        commands.sort();
+        commands
+    }
+
     /// `subscribeTerminalMetadata`.
     pub fn subscribe_metadata(&self) -> MetadataSubscription {
         let state = self.lock();

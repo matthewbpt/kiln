@@ -128,6 +128,19 @@ pub fn in_use(home: &Path) -> std::io::Result<Option<HomeInUse>> {
     }
 }
 
+/// Whether the last server of `home` ended without shutting down: it crashed, or was killed. One
+/// that shut down empties the file. `false` while a server runs, and after the next one's start.
+pub fn ended_abruptly(home: &Path) -> std::io::Result<bool> {
+    if in_use(home)?.is_some() {
+        return Ok(false);
+    }
+    match std::fs::metadata(home.join(LOCK_FILE)) {
+        Ok(file) => Ok(file.len() > 0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn read_holder(file: &mut File) -> std::io::Result<Option<Holder>> {
     let mut text = String::new();
     file.read_to_string(&mut text)?;
@@ -139,7 +152,10 @@ fn read_holder(file: &mut File) -> std::io::Result<Option<Holder>> {
 
 impl Drop for HomeLock {
     fn drop(&mut self) {
-        let _ = self.0.set_len(0);
+        // A server that panics has not shut down: see [`ended_abruptly`].
+        if !std::thread::panicking() {
+            let _ = self.0.set_len(0);
+        }
         // Closing the file would not do: a child between fork and exec has a copy of it.
         let _ = self.0.unlock();
     }

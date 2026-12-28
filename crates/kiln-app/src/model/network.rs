@@ -56,6 +56,49 @@ pub struct PendingPairing {
     pub expires_at: DateTime<Utc>,
 }
 
+/// What the user can have the app do to this computer's server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+/// The process that runs this computer's server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerProcess {
+    pub pid: u32,
+    /// `None`: a server from before it said.
+    pub version: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+}
+
+/// This computer's server as something that runs, and ends.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalServer {
+    /// `None`: none runs, or it could not be told which.
+    pub process: Option<ServerProcess>,
+    /// What the app is doing to it.
+    pub action: Option<ServerAction>,
+    /// It ended without being stopped; [`NetworkAccess::notice`] says how.
+    pub crashed: bool,
+    /// The app can start one, as a process of its own.
+    pub can_start: bool,
+    /// The log of a server that an app started.
+    pub log: Option<std::path::PathBuf>,
+}
+
+impl LocalServer {
+    /// What stays true when another server, or none, takes this one's place.
+    pub fn next(&self) -> LocalServer {
+        LocalServer {
+            action: self.action,
+            can_start: self.can_start,
+            ..LocalServer::default()
+        }
+    }
+}
+
 /// What Settings shows about this computer's server.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetworkAccess {
@@ -79,6 +122,8 @@ pub struct NetworkAccess {
     pub devices_error: Option<String>,
     /// Built-in Tailscale; `None` when this build has no Tailscale built in.
     pub tailscale: Option<BuiltInTailscale>,
+    /// Its process, for the Server section.
+    pub server: LocalServer,
 }
 
 /// The server as its own device on the tailnet (Kiln-only).
@@ -163,14 +208,6 @@ impl NetworkAccess {
     /// The app may stop the server: a process of its own that an app started, not the user.
     pub fn can_stop(&self) -> bool {
         self.hosting == Hosting::Attached && self.started_by_app
-    }
-
-    /// Why this computer's server is not running, when it should be.
-    pub fn server_problem(&self) -> Option<&str> {
-        match self.hosting {
-            Hosting::Stopped => self.notice.as_deref(),
-            _ => None,
-        }
     }
 
     /// The address a pairing link is made for when none is picked: the first beyond this

@@ -4,6 +4,7 @@ mod support;
 
 use std::time::{Duration, Instant};
 
+use kiln_server::home_lock;
 use kiln_server::runtime_state::RuntimeState;
 use support::process::{DEADLINE, Server, serve};
 
@@ -48,6 +49,48 @@ fn a_killed_server_leaves_its_home_usable() {
     drop(first);
     let mut next = serve(home.path());
     next.listening(home.path());
+}
+
+/// How an app tells a crash from a stop when the server is not its child.
+#[test]
+fn only_a_server_that_did_not_shut_down_ended_abruptly() {
+    let home = tempfile::tempdir().unwrap();
+    let ended_abruptly = || home_lock::ended_abruptly(home.path()).unwrap();
+    assert!(!ended_abruptly(), "none ran yet");
+
+    let mut stopped = serve(home.path());
+    let pid = stopped.listening(home.path()).pid;
+    assert!(!ended_abruptly(), "it runs");
+    // SAFETY: signals the server this test started.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    assert!(stopped.exit_status().success());
+    assert!(!ended_abruptly(), "it was stopped");
+
+    let mut killed = serve(home.path());
+    killed.listening(home.path());
+    // `kill -9`.
+    drop(killed);
+    assert!(ended_abruptly());
+
+    let mut next = serve(home.path());
+    next.listening(home.path());
+    assert!(!ended_abruptly(), "the next one runs");
+}
+
+/// For Settings: its version, and since when.
+#[test]
+fn a_running_server_says_what_it_is() {
+    let home = tempfile::tempdir().unwrap();
+    let before = chrono::Utc::now();
+    let mut server = serve(home.path());
+    let state = server.listening(home.path());
+
+    assert_eq!(
+        state.server_version.as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    let started = state.started_at.unwrap();
+    assert!(started >= before && started <= chrono::Utc::now());
 }
 
 #[test]

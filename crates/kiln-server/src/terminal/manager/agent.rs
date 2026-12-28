@@ -249,6 +249,15 @@ impl TerminalManager {
         })
     }
 
+    /// How many threads' programs run.
+    pub fn running_agents(&self) -> usize {
+        let state = self.lock();
+        let sessions = state.sessions.values();
+        sessions
+            .filter(|session| session.agent.is_some() && session.running())
+            .count()
+    }
+
     /// Starts to end the thread's program, if it runs, and returns. Its terminal stays, showing
     /// the last output, and [`AgentRun::exited`] says when the program is gone.
     pub fn stop_agent(&self, thread_id: &str) {

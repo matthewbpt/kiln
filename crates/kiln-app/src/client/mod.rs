@@ -2544,6 +2544,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::SetRemoteAccess { .. }
         | Command::StopServer
         | Command::SetBuiltInTailscale { .. }
+        | Command::ControlServer { .. }
         | Command::SetTailscaleHostname { .. }
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }
@@ -2889,6 +2890,7 @@ impl Backend for ClientBackend {
             | Command::SetRemoteAccess { .. }
             | Command::StopServer
             | Command::SetBuiltInTailscale { .. }
+            | Command::ControlServer { .. }
             | Command::SetTailscaleHostname { .. }
             | Command::CreatePairingLink { .. }
             | Command::RevokeDevice { .. }

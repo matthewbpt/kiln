@@ -63,6 +63,7 @@ fn sample(kind: Kind, environment: &str, value: u16) -> Update {
             pending: Vec::new(),
             devices_error: None,
             tailscale: None,
+            server: Default::default(),
         })),
         Kind::LinkedEnvironments => Update::LinkedEnvironmentsSetting(on),
         Kind::LimitRecovery => Update::LimitRecoverySettings(LimitRecoverySettings {

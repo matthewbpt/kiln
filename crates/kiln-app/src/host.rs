@@ -10,6 +10,8 @@
 //! With [`HostOptions::separate`] the server is a process of its own instead
 //! ([`kiln_server::detached`]), which goes on when the app quits.
 
+mod lifecycle;
+
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -22,6 +24,7 @@ use kiln_server::home_lock::{self, Holder, HomeInUse, HomeLock, LockError};
 use kiln_server::{App, RunningServer, ServerOptions, environment, runtime_state, stop};
 use tokio::sync::watch;
 
+use crate::model::network::{LocalServer, ServerProcess};
 use crate::network::{self, DesktopSettings, Endpoint, Exposure, PortProbe};
 
 /// Built-in Tailscale as the app shows it.
@@ -66,6 +69,8 @@ pub struct HostStatus {
     /// Network access is being switched.
     pub switching: bool,
     pub tailscale: TailnetDevice,
+    /// Its process, and what is happening to it.
+    pub server: LocalServer,
 }
 
 impl HostStatus {
@@ -117,11 +122,15 @@ impl SeparateServer {
 
 pub struct ServerControl {
     home: PathBuf,
+    /// What the server was started with, to start it again.
+    options: HostOptions,
     status: watch::Sender<HostStatus>,
     /// Serializes switches and holds the in-process server.
     running: tokio::sync::Mutex<Option<RunningServer>>,
-    /// The process this app started, if the server is one.
-    started: Option<DetachedServer>,
+    /// The process this app started last, if the server is one.
+    started: std::sync::Mutex<Option<Arc<DetachedServer>>>,
+    /// Held while the server is started or stopped as a process of its own.
+    changing: tokio::sync::Mutex<()>,
     tailscale: std::sync::Mutex<Vec<std::net::Ipv4Addr>>,
 }
 
@@ -193,6 +202,10 @@ impl ServerControl {
             endpoints: Vec::new(),
             switching: false,
             tailscale: tailscale_state,
+            server: LocalServer {
+                can_start: options.separate.is_some(),
+                ..LocalServer::default()
+            },
         };
         let mut server = None;
         match settled {
@@ -200,42 +213,20 @@ impl ServerControl {
                 status.hosting = Hosting::Embedded;
                 status.port = running.local_addr().port();
                 status.notice = notice;
+                status.server.process = Some(ServerProcess {
+                    pid: std::process::id(),
+                    version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                    started_at: Some(chrono::Utc::now()),
+                });
                 server = Some(*running);
             }
-            Settled::Attached(port) => {
-                status.hosting = Hosting::Attached;
-                status.port = port;
-                status.exposure = attached_exposure(&options.home, port);
-                status.tailscale = attached_tailnet(&options.home, port);
-                status.started_by_app = attached_to_an_apps(&options.home, port);
-                status.notice = (!status.started_by_app).then(|| {
-                    format!(
-                        "Using the kiln-server already running on port {port}. Network access is \
-                         set by how that server was started (`--host`)."
-                    )
-                });
-            }
-            Settled::Separate { port, notice } => {
-                status.hosting = Hosting::Attached;
-                status.started_by_app = true;
-                status.port = port;
-                status.exposure = attached_exposure(&options.home, port);
-                status.tailscale = attached_tailnet(&options.home, port);
-                status.notice = notice;
-            }
-            Settled::Stopped(reason) => status.notice = Some(reason),
+            settled => settled.show(&mut status, &options.home),
         }
-        Ok(Self::finish(
-            options.home,
-            status,
-            server,
-            started,
-            tailscale,
-        ))
+        Ok(Self::finish(options, status, server, started, tailscale))
     }
 
     fn finish(
-        home: PathBuf,
+        options: HostOptions,
         mut status: HostStatus,
         server: Option<RunningServer>,
         started: Option<DetachedServer>,
@@ -244,15 +235,21 @@ impl ServerControl {
         status.endpoints = endpoints(&status, &tailscale);
         let tailnet = server.as_ref().map(RunningServer::tailnet_status);
         let (status, _) = watch::channel(status);
+        let separate = server.is_none();
         let control = Arc::new(ServerControl {
-            home,
+            home: options.home.clone(),
+            options,
             status,
             running: tokio::sync::Mutex::new(server),
-            started,
+            started: std::sync::Mutex::new(started.map(Arc::new)),
+            changing: tokio::sync::Mutex::new(()),
             tailscale: std::sync::Mutex::new(tailscale),
         });
         if let Some(tailnet) = tailnet {
             tokio::spawn(follow_tailnet(Arc::downgrade(&control), tailnet));
+        }
+        if separate {
+            tokio::spawn(lifecycle::follow(Arc::downgrade(&control)));
         }
         control
     }
@@ -475,6 +472,8 @@ impl ServerControl {
         self.status.send_modify(|status| {
             status.hosting = Hosting::Stopped;
             status.notice = None;
+            status.server.process = None;
+            status.server.crashed = false;
             status.tailscale.status = None;
             status.endpoints = Vec::new();
         });
@@ -488,7 +487,8 @@ impl ServerControl {
         if let Some(server) = running.take() {
             server.shutdown().await;
         }
-        if let Some(started) = &self.started
+        let started = self.started.lock().unwrap().clone();
+        if let Some(started) = started
             && started.ends_with_starter()
             && !started.end().await
         {
@@ -607,6 +607,31 @@ enum Settled {
     },
     /// Nowhere, and why.
     Stopped(String),
+}
+
+impl Settled {
+    /// Puts a server that is a process of its own, or none, into the status.
+    fn show(self, status: &mut HostStatus, home: &std::path::Path) {
+        match self {
+            // Shown by who holds it.
+            Settled::Embedded { .. } => {}
+            Settled::Attached(port) => status.attach(home, port),
+            Settled::Separate { port, notice } => {
+                status.attach(home, port);
+                status.started_by_app = true;
+                status.notice = notice;
+            }
+            Settled::Stopped(reason) => {
+                let log = detached::log_file(home);
+                status.hosting = Hosting::Stopped;
+                status.notice = Some(reason);
+                status.server = LocalServer {
+                    log: log.exists().then_some(log),
+                    ..status.server.next()
+                };
+            }
+        }
+    }
 }
 
 /// Uses the server of this home on the usual port, or starts one: there, or on a free port when

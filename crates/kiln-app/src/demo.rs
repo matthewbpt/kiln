@@ -1179,6 +1179,7 @@ impl Backend for DemoBackend {
             | Command::SetRemoteAccess { .. }
             | Command::StopServer
             | Command::SetBuiltInTailscale { .. }
+            | Command::ControlServer { .. }
             | Command::SetTailscaleHostname { .. }
             | Command::CreatePairingLink { .. }
             | Command::RevokeDevice { .. }
