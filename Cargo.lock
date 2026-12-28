@@ -4482,6 +4482,7 @@ dependencies = [
  "futures",
  "iana-time-zone",
  "kiln-protocol",
+ "kiln-providers",
  "kiln-server",
  "rand 0.9.5",
  "reqwest",
