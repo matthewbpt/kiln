@@ -1,6 +1,7 @@
 //! Stopping, starting and restarting the server that runs as a process of its own, and noticing
 //! when it ends or another one takes the home.
 
+use std::os::unix::process::ExitStatusExt as _;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -186,7 +187,11 @@ impl ServerControl {
             if let Ok(Ok(exit)) = exit
                 && let Some(status) = *exit
             {
-                return (!status.success()).then(|| format!("it ended with {status}"));
+                return (!status.success()).then(|| match status.signal() {
+                    // "signal: 9 (SIGKILL)"
+                    Some(_) => format!("it was ended by {}", status.to_string().replace(':', "")),
+                    None => format!("it ended with {status}"),
+                });
             }
         }
         // An earlier app started it, so nobody here is told how it ended.

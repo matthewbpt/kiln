@@ -8,8 +8,8 @@ use super::manage::{Confirmation, ConfirmedAction, plural};
 use super::network::{Hosting, NetworkAccess, ServerAction};
 
 /// What becomes of the terminals, in Settings and before a stop.
-pub const TERMINALS: &str = "Ordinary terminals end for good. Terminal threads' CLIs reopen in the same conversation \
-     when the server is back, without text that was typed but not sent.";
+pub const TERMINALS: &str = "Ordinary terminals end for good when the server stops. Terminal threads' CLIs reopen in the same conversation \
+     when it is back, without text that was typed but not sent.";
 
 impl ServerAction {
     fn under_way(self) -> &'static str {

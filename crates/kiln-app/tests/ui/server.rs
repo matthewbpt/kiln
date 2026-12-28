@@ -193,7 +193,7 @@ fn a_stopped_server_can_be_started_from_settings_and_the_sidebar(cx: &mut TestAp
 
 #[gpui_kit::test]
 fn a_crash_is_reported_with_its_reason_a_restart_and_the_log(cx: &mut TestAppContext) {
-    let reason = "The server crashed: it ended with signal: 9 (SIGKILL).";
+    let reason = "The server crashed: it was ended by signal 9 (SIGKILL).";
     let mut crashed = not_running();
     crashed.server.crashed = true;
     crashed.notice = Some(reason.into());

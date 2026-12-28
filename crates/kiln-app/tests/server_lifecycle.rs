@@ -246,7 +246,7 @@ async fn a_killed_server_is_reported_as_crashed_and_can_be_restarted() {
     assert!(crashed.server.crashed);
     let notice = crashed.notice.unwrap();
     assert!(notice.contains("crashed"), "{notice}");
-    assert!(notice.contains("SIGKILL"), "{notice}");
+    assert!(notice.contains("ended by signal 9 (SIGKILL)"), "{notice}");
     let log = crashed.server.log.unwrap();
     assert!(log.exists());
 

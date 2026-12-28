@@ -222,13 +222,11 @@ impl Workspace {
                 ),
                 None => d
                     .child(note(
-                        "The server reads your login shell's environment, such as `PATH`, when it \
+                        "The server reads your login shell's environment, such as PATH, when it \
                          starts. Restart it to pick up changes."
                             .into(),
                     ))
-                    .child(note(
-                        format!("When the server stops or restarts: {TERMINALS}").into(),
-                    ))
+                    .child(note(TERMINALS.into()))
                     .child(note(
                         "A stopped server starts again with the app's next launch.".into(),
                     )),

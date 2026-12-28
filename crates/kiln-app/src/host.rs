@@ -468,6 +468,7 @@ impl ServerControl {
             status.hosting = Hosting::Stopped;
             status.notice = None;
             status.server.process = None;
+            status.server.crashed = false;
             status.tailscale.status = None;
             status.endpoints = Vec::new();
         });
