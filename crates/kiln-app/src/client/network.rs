@@ -70,6 +70,7 @@ pub fn view(status: &HostStatus, access: Option<&AccessState>) -> NetworkAccess 
             host::Hosting::Attached => Hosting::Attached,
             host::Hosting::Stopped => Hosting::Stopped,
         },
+        started_by_app: status.started_by_app,
         port: status.port,
         remote_access: status.exposure.is_remote(),
         switching: status.switching,

@@ -279,6 +279,10 @@ impl Workspace {
                     "Only this computer can connect."
                 }
             ),
+            Hosting::Attached if network.started_by_app => format!(
+                "This computer's server runs on port {}, apart from the app.",
+                network.port
+            ),
             Hosting::Attached => format!(
                 "A kiln-server on port {} is running this computer's server.",
                 network.port
@@ -292,6 +296,9 @@ impl Workspace {
                 .to_owned()
         } else {
             match network.hosting {
+                Hosting::Attached if network.started_by_app => {
+                    "Can't be switched yet while the server runs apart from the app.".to_owned()
+                }
                 Hosting::Attached => {
                     "Set by how kiln-server was started (`--host 0.0.0.0` or `--host 127.0.0.1`)."
                         .to_owned()

@@ -346,6 +346,7 @@ async fn switching_network_access_moves_the_listener_without_a_restart_and_remem
         exposure: None,
         session_env: None,
         tailnet_launcher: None,
+        separate: None,
     })
     .await
     .unwrap();
@@ -403,6 +404,7 @@ async fn switching_network_access_moves_the_listener_without_a_restart_and_remem
         exposure: None,
         session_env: None,
         tailnet_launcher: None,
+        separate: None,
     })
     .await
     .unwrap();
@@ -477,6 +479,7 @@ async fn a_port_held_by_something_else_falls_back_to_a_free_port_and_says_so() {
         exposure: None,
         session_env: None,
         tailnet_launcher: None,
+        separate: None,
     })
     .await
     .unwrap();
@@ -600,6 +603,7 @@ async fn built_in_tailscale_switches_without_a_restart_and_is_remembered() {
             exposure: None,
             session_env: None,
             tailnet_launcher: Some(launcher),
+            separate: None,
         })
     };
     let host = start(launcher.clone()).await.unwrap();
@@ -695,6 +699,7 @@ async fn an_attached_kiln_server_shows_its_tailnet_device_read_only() {
         exposure: None,
         session_env: None,
         tailnet_launcher: None,
+        separate: None,
     })
     .await
     .unwrap();
@@ -728,6 +733,7 @@ async fn the_tailnet_device_is_named_after_the_machine_and_can_be_renamed() {
         exposure: None,
         session_env: None,
         tailnet_launcher: Some(launcher.clone()),
+        separate: None,
     })
     .await
     .unwrap();

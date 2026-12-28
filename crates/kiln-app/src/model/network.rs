@@ -60,6 +60,8 @@ pub struct PendingPairing {
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetworkAccess {
     pub hosting: Hosting,
+    /// The server is a process of its own that this app, or an earlier one, started.
+    pub started_by_app: bool,
     pub port: u16,
     /// Whether devices on the network (not just this computer) can connect now.
     pub remote_access: bool,
@@ -149,6 +151,14 @@ impl NetworkAccess {
     /// Network access can be switched here only when this app runs the server.
     pub fn can_toggle(&self) -> bool {
         self.hosting == Hosting::Embedded && !self.switching
+    }
+
+    /// Why this computer's server is not running, when it should be.
+    pub fn server_problem(&self) -> Option<&str> {
+        match self.hosting {
+            Hosting::Stopped => self.notice.as_deref(),
+            _ => None,
+        }
     }
 
     /// The address a pairing link is made for when none is picked: the first beyond this

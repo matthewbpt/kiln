@@ -21,6 +21,7 @@ mod branch_names;
 mod capability_models;
 pub mod cli;
 pub mod control;
+pub mod detached;
 pub mod editor;
 #[cfg(test)]
 mod effect_result_tests;
@@ -169,6 +170,9 @@ pub struct ServerOptions {
     pub version: String,
     /// Environment label; defaults to the host name.
     pub label: Option<String>,
+    /// The desktop app started this server as a process of its own; said in
+    /// `server-runtime.json`.
+    pub started_by_app: bool,
     /// Interval of the unsolicited `Pong` heartbeat on RPC sockets.
     pub heartbeat_interval: Duration,
     /// Which provider instances the server offers.
@@ -229,6 +233,7 @@ impl ServerOptions {
             port: DEFAULT_PORT,
             version: env!("CARGO_PKG_VERSION").into(),
             label: None,
+            started_by_app: false,
             heartbeat_interval: Duration::from_secs(20),
             providers: ProviderSetup::Detect,
             effect_workers: 4,
@@ -325,6 +330,19 @@ impl ServerState {
     }
 }
 
+/// Locks `home` for a server, refusing real T3 Code's. Fails with a [`home_lock::HomeInUse`] in the
+/// error when a server runs on it.
+pub(crate) fn lock_home(home: &std::path::Path) -> anyhow::Result<home_lock::HomeLock> {
+    if let Some(user_home) = std::env::home_dir() {
+        home::refuse_t3_home(home, &user_home).map_err(anyhow::Error::msg)?;
+    }
+    match home_lock::HomeLock::acquire(home) {
+        Ok(lock) => Ok(lock),
+        Err(home_lock::LockError::InUse(in_use)) => Err(in_use.into()),
+        Err(error) => Err(error).with_context(|| format!("in {}", home.display())),
+    }
+}
+
 /// A server that has loaded its home directory but is not listening yet.
 pub struct App {
     /// Shared with whoever ends the providers after the server is gone; see [`App::home_lock`].
@@ -348,17 +366,17 @@ impl App {
     /// Fails with a [`home_lock::HomeInUse`] in the error, having changed nothing, when another
     /// server runs on the home.
     pub fn open(options: ServerOptions) -> anyhow::Result<App> {
-        if let Some(user_home) = std::env::home_dir() {
-            home::refuse_t3_home(&options.home, &user_home).map_err(anyhow::Error::msg)?;
-        }
         // Before anything else: all that follows belongs to the one server of this home.
-        let home_lock = Arc::new(match home_lock::HomeLock::acquire(&options.home) {
-            Ok(lock) => lock,
-            Err(home_lock::LockError::InUse(in_use)) => return Err(in_use.into()),
-            Err(error) => {
-                return Err(error).with_context(|| format!("in {}", options.home.display()));
-            }
-        });
+        let home_lock = lock_home(&options.home)?;
+        App::open_locked(options, home_lock)
+    }
+
+    /// [`App::open`], for a caller that has locked `options.home`.
+    pub(crate) fn open_locked(
+        options: ServerOptions,
+        home_lock: home_lock::HomeLock,
+    ) -> anyhow::Result<App> {
+        let home_lock = Arc::new(home_lock);
         let environment_id = environment::load_or_create_environment_id(&options.home)
             .with_context(|| format!("reading environment id in {}", options.home.display()))?;
         let label = options
@@ -446,6 +464,7 @@ impl App {
                 host: options.host.clone(),
                 port: options.port,
                 pid: std::process::id(),
+                started_by_app: options.started_by_app,
                 tailscale: None,
             }),
             tailnet_status: watch::channel(None).0,

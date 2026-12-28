@@ -68,7 +68,8 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .px_2()
-            .pb_2();
+            .pb_2()
+            .children(self.render_server_problem(&tokens));
 
         // The machine headers carry the connection state; the other layouts only say so when a
         // machine is not reachable.
@@ -743,6 +744,26 @@ impl Workspace {
             row.context_menu(project_group_menu(entity, members))
                 .into_any_element()
         }
+    }
+
+    /// Why this computer's server is not running: without it the list lacks this machine.
+    fn render_server_problem(&self, tokens: &Tokens) -> Option<impl IntoElement + use<>> {
+        let reason = self.state.network_access()?.server_problem()?.to_owned();
+        Some(
+            div()
+                .id("server-problem")
+                .test_support()
+                .role(gpui::Role::Alert)
+                .aria_label(reason.clone())
+                .flex_none()
+                .my_2()
+                .p_2()
+                .rounded_md()
+                .text_xs()
+                .bg(tokens.warning_surface)
+                .text_color(tokens.warning_foreground)
+                .child(reason),
+        )
     }
 
     /// The Working or Settled shelf: a header with the count, and the rows when open (or the

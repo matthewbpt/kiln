@@ -13,6 +13,14 @@ pub struct RuntimeState {
     pub host: String,
     pub port: u16,
     pub pid: u32,
+    /// The desktop app started it, as a process of its own, so apps may control it. Any other
+    /// server is its user's.
+    #[serde(
+        default,
+        rename = "startedByApp",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub started_by_app: bool,
     /// The server's own tailnet device (built-in Tailscale), when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<kiln_tailnet::Status>,

@@ -1,0 +1,208 @@
+//! `kiln --separate-server`: how the app finds, starts and leaves a server of its own process.
+
+#[path = "support/separate.rs"]
+mod separate;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kiln_app::host::{HostOptions, HostStatus, Hosting, ServerControl};
+use kiln_app::launch::{LaunchOptions, launch};
+use kiln_server::{App, ServerOptions, detached, home_lock};
+use separate::StopsServer;
+
+async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(60), wait)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+/// No provider: this is about the server alone.
+fn options(home: &Path, stop_on_quit: bool) -> HostOptions {
+    let off = serde_json::json!({"enabled": false});
+    let settings = serde_json::json!({"providers": {
+        "claudeAgent": off, "codex": off, "antigravity": off, "vibe": off,
+    }});
+    std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+    HostOptions {
+        home: home.to_path_buf(),
+        port: 0,
+        exposure: None,
+        session_env: None,
+        tailnet_launcher: None,
+        separate: Some(separate::server(stop_on_quit)),
+    }
+}
+
+async fn start(options: HostOptions) -> Arc<ServerControl> {
+    within("the start", ServerControl::start(options))
+        .await
+        .unwrap()
+}
+
+fn runs(status: &HostStatus) {
+    assert_eq!(status.hosting, Hosting::Attached, "{:?}", status.notice);
+    assert!(status.started_by_app);
+    assert_eq!(status.notice, None);
+}
+
+fn holder(home: &Path) -> Option<u32> {
+    let in_use = home_lock::in_use(home).unwrap()?;
+    in_use.holder.map(|holder| holder.pid)
+}
+
+#[tokio::test]
+async fn quitting_leaves_the_server_running_and_the_next_start_uses_it() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let first = start(options(home.path(), false)).await;
+    runs(&first.status());
+    let server = holder(home.path()).unwrap();
+    assert_ne!(server, std::process::id());
+
+    first.shutdown().await;
+    drop(first);
+
+    let second = start(options(home.path(), true)).await;
+    runs(&second.status());
+    assert_eq!(holder(home.path()), Some(server));
+
+    // It is to stop the server it started, and it started none.
+    second.shutdown().await;
+    drop(second);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(holder(home.path()), Some(server));
+}
+
+#[tokio::test]
+async fn an_app_that_is_to_stop_its_server_leaves_none_behind() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let host = start(options(home.path(), true)).await;
+    runs(&host.status());
+
+    within("the stop", host.shutdown()).await;
+
+    assert_eq!(home_lock::in_use(home.path()).unwrap(), None);
+}
+
+#[tokio::test]
+async fn the_users_own_server_is_used_and_never_stopped() {
+    let home = tempfile::tempdir().unwrap();
+    let options = options(home.path(), true);
+    let mut server_options = ServerOptions::new(home.path().to_path_buf());
+    server_options.host = "127.0.0.1".into();
+    server_options.port = 0;
+    let app = App::open(server_options).unwrap();
+    let registry = app.default_registry();
+    let server = app.serve(registry).await.unwrap();
+
+    let host = start(options).await;
+    let status = host.status();
+    assert_eq!(status.hosting, Hosting::Attached, "{:?}", status.notice);
+    assert!(!status.started_by_app);
+    assert_eq!(status.port, server.local_addr().port());
+    host.shutdown().await;
+
+    let mut asked = server.stop_requests();
+    let asked = tokio::time::timeout(Duration::from_millis(300), asked.requested()).await;
+    assert!(asked.is_err(), "the app stopped it");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_apps_started_at_the_same_moment_share_one_server() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let (one, two) = tokio::join!(
+        start(options(home.path(), false)),
+        start(options(home.path(), false))
+    );
+    let (a, b) = (one.status(), two.status());
+    runs(&a);
+    runs(&b);
+    assert_eq!(a.port, b.port);
+}
+
+/// A port that is taken is no reason to fail.
+#[tokio::test]
+async fn a_usual_port_that_is_taken_gives_way_to_a_free_one() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut options = options(home.path(), false);
+    options.port = taken.local_addr().unwrap().port();
+    let usual = options.port;
+    // Accepts, so that the app sees something there at once.
+    tokio::spawn(async move { while taken.accept().await.is_ok() {} });
+
+    let status = start(options).await.status();
+
+    assert_eq!(status.hosting, Hosting::Attached, "{:?}", status.notice);
+    assert_ne!(status.port, usual);
+    let notice = status.notice.unwrap();
+    assert!(
+        notice.contains(&format!("Port {usual} is used")),
+        "{notice}"
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_start_is_reported_with_its_reason_and_its_log() {
+    let home = tempfile::tempdir().unwrap();
+    let options = options(home.path(), false);
+    // The database can't be opened.
+    std::fs::create_dir(home.path().join("state.sqlite")).unwrap();
+
+    let host = start(options).await;
+
+    let status = host.status();
+    assert_eq!(status.hosting, Hosting::Stopped);
+    let notice = status.notice.unwrap();
+    assert!(
+        notice.contains("opening the orchestration store"),
+        "{notice}"
+    );
+    let log = detached::log_file(home.path());
+    assert!(notice.contains(&log.display().to_string()), "{notice}");
+    let logged = std::fs::read_to_string(log).unwrap();
+    assert!(
+        logged.contains("opening the orchestration store"),
+        "{logged}"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_server_program_is_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let mut options = options(home.path(), false);
+    options.separate.as_mut().unwrap().program = "/nowhere/kiln-server".into();
+
+    let status = start(options).await.status();
+
+    assert_eq!(status.hosting, Hosting::Stopped);
+    let notice = status.notice.unwrap();
+    assert!(notice.contains("/nowhere/kiln-server"), "{notice}");
+}
+
+#[tokio::test]
+async fn without_a_server_of_its_own_the_app_starts_none() {
+    let home = tempfile::tempdir().unwrap();
+    let mut options = LaunchOptions::new(home.path().to_path_buf());
+    options.port = 0;
+    options.embedded = false;
+    options.separate = Some(separate::server(false));
+
+    let app = within(
+        "the launch",
+        launch(tokio::runtime::Handle::current(), options),
+    )
+    .await
+    .unwrap();
+
+    assert!(app.host.is_none());
+    assert_eq!(home_lock::in_use(home.path()).unwrap(), None);
+    assert!(!detached::log_file(home.path()).exists());
+    app.shutdown().await;
+}

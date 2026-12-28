@@ -6,14 +6,19 @@
 //! `desktop-settings.json`); switching moves the listener on the same port without restarting
 //! anything else. Built-in Tailscale (Kiln-only) is a second switch: the server also becomes its
 //! own device on the tailnet, again without a restart.
+//!
+//! With [`HostOptions::separate`] the server is a process of its own instead
+//! ([`kiln_server::detached`]), which goes on when the app quits.
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use kiln_server::home_lock::{HomeInUse, HomeLock, LockError};
+use kiln_server::detached::{self, DetachedServer, StartOptions};
+use kiln_server::home_lock::{self, HomeInUse, HomeLock, LockError};
 use kiln_server::{App, RunningServer, ServerOptions, environment, runtime_state};
 use tokio::sync::watch;
 
@@ -37,7 +42,8 @@ pub struct TailnetDevice {
 pub enum Hosting {
     /// In this process.
     Embedded,
-    /// By another process (`kiln-server serve`) of the same home, which this app uses.
+    /// By another process of the same home, which this app uses: the server an app started
+    /// ([`HostStatus::started_by_app`]), or the user's own `kiln-server serve`.
     Attached,
     /// Not running; see [`HostStatus::notice`].
     Stopped,
@@ -46,6 +52,8 @@ pub enum Hosting {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostStatus {
     pub hosting: Hosting,
+    /// The server is a process of its own that this app, or an earlier one, started.
+    pub started_by_app: bool,
     pub environment_id: String,
     pub port: u16,
     /// What the server is doing now, not what is saved.
@@ -78,6 +86,31 @@ pub struct HostOptions {
     pub session_env: Option<kiln_server::import::sessions::SessionEnv>,
     /// What starts the tailnet device (tests); `None`: Tailscale built into this build.
     pub tailnet_launcher: Option<Arc<dyn kiln_tailnet::Launcher>>,
+    /// Run the server as a process of its own. `None`: in this process.
+    pub separate: Option<SeparateServer>,
+}
+
+/// How to start a server that outlives the app.
+#[derive(Debug, Clone)]
+pub struct SeparateServer {
+    /// `kiln-server`.
+    pub program: PathBuf,
+    /// This app's environment as it was before it took the login shell's: the server reads that
+    /// itself, afresh at each start. `None`: this process's.
+    pub env: Option<Vec<(OsString, OsString)>>,
+    /// Stop the server when this app ends, if this app started it.
+    pub stop_on_quit: bool,
+}
+
+impl SeparateServer {
+    /// The `kiln-server` beside this program, as a build leaves it.
+    pub fn beside_this_program() -> std::io::Result<SeparateServer> {
+        Ok(SeparateServer {
+            program: std::env::current_exe()?.with_file_name("kiln-server"),
+            env: None,
+            stop_on_quit: false,
+        })
+    }
 }
 
 pub struct ServerControl {
@@ -85,6 +118,8 @@ pub struct ServerControl {
     status: watch::Sender<HostStatus>,
     /// Serializes switches and holds the in-process server.
     running: tokio::sync::Mutex<Option<RunningServer>>,
+    /// The process this app started, if the server is one.
+    started: Option<DetachedServer>,
     tailscale: std::sync::Mutex<Vec<std::net::Ipv4Addr>>,
 }
 
@@ -117,7 +152,18 @@ impl ServerControl {
             .await
             .unwrap_or_default();
 
+        let mut started = None;
         let settled = loop {
+            if let Some(separate) = &options.separate {
+                let start = SeparateStart {
+                    options: &options,
+                    separate,
+                    exposure,
+                    environment_id: &environment_id,
+                    tailscale_hostname: embedded.tailscale.as_ref().map(|t| t.hostname.clone()),
+                };
+                break start.settle(&mut started).await;
+            }
             let error = match settle(&options, exposure, &environment_id, &embedded).await {
                 Ok(settled) => break settled,
                 Err(error) => error,
@@ -134,6 +180,7 @@ impl ServerControl {
 
         let mut status = HostStatus {
             hosting: Hosting::Stopped,
+            started_by_app: false,
             environment_id,
             port: options.port,
             exposure,
@@ -155,20 +202,38 @@ impl ServerControl {
                 status.port = port;
                 status.exposure = attached_exposure(&options.home, port);
                 status.tailscale = attached_tailnet(&options.home, port);
-                status.notice = Some(format!(
-                    "Using the kiln-server already running on port {port}. Network access is set \
-                     by how that server was started (`--host`)."
-                ));
+                status.started_by_app = attached_to_an_apps(&options.home, port);
+                status.notice = (!status.started_by_app).then(|| {
+                    format!(
+                        "Using the kiln-server already running on port {port}. Network access is \
+                         set by how that server was started (`--host`)."
+                    )
+                });
+            }
+            Settled::Separate { port, notice } => {
+                status.hosting = Hosting::Attached;
+                status.started_by_app = true;
+                status.port = port;
+                status.exposure = attached_exposure(&options.home, port);
+                status.tailscale = attached_tailnet(&options.home, port);
+                status.notice = notice;
             }
             Settled::Stopped(reason) => status.notice = Some(reason),
         }
-        Ok(Self::finish(options.home, status, server, tailscale))
+        Ok(Self::finish(
+            options.home,
+            status,
+            server,
+            started,
+            tailscale,
+        ))
     }
 
     fn finish(
         home: PathBuf,
         mut status: HostStatus,
         server: Option<RunningServer>,
+        started: Option<DetachedServer>,
         tailscale: Vec<std::net::Ipv4Addr>,
     ) -> Arc<ServerControl> {
         status.endpoints = endpoints(&status, &tailscale);
@@ -178,6 +243,7 @@ impl ServerControl {
             home,
             status,
             running: tokio::sync::Mutex::new(server),
+            started,
             tailscale: std::sync::Mutex::new(tailscale),
         });
         if let Some(tailnet) = tailnet {
@@ -235,6 +301,9 @@ impl ServerControl {
         let before = self.status();
         let server = match (&before.hosting, running.as_ref()) {
             (Hosting::Embedded, Some(server)) => server,
+            (Hosting::Attached, _) if before.started_by_app => {
+                return Err(SEPARATE_IS_FIXED.to_owned());
+            }
             (Hosting::Attached, _) => {
                 return Err(
                     "This server is run by kiln-server, not by the app: restart it with `--host 0.0.0.0` \
@@ -307,8 +376,10 @@ impl ServerControl {
         &self,
         running: Option<&'a RunningServer>,
     ) -> Result<&'a RunningServer, String> {
-        match (self.status().hosting, running) {
+        let status = self.status();
+        match (status.hosting, running) {
             (Hosting::Embedded, Some(server)) => Ok(server),
+            (Hosting::Attached, _) if status.started_by_app => Err(SEPARATE_IS_FIXED.to_owned()),
             (Hosting::Attached, _) => Err(
                 "This server is run by kiln-server, not by the app: start it with `--tailscale` \
                  (and `--tailscale-hostname`) to put it on your tailnet."
@@ -365,13 +436,28 @@ impl ServerControl {
         }
     }
 
-    /// Stops the in-process server (if any) and its providers. A second call waits for the first.
+    /// Stops the in-process server (if any) and its providers, or the separate one that this app
+    /// started and is to stop. Any other goes on. A second call waits for the first.
     pub async fn shutdown(&self) {
         let mut running = self.running.lock().await;
         if let Some(server) = running.take() {
             server.shutdown().await;
         }
+        if let Some(started) = &self.started
+            && started.ends_with_starter()
+            && !started.end().await
+        {
+            tracing::error!(pid = started.pid(), "the server did not stop");
+        }
     }
+}
+
+const SEPARATE_IS_FIXED: &str = "The server runs as a process of its own (`--separate-server`), \
+     where this can't be switched yet. The saved setting applies when it starts.";
+
+/// Whether the server on `port` is one that an app started.
+fn attached_to_an_apps(home: &std::path::Path, port: u16) -> bool {
+    runtime_state::read(home).is_some_and(|state| state.port == port && state.started_by_app)
 }
 
 /// An attached `kiln-server`'s tailnet device, from its runtime file: shown, not switchable here.
@@ -468,6 +554,12 @@ enum Settled {
     },
     /// Another process runs it, on this port.
     Attached(u16),
+    /// The process that this app has just started, on this port.
+    Separate {
+        port: u16,
+        /// Why it is not on the usual port.
+        notice: Option<String>,
+    },
     /// Nowhere, and why.
     Stopped(String),
 }
@@ -491,10 +583,7 @@ async fn settle(
         PortProbe::Occupied { what } => {
             return Ok(Settled::Embedded {
                 running: Box::new(start(0).await?),
-                notice: Some(format!(
-                    "Port {port} is used by {what}, so this app's server listens on a free port instead. \
-                     Devices paired with the usual port need re-pairing."
-                )),
+                notice: Some(port_is_used(port, &what)),
             });
         }
         PortProbe::Free => {}
@@ -516,6 +605,125 @@ async fn settle(
         running: Box::new(running),
         notice,
     })
+}
+
+fn port_is_used(port: u16, what: &str) -> String {
+    format!(
+        "Port {port} is used by {what}, so this app's server listens on a free port instead. \
+         Devices paired with the usual port need re-pairing."
+    )
+}
+
+/// How long a server that this app started has to answer. It asks the login shell for its
+/// environment first, which alone may take most of a minute.
+const START_WAIT: Duration = Duration::from_secs(90);
+
+/// Finds this home's server, or starts one in a process of its own.
+struct SeparateStart<'a> {
+    options: &'a HostOptions,
+    separate: &'a SeparateServer,
+    exposure: Exposure,
+    environment_id: &'a str,
+    tailscale_hostname: Option<String>,
+}
+
+impl SeparateStart<'_> {
+    /// `started` gets the process this app started, also when that does not answer.
+    async fn settle(&self, started: &mut Option<DetachedServer>) -> Settled {
+        let usual = self.options.port;
+        let mut lost_the_port = false;
+        loop {
+            match home_lock::in_use(&self.options.home) {
+                Ok(None) => {}
+                Ok(Some(in_use)) => match find_holder(in_use, self.environment_id).await {
+                    Found::Server(port) => return Settled::Attached(port),
+                    Found::Gone => continue,
+                    Found::Unreachable(reason) => return Settled::Stopped(reason),
+                },
+                Err(error) => return self.failed(&format!("reading its lock: {error}")),
+            }
+            let probe = match usual {
+                0 => PortProbe::Free,
+                port => network::probe_port(port, self.environment_id).await,
+            };
+            let (port, notice) = match probe {
+                PortProbe::OurServer => return Settled::Attached(usual),
+                PortProbe::Occupied { what } => (0, Some(port_is_used(usual, &what))),
+                PortProbe::Free => (usual, None),
+            };
+            let server = match self.start(port) {
+                Ok(server) => server,
+                Err(error) => {
+                    let program = self.separate.program.display();
+                    return self.failed(&format!("{program}: {error}"));
+                }
+            };
+            let answered = self.answer(&server).await;
+            let failure = server.failure();
+            let ended = server.exited().is_some();
+            if answered.is_some() || !ended {
+                *started = Some(server);
+            }
+            match answered {
+                Some(port) => return Settled::Separate { port, notice },
+                None if !ended => {
+                    let waited = START_WAIT.as_secs();
+                    return self.failed(&format!("it has not answered for {waited} seconds"));
+                }
+                None => {}
+            }
+            // Another app's server was first.
+            if matches!(home_lock::in_use(&self.options.home), Ok(Some(_))) {
+                continue;
+            }
+            // Something took the port between the probe and the start.
+            if port != 0
+                && !lost_the_port
+                && network::probe_port(port, self.environment_id).await != PortProbe::Free
+            {
+                lost_the_port = true;
+                continue;
+            }
+            return self.failed(&failure);
+        }
+    }
+
+    fn start(&self, port: u16) -> std::io::Result<DetachedServer> {
+        DetachedServer::start(&StartOptions {
+            program: self.separate.program.clone(),
+            home: self.options.home.clone(),
+            host: self.exposure.bind_host().into(),
+            port,
+            tailscale_hostname: self.tailscale_hostname.clone(),
+            env: self.separate.env.clone(),
+            ends_with_starter: self.separate.stop_on_quit,
+        })
+    }
+
+    /// The port `server` answers on, unless it ends or takes too long.
+    async fn answer(&self, server: &DetachedServer) -> Option<u16> {
+        let deadline = Instant::now() + START_WAIT;
+        while server.exited().is_none() && Instant::now() < deadline {
+            if let Some(state) = runtime_state::read(&self.options.home)
+                && state.pid == server.pid()
+                && network::probe_port(state.port, self.environment_id).await
+                    == PortProbe::OurServer
+            {
+                return Some(state.port);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        None
+    }
+
+    fn failed(&self, reason: &str) -> Settled {
+        let mut notice = format!("The server could not start: {reason}.");
+        let log = detached::log_file(&self.options.home);
+        if log.exists() {
+            notice.push_str(&format!(" Its log is {}.", log.display()));
+        }
+        Settled::Stopped(notice)
+    }
 }
 
 /// How long another server of this home has to answer, if it is starting, or to end, if stopping.

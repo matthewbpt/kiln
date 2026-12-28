@@ -21,6 +21,14 @@ Antigravity starts off until you switch it on. T3 clients connected to Kiln can 
 cargo run -p kiln-app --bin kiln
 ```
 
+The server runs inside the app and stops with it. With `--separate-server` (temporary: it will become
+the only way) the app starts the `kiln-server` beside it as a process of its own, which goes on
+working when the app quits or crashes; the next start of the app finds it. Build it too, with
+`cargo build -p kiln-server`. `kiln-server stop` stops it. Add `--stop-server-on-quit`, implied by
+`KILN_EXIT_AFTER`, to have the app stop a server that it started. That server reads your login
+shell's environment each time it starts and logs to `~/.kiln/logs/server.log` (the previous one's in
+`server.previous.log`).
+
 State lives in `~/.kiln` (or `$KILN_HOME`). A `~/.t3r` folder from before the rename is moved there
 on first start and a `~/.t3r` symlink left behind. The old `T3R_*` variables still work, with a
 warning. Generated worktree branches are named `kiln/<hex>`; set `"worktreeBranchPrefix"` in

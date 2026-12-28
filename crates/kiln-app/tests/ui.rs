@@ -1419,6 +1419,7 @@ fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut
     };
     let network = |remote_access: bool| NetworkAccess {
         hosting: Hosting::Embedded,
+        started_by_app: false,
         port: 3774,
         remote_access,
         switching: false,
@@ -1546,6 +1547,45 @@ fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut
     );
 }
 
+/// Seen without opening Settings.
+#[gpui_kit::test]
+fn a_server_that_could_not_start_is_reported_with_its_reason(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    use kiln_app::model::network::{Hosting, NetworkAccess};
+    let (window, _workspace, _, _, pushed) = open_sized(cx, size(px(1200.), px(800.)));
+    let reason =
+        "The server could not start: binding 127.0.0.1:3774. Its log is /k/logs/server.log.";
+    let network = |hosting: Hosting| NetworkAccess {
+        hosting,
+        started_by_app: false,
+        port: 3774,
+        remote_access: false,
+        switching: false,
+        notice: Some(reason.into()),
+        addresses: Vec::new(),
+        devices: Vec::new(),
+        pending: Vec::new(),
+        devices_error: None,
+        tailscale: None,
+    };
+    let tx = pushed.borrow().clone().unwrap();
+    // A notice about a server that runs belongs in Settings.
+    for (hosting, reported) in [(Hosting::Attached, false), (Hosting::Stopped, true)] {
+        tx.try_send(Update::NetworkAccessChanged(Box::new(network(hosting))))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let shown = window.try_find_by_label(reason);
+            assert_eq!(shown.is_some(), reported);
+            if let Some(shown) = shown {
+                assert_eq!(shown.role(), Some(gpui::Role::Alert));
+            }
+        })
+        .unwrap();
+    }
+}
+
 /// Built-in Tailscale (TSN1): its own switch in Sharing & access, a sign-in button while the
 /// device waits for a login, and its `ts.net` address listed first once it serves. The switch
 /// and the button are named for screen readers, and their accessible Click is `on_click`.
@@ -1562,6 +1602,7 @@ fn settings_show_built_in_tailscale_with_its_sign_in_link_and_address(cx: &mut T
     };
     let network = |state: TailnetState, enabled: bool| NetworkAccess {
         hosting: Hosting::Embedded,
+        started_by_app: false,
         port: 3774,
         remote_access: false,
         switching: false,

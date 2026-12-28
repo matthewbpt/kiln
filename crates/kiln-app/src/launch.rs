@@ -20,7 +20,7 @@ use kiln_server::{DEFAULT_PORT, EmbeddedOpenError};
 use tokio::runtime::Handle;
 
 use crate::client::ClientBackend;
-use crate::host::{HostOptions, Hosting, ServerControl};
+use crate::host::{HostOptions, Hosting, SeparateServer, ServerControl};
 use crate::network::Exposure;
 
 #[derive(Clone, Debug)]
@@ -38,6 +38,9 @@ pub struct LaunchOptions {
     pub pair: Option<String>,
     /// Where the session import looks for transcripts (tests); `None`: this computer's own.
     pub session_env: Option<kiln_server::import::sessions::SessionEnv>,
+    /// Run the app's server as a process of its own, which goes on when the app quits. `None`:
+    /// in this process.
+    pub separate: Option<SeparateServer>,
 }
 
 impl LaunchOptions {
@@ -49,12 +52,14 @@ impl LaunchOptions {
             exposure: None,
             pair: None,
             session_env: None,
+            separate: None,
         }
     }
 }
 
-/// The running backend and the server behind it. Dropping it leaves the server running until the
-/// process exits; [`Launch::shutdown`] stops it gracefully.
+/// The running backend and the server behind it. Dropping it leaves an in-process server running
+/// until the process exits; [`Launch::shutdown`] stops it gracefully. A separate server goes on
+/// after either, unless it is to [stop with the app](SeparateServer::stop_on_quit).
 pub struct Launch {
     pub backend: Arc<ClientBackend>,
     pub host: Option<Arc<ServerControl>>,
@@ -86,6 +91,7 @@ pub async fn launch(handle: Handle, options: LaunchOptions) -> anyhow::Result<La
             exposure: options.exposure,
             session_env: options.session_env.clone(),
             tailnet_launcher: None,
+            separate: options.separate.clone(),
         })
         .await
         {
