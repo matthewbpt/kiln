@@ -113,6 +113,9 @@ impl ServerControl {
         };
         let mut started = None;
         let settled = start.settle(&mut started).await;
+        let ends_with_app = started
+            .as_ref()
+            .is_some_and(super::DetachedServer::ends_with_starter);
         if let Some(started) = started {
             *self.started.lock().unwrap() = Some(Arc::new(started));
         }
@@ -123,6 +126,7 @@ impl ServerControl {
         let addresses = self.tailscale.lock().unwrap().clone();
         self.status.send_modify(|status| {
             settled.show(status, &self.home);
+            status.stops_on_quit = ends_with_app;
             status.endpoints = super::endpoints(status, &addresses);
         });
         failed.map_or(Ok(()), Err)
@@ -160,6 +164,8 @@ impl ServerControl {
             let addresses = self.tailscale.lock().unwrap().clone();
             self.change(&before, |status| {
                 status.attach(&self.home, port);
+                // Someone else started it.
+                status.stops_on_quit = false;
                 status.endpoints = super::endpoints(status, &addresses);
             });
         }

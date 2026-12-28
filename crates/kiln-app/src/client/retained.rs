@@ -391,6 +391,7 @@ fn classify(update: &Update) -> Class<'_> {
         | Update::TitleRegenerationNotice(_)
         | Update::PairingLinkCreated(_)
         | Update::ConfirmServerAction { .. }
+        | Update::ServerStopped(_)
         | Update::MachinesDiscovered(_)
         | Update::LinkEnvironmentFinished { .. }
         | Update::DraftWorktreesRead { .. }

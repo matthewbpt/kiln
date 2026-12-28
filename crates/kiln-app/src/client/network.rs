@@ -73,6 +73,7 @@ pub fn view(status: &HostStatus, access: Option<&AccessState>) -> NetworkAccess 
             host::Hosting::Stopped => Hosting::Stopped,
         },
         started_by_app: status.started_by_app,
+        stops_on_quit: status.stops_on_quit,
         port: status.port,
         remote_access: status.exposure.is_remote(),
         switching: status.switching,
@@ -136,6 +137,10 @@ impl ClientBackend {
                     if let Err(message) = host.perform(action).await {
                         shared.broadcast(Update::ActionFailed { message });
                     }
+                }
+                Command::StopServer => {
+                    let result = host.stop_server().await;
+                    shared.broadcast(Update::ServerStopped(result));
                 }
                 Command::SetBuiltInTailscale { enabled } => {
                     if let Err(message) = host.set_tailscale(enabled).await {

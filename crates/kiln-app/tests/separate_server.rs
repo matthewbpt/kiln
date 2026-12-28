@@ -7,8 +7,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kiln_app::backend::Backend as _;
 use kiln_app::host::{HostOptions, HostStatus, Hosting, ServerControl};
 use kiln_app::launch::{LaunchOptions, launch};
+use kiln_app::model::{Command, Update};
 use kiln_server::{App, ServerOptions, detached, home_lock};
 use separate::StopsServer;
 
@@ -264,4 +266,33 @@ async fn a_server_that_does_not_stop_is_reported() {
     let error = stopped.unwrap_err();
     assert!(error.contains("did not stop within 1 second"), "{error}");
     assert_eq!(host.status().hosting, Hosting::Attached);
+}
+
+/// What the window's Quit and Stop Server asks for, and waits for.
+#[tokio::test]
+async fn the_window_hears_once_the_server_has_stopped() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    // For its settings: no provider.
+    options(home.path(), false);
+    let mut options = LaunchOptions::new(home.path().to_path_buf());
+    options.port = 0;
+    options.separate = Some(separate::server(false));
+    let launching = launch(tokio::runtime::Handle::current(), options);
+    let app = within("the launch", launching).await.unwrap();
+    let updates = app.backend.subscribe();
+
+    app.backend.execute(Command::StopServer);
+
+    let answer = within("the answer", async {
+        loop {
+            if let Update::ServerStopped(result) = updates.recv().await.unwrap() {
+                return result;
+            }
+        }
+    })
+    .await;
+    assert_eq!(answer, Ok(()));
+    assert_eq!(home_lock::in_use(home.path()).unwrap(), None);
+    app.shutdown().await;
 }

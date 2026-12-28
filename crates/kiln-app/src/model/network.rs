@@ -105,6 +105,8 @@ pub struct NetworkAccess {
     pub hosting: Hosting,
     /// The server is a process of its own that this app, or an earlier one, started.
     pub started_by_app: bool,
+    /// It stops when this app quits.
+    pub stops_on_quit: bool,
     pub port: u16,
     /// Whether devices on the network (not just this computer) can connect now.
     pub remote_access: bool,
@@ -196,6 +198,16 @@ impl NetworkAccess {
     /// Network access can be switched here only when this app runs the server.
     pub fn can_toggle(&self) -> bool {
         self.hosting == Hosting::Embedded && !self.switching
+    }
+
+    /// The server goes on when this app quits.
+    pub fn outlives_the_app(&self) -> bool {
+        self.hosting == Hosting::Attached && !self.stops_on_quit
+    }
+
+    /// The app may stop the server: a process of its own that an app started, not the user.
+    pub fn can_stop(&self) -> bool {
+        self.hosting == Hosting::Attached && self.started_by_app
     }
 
     /// The address a pairing link is made for when none is picked: the first beyond this

@@ -361,3 +361,26 @@ async fn a_restart_asks_first_when_a_command_runs_and_not_when_nothing_does() {
     restart(true);
     status_where(&host, "the restart", replaced(pid(&idle))).await;
 }
+
+/// An app that is to stop its server on quitting leaves an earlier app's alone, until it has
+/// replaced that with its own.
+#[tokio::test]
+async fn a_restarted_server_is_this_apps_own() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    drop(open(home.path()).await);
+    let mut options = options(home.path());
+    options.separate.as_mut().unwrap().stop_on_quit = true;
+    let opened = launch(tokio::runtime::Handle::current(), options);
+    let app = within("the launch", opened).await.unwrap();
+    let host = app.host.clone().unwrap();
+    assert!(!host.status().stops_on_quit);
+
+    within("the restart", host.perform(ServerAction::Restart))
+        .await
+        .unwrap();
+    assert!(host.status().stops_on_quit);
+
+    within("the quit", app.shutdown()).await;
+    assert_eq!(home_lock::in_use(home.path()).unwrap(), None);
+}

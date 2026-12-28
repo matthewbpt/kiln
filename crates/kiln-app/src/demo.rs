@@ -1177,6 +1177,7 @@ impl Backend for DemoBackend {
             | Command::ReconnectEnvironment { .. }
             | Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
+            | Command::StopServer
             | Command::SetBuiltInTailscale { .. }
             | Command::ControlServer { .. }
             | Command::SetTailscaleHostname { .. }

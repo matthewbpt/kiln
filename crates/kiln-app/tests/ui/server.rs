@@ -10,6 +10,7 @@ fn running() -> NetworkAccess {
     NetworkAccess {
         hosting: Hosting::Attached,
         started_by_app: true,
+        stops_on_quit: false,
         port: 3774,
         remote_access: false,
         switching: false,
