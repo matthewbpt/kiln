@@ -152,7 +152,10 @@ fn read_holder(file: &mut File) -> std::io::Result<Option<Holder>> {
 
 impl Drop for HomeLock {
     fn drop(&mut self) {
-        let _ = self.0.set_len(0);
+        // A server that panics has not shut down: see [`ended_abruptly`].
+        if !std::thread::panicking() {
+            let _ = self.0.set_len(0);
+        }
         // Closing the file would not do: a child between fork and exec has a copy of it.
         let _ = self.0.unlock();
     }

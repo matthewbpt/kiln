@@ -13,10 +13,11 @@ use kiln_protocol::time::Timestamp;
 use url::Url;
 
 use crate::auth::{PairingOptions, issue_pairing_credential};
-use crate::control::{self, Reply, StopRequests};
+use crate::control::StopRequests;
 use crate::detached::{self, Startup};
-use crate::home_lock::{self, HomeInUse, HomeLock};
+use crate::home_lock::{HomeInUse, HomeLock};
 use crate::peer::PeerLinks;
+use crate::stop::{self, Stopped};
 use crate::{
     App, DEFAULT_PORT, ServerOptions, default_home, environment, process_alive, runtime_state,
 };
@@ -140,7 +141,7 @@ struct ServeArgs {
 #[derive(Args)]
 struct StopArgs {
     /// Seconds to wait for the server to stop.
-    #[arg(long, value_name = "SECONDS", default_value_t = SHUTDOWN_PATIENCE.as_secs())]
+    #[arg(long, value_name = "SECONDS", default_value_t = stop::PATIENCE.as_secs())]
     timeout: u64,
 }
 
@@ -345,58 +346,18 @@ async fn told_to_stop(signals: &mut StopSignals, asked: &mut [StopRequests]) {
     }
 }
 
-/// How long to wait for a server that is stopping: longer than a shutdown takes.
-const SHUTDOWN_PATIENCE: Duration = Duration::from_secs(30);
-
 /// `kiln-server stop`: stops the server of `home`, and what to say about it.
 async fn stop(home: &Path, patience: Duration) -> anyhow::Result<String> {
-    let shown = home.display();
-    let in_use =
-        || home_lock::in_use(home).with_context(|| format!("looking for the server of {shown}"));
-    let Some(found) = in_use()? else {
-        return Ok(format!("No server is running for {shown}."));
-    };
-    let mut pid = found.holder.map(|holder| holder.pid);
-    let stopped = async {
-        let mut asked = false;
-        // Until the lock is free, or another server's.
-        while let Some(now) = in_use()? {
-            let holder = now.holder.map(|holder| holder.pid);
-            if pid.is_some() && holder.is_some() && holder != pid {
-                break;
-            }
-            pid = pid.or(holder);
-            // No answer: it is still starting, or ending already.
-            if !asked && let Ok(reply) = control::request(home, &control::Request::Stop).await {
-                match reply {
-                    Reply::Stopping { pid: answered } => pid = Some(answered),
-                    Reply::Refused { reason } => anyhow::bail!("The server refused: {reason}."),
-                    Reply::Work(_) => anyhow::bail!("The server gave an unexpected answer."),
-                }
-                asked = true;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Ok(())
-    };
-    let in_time = tokio::time::timeout(patience, stopped).await;
-    let server = match pid {
-        Some(pid) => format!("the server of {shown} (process ID {pid})"),
-        None => format!("the server of {shown}"),
-    };
-    match in_time {
-        Ok(result) => result.map(|()| format!("Stopped {server}.")),
-        Err(_) => anyhow::bail!(
-            "{server} did not stop within {} seconds. It is still running.",
-            patience.as_secs()
-        ),
-    }
+    Ok(match stop::stop(home, patience).await? {
+        Stopped::NotRunning => format!("No server is running for {}.", home.display()),
+        Stopped::Was { pid } => format!("Stopped {}.", stop::describe(home, pid)),
+    })
 }
 
 /// [`App::open`], except that a home in use is only refused once the other server says where it
 /// listens, so that the message can. One that was stopping leaves the home to this one.
 async fn open(options: ServerOptions) -> anyhow::Result<App> {
-    let deadline = tokio::time::Instant::now() + SHUTDOWN_PATIENCE;
+    let deadline = tokio::time::Instant::now() + stop::PATIENCE;
     loop {
         let error = match App::open(options.clone()) {
             Ok(app) => return Ok(app),
@@ -419,7 +380,7 @@ fn unsettled(error: &anyhow::Error) -> bool {
 /// Locks the home as [`open`] does, before there is a runtime. Nothing has started, so a signal
 /// may simply end the process.
 pub(crate) fn wait_for_home(home: &Path) -> anyhow::Result<HomeLock> {
-    let deadline = std::time::Instant::now() + SHUTDOWN_PATIENCE;
+    let deadline = std::time::Instant::now() + stop::PATIENCE;
     loop {
         match crate::lock_home(home) {
             Err(error) if unsettled(&error) && std::time::Instant::now() < deadline => {
