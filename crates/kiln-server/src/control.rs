@@ -7,7 +7,9 @@
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -23,16 +25,46 @@ const STAGING: &str = ".control-new";
 pub enum Request {
     /// Stop as on SIGTERM. Asking again doesn't hurry it, unlike a second signal.
     Stop,
+    /// What stopping now would cut off.
+    Work,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Reply {
     /// The server with this process ID is stopping; its home's lock is free once it has.
-    Stopping { pid: u32 },
+    Stopping {
+        pid: u32,
+    },
+    Work(Work),
     /// Not done, and why.
-    Refused { reason: String },
+    Refused {
+        reason: String,
+    },
 }
+
+/// What a stop would cut off.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Work {
+    /// Threads with a turn that runs or is queued.
+    pub turns: usize,
+    /// Threads that wait for an approval or an answer.
+    pub waiting: usize,
+    /// Terminal threads whose CLI is open, also at its prompt.
+    pub agents: usize,
+    /// The commands that run in ordinary terminals, by name.
+    pub commands: Vec<String>,
+}
+
+impl Work {
+    pub fn is_empty(&self) -> bool {
+        *self == Work::default()
+    }
+}
+
+/// Finds out for [`Request::Work`].
+pub(crate) type AskWork = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<Work>> + Send + Sync>;
 
 /// Tells whoever runs the server that it was asked to stop over the socket.
 #[derive(Debug, Clone)]
@@ -57,7 +89,11 @@ pub(crate) struct ControlSocket {
 
 impl ControlSocket {
     /// Replaces whatever a crashed server left. The caller holds the home's lock.
-    pub fn listen(home: &Path, stop: watch::Sender<bool>) -> std::io::Result<ControlSocket> {
+    pub fn listen(
+        home: &Path,
+        stop: watch::Sender<bool>,
+        work: AskWork,
+    ) -> std::io::Result<ControlSocket> {
         let path = home.join(CONTROL_SOCKET);
         let listener = bind(home, &path)?;
         let task = tokio::spawn(async move {
@@ -66,7 +102,7 @@ impl ControlSocket {
                 tokio::select! {
                     accepted = listener.accept() => match accepted {
                         Ok((stream, _)) => {
-                            connections.spawn(answer(stream, own_uid(), stop.clone()));
+                            connections.spawn(answer(stream, own_uid(), stop.clone(), work.clone()));
                         }
                         Err(error) => {
                             tracing::warn!(%error, "accepting on the control socket");
@@ -153,7 +189,7 @@ fn own_uid() -> libc::uid_t {
 
 /// Answers one connection until it closes. Only `owner` is served: the file's permissions keep
 /// others out already, but they can be changed.
-async fn answer(stream: UnixStream, owner: libc::uid_t, stop: watch::Sender<bool>) {
+async fn answer(stream: UnixStream, owner: libc::uid_t, stop: watch::Sender<bool>, work: AskWork) {
     let allowed = stream.peer_cred().is_ok_and(|peer| peer.uid() == owner);
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -165,6 +201,12 @@ async fn answer(stream: UnixStream, owner: libc::uid_t, stop: watch::Sender<bool
             },
             Ok(Request::Stop) => Reply::Stopping {
                 pid: std::process::id(),
+            },
+            Ok(Request::Work) => match work().await {
+                Ok(work) => Reply::Work(work),
+                Err(error) => Reply::Refused {
+                    reason: format!("it could not tell what is running: {error:#}"),
+                },
             },
             Err(error) => Reply::Refused {
                 reason: format!("this server doesn't know the request: {error}"),
@@ -213,7 +255,8 @@ mod tests {
     async fn ask(line: &str, owner: libc::uid_t) -> (Reply, bool) {
         let (client, server) = UnixStream::pair().unwrap();
         let (stop, asked) = watch::channel(false);
-        tokio::spawn(answer(server, owner, stop));
+        let work: AskWork = Arc::new(|| Box::pin(async { Ok(Work::default()) }));
+        tokio::spawn(answer(server, owner, stop, work));
         let (reader, mut writer) = client.into_split();
         writer
             .write_all(format!("{line}\n").as_bytes())

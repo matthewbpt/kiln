@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const RUNTIME_STATE_FILE: &str = "server-runtime.json";
@@ -21,6 +22,15 @@ pub struct RuntimeState {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub started_by_app: bool,
+    /// `None`: from a build that did not say.
+    #[serde(
+        default,
+        rename = "serverVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub server_version: Option<String>,
+    #[serde(default, rename = "startedAt", skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
     /// The server's own tailnet device (built-in Tailscale), when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<kiln_tailnet::Status>,
