@@ -93,6 +93,20 @@ fn a_failed_commit_does_not_disturb_earlier_data() {
 }
 
 #[test]
+fn a_newer_builds_database_is_refused_and_can_be_told_beforehand() {
+    let t = common::open();
+    let path = t.dir.path().join("t3.sqlite");
+    assert!(!kiln_store::is_too_new(&t.dir.path().join("none.sqlite")).unwrap());
+    // Told while it is open, too.
+    assert!(!kiln_store::is_too_new(&path).unwrap());
+    let newer = rusqlite::Connection::open(&path).unwrap();
+    newer.pragma_update(None, "user_version", 9999).unwrap();
+    assert!(kiln_store::is_too_new(&path).unwrap());
+    let refused = Store::open(&path).unwrap_err().to_string();
+    assert!(refused.contains("newer than this build"), "{refused}");
+}
+
+#[test]
 fn data_survives_reopening_and_migrations_are_idempotent() {
     let t = common::open();
     let path = t.dir.path().join("t3.sqlite");

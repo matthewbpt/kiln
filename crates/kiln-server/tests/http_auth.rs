@@ -331,6 +331,21 @@ async fn browser_preflights_get_upstreams_wildcard_cors() {
     assert!(allowed.contains("dpop") && allowed.contains("x-t3-orchestration-protocol"));
 }
 
+/// T3's clients parse it, and compare it with their own.
+#[tokio::test]
+async fn t3_clients_see_a_plain_version() {
+    let harness = Harness::start().await;
+    let url = harness.url("/.well-known/t3/environment");
+    let descriptor = harness.http.get(url).send().await.unwrap();
+    let descriptor: Value = descriptor.json().await.unwrap();
+    let version = descriptor["serverVersion"].as_str().unwrap();
+    let parsed = semver::Version::parse(version).unwrap();
+    assert!(
+        parsed.pre.is_empty() && parsed.build.is_empty(),
+        "{version}"
+    );
+}
+
 #[tokio::test]
 async fn the_environment_descriptor_advertises_pull_request_watches() {
     let harness = Harness::start().await;

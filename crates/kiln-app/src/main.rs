@@ -19,6 +19,7 @@
 //!   --remote-access            allow network access for this run (not saved)
 //!   --local-only               loopback only for this run (not saved)
 //!   --pair <link>              pair with a server on startup (pairing link)
+//!   --version                  print the version and build, then exit
 //!   --install-desktop-entry    (Linux) install `kiln.desktop`, launching this binary, and the
 //!                              icons under $XDG_DATA_HOME (default ~/.local/share), then exit
 //! Env (the old `T3R_*` names still work for HOME, PORT, DEMO, APPEARANCE and
@@ -181,6 +182,13 @@ fn stop_on_signal(
 }
 
 fn main() {
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("kiln {}", kiln_build::Build::this());
+        return;
+    }
     if std::env::args()
         .skip(1)
         .any(|arg| arg == "--install-desktop-entry")

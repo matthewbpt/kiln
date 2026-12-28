@@ -2,6 +2,8 @@
 //! on, built-in Tailscale, the paired devices (with revoke), and the link that pairs another one.
 
 use chrono::{DateTime, Utc};
+use kiln_build::Build;
+use kiln_server::control::Work;
 
 /// How this computer's server runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +72,49 @@ pub struct ServerProcess {
     pub pid: u32,
     /// `None`: a server from before it said.
     pub version: Option<String>,
+    /// `None`: a server from before builds could be told apart.
+    pub build: Option<Build>,
     pub started_at: Option<DateTime<Utc>>,
+}
+
+/// How a server's build compares with this app's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Age {
+    Older,
+    /// Or of the very same moment. The app never replaces such a server by itself.
+    Newer,
+}
+
+/// What a restart of the server would cut off.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CutsOff {
+    #[default]
+    NotAskedYet,
+    /// The server can't tell, as those from before this could be asked.
+    Unknown,
+    Work(Work),
+}
+
+/// The server that runs is from another build than this app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtherBuild {
+    pub age: Age,
+    pub cuts_off: CutsOff,
+}
+
+impl OtherBuild {
+    /// `None`: `server` is of the app's own build, `app`.
+    pub fn of(server: Option<&Build>, app: &Build) -> Option<OtherBuild> {
+        let age = match server {
+            Some(server) if server == app => return None,
+            Some(server) if !app.is_newer_than(server) => Age::Newer,
+            _ => Age::Older,
+        };
+        Some(OtherBuild {
+            age,
+            cuts_off: CutsOff::default(),
+        })
+    }
 }
 
 /// This computer's server as something that runs, and ends.
@@ -84,11 +128,22 @@ pub struct LocalServer {
     pub crashed: bool,
     /// The app can start one, as a process of its own.
     pub can_start: bool,
+    /// The server that runs is not of this app's build.
+    pub other_build: Option<OtherBuild>,
+    /// Why this app's own server could not take over from the one that runs.
+    pub cant_restart: Option<String>,
     /// The log of a server that an app started.
     pub log: Option<std::path::PathBuf>,
 }
 
 impl LocalServer {
+    /// Its process has ended.
+    pub fn gone(&mut self) {
+        self.process = None;
+        self.other_build = None;
+        self.cant_restart = None;
+    }
+
     /// What stays true when another server, or none, takes this one's place.
     pub fn next(&self) -> LocalServer {
         LocalServer {

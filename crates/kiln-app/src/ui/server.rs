@@ -6,6 +6,7 @@ use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use kiln_build::Build;
 use kiln_server::control::Work;
 
 use super::Workspace;
@@ -99,6 +100,55 @@ impl Workspace {
         )
     }
 
+    /// That the server is from an older or newer build than this app, and the way out. `ids`: for
+    /// the text and the button.
+    pub(super) fn render_build_notice(
+        &self,
+        ids: [&'static str; 2],
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let network = self.state.network_access()?;
+        let notice = network.build_notice()?;
+        let text = SharedString::from(notice.text);
+        let busy = network.server.action.is_some();
+        Some(
+            div()
+                .flex_none()
+                .my_2()
+                .p_2()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_2()
+                .rounded_md()
+                .text_xs()
+                .bg(tokens.warning_surface)
+                .text_color(tokens.warning_foreground)
+                .child(
+                    div()
+                        .id(ids[0])
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(text.clone())
+                        .child(text),
+                )
+                .when(notice.restart, |d| {
+                    d.child(
+                        Button::new(ids[1])
+                            .primary()
+                            .small()
+                            .label("Restart now")
+                            .accessibility_label("Restart the server now")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.control_server(ServerAction::Restart)
+                            })),
+                    )
+                }),
+        )
+    }
+
     pub(super) fn settings_server(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = *cx.tokens();
         let Some(network) = self.state.network_access().cloned() else {
@@ -132,6 +182,7 @@ impl Workspace {
         ));
         if let Some(process) = &network.server.process {
             let version = process.version.clone();
+            let build = process.build.as_ref().map(Build::identity);
             let up = process
                 .started_at
                 .map(|since| uptime(since, chrono::Utc::now()));
@@ -142,21 +193,25 @@ impl Workspace {
                     "Version",
                     version.unwrap_or_else(unknown),
                 ))
+                .child(fact("server-build", "Build", build.unwrap_or_else(unknown)))
                 .child(fact("server-uptime", "Uptime", up.unwrap_or_else(unknown)))
                 .child(fact("server-pid", "Process ID", process.pid.to_string()))
                 .child(fact("server-port", "Port", network.port.to_string()));
         }
+        facts = facts.child(fact("app-build", "This app", Build::this().to_string()));
 
         let out_of_reach = network.server_out_of_reach();
         let busy = network.server.action.is_some();
         let running = network.server.process.is_some();
+        let cant_restart = network.server.cant_restart.is_some();
         let control = |id, label, name, action| {
+            let blocked = action == ServerAction::Restart && cant_restart;
             Button::new(id)
                 .outline()
                 .small()
                 .label(label)
                 .accessibility_label(name)
-                .disabled(busy || out_of_reach.is_some())
+                .disabled(busy || blocked || out_of_reach.is_some())
                 .on_click(cx.listener(move |this, _, _, _| this.control_server(action)))
         };
         let buttons = div()
@@ -210,6 +265,14 @@ impl Workspace {
                             .child(reason.to_owned())
                     }),
             )
+            .children(self.render_build_notice(
+                [
+                    "settings-server-build-notice",
+                    "settings-server-build-restart",
+                ],
+                &tokens,
+                cx,
+            ))
             .child(facts)
             .child(buttons)
             .map(|d| match out_of_reach {

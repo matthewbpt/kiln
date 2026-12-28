@@ -77,7 +77,7 @@ fn only_a_server_that_did_not_shut_down_ended_abruptly() {
     assert!(!ended_abruptly(), "the next one runs");
 }
 
-/// For Settings: its version, and since when.
+/// For Settings: its version and build, and since when.
 #[test]
 fn a_running_server_says_what_it_is() {
     let home = tempfile::tempdir().unwrap();
@@ -89,6 +89,7 @@ fn a_running_server_says_what_it_is() {
         state.server_version.as_deref(),
         Some(env!("CARGO_PKG_VERSION"))
     );
+    assert_eq!(state.build.as_ref(), Some(kiln_build::Build::this()));
     let started = state.started_at.unwrap();
     assert!(started >= before && started <= chrono::Utc::now());
 }

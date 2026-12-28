@@ -11,8 +11,9 @@ use std::time::Duration;
 use kiln_app::backend::Backend as _;
 use kiln_app::host::{HostStatus, Hosting, ServerControl};
 use kiln_app::launch::{Launch, LaunchOptions, launch};
-use kiln_app::model::network::ServerAction;
+use kiln_app::model::network::{Age, CutsOff, OtherBuild, ServerAction};
 use kiln_app::model::{Command, ConnectionState, Update};
+use kiln_build::Build;
 use kiln_client::connection::WsConnector;
 use kiln_client::credentials::MemoryCredentialStore;
 use kiln_client::pairing::{ClientIdentity, PairingTarget};
@@ -20,7 +21,7 @@ use kiln_client::registry::EnvironmentRegistry;
 use kiln_client::supervisor::{self, BackoffPolicy};
 use kiln_client::terminal::{LaunchOptions as Shell, TerminalRef};
 use kiln_server::auth::{PairingOptions, issue_pairing_credential};
-use kiln_server::{App, ServerOptions, detached, home_lock};
+use kiln_server::{App, ServerOptions, detached, home_lock, runtime_state};
 use separate::StopsServer;
 
 async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
@@ -222,6 +223,7 @@ async fn a_stop_and_a_start_elsewhere_show_in_the_app() {
     let started = status_where(&host, "the start", |s| s.hosting == Hosting::Attached).await;
     assert_eq!(started.port, server.local_addr().port());
     assert!(!started.started_by_app);
+    assert_eq!(age(&started), None);
     local_is(&updates, true).await;
 
     // It is the user's now.
@@ -383,4 +385,126 @@ async fn a_restarted_server_is_this_apps_own() {
 
     within("the quit", app.shutdown()).await;
     assert_eq!(home_lock::in_use(home.path()).unwrap(), None);
+}
+
+#[test]
+fn the_app_and_its_server_print_the_same_build() {
+    let version = |program: &Path| {
+        let output = std::process::Command::new(program)
+            .arg("--version")
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let build = Build::this();
+    let app = Path::new(env!("CARGO_BIN_EXE_kiln"));
+    assert_eq!(version(app), format!("kiln {build}\n"));
+    let server = separate::server(false).program;
+    assert_eq!(version(&server), format!("kiln-server {build}\n"));
+}
+
+/// Has the running server say it is of `build`; `None`: as one from before builds were told apart.
+fn pretend_the_server_is(home: &Path, build: Option<Build>) {
+    let mut state = runtime_state::read(home).unwrap();
+    state.build = build;
+    runtime_state::write(home, &state).unwrap();
+}
+
+fn built(days_from_now: i64) -> Build {
+    let mut build = Build::this().clone();
+    build.built_at += chrono::Duration::days(days_from_now);
+    build
+}
+
+fn age(status: &HostStatus) -> Option<Age> {
+    status.server.other_build.as_ref().map(|other| other.age)
+}
+
+#[tokio::test]
+async fn an_older_server_is_noticed_and_a_restart_replaces_it_with_the_apps_own() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let (app, host) = open(home.path()).await;
+    let own = host.status();
+    assert_eq!(age(&own), None);
+    let process = own.server.process.unwrap();
+    assert_eq!(process.build.as_ref(), Some(Build::this()));
+    drop((app, host));
+
+    for older in [Some(built(-1)), None] {
+        pretend_the_server_is(home.path(), older.clone());
+        let (_app, host) = open(home.path()).await;
+        let found = host.status();
+        assert_eq!(age(&found), Some(Age::Older));
+        assert_eq!(found.server.process.as_ref().unwrap().build, older);
+        assert_eq!(found.server.cant_restart, None);
+
+        within("the restart", host.perform(ServerAction::Restart))
+            .await
+            .unwrap();
+
+        let after = host.status();
+        assert_ne!(pid(&after), pid(&found));
+        let process = after.server.process.as_ref().unwrap();
+        assert_eq!(process.build.as_ref(), Some(Build::this()));
+        assert_eq!(age(&after), None);
+    }
+}
+
+#[tokio::test]
+async fn what_a_restart_of_an_older_server_would_cut_off_is_followed() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    drop(open(home.path()).await);
+    pretend_the_server_is(home.path(), None);
+    let (_app, host) = open(home.path()).await;
+    let cuts_off = |accept: fn(&[String]) -> bool| {
+        move |status: &HostStatus| {
+            matches!(
+                &status.server.other_build,
+                Some(OtherBuild { cuts_off: CutsOff::Work(work), .. }) if accept(&work.commands)
+            )
+        }
+    };
+    let idle = status_where(&host, "an idle server", cuts_off(|c| c.is_empty())).await;
+
+    let device = device(home.path(), idle.port).await;
+    device_is_ready(&device, &idle.environment_id).await;
+    let client = device.get(&idle.environment_id).unwrap();
+    let terminals = client.terminals().unwrap();
+    let terminal = TerminalRef::new("thread-1", "term-1");
+    let shell = Shell::in_dir(home.path().display().to_string()).size(80, 24);
+    terminals.open(&terminal, &shell).await.unwrap();
+    terminals.write(&terminal, "sleep 60\n").await.unwrap();
+    status_where(&host, "the command", cuts_off(|c| c == ["sleep"])).await;
+
+    terminals.write(&terminal, "\u{3}").await.unwrap();
+    status_where(&host, "its end", cuts_off(|c| c.is_empty())).await;
+}
+
+#[tokio::test]
+async fn an_older_app_says_so_and_does_not_restart_a_server_whose_database_it_cannot_open() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    drop(open(home.path()).await);
+    pretend_the_server_is(home.path(), Some(built(1)));
+    let (app, host) = open(home.path()).await;
+    let found = host.status();
+    assert_eq!(age(&found), Some(Age::Newer));
+    assert_eq!(found.server.cant_restart, None);
+    drop((app, host));
+
+    // As the newer build's migrations leave it.
+    let database = rusqlite::Connection::open(home.path().join("state.sqlite")).unwrap();
+    database.pragma_update(None, "user_version", 9999).unwrap();
+    drop(database);
+    let (_app, host) = open(home.path()).await;
+    let found = host.status();
+    let reason = found.server.cant_restart.clone().unwrap();
+    assert!(reason.contains("newer build"), "{reason}");
+
+    let refused = host.perform(ServerAction::Restart).await.unwrap_err();
+    assert_eq!(refused, reason);
+    assert_eq!(pid(&host.status()), pid(&found), "it still runs");
+    assert!(home_lock::in_use(home.path()).unwrap().is_some());
 }

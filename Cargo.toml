@@ -39,6 +39,7 @@ portable-pty = "0.9"
 async-channel = "2"
 async-trait = "0.1"
 libc = "0.2"
+semver = "1"
 # Server transport (SV1)
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.7", features = ["cors"] }

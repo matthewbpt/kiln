@@ -29,10 +29,15 @@ working when the app quits or crashes; the next start of the app finds it. Build
 shell's environment each time it starts and logs to `~/.kiln/logs/server.log` (the previous one's in
 `server.previous.log`).
 
-Settings → Server shows that server's state, version, uptime and process ID, with Restart, Stop and
-Open log. A restart keeps the port and the paired devices. It asks first when it would cut work off.
+Settings → Server shows that server's state, version, build, uptime and process ID, with Restart,
+Stop and Open log. A restart keeps the port and the paired devices. It asks first when it would cut work off.
 If the server crashes while the app is open, the sidebar says so and offers to restart it. A server
 you started yourself is shown too, but the app doesn't stop or restart it.
+
+After an update the app can find a server of an older build still running. The sidebar and Settings →
+Server then say so, name what a restart would cut off and offer *Restart now*, which starts the app's
+own server instead. They also say when the app is the older one. `kiln --version` and
+`kiln-server --version` print the build: version, git commit and build time.
 
 State lives in `~/.kiln` (or `$KILN_HOME`). A `~/.t3r` folder from before the rename is moved there
 on first start and a `~/.t3r` symlink left behind. The old `T3R_*` variables still work, with a

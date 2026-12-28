@@ -36,6 +36,7 @@ pub use resume::{
     THREAD_REPLAY_MAX_BYTES, THREAD_REPLAY_MAX_EVENTS, ThreadResume,
 };
 pub use scheduled_tasks::{RunCompletion, SaveScheduledTask, StoredScheduledTask, WebhookWrite};
+pub use schema::is_too_new;
 pub use search::{
     MESSAGE_CANDIDATE_LIMIT, MESSAGE_HIT_LIMIT, MESSAGE_SCAN_LIMIT, MessageHit, MessageSearch,
     ThreadUse,
