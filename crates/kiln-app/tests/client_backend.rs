@@ -2158,6 +2158,109 @@ async fn a_turn_goes_on_in_a_separate_server_while_the_app_is_closed() {
     within("quitting the app", app.shutdown()).await;
 }
 
+/// An update while the server runs: `replace` puts the app's files at the place of `program`'s anew.
+/// The server goes on, and starts a chat thread's session and a Terminal thread's CLI.
+async fn a_server_goes_on_when_its_files_are_replaced(
+    program: std::path::PathBuf,
+    replace: impl FnOnce(),
+) {
+    let home = tempfile::tempdir().unwrap();
+    let launches = tempfile::tempdir().unwrap();
+    stand_in_claude(home.path(), launches.path());
+    let _ends = separate::StopsServer(home.path());
+    let open_app = async || {
+        let mut options = local_options(home.path());
+        options.separate = Some(kiln_app::host::SeparateServer {
+            program: program.clone(),
+            ..separate::server(false)
+        });
+        let opening = launch(tokio::runtime::Handle::current(), options);
+        let app = within("opening the app", opening).await.unwrap();
+        let rx = app.backend.subscribe();
+        let local = next(&rx, |update| {
+            connected(update, "Local").filter(|e| e.terminal_threads.is_some())
+        })
+        .await;
+        (app, rx, local)
+    };
+    let server = || kiln_server::runtime_state::read(home.path()).unwrap().pid;
+    let (app, ..) = open_app().await;
+    let before = server();
+    within("quitting the app", app.shutdown()).await;
+
+    replace();
+
+    let (app, rx, local) = open_app().await;
+    assert_eq!(server(), before);
+    app.backend
+        .execute(terminal_launch("t-terminal", &local, claude()));
+    next(&rx, |u| match u {
+        Update::CliLaunched { start_error, .. } => {
+            assert_eq!(*start_error, None);
+            Some(())
+        }
+        Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
+        _ => None,
+    })
+    .await;
+    interactive_launches(launches.path(), 1).await;
+    let mut chat = terminal_launch("t-chat", &local, claude());
+    if let Command::LaunchThread { surface, .. } = &mut chat {
+        *surface = Surface::Chat;
+    }
+    app.backend.execute(chat);
+    // A probe of the CLI has no session.
+    let session = |dir: std::path::PathBuf| {
+        let args = std::fs::read_to_string(dir.join("args")).unwrap_or_default();
+        args.contains("stream-json") && args.split('\0').any(|arg| arg == "--session-id")
+    };
+    within("the chat thread's session", async {
+        while !(1..20).any(|n: u32| session(launches.path().join(n.to_string()))) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(server(), before);
+    within("quitting the app", app.shutdown()).await;
+}
+
+#[tokio::test]
+async fn replacing_the_apps_files_does_not_disturb_the_server_that_runs_from_them() {
+    let installed = tempfile::tempdir().unwrap();
+    let folder = installed.path().join("app");
+    let program = folder.join("kiln-server");
+    let install = || {
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::copy(separate::server(false).program, &program).unwrap();
+    };
+    install();
+    a_server_goes_on_when_its_files_are_replaced(program.clone(), || {
+        std::fs::remove_dir_all(&folder).unwrap();
+        install();
+    })
+    .await;
+}
+
+/// The same with the real bundle and its installer, into a temporary folder.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "needs the release build (scripts/bundle-macos.sh)"]
+async fn installing_kiln_app_again_does_not_disturb_the_server_that_runs_from_it() {
+    let installed = tempfile::tempdir().unwrap();
+    let install = || {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/bundle-macos.sh");
+        let done = std::process::Command::new(script)
+            .args(["--skip-build", "--install-dir"])
+            .arg(installed.path())
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    };
+    install();
+    let program = installed.path().join("Kiln.app/Contents/MacOS/kiln-server");
+    a_server_goes_on_when_its_files_are_replaced(program, install).await;
+}
+
 /// `--stop-server-on-quit`.
 #[tokio::test]
 async fn an_app_that_stops_its_separate_server_leaves_no_cli_behind() {

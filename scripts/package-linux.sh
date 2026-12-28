@@ -6,10 +6,11 @@
 #   scripts/package-linux.sh --appimage      only the AppImage
 #   scripts/package-linux.sh --skip-build    reuse target/release/kiln and kiln-server
 #
-# Both ship `kiln` (the desktop app, which embeds the server) and `kiln-server`, kiln.desktop and
-# the hicolor icons. Needs dpkg-deb and dpkg-shlibdeps (.deb), mksquashfs (AppImage) and curl the
-# first time, to fetch AppImage's static type2 runtime (pinned, checked against its sha256, cached
-# under target/). Respects CARGO_TARGET_DIR.
+# Both ship `kiln` (the desktop app) and `kiln-server` beside it, which the app starts (from an
+# AppImage it starts a copy, in the Kiln home), kiln.desktop and the hicolor icons. Needs dpkg-deb
+# and dpkg-shlibdeps (.deb), mksquashfs (AppImage) and curl the first time, to fetch AppImage's
+# static type2 runtime (pinned, checked against its sha256, cached under target/). Respects
+# CARGO_TARGET_DIR.
 set -eu
 
 die() { echo "package-linux: $*" >&2; exit 1; }
@@ -25,7 +26,7 @@ while [ $# -gt 0 ]; do
     --deb) want_appimage= ;;
     --appimage) want_deb= ;;
     --skip-build) build= ;;
-    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
   shift

@@ -122,7 +122,7 @@ pub struct SeparateServer {
 }
 
 impl SeparateServer {
-    /// The `kiln-server` beside this program, as a build leaves it.
+    /// The `kiln-server` beside this program, where a build and every package has it.
     pub fn beside_this_program() -> std::io::Result<SeparateServer> {
         Ok(SeparateServer {
             program: std::env::current_exe()?.with_file_name("kiln-server"),

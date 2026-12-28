@@ -2,7 +2,10 @@
 
 mod support;
 
-use std::path::Path;
+use std::fs::File;
+use std::io::Read as _;
+use std::os::fd::FromRawFd as _;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use kiln_server::detached::{self, DetachedServer, StartOptions};
@@ -223,4 +226,147 @@ fn every_start_reads_the_login_shells_environment_afresh() {
         });
     }
     assert!(!log(home.path()).contains(&*first_path.to_string_lossy()));
+}
+
+/// What an AppImage's runtime leaves an app with: the image's files at `$APPDIR`, for as long as
+/// the app runs.
+struct Image {
+    mount: tempfile::TempDir,
+}
+
+impl Image {
+    fn new() -> Image {
+        let image = Image {
+            mount: tempfile::tempdir().unwrap(),
+        };
+        std::fs::create_dir_all(image.program().parent().unwrap()).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_kiln-server"), image.program()).unwrap();
+        image
+    }
+
+    /// Another version: the same server by way of a script.
+    fn newer() -> Image {
+        let image = Image::new();
+        let script = format!(
+            "#!/bin/sh\nexec '{}' \"$@\"\n",
+            env!("CARGO_BIN_EXE_kiln-server")
+        );
+        std::fs::write(image.program(), script).unwrap();
+        image
+    }
+
+    fn program(&self) -> PathBuf {
+        self.mount.path().join("usr/bin/kiln-server")
+    }
+
+    fn options(&self, home: &Path) -> StartOptions {
+        let mut options = options(home);
+        options.program = self.program();
+        let bin = self.mount.path().join("usr/bin");
+        options.env = Some(vec![
+            ("HOME".into(), home.into()),
+            ("SHELL".into(), "/bin/sh".into()),
+            (
+                "PATH".into(),
+                format!("{}:/usr/bin:/bin", bin.display()).into(),
+            ),
+            ("APPDIR".into(), self.mount.path().into()),
+            ("APPIMAGE".into(), "/downloads/Kiln.AppImage".into()),
+            ("ARGV0".into(), "./Kiln.AppImage".into()),
+            ("OWD".into(), "/downloads".into()),
+        ]);
+        options
+    }
+}
+
+/// The program a process runs, as it was started.
+fn program_of(pid: u32) -> PathBuf {
+    let ps = std::process::Command::new("ps")
+        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let args = String::from_utf8(ps.stdout).unwrap();
+    args.split_whitespace().next().unwrap().into()
+}
+
+fn stopped(home: &Path) {
+    until("the server ends", || {
+        home_lock::in_use(home).unwrap().is_none().then_some(())
+    });
+}
+
+#[test]
+fn from_an_appimage_it_runs_on_after_the_images_files_are_gone() {
+    let home = tempfile::tempdir().unwrap();
+    let image = Image::new();
+    let mount = image.mount.path().to_path_buf();
+
+    let server = DetachedServer::start(&image.options(home.path())).unwrap();
+    listening(&server, home.path());
+    drop(image);
+
+    let program = program_of(server.pid());
+    assert!(program.starts_with(home.path()), "{}", program.display());
+    assert!(program.exists());
+    // Nor may what it starts look for things there.
+    until("it logs its PATH", || {
+        log(home.path()).contains("PATH=").then_some(())
+    });
+    let log = log(home.path());
+    assert!(!log.contains(&*mount.to_string_lossy()), "{log}");
+    assert_eq!(server.exited(), None);
+}
+
+#[tokio::test]
+async fn an_appimages_old_copies_go_but_never_one_that_a_server_runs_from() {
+    let home = tempfile::tempdir().unwrap();
+    let image = Image::new();
+    let mut options = image.options(home.path());
+    options.ends_with_starter = false;
+    let old = DetachedServer::start(&options).unwrap();
+    listening(&old, home.path());
+    let old_copy = program_of(old.pid());
+    // The app that started it is gone.
+    drop(old);
+
+    let newer = Image::newer();
+    let refused = DetachedServer::start(&newer.options(home.path())).unwrap();
+    ended(&refused);
+    drop(refused);
+    assert!(old_copy.exists());
+
+    let stop = kiln_server::control::Request::Stop;
+    kiln_server::control::request(home.path(), &stop)
+        .await
+        .unwrap();
+    stopped(home.path());
+    until("the old copy is free", || {
+        let server = DetachedServer::start(&newer.options(home.path())).unwrap();
+        listening(&server, home.path());
+        drop(server);
+        stopped(home.path());
+        (!old_copy.exists()).then_some(())
+    });
+}
+
+/// The runtime of an AppImage unmounts it once everything that has its pipe is gone.
+#[test]
+fn it_keeps_nothing_open_that_the_app_was_started_with() {
+    let home = tempfile::tempdir().unwrap();
+    let mut ends = [0; 2];
+    // SAFETY: `ends` has room for both; they are owned right after. Without close-on-exec, as a
+    // runtime leaves its own.
+    let (mut read, write) = unsafe {
+        assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+        (File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1]))
+    };
+    let server = DetachedServer::start(&options(home.path())).unwrap();
+    listening(&server, home.path());
+
+    drop(write);
+
+    let (closed, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || closed.send(read.read(&mut [0]).unwrap()));
+    assert_eq!(seen.recv_timeout(DEADLINE), Ok(0));
+    assert_eq!(server.exited(), None);
 }
