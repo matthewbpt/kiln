@@ -87,6 +87,7 @@ mod thread_titles;
 pub mod usage;
 mod vcs_rpc;
 mod wire;
+mod work;
 mod workspace;
 mod workspace_assets;
 mod worktrunk_terminal;
@@ -467,6 +468,8 @@ impl App {
                 port: options.port,
                 pid: std::process::id(),
                 started_by_app: options.started_by_app,
+                server_version: Some(options.version.clone()),
+                started_at: Some(Utc::now()),
                 tailscale: None,
             }),
             tailnet_status: watch::channel(None).0,
@@ -619,8 +622,13 @@ impl App {
         // Before the port is published: whoever finds that can use the socket.
         let stop_requests = self.stop_requests();
         let (network_ready, network) = watch::channel(None);
+        let state = self.state.clone();
+        let work: control::AskWork = Arc::new(move || {
+            let state = state.clone();
+            Box::pin(async move { work::current(&state).await })
+        });
         let control =
-            control::ControlSocket::listen(&self.state.home, self.stop_requested, network)
+            control::ControlSocket::listen(&self.state.home, self.stop_requested, work, network)
                 // It serves anyway: signals still stop it.
                 .inspect_err(|error| tracing::error!(%error, "the control socket did not open"))
                 .ok();

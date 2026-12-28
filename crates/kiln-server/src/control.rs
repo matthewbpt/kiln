@@ -10,6 +10,7 @@ use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -31,6 +32,8 @@ pub enum Request {
     WatchNetwork,
     /// Answered with [`Reply::Network`] once made. Refused by a server that no app started.
     ChangeNetwork { change: NetworkChange },
+    /// What stopping now would cut off.
+    Work,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,11 +44,35 @@ pub enum Reply {
         pid: u32,
     },
     Network(NetworkState),
+    Work(Work),
     /// Not done, and why.
     Refused {
         reason: String,
     },
 }
+
+/// What a stop would cut off.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Work {
+    /// Threads with a turn that runs or is queued.
+    pub turns: usize,
+    /// Threads that wait for an approval or an answer.
+    pub waiting: usize,
+    /// Terminal threads whose CLI is open, also at its prompt.
+    pub agents: usize,
+    /// The commands that run in ordinary terminals, by name.
+    pub commands: Vec<String>,
+}
+
+impl Work {
+    pub fn is_empty(&self) -> bool {
+        *self == Work::default()
+    }
+}
+
+/// Finds out for [`Request::Work`].
+pub(crate) type AskWork = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<Work>> + Send + Sync>;
 
 /// Tells whoever runs the server that it was asked to stop over the socket.
 #[derive(Debug, Clone)]
@@ -76,6 +103,7 @@ impl ControlSocket {
     pub fn listen(
         home: &Path,
         stop: watch::Sender<bool>,
+        work: AskWork,
         network: NetworkSlot,
     ) -> std::io::Result<ControlSocket> {
         let path = home.join(CONTROL_SOCKET);
@@ -86,8 +114,8 @@ impl ControlSocket {
                 tokio::select! {
                     accepted = listener.accept() => match accepted {
                         Ok((stream, _)) => {
-                            let (stop, network) = (stop.clone(), network.clone());
-                            connections.spawn(answer(stream, own_uid(), stop, network));
+                            let (stop, work, network) = (stop.clone(), work.clone(), network.clone());
+                            connections.spawn(answer(stream, own_uid(), stop, work, network));
                         }
                         Err(error) => {
                             tracing::warn!(%error, "accepting on the control socket");
@@ -178,6 +206,7 @@ async fn answer(
     stream: UnixStream,
     owner: libc::uid_t,
     stop: watch::Sender<bool>,
+    work: AskWork,
     mut network: NetworkSlot,
 ) {
     let allowed = stream.peer_cred().is_ok_and(|peer| peer.uid() == owner);
@@ -221,6 +250,12 @@ async fn answer(
                     Err(reason) => Reply::Refused { reason },
                 },
                 Err(refused) => refused,
+            },
+            Ok(Request::Work) => match work().await {
+                Ok(work) => Reply::Work(work),
+                Err(error) => Reply::Refused {
+                    reason: format!("it could not tell what is running: {error:#}"),
+                },
             },
             Err(error) => Reply::Refused {
                 reason: format!("this server doesn't know the request: {error}"),
@@ -315,7 +350,8 @@ mod tests {
     async fn ask(line: &str, owner: libc::uid_t) -> (Reply, bool) {
         let (client, server) = UnixStream::pair().unwrap();
         let (stop, asked) = watch::channel(false);
-        tokio::spawn(answer(server, owner, stop, watch::channel(None).1));
+        let work: AskWork = Arc::new(|| Box::pin(async { Ok(Work::default()) }));
+        tokio::spawn(answer(server, owner, stop, work, watch::channel(None).1));
         let (reader, mut writer) = client.into_split();
         writer
             .write_all(format!("{line}\n").as_bytes())

@@ -470,18 +470,40 @@ async fn the_window_hears_once_the_server_has_stopped() {
 }
 
 #[tokio::test]
-async fn a_stopped_servers_addresses_stay_away_and_its_settings_are_refused() {
+async fn a_stopped_server_is_no_longer_shown_and_the_next_one_is_followed() {
     let home = tempfile::tempdir().unwrap();
     let _ends = StopsServer(home.path());
     let host = start(options(home.path(), false)).await;
     host.stop_server().await.unwrap();
-    // Another server, which this app was not told to use.
-    let other = start(options(home.path(), false)).await;
-    runs(&other.status());
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     let status = host.status();
     assert_eq!(status.hosting, Hosting::Stopped);
     assert!(status.endpoints.is_empty(), "{:?}", status.endpoints);
     let refused = host.set_remote_access(true).await;
     assert!(refused.unwrap_err().contains("not running"));
+
+    let other = start(options(home.path(), false)).await;
+    let attached = |s: &HostStatus| s.hosting == Hosting::Attached;
+    status_where(&host, "the other app's server", attached).await;
+    other.set_remote_access(true).await.unwrap();
+    status_where(&host, "its change", |s| s.exposure.is_remote()).await;
+}
+
+/// Also of a server that this app uses only later, whichever way it learns of that first.
+#[tokio::test]
+async fn what_the_next_server_says_of_tailscale_is_not_lost() {
+    let home = tempfile::tempdir().unwrap();
+    let options = options(home.path(), false);
+    let launcher = || FakeLauncher::new(Status::Starting);
+    let first = serve(home.path(), true, launcher()).await;
+    let host = start(options).await;
+    assert!(host.status().tailscale.available);
+    first.shutdown().await;
+    status_where(&host, "the end", |s| s.hosting == Hosting::Stopped).await;
+    let next = serve(home.path(), true, launcher()).await;
+    status_where(&host, "the next server", |s| {
+        s.hosting == Hosting::Attached && s.tailscale.available
+    })
+    .await;
+    next.shutdown().await;
 }

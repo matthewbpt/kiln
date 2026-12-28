@@ -23,6 +23,7 @@ fn server(started_by_app: bool) -> NetworkAccess {
         pending: Vec::new(),
         devices_error: None,
         tailscale: None,
+        server: Default::default(),
     }
 }
 

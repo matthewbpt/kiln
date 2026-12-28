@@ -43,6 +43,7 @@ mod revert;
 mod right_panel;
 mod scheduled_tasks;
 mod secret_card;
+mod server;
 mod settings;
 mod settings_providers;
 mod settings_telegram;
@@ -382,6 +383,9 @@ impl Workspace {
                     if this.state.background_tick(Utc::now()).is_some()
                         || subagent_live
                         || this.state.right_panel().shows_tasks()
+                        // Its uptime.
+                        || (this.settings_open
+                            && this.settings_section() == crate::model::settings_nav::SettingsSection::Server)
                     {
                         cx.notify();
                     }
@@ -682,6 +686,10 @@ impl Workspace {
             return;
         }
         let update = match update {
+            Update::ConfirmServerAction { action, work } => {
+                self.ask_server_action(action, work.as_ref());
+                return;
+            }
             Update::ServerStopped(result) => {
                 self.quit_now |= self.server_stopped(result);
                 return;

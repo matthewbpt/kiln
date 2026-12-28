@@ -11,6 +11,8 @@
 //! ([`kiln_server::detached`]), which goes on when the app quits. It is switched over its control
 //! socket ([`kiln_server::control`]) and saves the choices itself, as one in this process does.
 
+mod lifecycle;
+
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -25,6 +27,7 @@ use kiln_server::network::{NetworkChange, NetworkChanges, NetworkState};
 use kiln_server::{App, RunningServer, ServerOptions, environment, runtime_state, stop};
 use tokio::sync::watch;
 
+use crate::model::network::{LocalServer, ServerProcess};
 use crate::network::{self, DesktopSettings, Endpoint, Exposure, PortProbe};
 
 /// Built-in Tailscale as the app shows it.
@@ -69,6 +72,8 @@ pub struct HostStatus {
     /// Network access is being switched.
     pub switching: bool,
     pub tailscale: TailnetDevice,
+    /// Its process, and what is happening to it.
+    pub server: LocalServer,
 }
 
 impl HostStatus {
@@ -126,14 +131,20 @@ impl SeparateServer {
 
 pub struct ServerControl {
     home: PathBuf,
+    /// What the server was started with, to start it again.
+    options: HostOptions,
     status: watch::Sender<HostStatus>,
     /// Serializes switches and holds the in-process server.
     running: tokio::sync::Mutex<Option<RunningServer>>,
-    /// The process this app started, if the server is one.
-    started: Option<DetachedServer>,
+    /// The process this app started last, if the server is one.
+    started: std::sync::Mutex<Option<Arc<DetachedServer>>>,
+    /// Held while the server is started or stopped as a process of its own.
+    changing: tokio::sync::Mutex<()>,
     tailscale: std::sync::Mutex<Vec<std::net::Ipv4Addr>>,
     /// The newest [`NetworkState::revision`] shown.
     revision: std::sync::Mutex<u64>,
+    /// The status was set for another server, whose network state is wanted now.
+    attached: Arc<tokio::sync::Notify>,
     /// Follows the server's network state; ends with this.
     follower: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
@@ -206,50 +217,43 @@ impl ServerControl {
             endpoints: Vec::new(),
             switching: false,
             tailscale: tailscale_state,
+            server: LocalServer {
+                can_start: options.separate.is_some(),
+                ..LocalServer::default()
+            },
         };
         let mut server = None;
-        // A server that this app starts gets it at its start.
-        let mut to_apply = None;
+        // One that this app starts gets the flag at its start.
+        let found = matches!(settled, Settled::Attached(_));
         match settled {
             Settled::Embedded { running, notice } => {
                 status.hosting = Hosting::Embedded;
                 status.port = running.local_addr().port();
                 status.notice = notice;
+                status.server.process = Some(ServerProcess {
+                    pid: std::process::id(),
+                    version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                    started_at: Some(chrono::Utc::now()),
+                });
                 server = Some(*running);
             }
-            Settled::Attached(port) => {
-                status.hosting = Hosting::Attached;
-                status.port = port;
-                status.exposure = attached_exposure(&options.home, port);
-                status.tailscale = attached_tailnet(&options.home, port);
-                status.started_by_app = attached_to_an_apps(&options.home, port);
-                status.notice = (!status.started_by_app).then(|| {
-                    format!(
-                        "Using the kiln-server already running on port {port}. Network access is \
-                         set by how that server was started (`--host`).{}",
-                        options.exposure.map(ignored).unwrap_or_default()
-                    )
-                });
-                to_apply = options.exposure.filter(|_| status.started_by_app);
-            }
-            Settled::Separate { port, notice } => {
-                status.hosting = Hosting::Attached;
-                status.started_by_app = true;
-                status.port = port;
-                status.exposure = attached_exposure(&options.home, port);
-                status.tailscale = attached_tailnet(&options.home, port);
-                status.notice = notice;
-            }
-            Settled::Stopped(reason) => status.notice = Some(reason),
+            settled => settled.show(&mut status, &options.home),
         }
-        let control = Self::finish(options.home, status, server, started, tailscale).await;
+        let flag = options.exposure.filter(|_| found);
+        if let (Some(exposure), false, Some(notice)) =
+            (flag, status.started_by_app, &mut status.notice)
+        {
+            notice.push_str(&format!(" `{}` was ignored.", flag_name(exposure)));
+        }
+        let to_apply = flag.filter(|_| status.started_by_app);
+        let control = Self::finish(options, status, server, started, tailscale).await;
         if let Some(exposure) = to_apply {
             let change = NetworkChange::Access {
                 exposure,
                 save: false,
             };
-            if let Err(error) = control.change(change).await {
-                let notice = format!("`{}` was not applied. {error}", flag(exposure));
+            if let Err(error) = control.change_network(change).await {
+                let notice = format!("`{}` was not applied. {error}", flag_name(exposure));
                 control
                     .status
                     .send_modify(|status| status.notice = Some(notice));
@@ -259,7 +263,7 @@ impl ServerControl {
     }
 
     async fn finish(
-        home: PathBuf,
+        options: HostOptions,
         mut status: HostStatus,
         server: Option<RunningServer>,
         started: Option<DetachedServer>,
@@ -269,23 +273,33 @@ impl ServerControl {
         let attached = status.hosting == Hosting::Attached;
         let changes = server.as_ref().map(|server| server.network().watch());
         let (status, _) = watch::channel(status);
+        let separate = server.is_none();
         let control = Arc::new(ServerControl {
-            home,
+            home: options.home.clone(),
+            options,
             status,
             running: tokio::sync::Mutex::new(server),
-            started,
+            started: std::sync::Mutex::new(started.map(Arc::new)),
+            changing: tokio::sync::Mutex::new(()),
             tailscale: std::sync::Mutex::new(tailscale),
             revision: std::sync::Mutex::new(0),
+            attached: Default::default(),
             follower: Default::default(),
         });
         let weak = Arc::downgrade(&control);
         if let Some(changes) = changes {
             let follow = follow_embedded(weak, changes);
             control.follower.lock().unwrap().spawn(follow);
-        } else if attached {
-            let watch = control.watch_attached().await;
-            let follow = follow_attached(weak, watch);
+        } else {
+            let watch = match attached {
+                true => control.watch_attached().await,
+                false => None,
+            };
+            let follow = follow_attached(weak, control.attached.clone(), watch);
             control.follower.lock().unwrap().spawn(follow);
+        }
+        if separate {
+            tokio::spawn(lifecycle::follow(Arc::downgrade(&control)));
         }
         control
     }
@@ -333,7 +347,9 @@ impl ServerControl {
         self.status.send_modify(|status| status.switching = true);
         let exposure = Exposure::from_remote_access(enabled);
         let save = true;
-        let result = self.change(NetworkChange::Access { exposure, save }).await;
+        let result = self
+            .change_network(NetworkChange::Access { exposure, save })
+            .await;
         self.status.send_modify(|status| status.switching = false);
         result
     }
@@ -342,18 +358,19 @@ impl ServerControl {
     /// without a restart. Its progress (sign-in link, address) follows in the status. Refused unless
     /// [`HostStatus::controllable`].
     pub async fn set_tailscale(&self, enabled: bool) -> Result<(), String> {
-        self.change(NetworkChange::Tailscale { enabled }).await
+        self.change_network(NetworkChange::Tailscale { enabled })
+            .await
     }
 
     /// Saves the device name (`None`: `kiln-<this machine>`), made a valid one (`Work Mac` →
     /// `work-mac`). A device that is on rejoins the tailnet under it, without a restart.
     pub async fn set_tailscale_hostname(&self, hostname: Option<String>) -> Result<(), String> {
-        self.change(NetworkChange::TailscaleHostname { hostname })
+        self.change_network(NetworkChange::TailscaleHostname { hostname })
             .await
     }
 
     /// Has the server make the change, and shows what it has then.
-    async fn change(&self, change: NetworkChange) -> Result<(), String> {
+    async fn change_network(&self, change: NetworkChange) -> Result<(), String> {
         let status = self.status();
         let state = match status.hosting {
             Hosting::Embedded => {
@@ -487,6 +504,8 @@ impl ServerControl {
         self.status.send_modify(|status| {
             status.hosting = Hosting::Stopped;
             status.notice = None;
+            status.server.process = None;
+            status.server.crashed = false;
             status.tailscale.status = None;
             status.endpoints = Vec::new();
         });
@@ -500,7 +519,8 @@ impl ServerControl {
         if let Some(server) = running.take() {
             server.shutdown().await;
         }
-        if let Some(started) = &self.started
+        let started = self.started.lock().unwrap().clone();
+        if let Some(started) = started
             && started.ends_with_starter()
             && !started.end().await
         {
@@ -515,15 +535,11 @@ const CONTROL_WAIT: Duration = Duration::from_secs(5);
 const RECONNECT_PAUSE: Duration = Duration::from_secs(1);
 
 /// The app's flag for `exposure`.
-fn flag(exposure: Exposure) -> &'static str {
+fn flag_name(exposure: Exposure) -> &'static str {
     match exposure {
         Exposure::NetworkAccessible => "--remote-access",
         Exposure::LocalOnly => "--local-only",
     }
-}
-
-fn ignored(exposure: Exposure) -> String {
-    format!(" `{}` was ignored.", flag(exposure))
 }
 
 /// Whether the server on `port` is one that an app started.
@@ -600,17 +616,27 @@ async fn follow_embedded(control: Weak<ServerControl>, mut changes: NetworkChang
 }
 
 /// Goes on with the next server of the home when this one is gone, unless the app has stopped it.
-async fn follow_attached(control: Weak<ServerControl>, mut watch: Option<NetworkWatch>) {
+async fn follow_attached(
+    control: Weak<ServerControl>,
+    attached: Arc<tokio::sync::Notify>,
+    mut watch: Option<NetworkWatch>,
+) {
     loop {
-        if let Some(following) = &mut watch {
-            while let Ok(state) = following.next().await {
-                let Some(control) = control.upgrade() else {
-                    return;
-                };
-                control.show(state, false);
+        let changes = async {
+            if let Some(watch) = &mut watch {
+                while let Ok(state) = watch.next().await {
+                    let Some(control) = control.upgrade() else {
+                        return;
+                    };
+                    control.show(state, false);
+                }
             }
+            tokio::time::sleep(RECONNECT_PAUSE).await;
+        };
+        tokio::select! {
+            () = changes => {}
+            () = attached.notified() => {}
         }
-        tokio::time::sleep(RECONNECT_PAUSE).await;
         let Some(control) = control.upgrade() else {
             return;
         };
@@ -638,6 +664,31 @@ enum Settled {
     },
     /// Nowhere, and why.
     Stopped(String),
+}
+
+impl Settled {
+    /// Puts a server that is a process of its own, or none, into the status.
+    fn show(self, status: &mut HostStatus, home: &std::path::Path) {
+        match self {
+            // Shown by who holds it.
+            Settled::Embedded { .. } => {}
+            Settled::Attached(port) => status.attach(home, port),
+            Settled::Separate { port, notice } => {
+                status.attach(home, port);
+                status.started_by_app = true;
+                status.notice = notice;
+            }
+            Settled::Stopped(reason) => {
+                let log = detached::log_file(home);
+                status.hosting = Hosting::Stopped;
+                status.notice = Some(reason);
+                status.server = LocalServer {
+                    log: log.exists().then_some(log),
+                    ..status.server.next()
+                };
+            }
+        }
+    }
 }
 
 /// Uses the server of this home on the usual port, or starts one: there, or on a free port when

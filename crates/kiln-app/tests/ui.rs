@@ -19,6 +19,8 @@ use kiln_app::ui::Workspace;
 
 #[path = "ui/quit.rs"]
 mod quit;
+#[path = "ui/server.rs"]
+mod server;
 #[path = "ui/terminal_threads.rs"]
 mod terminal_threads;
 
@@ -1470,6 +1472,7 @@ fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut
         }],
         devices_error: None,
         tailscale: None,
+        server: Default::default(),
     };
     step(cx, &|window, cx| {
         window.click("open-settings", cx);
@@ -1571,6 +1574,7 @@ fn a_server_that_could_not_start_is_reported_with_its_reason(cx: &mut TestAppCon
         pending: Vec::new(),
         devices_error: None,
         tailscale: None,
+        server: Default::default(),
     };
     let tx = pushed.borrow().clone().unwrap();
     // A notice about a server that runs belongs in Settings.
@@ -1607,6 +1611,7 @@ fn network_settings_of_a_separate_server_are_switched_only_if_an_app_started_it(
             hosting: Hosting::Attached,
             started_by_app,
             stops_on_quit: false,
+            server: Default::default(),
             port: 3774,
             remote_access: false,
             switching: false,
@@ -1699,6 +1704,7 @@ fn settings_show_built_in_tailscale_with_its_sign_in_link_and_address(cx: &mut T
             state,
             can_toggle: true,
         }),
+        server: Default::default(),
     };
     step(cx, &|window, cx| {
         window.click("open-settings", cx);
