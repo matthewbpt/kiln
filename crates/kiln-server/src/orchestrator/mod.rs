@@ -6,6 +6,7 @@
 //! order. Provider reports ([`Orchestrator::ingest`]) take the same path without a receipt.
 //! See `docs/reference/orchestration.md` §0 and §2.6.
 
+mod fork;
 mod ingest_map;
 mod launch;
 mod locks;
@@ -282,6 +283,7 @@ impl Orchestrator {
             turns,
             can_rollback_thread,
             checkpoint_restore_isolated: false,
+            fork_from: None,
             session_busy: false,
             terminal,
             instances: self
@@ -618,6 +620,9 @@ impl Orchestrator {
         precondition: Option<CommitPrecondition>,
         terminal: Option<NewTerminal>,
     ) -> Result<Dispatched, DispatchError> {
+        if matches!(command, Command::ThreadFork { .. }) {
+            return self.dispatch_fork(&command, precondition).await;
+        }
         let wire = serde_json::to_value(&command).unwrap_or(Value::Null);
         let command_id = wire["commandId"].as_str().unwrap_or_default().to_owned();
         // Delegation commands act on the parent thread.
@@ -625,6 +630,8 @@ impl Orchestrator {
             wire["threadId"]
                 .as_str()
                 .or(wire["parentThreadId"].as_str())
+                // A merge back writes to its target.
+                .or(wire["targetThreadId"].as_str())
                 .unwrap_or_default(),
         );
         let receipt = CommandReceipt {
@@ -736,6 +743,18 @@ impl Orchestrator {
             )
             .await?;
         caps.session_busy = projection.as_ref().is_some_and(|p| self.session_busy(p));
+        // A fork's first message records the conversation its own will branch from.
+        if let (Command::MessageDispatch(_), Some(projection)) = (&command, &projection) {
+            let instance = wire["modelSelection"]["instanceId"]
+                .as_str()
+                .unwrap_or(&instance_id)
+                .into();
+            caps.fork_from = self
+                .fork_context(projection, &instance)
+                .await?
+                .and_then(|fork| fork.native)
+                .map(|native| native.forked_from);
+        }
         if let (
             Command::CheckpointRollback {
                 restore_files,

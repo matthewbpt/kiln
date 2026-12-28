@@ -45,6 +45,7 @@ enum ToolId {
     ThreadInterrupt,
     ThreadSearch,
     ThreadConfigure,
+    ThreadTransfer,
     EnvironmentLinks,
     EnvironmentLink,
     EnvironmentUnlink,
@@ -203,6 +204,14 @@ const TABLE: &[(&str, ToolId, Access, Visibility, Option<Capability>)] = &[
     (
         "t3_thread_configure",
         ToolId::ThreadConfigure,
+        Access::Reads,
+        Visibility::Everyone,
+        Some(Capability::Orchestration),
+    ),
+    // `Access::Reads` is the default; `fork` and `merge_back` write ([`Tool::access_for`]).
+    (
+        "t3_thread_transfer",
+        ToolId::ThreadTransfer,
         Access::Reads,
         Visibility::Everyone,
         Some(Capability::Orchestration),
@@ -524,8 +533,9 @@ impl Tool {
     }
 
     /// The access this call needs. Most tools have one level; `t3_pending_request` reads except
-    /// when it responds, `t3_thread_configure` except when it sets a model, and `t3_queue`
-    /// except for `list` and `read` (`McpToolAccess.either`).
+    /// when it responds, `t3_thread_configure` except when it sets a model, `t3_thread_transfer`
+    /// except for `status`, and `t3_queue` except for `list` and `read`
+    /// (`McpToolAccess.either`).
     fn access_for(&self, arguments: &Map<String, Value>) -> Access {
         if self.needs_live_write(arguments) {
             Access::WritesThreads
@@ -541,6 +551,10 @@ impl Tool {
                 arguments.get("action").and_then(Value::as_str) == Some("respond")
             }
             ToolId::ThreadConfigure => arguments.contains_key("modelSelection"),
+            ToolId::ThreadTransfer => matches!(
+                arguments.get("action").and_then(Value::as_str),
+                Some("fork" | "merge_back")
+            ),
             ToolId::Queue => arguments
                 .get("action")
                 .and_then(|action| QueueAction::deserialize(action).ok())
@@ -636,6 +650,8 @@ impl Tool {
                 .map_err(invalid)?
         } else if self.id == ToolId::ThreadConfigure {
             crate::configure_args::validation_input(&mut arguments).map_err(invalid)?
+        } else if self.id == ToolId::ThreadTransfer {
+            crate::transfer_args::validation_input(&mut arguments).map_err(invalid)?
         } else {
             // The advertised schema does not say which arguments take `null`.
             let mut checked = arguments.clone();
@@ -826,6 +842,7 @@ impl Tool {
             }
             ToolId::ThreadSearch => api.thread_search(caller, parse(arguments)?).await,
             ToolId::ThreadConfigure => api.thread_configure(caller, parse(arguments)?).await,
+            ToolId::ThreadTransfer => api.thread_transfer(caller, parse(arguments)?).await,
             ToolId::ThreadLaunch => {
                 let input: ThreadLaunchInput = parse(arguments)?;
                 let modes = match access::resolve_modes(
@@ -1160,6 +1177,7 @@ mod tests {
                 "t3_environment_unlink",
                 "t3_thread_search",
                 "t3_thread_configure",
+                "t3_thread_transfer",
                 "t3_thread_organize",
                 "t3_pending_request",
                 "t3_queue",

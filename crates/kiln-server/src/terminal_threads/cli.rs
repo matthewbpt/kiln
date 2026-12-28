@@ -160,7 +160,9 @@ pub(super) async fn start(
     let attaches = provider.instance.cli_attaches();
     let (native_thread, first_prompt) =
         conversation(orchestrator, thread_id, instance_id, attaches).await?;
-    let (NativeThread::Start(session_id) | NativeThread::Resume(session_id)) = &native_thread;
+    let (NativeThread::Start(session_id)
+    | NativeThread::Resume(session_id)
+    | NativeThread::Fork { id: session_id, .. }) = &native_thread;
     let session_id = session_id.clone();
     if let Some(visitor) = conversations::open_elsewhere(orchestrator, thread_id, &session_id).await
     {

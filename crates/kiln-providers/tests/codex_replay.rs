@@ -1999,3 +1999,87 @@ async fn an_async_message_without_choices_streams_and_keeps_its_delivery() {
         "{replies:?}"
     );
 }
+
+/// The `thread/fork` frames of T3's `thread_fork_native_prior_turn` recording, after the
+/// handshake of the `simple` one.
+fn fork_replay(refused_first: bool) -> CodexReplay {
+    let simple = std::fs::read_to_string(format!(
+        "{}/tests/fixtures/codex/simple.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    // The header, `initialize`, `initialized` and `config/read`.
+    let mut lines: Vec<String> = simple.lines().take(6).map(str::to_owned).collect();
+    let start: Value = serde_json::from_str(
+        simple
+            .lines()
+            .find(|line| line.contains("\"method\":\"thread/start\""))
+            .unwrap(),
+    )
+    .unwrap();
+    let mut params = start["frame"]["params"].clone();
+    // Kiln's own: the thread id in the agent's shell, as for `thread/start`.
+    params["config"]["shell_environment_policy.set.T3CODE_THREAD_ID"] = json!("thread-1");
+    params["threadId"] = json!(SOURCE);
+    params["excludeTurns"] = json!(true);
+    params["lastTurnId"] = json!(FIRST_TURN);
+    let mut id = 3;
+    let mut call = |method: &str, params: &Value, reply: Value| {
+        lines.push(
+            json!({"type": "expect_outbound", "label": method,
+                "frame": {"id": id, "method": method, "params": params}})
+            .to_string(),
+        );
+        let mut frame = reply;
+        frame["id"] = json!(id);
+        lines.push(json!({"type": "emit_inbound", "label": method, "frame": frame}).to_string());
+        id += 1;
+    };
+    if refused_first {
+        call(
+            "thread/fork",
+            &params,
+            json!({"error": {"code": -32600, "message": "session is archived"}}),
+        );
+        call(
+            "thread/unarchive",
+            &json!({"threadId": SOURCE}),
+            json!({"result": {}}),
+        );
+    }
+    call(
+        "thread/fork",
+        &params,
+        json!({"result": {"thread": {"id": FORK, "forkedFromId": SOURCE}}}),
+    );
+    CodexReplay::parse(&lines.join("\n"), WORKSPACE).expect("transcript parses")
+}
+
+const SOURCE: &str = "019dd6ba-2681-7bf0-b051-141b0cbcbb27";
+const FORK: &str = "019dd6ba-47b7-7092-8688-9cf7fe5f6498";
+const FIRST_TURN: &str = "019dd6ba-268b-7f82-8f4c-9fde0edcfd55";
+
+async fn opens_a_fork(replay: CodexReplay) {
+    let mut input = codex::session_input(&replay, RuntimeMode::FullAccess);
+    input.title = None;
+    input.native_thread = NativeThread::Fork {
+        source: SOURCE.into(),
+        through: FIRST_TURN.into(),
+        id: "ours".into(),
+    };
+    let (session, _events) = codex::adapter(&replay).open_session(input).await.unwrap();
+    // Codex names the new thread itself.
+    assert_eq!(session.native_thread_id(), FORK);
+    replay.script.finished().await.unwrap();
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_fork_branches_the_source_through_its_boundary_turn() {
+    opens_a_fork(fork_replay(false)).await;
+}
+
+#[tokio::test]
+async fn an_archived_source_is_unarchived_and_forked_again() {
+    opens_a_fork(fork_replay(true)).await;
+}

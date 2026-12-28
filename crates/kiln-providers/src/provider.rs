@@ -258,6 +258,14 @@ pub enum NativeThread {
     Start(String),
     /// An existing native thread, reloaded from the provider's own history.
     Resume(String),
+    /// A new native thread that starts as `source` stood after its turn `through` (inclusive);
+    /// `source` is left as it is. `id` is the one we propose for it: a provider that picks its
+    /// own reports it as [`ProviderSession::native_thread_id`].
+    Fork {
+        source: String,
+        through: String,
+        id: String,
+    },
 }
 
 impl NativeThread {
@@ -267,7 +275,7 @@ impl NativeThread {
 
     pub fn id(&self) -> &str {
         match self {
-            Self::Start(id) | Self::Resume(id) => id,
+            Self::Start(id) | Self::Resume(id) | Self::Fork { id, .. } => id,
         }
     }
 }

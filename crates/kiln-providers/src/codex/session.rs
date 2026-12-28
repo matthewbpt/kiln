@@ -123,8 +123,25 @@ impl CodexSession {
                 params["excludeTurns"] = json!(true);
                 ("thread/resume", "thread")
             }
+            NativeThread::Fork {
+                source, through, ..
+            } => {
+                params["threadId"] = json!(source);
+                params["excludeTurns"] = json!(true);
+                // Inclusive, and its turn must be over.
+                params["lastTurnId"] = json!(through);
+                ("thread/fork", "thread")
+            }
         };
-        let response = call(&server, method, params).await?;
+        let response = match call(&server, method, params.clone()).await {
+            // An archived conversation can be branched once it is out of the archive.
+            Err(error) if method == "thread/fork" && error.to_string().contains("archived") => {
+                let unarchive = json!({"threadId": params["threadId"]});
+                call(&server, "thread/unarchive", unarchive).await?;
+                call(&server, method, params).await?
+            }
+            response => response?,
+        };
         let native_thread_id = response[response_key]["id"]
             .as_str()
             .ok_or_else(|| ProviderError::Protocol(format!("{method} returned no thread id")))?

@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use async_trait::async_trait;
 use kiln_providers::capabilities::ProviderCapabilities;
@@ -52,6 +52,8 @@ struct State {
     responses: Vec<RuntimeRequestResponse>,
     released: HashMap<String, bool>,
     fail_open: VecDeque<String>,
+    /// Sessions cannot fork another conversation.
+    cannot_fork: bool,
     /// Prompts the sessions refuse, with the error each gives.
     fail_start: VecDeque<String>,
     /// What the next probes report about the account's allowance.
@@ -180,6 +182,10 @@ impl FakeProvider {
     async fn released(&self, gate: &str) {
         self.wait_until(|state| state.released.contains_key(gate))
             .await;
+    }
+
+    pub fn set_can_fork(&self, can: bool) {
+        self.inner.state.lock().unwrap().cannot_fork = !can;
     }
 
     pub fn fail_open_with(&self, message: &str) {
@@ -420,7 +426,16 @@ impl ProviderAdapter for FakeAdapter {
         driver_kind::CLAUDE_AGENT
     }
     fn capabilities(&self) -> &'static ProviderCapabilities {
-        &CLAUDE_CAPABILITIES
+        static CANNOT_FORK: LazyLock<ProviderCapabilities> = LazyLock::new(|| {
+            let mut capabilities = CLAUDE_CAPABILITIES.clone();
+            capabilities.threads.can_fork_thread = false;
+            capabilities
+        });
+        if self.provider.inner.state.lock().unwrap().cannot_fork {
+            &CANNOT_FORK
+        } else {
+            &CLAUDE_CAPABILITIES
+        }
     }
     async fn open_session(
         &self,

@@ -232,7 +232,7 @@ impl ProviderAdapter for AcpAdapter {
         let (events, stream) = mpsc::unbounded_channel();
         let (native_id, phase) = match &input.native_thread {
             // The agent assigns ids to new sessions; the first `ready` event carries it.
-            NativeThread::Start(_) => (String::new(), "launch"),
+            NativeThread::Start(_) | NativeThread::Fork { .. } => (String::new(), "launch"),
             NativeThread::Resume(id) => (id.clone(), "resume"),
         };
         let _ = events.send(ProviderEvent::SessionUpdated {

@@ -24,6 +24,13 @@ pub(super) fn launch_spec(
     match &input.native_thread {
         NativeThread::Start(id) => push(&["--session-id", id]),
         NativeThread::Resume(id) => push(&["--resume", id]),
+        // A Terminal thread is never made by a fork.
+        NativeThread::Fork { .. } => {
+            return Err(ProviderError::Unsupported {
+                driver: "claudeAgent",
+                operation: "fork_in_terminal",
+            });
+        }
     }
     if !input.model_selection.model.is_empty() {
         push(&["--model", &input.model_selection.model]);

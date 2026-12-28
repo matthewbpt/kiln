@@ -22,7 +22,7 @@ use crate::query::{
 };
 use crate::{Caps, Rejection};
 
-use super::switch;
+use super::{switch, transfer};
 
 /// How a message joins the thread's work, after policy.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,11 +54,36 @@ pub(crate) fn dispatch(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), R
     }
     let mode = resolve_mode(&ctx.projection, ctx.caps, message)?;
 
+    claim_fork(ctx, message, &mode)?;
     prelude(ctx, message);
     match mode {
         Mode::Steer(target) => steer(ctx, message, &target),
         Mode::Start | Mode::Queue => start_or_queue(ctx, message),
     }
+}
+
+/// A message that starts a run on a fork settles what becomes of the fork's context.
+fn claim_fork(ctx: &mut Ctx, message: &MessageDispatch, mode: &Mode) -> Result<(), Rejection> {
+    if transfer::pending_fork(&ctx.projection).is_none() {
+        return Ok(());
+    }
+    let fresh = message.fresh_context == Some(true);
+    if fresh && message.scheduled_task_id.is_some() {
+        return Err(Rejection::Invalid(
+            "A fresh session can't start while a fork or merge is still being applied.".to_owned(),
+        ));
+    }
+    if matches!(mode, Mode::Steer(_)) || blocking_run(&ctx.projection).is_some() {
+        return Ok(());
+    }
+    let ordinal = next_run_ordinal(&ctx.projection);
+    let run_id = RunIds::new(&ctx.projection, ordinal).run;
+    let instance = message.model_selection.as_ref().map_or_else(
+        || ctx.projection.thread.provider_instance_id.clone(),
+        |selection| selection.instance_id.clone(),
+    );
+    transfer::claim(ctx, &run_id, &instance, fresh);
+    Ok(())
 }
 
 /// A prompt the user typed in the thread's own CLI, as its hooks reported it. The CLI has it
@@ -392,6 +417,10 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
             },
             None => placeholder_provider_thread(ctx, ids.run.as_str(), true, Some(ordinal), &model),
         };
+        // A thread with no conversation of its own yet will branch the one it was forked from.
+        if !fresh && provider_thread.native_thread_ref.is_none() && ctx.caps.fork_from.is_some() {
+            provider_thread.forked_from = ctx.caps.fork_from.clone();
+        }
         let handoff = if switching && !fresh {
             let boundary = context_boundary(&ctx.projection);
             switch::prepare_handoff(

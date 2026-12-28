@@ -203,7 +203,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 startup_phase: Some(
                     match input.native_thread {
                         NativeThread::Start(_) => "launch",
-                        NativeThread::Resume(_) => "resume",
+                        NativeThread::Resume(_) | NativeThread::Fork { .. } => "resume",
                     }
                     .into(),
                 ),
@@ -282,7 +282,7 @@ impl ProviderInstance for ClaudeInstance {
 }
 
 /// `ClaudeProviderCapabilitiesV2` (`ClaudeAdapterV2.ts:656-751`), with the operations this
-/// adapter does not implement yet (fork, background wait) switched off. Rollback is done by
+/// adapter does not implement yet (subagent fork, background wait) switched off. Rollback is done by
 /// resuming the session at the kept turn's last message (`--resume-session-at`).
 pub static CLAUDE_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
     sessions: SessionCapabilities {
@@ -296,8 +296,8 @@ pub static CLAUDE_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
         can_create_empty_thread: true,
         can_read_thread_snapshot: false,
         can_rollback_thread: true,
-        can_fork_thread: false,
-        can_fork_from_turn: false,
+        can_fork_thread: true,
+        can_fork_from_turn: true,
         can_fork_from_subagent_thread: false,
         exposes_native_thread_id: true,
     },

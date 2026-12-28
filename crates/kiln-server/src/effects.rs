@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use kiln_domain::{Effect, ProviderInput, TitleKind, TurnOutcome};
+use kiln_domain::{Effect, ForkDelivery, ProviderInput, TitleKind, TurnOutcome};
 use kiln_protocol::ids::{self, ProviderTurnId, RunId, ThreadId};
 use kiln_protocol::orchestration::{
     Checkpoint, CheckpointFileSummary, CheckpointStatus, RunStatus,
@@ -461,7 +461,10 @@ impl EffectHandler for OrchestratorEffects {
         let effect: Effect = serde_json::from_value(record.payload.clone()).map_err(text)?;
         let thread_id = &record.thread_id;
         match effect {
-            Effect::ProviderTurnStart { run_id } => self.turn_start(thread_id, &run_id).await,
+            Effect::ProviderTurnStart { run_id } => {
+                let last_attempt = record.attempt_count >= kiln_store::MAX_ATTEMPTS;
+                self.turn_start(thread_id, &run_id, last_attempt).await
+            }
             Effect::ProviderTurnInterrupt {
                 provider_turn_id, ..
             } => self.interrupt(thread_id, provider_turn_id).await,
@@ -584,7 +587,12 @@ const BASELINE_BUDGET: Duration = Duration::from_secs(10);
 const ROLLBACK_FAILED_MESSAGE: &str = "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs.";
 
 impl OrchestratorEffects {
-    async fn turn_start(&self, thread_id: &ThreadId, run_id: &RunId) -> Result<(), String> {
+    async fn turn_start(
+        &self,
+        thread_id: &ThreadId,
+        run_id: &RunId,
+        last_attempt: bool,
+    ) -> Result<(), String> {
         let orchestrator = &self.orchestrator;
         let projection = orchestrator
             .projection(thread_id)
@@ -596,6 +604,39 @@ impl OrchestratorEffects {
         };
         if run.status != RunStatus::Starting {
             return Ok(()); // stopped or replaced before it began
+        }
+        // A fork's first message copies the context: the provider's own fork if it can make
+        // one, else the history, which is written down before the session is planned.
+        let mut fork = None;
+        let mut projection = projection;
+        if let Some(context) = orchestrator
+            .fork_context(&projection, &run.provider_instance_id)
+            .await
+            .map_err(text)?
+        {
+            match context.native {
+                Some(native) => {
+                    fork = Some(sessions::NativeForkTurn {
+                        native,
+                        source_runs: context.source_runs,
+                        last_attempt,
+                    });
+                }
+                None => {
+                    let input = ProviderInput::ForkResolved {
+                        run_id: run.id.clone(),
+                        delivery: ForkDelivery::Portable {
+                            source_runs: context.source_runs,
+                        },
+                    };
+                    orchestrator.ingest(thread_id, input).await.map_err(text)?;
+                    projection = orchestrator
+                        .projection(thread_id)
+                        .await
+                        .map_err(text)?
+                        .ok_or("The thread no longer exists.")?;
+                }
+            }
         }
         let message = projection
             .messages
@@ -623,6 +664,7 @@ impl OrchestratorEffects {
             message: turn_message,
             attachments: &message.attachments,
             wake,
+            fork,
         };
         sessions::run_turn(
             orchestrator,
@@ -1071,7 +1113,16 @@ impl OrchestratorEffects {
         // Where the conversation resumes: the kept turn's last message, or a fresh session.
         let mut rewound = provider_thread.clone();
         if rolling_back {
-            if target == 0 {
+            if target == 0
+                && let Some(head) = kiln_domain::fork_head(projection, provider_thread)
+            {
+                // A native fork goes back to where it was made: the source's conversation stays.
+                rewound.native_conversation_head_ref =
+                    Some(kiln_protocol::orchestration::ProviderRef {
+                        strength: NativeRefStrength::Weak,
+                        ..head
+                    });
+            } else if target == 0 {
                 rewound.native_thread_ref = None;
                 rewound.native_conversation_head_ref = None;
             } else {

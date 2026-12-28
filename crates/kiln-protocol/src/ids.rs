@@ -266,6 +266,35 @@ pub fn delegated_task_turn_item(command_id: &CommandId) -> TurnItemId {
     TurnItemId(join("turn-item", &["delegated-task", command_id.as_str()]))
 }
 
+/// A context transfer's id: what it is for, the threads it joins and a fresh `uuid`.
+pub fn context_handoff(
+    thread: &ThreadId,
+    from: Option<&ProviderInstanceId>,
+    to: &ProviderInstanceId,
+    uuid: &str,
+) -> ContextHandoffId {
+    ContextHandoffId::new(format!(
+        "context-handoff:thread:{}:from-provider-instance:{}:to-provider-instance:{}:{}",
+        encode_part(thread.as_str()),
+        encode_part(from.map_or("none", |id| id.as_str())),
+        encode_part(to.as_str()),
+        uuid
+    ))
+}
+
+pub fn context_transfer(
+    kind: &str,
+    source: &ThreadId,
+    target: &ThreadId,
+    uuid: &str,
+) -> ContextTransferId {
+    ContextTransferId(format!(
+        "context-transfer:type:{kind}:source-thread:{}:target-thread:{}:{uuid}",
+        encode_part(source.as_str()),
+        encode_part(target.as_str()),
+    ))
+}
+
 pub fn checkpoint_scope(thread_id: &ThreadId, name: &str) -> CheckpointScopeId {
     CheckpointScopeId(join(
         "checkpoint-scope",

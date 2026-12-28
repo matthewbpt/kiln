@@ -444,8 +444,14 @@ fn apply_entity(conn: &Connection, thread_id: &str, body: &EventBody) -> Result<
         EventBody::CheckpointScopeCreated(s) => upsert(conn, &SCOPES, thread_id, s)?,
         EventBody::CheckpointCaptured(c) => upsert(conn, &CHECKPOINTS, thread_id, c)?,
         EventBody::ContextHandoffUpdated(h) => upsert(conn, &HANDOFFS, thread_id, h)?,
+        // A transfer belongs to both its threads.
         EventBody::ContextTransferCreated(t) | EventBody::ContextTransferUpdated(t) => {
-            upsert(conn, &TRANSFERS, thread_id, t)?
+            upsert(conn, &TRANSFERS, thread_id, t)?;
+            for other in [&t.source_thread_id, &t.target_thread_id] {
+                if other.as_str() != thread_id {
+                    upsert(conn, &TRANSFERS, other.as_str(), t)?;
+                }
+            }
         }
         // Bookkeeping only; the bump is the whole effect.
         EventBody::CheckpointRollbackRequested(_) => {}
@@ -519,10 +525,43 @@ fn load_all<T: DeserializeOwned>(
     Ok(out)
 }
 
+/// A thread's snapshot, with the rows a fork inherits ahead of its own.
 pub(crate) fn load_projection(
     conn: &Connection,
     thread_id: &str,
 ) -> Result<Option<ThreadProjection>> {
+    load_lineage(conn, thread_id, &mut BTreeSet::new())
+}
+
+/// `seen` holds the forks above this thread, so a loop in stored lineage ends.
+fn load_lineage(
+    conn: &Connection,
+    thread_id: &str,
+    seen: &mut BTreeSet<String>,
+) -> Result<Option<ThreadProjection>> {
+    let Some(mut projection) = load_own(conn, thread_id)? else {
+        return Ok(None);
+    };
+    if let Some((source, _)) = kiln_domain::forked_run(&projection.thread)
+        && seen.insert(thread_id.to_owned())
+    {
+        let source = source.as_str().to_owned();
+        let rows = match load_lineage(conn, &source, seen)? {
+            Some(source) => kiln_domain::fork_timeline(&projection, &source),
+            // With its source gone a fork keeps the marker.
+            None => kiln_domain::fork_timeline(
+                &projection,
+                &kiln_domain::empty_projection(projection.thread.clone(), projection.updated_at),
+            ),
+        };
+        projection.visible_turn_items = Arc::new(rows);
+    }
+    // Same rule as the live reducer, so a rewound thread reads back as it was published.
+    kiln_domain::refresh_visible_turn_items(&mut projection);
+    Ok(Some(projection))
+}
+
+fn load_own(conn: &Connection, thread_id: &str) -> Result<Option<ThreadProjection>> {
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT payload_json, projection_updated_at FROM projection_threads WHERE thread_id = ?1",
@@ -535,7 +574,7 @@ pub(crate) fn load_projection(
     };
     let turn_items: Vec<kiln_protocol::orchestration::TurnItem> =
         load_all(conn, &ITEMS, thread_id)?;
-    let mut projection = ThreadProjection {
+    let projection = ThreadProjection {
         thread: serde_json::from_str(&thread_json)
             .map_err(|e| StoreError::Corrupt(format!("thread {thread_id} does not decode: {e}")))?,
         runs: load_all(conn, &RUNS, thread_id)?,
@@ -558,8 +597,6 @@ pub(crate) fn load_projection(
             .parse()
             .map_err(|e| StoreError::Corrupt(format!("thread {thread_id} updatedAt: {e}")))?,
     };
-    // Same rule as the live reducer, so a rewound thread reads back as it was published.
-    kiln_domain::refresh_visible_turn_items(&mut projection);
     Ok(Some(projection))
 }
 

@@ -172,3 +172,39 @@ fn runtime_modes_map_to_claude_permission_modes() {
     assert_eq!(mode(RuntimeMode::Auto), "auto");
     assert_eq!(mode(RuntimeMode::FullAccess), "bypassPermissions");
 }
+
+/// The CLI's form of the SDK's `forkSession`: checked against the real CLI by
+/// `claude_live.rs`.
+#[test]
+fn a_fork_resumes_the_source_at_the_boundary_under_a_new_id() {
+    let spec = launch_spec(
+        &PathBuf::from("claude"),
+        &input(
+            NativeThread::Fork {
+                source: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+                through: "message-uuid".into(),
+                id: "11111111-2222-4333-8444-555555555555".into(),
+            },
+            RuntimePolicy {
+                runtime_mode: RuntimeMode::FullAccess,
+                interaction_mode: InteractionMode::Default,
+            },
+        ),
+        &[],
+    );
+    let at = |flag: &str| spec.args.iter().position(|arg| arg == flag).unwrap();
+    assert_eq!(
+        spec.args[at("--resume")..at("--resume") + 5],
+        [
+            "--resume",
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "--fork-session",
+            "--resume-session-at",
+            "message-uuid"
+        ]
+    );
+    assert_eq!(
+        spec.args[at("--session-id") + 1],
+        "11111111-2222-4333-8444-555555555555"
+    );
+}

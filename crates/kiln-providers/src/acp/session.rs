@@ -404,6 +404,13 @@ impl Actor {
         }
 
         let setup = match &input.native_thread {
+            // Never asked for: no ACP adapter says it can fork.
+            NativeThread::Fork { .. } => {
+                return Err(ProviderError::Unsupported {
+                    driver: flavor.driver,
+                    operation: "fork_session",
+                });
+            }
             NativeThread::Start(_) => self.call_mapped("session/new", params).await?,
             NativeThread::Resume(id) => {
                 let can_resume = !capabilities["sessionCapabilities"]["resume"].is_null();

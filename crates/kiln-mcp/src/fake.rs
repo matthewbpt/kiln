@@ -604,6 +604,18 @@ impl T3Api for FakeT3Api {
         })
     }
 
+    async fn thread_transfer(
+        &self,
+        caller: &CallerContext,
+        input: ThreadTransferInput,
+    ) -> ToolResult {
+        self.record("t3_thread_transfer", caller, &input, None)?;
+        Ok(match input.action {
+            TransferAction::Status => json!({"transfers": []}),
+            _ => json!({"sequence": 1, "targetThreadId": "thread-fork"}),
+        })
+    }
+
     async fn pending_request(
         &self,
         caller: &CallerContext,

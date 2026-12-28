@@ -1552,6 +1552,42 @@ impl Workspace {
                 };
                 divider(text.clone(), color, tokens).into_any_element()
             }
+            ItemKind::Fork { source } => {
+                let open = self.state.thread(source).map(|_| {
+                    let source = source.clone();
+                    Button::new(SharedString::from(format!(
+                        "fork-source-{}",
+                        item.id.as_str()
+                    )))
+                    .ghost()
+                    .xsmall()
+                    .label("Open source conversation")
+                    .tab_stop(true)
+                    .accessibility_label("Open source conversation")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_thread(&source, window, cx)
+                    }))
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .id(SharedString::from(format!("fork-{}", item.id.as_str())))
+                            .test_support()
+                            .role(Role::Status)
+                            .aria_label("Forked from conversation")
+                            .child(divider(
+                                "Forked from conversation".to_owned(),
+                                tokens.muted_foreground,
+                                tokens,
+                            )),
+                    )
+                    .children(open)
+                    .into_any_element()
+            }
             ItemKind::Handoff { endpoints, failed } => {
                 let color = if *failed {
                     tokens.error_foreground

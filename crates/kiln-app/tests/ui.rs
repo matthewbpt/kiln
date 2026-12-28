@@ -5857,6 +5857,49 @@ mod composer_f2 {
         });
     }
 
+    #[gpui_kit::test]
+    fn a_fork_divider_opens_the_source_conversation(cx: &mut TestAppContext) {
+        use kiln_app::model::{ItemKind, TranscriptItem, TurnRef};
+
+        let (window, workspace, _, tx) = open_composer(cx);
+        let fork = ThreadId::new("t-relay");
+        let marker = |id: &str, source: &str| {
+            tx.try_send(Update::ItemUpserted {
+                thread_id: fork.clone(),
+                item: Arc::new(TranscriptItem {
+                    turn: TurnRef::default(),
+                    id: ItemId::new(id),
+                    created_at: Utc::now(),
+                    kind: ItemKind::Fork {
+                        source: ThreadId::new(source),
+                    },
+                }),
+            })
+            .unwrap();
+        };
+        let source = ThreadId::new("t-sidebar");
+        marker("f1", source.as_str());
+        marker("f2", "t-not-here");
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("fork-f1").is_some());
+            assert!(window.try_find("fork-f2").is_some());
+            assert!(window.try_find("fork-source-f2").is_none());
+            // Its accessible Click is `on_click`, so the pointer and the tree do the same.
+            let button = window.find_by_label("Open source conversation");
+            assert_eq!(button.role(), Some(gpui::Role::Button));
+            assert_eq!(
+                window.find("fork-f1").label(),
+                Some("Forked from conversation")
+            );
+            window.click("fork-source-f1", cx);
+        });
+        step_in(cx, window, &|_, cx| {
+            assert_eq!(workspace.read(cx).state().selected(), Some(&source));
+        });
+    }
+
     fn queued(run: &str, text: &str) -> QueuedMessage {
         QueuedMessage {
             run_id: run.into(),

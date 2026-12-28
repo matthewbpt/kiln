@@ -231,6 +231,7 @@ fn commit_as_crashed_process(store: &Store, thread: &str, input: ProviderInput) 
         can_rollback_thread: false,
         checkpoint_restore_isolated: false,
         session_busy: false,
+        fork_from: None,
         terminal: false,
         instances: Default::default(),
     };

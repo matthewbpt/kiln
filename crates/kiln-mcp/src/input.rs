@@ -8,7 +8,8 @@ use crate::caller::Modes;
 use crate::error::McpFailure;
 use kiln_protocol::ids::{NodeId, ProjectId, RunId, RuntimeRequestId, ThreadId};
 use kiln_protocol::orchestration::{
-    CompletionWake, InteractionMode, LinkedThread, ModelSelection, RuntimeMode, WorkspaceStrategy,
+    CompletionWake, ForkSourcePoint, InteractionMode, LinkedThread, ModelSelection, RuntimeMode,
+    WorkspaceStrategy,
 };
 use kiln_protocol::serde_util::double_option;
 use serde::{Deserialize, Serialize};
@@ -405,6 +406,27 @@ pub struct ThreadConfigureInput {
     pub thread_id: Option<ThreadId>,
     /// `None`: read the thread's configuration.
     pub model_selection: Option<ModelSelection>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferAction {
+    Fork,
+    MergeBack,
+    Status,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadTransferInput {
+    pub action: TransferAction,
+    /// `None`: the calling thread.
+    pub thread_id: Option<ThreadId>,
+    /// `None`: the latest stable run.
+    pub source_point: Option<ForkSourcePoint>,
+    /// Where `merge_back` goes.
+    pub target_thread_id: Option<ThreadId>,
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]

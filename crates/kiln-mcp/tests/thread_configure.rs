@@ -55,7 +55,7 @@ async fn the_definition_is_listed_between_search_and_organize() {
     let tools = body["result"]["tools"].as_array().unwrap();
     let position = tools.iter().position(|t| t["name"] == TOOL).unwrap();
     assert_eq!(tools[position - 1]["name"], "t3_thread_search");
-    assert_eq!(tools[position + 1]["name"], "t3_thread_organize");
+    assert_eq!(tools[position + 1]["name"], "t3_thread_transfer");
     let tool = &tools[position];
     assert!(tool.get("title").is_none() && tool.get("outputSchema").is_none());
     assert_eq!(

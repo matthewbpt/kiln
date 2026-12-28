@@ -567,6 +567,10 @@ pub struct PlanStep {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ItemKind {
+    /// Where a forked conversation's own turns begin: the rows above came from `source`.
+    Fork {
+        source: ThreadId,
+    },
     UserMessage {
         text: String,
         /// Images and files sent with it.
