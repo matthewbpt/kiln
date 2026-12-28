@@ -14,6 +14,7 @@ pub mod import;
 pub mod mcp;
 pub mod oracle;
 pub mod peers;
+pub mod process;
 pub mod rpc;
 pub mod telegram;
 

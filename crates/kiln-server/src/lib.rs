@@ -20,6 +20,7 @@ pub mod auth;
 mod branch_names;
 mod capability_models;
 pub mod cli;
+pub mod control;
 pub mod editor;
 #[cfg(test)]
 mod effect_result_tests;
@@ -331,6 +332,8 @@ pub struct App {
     state: Arc<ServerState>,
     options: ServerOptions,
     shutdown: watch::Sender<bool>,
+    /// Set by the control socket.
+    stop_requested: watch::Sender<bool>,
     /// Routes of other crates (such as `/mcp`), served beside the built-in ones.
     extra_routes: Option<axum::Router>,
     peer: Arc<peer::PeerSupport>,
@@ -481,6 +484,7 @@ impl App {
             state,
             options,
             shutdown,
+            stop_requested: watch::channel(false).0,
             extra_routes: None,
             peer,
             pull_requests,
@@ -578,6 +582,12 @@ impl App {
         self.home_lock.clone()
     }
 
+    /// Asks over the control socket to stop this server. Whoever runs it acts on them, as on a
+    /// signal; the socket takes them from the start of [`App::serve`].
+    pub fn stop_requests(&self) -> control::StopRequests {
+        control::StopRequests(self.stop_requested.subscribe())
+    }
+
     /// Binds and starts serving in the background.
     pub async fn serve(self, registry: Registry) -> anyhow::Result<RunningServer> {
         let listener =
@@ -585,6 +595,12 @@ impl App {
                 .await
                 .with_context(|| format!("binding {}:{}", self.options.host, self.options.port))?;
         let addr = listener.local_addr()?;
+        // Before the port is published: whoever finds that can use the socket.
+        let stop_requests = self.stop_requests();
+        let control = control::ControlSocket::listen(&self.state.home, self.stop_requested)
+            // It serves anyway: signals still stop it.
+            .inspect_err(|error| tracing::error!(%error, "the control socket did not open"))
+            .ok();
         self.state
             .update_runtime(|runtime| runtime.port = addr.port())
             .context("writing runtime state")?;
@@ -755,6 +771,8 @@ impl App {
         let cwd = PathBuf::from(&self.state.cwd);
         tokio::spawn(async move { probe.inner.providers.probe_models(cwd).await });
         Ok(RunningServer {
+            control,
+            stop_requests,
             home_lock: self.home_lock,
             addr: std::sync::Mutex::new(addr),
             rebinder,
@@ -774,6 +792,9 @@ impl App {
 }
 
 pub struct RunningServer {
+    /// Before the lock, as fields are dropped in order. `None`: it could not be opened.
+    control: Option<control::ControlSocket>,
+    stop_requests: control::StopRequests,
     home_lock: Arc<home_lock::HomeLock>,
     addr: std::sync::Mutex<SocketAddr>,
     rebinder: listener::RebindHandle,
@@ -880,6 +901,11 @@ impl RunningServer {
         self.state.tailnet_status.subscribe()
     }
 
+    /// See [`App::stop_requests`].
+    pub fn stop_requests(&self) -> control::StopRequests {
+        self.stop_requests.clone()
+    }
+
     /// Closes every RPC socket, stops listening, and ends every provider process. Bounded: a
     /// request or an effect that does not finish cannot keep the providers running.
     pub async fn shutdown(self) {
@@ -920,6 +946,7 @@ impl RunningServer {
         }
         // Whatever is left: probes and one-shot calls in flight, and stragglers of the above.
         processes.shutdown().await;
+        drop(self.control);
         // Only now may the next server have the home.
         drop(home_lock);
     }

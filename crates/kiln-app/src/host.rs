@@ -350,6 +350,21 @@ impl ServerControl {
         .map_err(|error| format!("Could not save the setting: {error}"))
     }
 
+    /// Resolves when `kiln-server stop` asks the in-process server to stop; never for any other
+    /// server, which acts on that itself.
+    pub async fn stop_requested(&self) {
+        let requests = self
+            .running
+            .lock()
+            .await
+            .as_ref()
+            .map(RunningServer::stop_requests);
+        match requests {
+            Some(mut requests) => requests.requested().await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// Stops the in-process server (if any) and its providers. A second call waits for the first.
     pub async fn shutdown(&self) {
         let mut running = self.running.lock().await;

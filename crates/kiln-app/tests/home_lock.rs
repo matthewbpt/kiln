@@ -110,3 +110,23 @@ async fn two_apps_started_at_the_same_moment_share_one_server() {
     assert_eq!(hosting, [Hosting::Embedded, Hosting::Attached]);
     tokio::join!(one.shutdown(), two.shutdown());
 }
+
+/// Until the app no longer runs a server itself, `kiln-server stop` reaches the one inside it.
+#[tokio::test]
+async fn the_apps_own_server_can_be_asked_to_stop() {
+    use kiln_server::control::{Reply, Request, request};
+
+    let home = tempfile::tempdir().unwrap();
+    let host = within("the start", ServerControl::start(host_options(home.path())))
+        .await
+        .unwrap();
+    assert_eq!(host.status().hosting, Hosting::Embedded);
+
+    let reply = request(home.path(), &Request::Stop).await.unwrap();
+
+    let pid = std::process::id();
+    assert_eq!(reply, Reply::Stopping { pid });
+    within("the app to hear of it", host.stop_requested()).await;
+    within("the stop", host.shutdown()).await;
+    assert_eq!(kiln_server::home_lock::in_use(home.path()).unwrap(), None);
+}

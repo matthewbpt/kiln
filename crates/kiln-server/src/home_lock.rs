@@ -74,15 +74,9 @@ impl HomeLock {
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                let mut text = String::new();
-                file.read_to_string(&mut text)?;
-                // What is written may be cut short, or be a killed server's.
-                let holder = serde_json::from_str::<Holder>(&text)
-                    .ok()
-                    .filter(|holder| crate::process_alive(holder.pid));
                 return Err(LockError::InUse(HomeInUse {
                     home: home.to_path_buf(),
-                    holder,
+                    holder: read_holder(&mut file)?,
                 }));
             }
             Err(TryLockError::Error(error)) => return Err(error.into()),
@@ -111,6 +105,36 @@ impl HomeLock {
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&text)
     }
+}
+
+/// Whether a server runs on `home`, changing nothing there. Has the lock for an instant when none
+/// does, which a start at that very moment waits out.
+pub fn in_use(home: &Path) -> std::io::Result<Option<HomeInUse>> {
+    let mut file = match File::open(home.join(LOCK_FILE)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(None)
+        }
+        Err(TryLockError::WouldBlock) => Ok(Some(HomeInUse {
+            home: home.to_path_buf(),
+            holder: read_holder(&mut file)?,
+        })),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn read_holder(file: &mut File) -> std::io::Result<Option<Holder>> {
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    // What is written may be cut short, or be a killed server's.
+    Ok(serde_json::from_str::<Holder>(&text)
+        .ok()
+        .filter(|holder| crate::process_alive(holder.pid)))
 }
 
 impl Drop for HomeLock {

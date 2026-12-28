@@ -1,0 +1,253 @@
+//! The control socket, `<home>/control.sock`: how this user's own programs on this machine ask the
+//! home's server for what no RPC client may, such as stopping it. It is no part of the RPC
+//! protocol, so paired devices, remote apps and agents can't reach it.
+//!
+//! One JSON [`Request`] per line, answered with one JSON [`Reply`] per line, in order.
+
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::os::unix::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+pub const CONTROL_SOCKET: &str = "control.sock";
+/// Where the socket is made before it is moved into place.
+const STAGING: &str = ".control-new";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Request {
+    /// Stop as on SIGTERM. Asking again doesn't hurry it, unlike a second signal.
+    Stop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Reply {
+    /// The server with this process ID is stopping; its home's lock is free once it has.
+    Stopping { pid: u32 },
+    /// Not done, and why.
+    Refused { reason: String },
+}
+
+/// Tells whoever runs the server that it was asked to stop over the socket.
+#[derive(Debug, Clone)]
+pub struct StopRequests(pub(crate) watch::Receiver<bool>);
+
+impl StopRequests {
+    /// Resolves once the server has been asked to stop, also if that was before the call.
+    pub async fn requested(&mut self) {
+        if self.0.wait_for(|asked| *asked).await.is_err() {
+            // The server is gone, so nobody can ask any more.
+            std::future::pending().await
+        }
+    }
+}
+
+/// The listening socket. Dropping it closes it and removes its file, so drop it while the home is
+/// still locked: afterwards the file may be the next server's.
+pub(crate) struct ControlSocket {
+    path: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ControlSocket {
+    /// Replaces whatever a crashed server left. The caller holds the home's lock.
+    pub fn listen(home: &Path, stop: watch::Sender<bool>) -> std::io::Result<ControlSocket> {
+        let path = home.join(CONTROL_SOCKET);
+        let listener = bind(home, &path)?;
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _)) => {
+                            connections.spawn(answer(stream, own_uid(), stop.clone()));
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "accepting on the control socket");
+                            // Such as too many open files: not again at once.
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                    },
+                    Some(_) = connections.join_next() => {}
+                }
+            }
+        });
+        Ok(ControlSocket { path, task })
+    }
+}
+
+impl Drop for ControlSocket {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Binds in a folder only this user can enter and moves the socket into place once its own
+/// permissions are set, so that there is no moment in which others could connect.
+fn bind(home: &Path, path: &Path) -> std::io::Result<UnixListener> {
+    let staging = home.join(STAGING);
+    match std::fs::remove_dir_all(&staging) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
+    let bound = (|| {
+        let listener = {
+            let near = Near::new(&staging)?;
+            std::os::unix::net::UnixListener::bind(near.socket())?
+        };
+        let made = staging.join(CONTROL_SOCKET);
+        std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&made, path)?;
+        listener.set_nonblocking(true)?;
+        UnixListener::from_std(listener)
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    bound
+}
+
+/// A folder by a path short enough for a socket in it: a socket's address holds about 100 bytes
+/// (104 on macOS, 108 on Linux), and a home's path may be longer. Then this is a symlink to it from
+/// a private temporary folder, which goes when this is dropped.
+struct Near {
+    folder: PathBuf,
+    _link: Option<tempfile::TempDir>,
+}
+
+impl Near {
+    fn new(folder: &Path) -> std::io::Result<Near> {
+        if SocketAddr::from_pathname(folder.join(CONTROL_SOCKET)).is_ok() {
+            return Ok(Near {
+                folder: folder.to_path_buf(),
+                _link: None,
+            });
+        }
+        let private = tempfile::Builder::new()
+            .prefix("kiln-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let link = private.path().join("home");
+        std::os::unix::fs::symlink(std::path::absolute(folder)?, &link)?;
+        Ok(Near {
+            folder: link,
+            _link: Some(private),
+        })
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.folder.join(CONTROL_SOCKET)
+    }
+}
+
+fn own_uid() -> libc::uid_t {
+    // SAFETY: only reads this process's effective user ID.
+    unsafe { libc::geteuid() }
+}
+
+/// Answers one connection until it closes. Only `owner` is served: the file's permissions keep
+/// others out already, but they can be changed.
+async fn answer(stream: UnixStream, owner: libc::uid_t, stop: watch::Sender<bool>) {
+    let allowed = stream.peer_cred().is_ok_and(|peer| peer.uid() == owner);
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let request = serde_json::from_str::<Request>(&line);
+        let reply = match &request {
+            _ if !allowed => Reply::Refused {
+                reason: "this server belongs to another user".to_owned(),
+            },
+            Ok(Request::Stop) => Reply::Stopping {
+                pid: std::process::id(),
+            },
+            Err(error) => Reply::Refused {
+                reason: format!("this server doesn't know the request: {error}"),
+            },
+        };
+        let written = write_line(&mut writer, &reply).await;
+        // After the reply: stopping closes this connection.
+        if matches!(reply, Reply::Stopping { .. }) {
+            tracing::info!("asked to stop over the control socket");
+            stop.send_replace(true);
+        }
+        if written.is_err() {
+            return;
+        }
+    }
+}
+
+async fn write_line(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    message: &impl Serialize,
+) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(message)?;
+    line.push(b'\n');
+    writer.write_all(&line).await
+}
+
+/// Asks the server of `home`. An error means that none answered: not running, starting, or gone
+/// before it replied.
+pub async fn request(home: &Path, request: &Request) -> std::io::Result<Reply> {
+    let stream = {
+        let near = Near::new(home)?;
+        UnixStream::connect(near.socket()).await?
+    };
+    let (reader, mut writer) = stream.into_split();
+    write_line(&mut writer, request).await?;
+    let line = BufReader::new(reader).lines().next_line().await?;
+    let line = line.ok_or(std::io::ErrorKind::UnexpectedEof)?;
+    Ok(serde_json::from_str(&line)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sends `line` to a socket that serves `owner`, from this user.
+    async fn ask(line: &str, owner: libc::uid_t) -> (Reply, bool) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (stop, asked) = watch::channel(false);
+        tokio::spawn(answer(server, owner, stop));
+        let (reader, mut writer) = client.into_split();
+        writer
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        // The connection ends with the request, so that `asked` is settled.
+        drop(writer);
+        let mut lines = BufReader::new(reader).lines();
+        let reply = lines.next_line().await.unwrap().unwrap();
+        assert_eq!(lines.next_line().await.unwrap(), None);
+        let asked = *asked.borrow();
+        (serde_json::from_str(&reply).unwrap(), asked)
+    }
+
+    #[tokio::test]
+    async fn the_owner_can_stop_the_server() {
+        let (reply, asked) = ask(r#"{"type":"stop"}"#, own_uid()).await;
+        let pid = std::process::id();
+        assert_eq!(reply, Reply::Stopping { pid });
+        assert!(asked);
+    }
+
+    #[tokio::test]
+    async fn another_user_who_gets_to_the_socket_is_refused() {
+        let (reply, asked) = ask(r#"{"type":"stop"}"#, own_uid() + 1).await;
+        assert!(matches!(reply, Reply::Refused { .. }), "{reply:?}");
+        assert!(!asked);
+    }
+
+    /// From a newer build, say.
+    #[tokio::test]
+    async fn an_unknown_request_is_refused() {
+        let (reply, asked) = ask(r#"{"type":"dance"}"#, own_uid()).await;
+        assert!(matches!(reply, Reply::Refused { .. }), "{reply:?}");
+        assert!(!asked);
+    }
+}

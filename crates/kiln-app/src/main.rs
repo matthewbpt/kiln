@@ -103,19 +103,35 @@ fn init_logging() {
     ));
 }
 
-/// Stops the server and exits on SIGINT, SIGTERM or SIGHUP. Send it the server once it has started; a
-/// signal that arrives earlier waits for that.
+/// Stops the server and exits on SIGINT, SIGTERM, SIGHUP or `kiln-server stop`. Send it the server
+/// once it has started; a signal that arrives earlier waits for that.
 fn stop_on_signal(
     runtime: &tokio::runtime::Runtime,
-) -> tokio::sync::oneshot::Sender<Option<Arc<ServerControl>>> {
-    let (server, started) = tokio::sync::oneshot::channel::<Option<Arc<ServerControl>>>();
+) -> tokio::sync::watch::Sender<Option<Option<Arc<ServerControl>>>> {
+    let (server, started) = tokio::sync::watch::channel(None::<Option<Arc<ServerControl>>>);
     let _guard = runtime.enter();
     match StopSignals::listen() {
         Ok(mut stop) => {
             runtime.spawn(async move {
-                let signal = stop.next().await;
+                let server = || {
+                    let mut started = started.clone();
+                    async move {
+                        let started = started.wait_for(Option::is_some).await;
+                        started.ok().and_then(|server| server.clone().flatten())
+                    }
+                };
+                let asked = async {
+                    match server().await {
+                        Some(server) => server.stop_requested().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let code = tokio::select! {
+                    signal = stop.next() => 128 + signal,
+                    () = asked => 0,
+                };
                 let stopped = async {
-                    if let Ok(Some(server)) = started.await {
+                    if let Some(server) = server().await {
                         server.shutdown().await;
                     }
                 };
@@ -125,7 +141,7 @@ fn stop_on_signal(
                     () = stopped => {}
                     _ = stop.next() => {}
                 }
-                std::process::exit(128 + signal);
+                std::process::exit(code);
             });
         }
         Err(error) => tracing::warn!(%error, "not watching for signals"),
@@ -185,7 +201,7 @@ fn main() {
     };
 
     let server = launched.as_ref().and_then(|launched| launched.host.clone());
-    let _ = server_to_stop.send(server.clone());
+    let _ = server_to_stop.send(Some(server.clone()));
 
     gpui_kit::application()
         .with_assets(kiln_app::assets::AppAssets)

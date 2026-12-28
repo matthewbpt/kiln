@@ -1,4 +1,4 @@
-//! The `kiln-server` command line: `serve`, `status`, `auth pairing create` and
+//! The `kiln-server` command line: `serve`, `status`, `stop`, `auth pairing create` and
 //! `environment …` (links to other environments).
 
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
@@ -13,7 +13,8 @@ use kiln_protocol::time::Timestamp;
 use url::Url;
 
 use crate::auth::{PairingOptions, issue_pairing_credential};
-use crate::home_lock::HomeInUse;
+use crate::control::{self, Reply, StopRequests};
+use crate::home_lock::{self, HomeInUse};
 use crate::peer::PeerLinks;
 use crate::{
     App, DEFAULT_PORT, ServerOptions, default_home, environment, process_alive, runtime_state,
@@ -39,6 +40,8 @@ enum Command {
     Serve(ServeArgs),
     /// Whether the server of this home runs, where it listens, and its tailnet device.
     Status,
+    /// Stop the server of this home, as SIGTERM does, and wait until it has stopped.
+    Stop(StopArgs),
     /// Manage environment access.
     Auth {
         #[command(subcommand)]
@@ -126,6 +129,13 @@ struct ServeArgs {
     tailscale_auth_key_file: Option<String>,
 }
 
+#[derive(Args)]
+struct StopArgs {
+    /// Seconds to wait for the server to stop.
+    #[arg(long, value_name = "SECONDS", default_value_t = SHUTDOWN_PATIENCE.as_secs())]
+    timeout: u64,
+}
+
 #[derive(Subcommand)]
 enum AuthCommand {
     /// Pairing codes for new devices.
@@ -166,6 +176,10 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             let (running, report) = status(&home);
             print!("{report}");
             anyhow::ensure!(running, "the server is not running");
+            Ok(())
+        }
+        Command::Stop(args) => {
+            println!("{}", stop(&home, Duration::from_secs(args.timeout)).await?);
             Ok(())
         }
         Command::Auth {
@@ -213,6 +227,7 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         app = open(options) => app?,
         _ = stop.next() => return Ok(()),
     };
+    let mut asked = app.stop_requests();
     // Until this process has ended its providers, which it may do after dropping the server.
     let _home_lock = app.home_lock();
     let environment_id = app.environment().environment_id.clone();
@@ -228,7 +243,7 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     let processes = app.orchestrator().inner.providers.processes().clone();
     let server = tokio::select! {
         server = app.serve(registry) => server?,
-        _ = stop.next() => {
+        () = told_to_stop(&mut stop, &mut asked) => {
             processes.shutdown().await;
             return Ok(());
         }
@@ -261,23 +276,74 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
             }
         }
     });
-    stop.next().await;
+    told_to_stop(&mut stop, &mut asked).await;
     tokio::select! {
         () = server.shutdown() => {}
-        // Asked again: end the providers and leave the rest.
+        // A signal now: end the providers and leave the rest.
         _ = stop.next() => processes.shutdown().await,
     }
     Ok(())
 }
 
-/// How long a start waits for a server that has the home but is itself starting or stopping.
-/// Longer than a shutdown takes.
-const HOLDER_WAIT: Duration = Duration::from_secs(30);
+/// A signal, or `kiln-server stop`.
+async fn told_to_stop(signals: &mut StopSignals, asked: &mut StopRequests) {
+    tokio::select! {
+        _ = signals.next() => {}
+        () = asked.requested() => {}
+    }
+}
+
+/// How long to wait for a server that is stopping: longer than a shutdown takes.
+const SHUTDOWN_PATIENCE: Duration = Duration::from_secs(30);
+
+/// `kiln-server stop`: stops the server of `home`, and what to say about it.
+async fn stop(home: &Path, patience: Duration) -> anyhow::Result<String> {
+    let shown = home.display();
+    let in_use =
+        || home_lock::in_use(home).with_context(|| format!("looking for the server of {shown}"));
+    let Some(found) = in_use()? else {
+        return Ok(format!("No server is running for {shown}."));
+    };
+    let mut pid = found.holder.map(|holder| holder.pid);
+    let stopped = async {
+        let mut asked = false;
+        // Until the lock is free, or another server's.
+        while let Some(now) = in_use()? {
+            let holder = now.holder.map(|holder| holder.pid);
+            if pid.is_some() && holder.is_some() && holder != pid {
+                break;
+            }
+            pid = pid.or(holder);
+            // No answer: it is still starting, or ending already.
+            if !asked && let Ok(reply) = control::request(home, &control::Request::Stop).await {
+                match reply {
+                    Reply::Stopping { pid: answered } => pid = Some(answered),
+                    Reply::Refused { reason } => anyhow::bail!("The server refused: {reason}."),
+                }
+                asked = true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    };
+    let in_time = tokio::time::timeout(patience, stopped).await;
+    let server = match pid {
+        Some(pid) => format!("the server of {shown} (process ID {pid})"),
+        None => format!("the server of {shown}"),
+    };
+    match in_time {
+        Ok(result) => result.map(|()| format!("Stopped {server}.")),
+        Err(_) => anyhow::bail!(
+            "{server} did not stop within {} seconds. It is still running.",
+            patience.as_secs()
+        ),
+    }
+}
 
 /// [`App::open`], except that a home in use is only refused once the other server says where it
 /// listens, so that the message can. One that was stopping leaves the home to this one.
 async fn open(options: ServerOptions) -> anyhow::Result<App> {
-    let deadline = tokio::time::Instant::now() + HOLDER_WAIT;
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_PATIENCE;
     loop {
         let error = match App::open(options.clone()) {
             Ok(app) => return Ok(app),
