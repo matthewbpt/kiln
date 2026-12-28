@@ -31,6 +31,7 @@ pub mod git_actions;
 pub mod home;
 pub mod home_lock;
 mod http;
+mod image_copy;
 pub mod import;
 pub mod issues;
 pub mod limit_recovery;

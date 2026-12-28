@@ -67,8 +67,16 @@ scripts/bundle-macos.sh --install  # …and copies it to /Applications
 
 Then launch Kiln from the Dock, Spotlight or Finder. To update, quit Kiln, pull, and run
 `scripts/bundle-macos.sh --install` again: it rebuilds and replaces `/Applications/Kiln.app`.
-`--install-dir DIR` installs somewhere else; `--skip-build` reuses `target/release/kiln`. The bundle
+`--install-dir DIR` installs somewhere else; `--skip-build` reuses the release binaries. The bundle
 is signed ad hoc, not notarised, so it is meant for the Mac it was built on.
+
+`Kiln.app` holds two programs: `kiln`, the app, and `kiln-server`, which the app starts as its server
+(for now only with `--separate-server`). From inside the bundle the server has the access to
+Documents, Desktop and other folders that you gave Kiln, also while the app is closed. Replacing the
+bundle doesn't disturb a server that runs from it; that one stays the old version until it is
+stopped. macOS takes each ad-hoc-signed build for a new app, so after an update it asks for those
+folders again, sometimes while only the server is running. `scripts/check-macos-bundle.sh` checks the
+bundle, the server in it included.
 
 An app started from Finder, the Dock or a Linux launcher gets a minimal `PATH`. Like T3 Code, Kiln
 (and `kiln-server`) asks your login shell at startup (`$SHELL -ilc`, 5 s, one 20 s retry, then
@@ -83,11 +91,12 @@ isn't a terminal it logs to `~/.kiln/logs/kiln.log` too (the previous run's in `
 ```sh
 scripts/package-linux.sh             # release build → target/release/packages/kiln_<v>_<arch>.deb
                                      #                 and Kiln-<v>-<arch>.AppImage
-scripts/check-linux-package.sh       # inspects them (control fields, desktop entry, icons, libraries)
+scripts/check-linux-package.sh       # inspects them (control fields, desktop entry, icons, libraries, the server)
 sudo apt install ./target/release/packages/kiln_*.deb
 ```
 
-Both packages hold `kiln` (the desktop app, with the server built in) and `kiln-server`, plus
+Both packages hold `kiln` (the desktop app) and `kiln-server`, which the app starts as its server (for
+now only with `--separate-server`), plus
 `kiln.desktop` (category Development, `StartupWMClass=kiln`, the app id the window carries), the
 hicolor icons (16–512 px and scalable) and AppStream metainfo (`dev.kiln.Kiln`). libghostty-vt is
 linked statically, so nothing else ships. The .deb installs under `/usr`; its `Depends` come from
@@ -97,6 +106,10 @@ the Wayland client library); Mesa's EGL and Vulkan drivers are recommended. The 
 is enough, and expects the same libraries on the host. Both need the glibc of the machine that
 built them or newer (`libc6 (>= …)` in the .deb): build on the oldest distribution you target. CI
 builds them on Ubuntu 22.04, so its packages run with glibc 2.35 or newer (Ubuntu 22.04, Debian 12).
+
+An AppImage's files are there only while the app runs, so its app starts the server from a copy in
+`~/.kiln/server-copies`. Starting a server deletes the copies of other versions, except one that a
+server still runs from. The .deb's app starts the installed `/usr/bin/kiln-server`.
 
 `--deb`, `--appimage` and `--skip-build` (reuse the release binaries) narrow it down;
 `CARGO_TARGET_DIR` is respected. Building needs `dpkg-dev`, `squashfs-tools`, and `curl` once to
@@ -115,7 +128,7 @@ shadows the package's entry and launches the build it was written from.
 | --- | --- | --- | --- |
 | Linux | `ubuntu-24.04` | `cargo test --workspace --no-fail-fast` | |
 | Linux packages | `ubuntu:22.04` container, x86_64 | `scripts/package-linux.sh`, `scripts/check-linux-package.sh`, and `kiln-git`'s tests against that release's git | the `.deb` and AppImage |
-| macOS | `macos-26`, arm64 | the same tests, then `scripts/bundle-macos.sh` | `Kiln.app`, signed ad hoc, zipped |
+| macOS | `macos-26`, arm64 | the same tests, then `scripts/bundle-macos.sh`, `scripts/check-macos-bundle.sh` | `Kiln.app`, signed ad hoc, zipped |
 
 Artifacts are on the run's page for 7 days. The container sets the oldest distribution the packages
 run on (glibc 2.35, git 2.34). The runners have no provider CLIs or logins: tests that need them are
@@ -133,7 +146,7 @@ Scan the QR code with the T3 Code mobile app (or enter the host and token by han
 is **3774**, so a real T3 Code install on 3773 is unaffected. `--base-url http://<host>:<port>`
 overrides the address put in the link (e.g. a Tailscale name). Home directory contents:
 `environment-id`, `auth.sqlite` (pairing codes, sessions, signing key), `server-runtime.json`,
-`server.lock`, `control.sock`.
+`server.lock`, `control.sock`, and `server-copies` with an AppImage.
 
 A home has one server. While it runs it holds a lock on `server.lock`; a second `kiln-server serve`
 is refused with the first one's process ID and port, and the app uses the running server, whatever
