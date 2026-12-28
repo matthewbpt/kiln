@@ -9,7 +9,11 @@ use std::time::Duration;
 
 use kiln_app::host::{HostOptions, HostStatus, Hosting, ServerControl};
 use kiln_app::launch::{LaunchOptions, launch};
-use kiln_server::{App, ServerOptions, detached, home_lock};
+use kiln_app::network::{DESKTOP_SETTINGS_FILE, DesktopSettings, EndpointKind, Exposure};
+use kiln_server::control::{self, Request};
+use kiln_server::{App, RunningServer, ServerOptions, detached, home_lock};
+use kiln_tailnet::Status;
+use kiln_tailnet::fake::FakeLauncher;
 use separate::StopsServer;
 
 async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
@@ -205,4 +209,172 @@ async fn without_a_server_of_its_own_the_app_starts_none() {
     assert_eq!(home_lock::in_use(home.path()).unwrap(), None);
     assert!(!detached::log_file(home.path()).exists());
     app.shutdown().await;
+}
+
+async fn stopped(home: &Path) {
+    control::request(home, &Request::Stop).await.unwrap();
+    within("the server to stop", async {
+        while home_lock::in_use(home).unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+}
+
+async fn status_where(
+    host: &ServerControl,
+    what: &str,
+    accept: impl FnMut(&HostStatus) -> bool,
+) -> HostStatus {
+    let mut changes = host.watch();
+    within(what, changes.wait_for(accept))
+        .await
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn network_access_is_switched_on_a_separate_server_and_survives_its_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    // As an app from before this could be switched left it.
+    std::fs::write(
+        home.path().join(DESKTOP_SETTINGS_FILE),
+        r#"{"serverExposureMode": "network-accessible"}"#,
+    )
+    .unwrap();
+    let host = start(options(home.path(), false)).await;
+    runs(&host.status());
+    assert_eq!(host.status().exposure, Exposure::NetworkAccessible);
+    let server = holder(home.path());
+
+    host.set_remote_access(false).await.unwrap();
+    let status = host.status();
+    assert_eq!(status.exposure, Exposure::LocalOnly);
+    assert!(!status.switching);
+    assert_eq!(status.endpoints.len(), 1);
+    assert_eq!(holder(home.path()), server, "the same process");
+    stopped(home.path()).await;
+    drop(host);
+    let host = start(options(home.path(), false)).await;
+    assert_eq!(host.status().exposure, Exposure::LocalOnly);
+
+    host.set_remote_access(true).await.unwrap();
+    stopped(home.path()).await;
+    drop(host);
+    let host = start(options(home.path(), false)).await;
+    assert_eq!(host.status().exposure, Exposure::NetworkAccessible);
+}
+
+/// `--remote-access` and `--local-only`.
+#[tokio::test]
+async fn a_flag_applies_to_the_running_server_until_that_stops_and_is_not_saved() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let first = start(options(home.path(), false)).await;
+    let server = holder(home.path());
+    let mut with_flag = options(home.path(), false);
+    with_flag.exposure = Some(Exposure::NetworkAccessible);
+
+    let second = start(with_flag).await;
+
+    runs(&second.status());
+    assert_eq!(second.status().exposure, Exposure::NetworkAccessible);
+    assert_eq!(holder(home.path()), server);
+    // The other app sees it too.
+    status_where(&first, "the change", |s| s.exposure.is_remote()).await;
+    let saved = DesktopSettings::load(home.path());
+    assert_eq!(saved.server_exposure_mode, Exposure::LocalOnly);
+
+    // The next app start changes nothing; the next server start goes back to what is saved.
+    let third = start(options(home.path(), false)).await;
+    assert_eq!(third.status().exposure, Exposure::NetworkAccessible);
+    stopped(home.path()).await;
+    drop((first, second, third));
+    let fourth = start(options(home.path(), false)).await;
+    assert_eq!(fourth.status().exposure, Exposure::LocalOnly);
+}
+
+/// Stands in for a server process, with a tailnet that the test controls.
+async fn serve(home: &Path, started_by_app: bool, launcher: Arc<FakeLauncher>) -> RunningServer {
+    let mut server_options = ServerOptions::new(home.to_path_buf());
+    server_options.host = "127.0.0.1".into();
+    server_options.port = 0;
+    server_options.started_by_app = started_by_app;
+    server_options.tailnet_launcher = launcher;
+    let app = App::open(server_options).unwrap();
+    let registry = app.default_registry();
+    app.serve(registry).await.unwrap()
+}
+
+#[tokio::test]
+async fn tailscale_is_switched_on_a_separate_server_and_its_progress_shows() {
+    let home = tempfile::tempdir().unwrap();
+    let options = options(home.path(), false);
+    let signing_in = Status::NeedsLogin {
+        url: Some("https://login.tailscale.com/a/abc".into()),
+    };
+    let launcher = FakeLauncher::new(signing_in.clone());
+    let server = serve(home.path(), true, launcher.clone()).await;
+    let host = start(options).await;
+    runs(&host.status());
+    let before = host.status().tailscale;
+    assert!(before.available && !before.enabled);
+
+    host.set_tailscale(true).await.unwrap();
+    assert!(host.status().tailscale.enabled);
+    status_where(&host, "the sign-in link", |s| {
+        s.tailscale.status == Some(signing_in.clone())
+    })
+    .await;
+    let running = FakeLauncher::running("kiln.tail1234.ts.net");
+    launcher.last().unwrap().set_status(running.clone());
+    let serving = status_where(&host, "the address", |s| {
+        s.tailscale.status == Some(running.clone())
+    })
+    .await;
+    assert_eq!(serving.endpoints[0].kind, EndpointKind::Tailscale);
+    // Looking at the interfaces again keeps it.
+    host.refresh_addresses().await;
+    assert_eq!(host.status().tailscale, serving.tailscale);
+
+    host.set_tailscale_hostname(Some("Studio".into()))
+        .await
+        .unwrap();
+    assert_eq!(host.status().tailscale.hostname, "studio");
+    let refused = host.set_tailscale_hostname(Some(" ✓ ".into())).await;
+    assert!(refused.unwrap_err().contains("not a device name"));
+    host.set_tailscale(false).await.unwrap();
+    assert_eq!(host.status().tailscale.status, None);
+    let saved = DesktopSettings::load(home.path()).tailscale();
+    assert_eq!(
+        (saved.enabled, saved.hostname.as_deref()),
+        (false, Some("studio"))
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_flag_is_ignored_with_a_notice_for_the_users_own_server() {
+    for (exposure, flag) in [
+        (Exposure::NetworkAccessible, "--remote-access"),
+        (Exposure::LocalOnly, "--local-only"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let mut options = options(home.path(), false);
+        options.exposure = Some(exposure);
+        let launcher = FakeLauncher::new(Status::Starting);
+        let server = serve(home.path(), false, launcher).await;
+
+        let status = start(options).await.status();
+
+        assert!(!status.controllable());
+        assert_eq!(status.exposure, Exposure::LocalOnly);
+        let notice = status.notice.unwrap();
+        assert!(
+            notice.contains(&format!("`{flag}` was ignored")),
+            "{notice}"
+        );
+        server.shutdown().await;
+    }
 }
