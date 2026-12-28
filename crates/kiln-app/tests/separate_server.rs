@@ -206,3 +206,62 @@ async fn without_a_server_of_its_own_the_app_starts_none() {
     assert!(!detached::log_file(home.path()).exists());
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn the_app_stops_a_server_that_an_earlier_app_started() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    drop(start(options(home.path(), false)).await);
+    let host = start(options(home.path(), false)).await;
+    runs(&host.status());
+
+    within("the stop", host.stop_server()).await.unwrap();
+
+    assert_eq!(home_lock::in_use(home.path()).unwrap(), None);
+    let status = host.status();
+    assert_eq!(status.hosting, Hosting::Stopped);
+    assert_eq!(status.notice, None);
+    // One that has stopped already is what was asked for.
+    within("stopping again", host.stop_server()).await.unwrap();
+}
+
+/// Also when it took the place of the app's own since.
+#[tokio::test]
+async fn the_app_does_not_stop_a_server_the_user_started() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let host = start(options(home.path(), false)).await;
+    within("the stop", host.stop_server()).await.unwrap();
+    let mut server_options = ServerOptions::new(home.path().to_path_buf());
+    server_options.host = "127.0.0.1".into();
+    server_options.port = 0;
+    let app = App::open(server_options).unwrap();
+    let registry = app.default_registry();
+    let server = app.serve(registry).await.unwrap();
+
+    let refused = within("the refusal", host.stop_server()).await.unwrap_err();
+
+    assert!(refused.contains("was not started by the app"), "{refused}");
+    let mut asked = server.stop_requests();
+    let asked = tokio::time::timeout(Duration::from_millis(300), asked.requested()).await;
+    assert!(asked.is_err(), "the app stopped it");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_stop_is_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let host = start(options(home.path(), false)).await;
+    let server = holder(home.path()).unwrap() as i32;
+    // SAFETY: plain syscall, on the process this test started.
+    unsafe { libc::kill(server, libc::SIGSTOP) };
+
+    let stopped = within("the wait", host.stop_server_within(Duration::from_secs(1))).await;
+
+    // SAFETY: as above.
+    unsafe { libc::kill(server, libc::SIGCONT) };
+    let error = stopped.unwrap_err();
+    assert!(error.contains("did not stop within 1 second"), "{error}");
+    assert_eq!(host.status().hosting, Hosting::Attached);
+}

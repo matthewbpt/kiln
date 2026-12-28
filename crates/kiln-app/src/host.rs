@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use kiln_server::detached::{self, DetachedServer, StartOptions};
-use kiln_server::home_lock::{self, HomeInUse, HomeLock, LockError};
-use kiln_server::{App, RunningServer, ServerOptions, environment, runtime_state};
+use kiln_server::home_lock::{self, Holder, HomeInUse, HomeLock, LockError};
+use kiln_server::{App, RunningServer, ServerOptions, environment, runtime_state, stop};
 use tokio::sync::watch;
 
 use crate::network::{self, DesktopSettings, Endpoint, Exposure, PortProbe};
@@ -434,6 +434,46 @@ impl ServerControl {
             Some(mut requests) => requests.requested().await,
             None => std::future::pending().await,
         }
+    }
+
+    /// Stops the server that an app started as a process of its own, and returns once it has
+    /// stopped. An error says why it goes on. The user's own `kiln-server` is never stopped.
+    pub async fn stop_server(&self) -> Result<(), String> {
+        self.stop_server_within(stop::PATIENCE).await
+    }
+
+    pub async fn stop_server_within(&self, patience: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + patience;
+        // Whose server has the home now, once it says where it listens: not always the one this
+        // app found at its start. One that is stopping leaves the home free.
+        while let Some(in_use) = home_lock::in_use(&self.home).map_err(|error| error.to_string())? {
+            match in_use.holder {
+                Some(Holder {
+                    port: Some(port), ..
+                }) if attached_to_an_apps(&self.home, port) => break,
+                Some(Holder { port: Some(_), .. }) => {
+                    return Err(
+                        "The server was not started by the app: stop it where it was \
+                                started, or with `kiln-server stop`."
+                            .to_owned(),
+                    );
+                }
+                _ if Instant::now() >= deadline => {
+                    return Err("The server is still starting or stopping.".to_owned());
+                }
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        stop::stop(&self.home, patience)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        self.status.send_modify(|status| {
+            status.hosting = Hosting::Stopped;
+            status.notice = None;
+            status.tailscale.status = None;
+            status.endpoints = Vec::new();
+        });
+        Ok(())
     }
 
     /// Stops the in-process server (if any) and its providers, or the separate one that this app

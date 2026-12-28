@@ -1,0 +1,72 @@
+//! Stopping a home's server from another process, over its [control socket](crate::control), and
+//! waiting until it has: `kiln-server stop` and the desktop app.
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::Context as _;
+
+use crate::control::{self, Reply, Request};
+use crate::home_lock;
+
+/// How long to wait for a server that is stopping: longer than a shutdown takes.
+pub const PATIENCE: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    NotRunning,
+    /// The process ID is missing if the server never said it.
+    Was {
+        pid: Option<u32>,
+    },
+}
+
+/// Asks the server of `home` to stop, and returns once it has. An error says why it is still
+/// running.
+pub async fn stop(home: &Path, patience: Duration) -> anyhow::Result<Stopped> {
+    let in_use = || {
+        home_lock::in_use(home)
+            .with_context(|| format!("looking for the server of {}", home.display()))
+    };
+    let Some(found) = in_use()? else {
+        return Ok(Stopped::NotRunning);
+    };
+    let mut pid = found.holder.map(|holder| holder.pid);
+    let stopped = async {
+        let mut asked = false;
+        // Until the lock is free, or another server's.
+        while let Some(now) = in_use()? {
+            let holder = now.holder.map(|holder| holder.pid);
+            if pid.is_some() && holder.is_some() && holder != pid {
+                break;
+            }
+            pid = pid.or(holder);
+            // No answer: it is still starting, or ending already.
+            if !asked && let Ok(reply) = control::request(home, &Request::Stop).await {
+                match reply {
+                    Reply::Stopping { pid: answered } => pid = Some(answered),
+                    Reply::Refused { reason } => anyhow::bail!("The server refused: {reason}."),
+                }
+                asked = true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(patience, stopped).await {
+        Ok(result) => result.map(|()| Stopped::Was { pid }),
+        Err(_) => anyhow::bail!(
+            "{} did not stop within {} seconds. It is still running.",
+            describe(home, pid),
+            patience.as_secs()
+        ),
+    }
+}
+
+/// The server of `home`, for a message.
+pub(crate) fn describe(home: &Path, pid: Option<u32>) -> String {
+    match pid {
+        Some(pid) => format!("the server of {} (process ID {pid})", home.display()),
+        None => format!("the server of {}", home.display()),
+    }
+}
