@@ -11,7 +11,7 @@ use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ use tokio::sync::watch;
 
 use crate::control::StopRequests;
 use crate::home_lock::HomeLock;
+use crate::image_copy::{self, ImageCopy};
 
 /// `serve`: the desktop app started this server, and may control it.
 pub(crate) const STARTED_BY_APP: &str = "started-by-app";
@@ -43,7 +44,8 @@ pub fn previous_log_file(home: &Path) -> PathBuf {
 
 #[derive(Debug, Clone)]
 pub struct StartOptions {
-    /// `kiln-server`.
+    /// `kiln-server`. If it is in the AppImage that `env` is of, a copy in the home is started, as
+    /// the image's files go away with the app.
     pub program: PathBuf,
     pub home: PathBuf,
     /// The bind address.
@@ -69,6 +71,7 @@ pub struct DetachedServer {
     tie: Mutex<Option<ChildStdin>>,
     /// What the server said before it had its log, and why it could not start.
     said: File,
+    _copy: Option<ImageCopy>,
 }
 
 impl DetachedServer {
@@ -78,10 +81,17 @@ impl DetachedServer {
     pub fn start(options: &StartOptions) -> std::io::Result<DetachedServer> {
         // A file, not a pipe: the server may outlive this process.
         let said = tempfile::tempfile()?;
-        let mut command = Command::new(&options.program);
+        let home = std::path::absolute(&options.home)?;
+        let own_env = || std::env::vars_os().collect();
+        let mut env = options.env.clone().unwrap_or_else(own_env);
+        let copy = image_copy::prepare(&home, &options.program, &mut env)?;
+        let program = copy.as_ref().map_or(&options.program, |copy| &copy.program);
+        let mut command = Command::new(program);
         command
+            .env_clear()
+            .envs(env)
             .arg("--home")
-            .arg(std::path::absolute(&options.home)?)
+            .arg(&home)
             .args(["serve", "--host", &options.host])
             .args(["--port", &options.port.to_string()])
             .arg(format!("--{STARTED_BY_APP}"))
@@ -96,18 +106,22 @@ impl DetachedServer {
                 .arg(format!("--{STOP_WITH_STDIN}"))
                 .stdin(Stdio::piped());
         }
-        if let Some(env) = &options.env {
-            command.env_clear().envs(env.iter().cloned());
-        }
         // Its own session: the terminal the app was started from can close, or send Ctrl-C.
-        // SAFETY: setsid is async-signal-safe and touches no memory.
+        // SAFETY: setsid and fcntl are async-signal-safe and touch no memory.
         unsafe {
-            command.pre_exec(|| match libc::setsid() {
-                -1 => Err(std::io::Error::last_os_error()),
-                _ => Ok(()),
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Nothing the app was started with: an AppImage stays mounted while its runtime's
+                // pipe is open. Those are among the first; the app's own close by themselves.
+                for inherited in 3..256 {
+                    libc::fcntl(inherited, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+                Ok(())
             });
         }
-        let mut child = command.spawn()?;
+        let mut child = spawn(&mut command)?;
         let tie = Mutex::new(child.stdin.take());
         let pid = child.id();
         let (exit, exited) = watch::channel(None);
@@ -123,6 +137,7 @@ impl DetachedServer {
             ends_with_starter: options.ends_with_starter,
             tie,
             said,
+            _copy: copy,
         })
     }
 
@@ -187,6 +202,21 @@ impl DetachedServer {
     }
 }
 
+/// Starts it, waiting out a child of another thread that was forked while a copy of the server was
+/// written: until that child runs its own program, it has the copy open for writing too.
+fn spawn(command: &mut Command) -> std::io::Result<Child> {
+    let mut tries = 0;
+    loop {
+        match command.spawn() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// A server that has the home and writes to its own log, but has not opened anything yet.
 pub(crate) struct Startup {
     pub lock: HomeLock,
@@ -196,6 +226,7 @@ pub(crate) struct Startup {
 /// Takes the home, then sends this process's output to its log. In that order, as the log of a
 /// server that already has the home must stay. Until then errors go to the app.
 pub(crate) fn begin(home: &Path) -> anyhow::Result<Startup> {
+    image_copy::hold_own(home).context("keeping the copy of the server that this runs from")?;
     let lock = crate::cli::wait_for_home(home)?;
     let app = File::from(std::io::stderr().as_fd().try_clone_to_owned()?);
     let path = log_file(home);
