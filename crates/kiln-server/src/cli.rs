@@ -371,6 +371,7 @@ async fn stop(home: &Path, patience: Duration) -> anyhow::Result<String> {
                 match reply {
                     Reply::Stopping { pid: answered } => pid = Some(answered),
                     Reply::Refused { reason } => anyhow::bail!("The server refused: {reason}."),
+                    Reply::Network(_) => anyhow::bail!("The server gave another request's answer."),
                 }
                 asked = true;
             }

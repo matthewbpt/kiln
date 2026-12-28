@@ -96,6 +96,11 @@ impl Tailnet {
         }
     }
 
+    /// Whether a device can be started at all.
+    pub(crate) fn available(&self) -> bool {
+        self.launcher.available()
+    }
+
     /// Puts the device on the tailnet with `options`, or (`None`) takes it off. Whatever runs
     /// besides (the normal listener, its clients, turns) carries on.
     pub(crate) async fn set(&self, options: Option<TailscaleOptions>) -> anyhow::Result<()> {
