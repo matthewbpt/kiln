@@ -22,6 +22,8 @@ const WORK_WAIT: Duration = Duration::from_secs(5);
 /// How long a process whose lock is free takes to be reaped, so that its exit status is known.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
 
+const NOT_SEPARATE: &str = "This app doesn't run the server as a process of its own.";
+
 /// Why this app's own server could not take over the home.
 fn cant_restart(home: &std::path::Path) -> Option<String> {
     kiln_server::database_is_too_new(home).then(|| {
@@ -93,10 +95,13 @@ impl ServerControl {
             return Err("The server is already being started or stopped.".to_owned());
         };
         // Before the stop: afterwards there would be no server at all.
-        if action == ServerAction::Restart
-            && let Some(reason) = cant_restart(&self.home)
-        {
-            return Err(reason);
+        if action == ServerAction::Restart {
+            if self.options.separate.is_none() {
+                return Err(NOT_SEPARATE.to_owned());
+            }
+            if let Some(reason) = cant_restart(&self.home) {
+                return Err(reason);
+            }
         }
         self.status
             .send_modify(|status| status.server.action = Some(action));
@@ -119,7 +124,7 @@ impl ServerControl {
     async fn start_again(&self) -> Result<(), String> {
         let mut options = self.options.clone();
         let Some(separate) = options.separate.clone() else {
-            return Err("This app doesn't run the server as a process of its own.".to_owned());
+            return Err(NOT_SEPARATE.to_owned());
         };
         let before = self.status();
         // Paired devices know that port.
