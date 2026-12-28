@@ -239,7 +239,7 @@ impl ProviderAdapter for CodexAdapter {
             session: ProviderSessionState {
                 status: SessionStatus::Starting,
                 native_thread_id: match &input.native_thread {
-                    NativeThread::Start(_) => String::new(),
+                    NativeThread::Start(_) | NativeThread::Fork { .. } => String::new(),
                     NativeThread::Resume(id) => id.clone(),
                 },
                 cwd: input.cwd.to_string_lossy().into_owned(),
@@ -247,7 +247,7 @@ impl ProviderAdapter for CodexAdapter {
                 startup_phase: Some(
                     match input.native_thread {
                         NativeThread::Start(_) => "launch",
-                        NativeThread::Resume(_) => "resume",
+                        NativeThread::Resume(_) | NativeThread::Fork { .. } => "resume",
                     }
                     .into(),
                 ),
@@ -362,8 +362,8 @@ pub static CODEX_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
         can_create_empty_thread: true,
         can_read_thread_snapshot: false,
         can_rollback_thread: false,
-        can_fork_thread: false,
-        can_fork_from_turn: false,
+        can_fork_thread: true,
+        can_fork_from_turn: true,
         can_fork_from_subagent_thread: true,
         exposes_native_thread_id: true,
     },

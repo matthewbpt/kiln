@@ -18,7 +18,7 @@ use crate::query::{
     promote_route, queued_in_delivery_order, queued_selection, run_message,
 };
 
-use super::switch;
+use super::{switch, transfer};
 
 /// Starts the head of the queue if the thread is free. Called whenever something that could
 /// have been in the way ends or is released.
@@ -187,6 +187,8 @@ fn start_queued_run(ctx: &mut Ctx, queued: Run) {
         .cloned()
         .unwrap_or_else(|| CommandId::new(format!("command:system:start-queued:{}", starting.id)));
     switch::follow_run(ctx, &model_selection);
+    // A fork whose first run never reached its provider hands its context to the next one.
+    transfer::claim(ctx, &starting.id, &instance, fresh);
     if let Some(handoff) = &handoff {
         handoff.emit(ctx, &starting);
         handoff.emit_item(ctx, &starting);

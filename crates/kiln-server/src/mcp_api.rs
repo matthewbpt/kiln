@@ -640,9 +640,8 @@ impl T3Api for OrchestratorApi {
         let limit = input.limit.unwrap_or(20).clamp(1, 100) as usize;
         let activity = input.view == Some(ThreadView::Activity);
 
-        let describe = |position: u64,
-                        item: &kiln_protocol::orchestration::TurnItem,
-                        offset: usize| {
+        let describe = |row: &kiln_protocol::orchestration::ProjectedTurnItem, offset: usize| {
+            let item = &row.item;
             let known = item.known()?;
             let body = serde_json::to_value(item).ok()?;
             let kind = body["type"].as_str()?.to_owned();
@@ -674,9 +673,9 @@ impl T3Api for OrchestratorApi {
                 .iter()
                 .find(|m| Some(m.id.as_str()) == body["messageId"].as_str());
             Some(json!({
-                "position": position,
-                "visibility": "local",
-                "sourceThreadId": known.thread_id,
+                "position": row.position,
+                "visibility": row.visibility,
+                "sourceThreadId": row.source_thread_id,
                 "itemId": known.id,
                 "subagentId": null,
                 "runId": known.run_id,
@@ -694,29 +693,21 @@ impl T3Api for OrchestratorApi {
             }))
         };
 
-        let positioned: Vec<(u64, &kiln_protocol::orchestration::TurnItem)> = projection
-            .visible_turn_items
-            .iter()
-            .map(|p| (p.position, &p.item))
-            .collect();
+        let positioned = &projection.visible_turn_items;
         let (items, has_more, next_position, earlier): (Vec<Value>, bool, Value, Value) =
             if let Some(id) = &input.item_id {
                 let found = positioned
                     .iter()
-                    .find(|(_, item)| item.known().is_some_and(|k| k.id.as_str() == id))
-                    .and_then(|(p, item)| {
-                        describe(*p, item, input.text_offset.unwrap_or(0) as usize)
-                    });
+                    .find(|row| row.item.known().is_some_and(|k| k.id.as_str() == id))
+                    .and_then(|row| describe(row, input.text_offset.unwrap_or(0) as usize));
                 (found.into_iter().collect(), false, Value::Null, Value::Null)
             } else if let Some(after) = input.after_position {
                 let rest: Vec<_> = positioned
                     .iter()
-                    .filter(|(p, _)| after < 0 || *p as i64 > after)
+                    .filter(|row| after < 0 || row.position as i64 > after)
                     .collect();
-                let described: Vec<Value> = rest
-                    .iter()
-                    .filter_map(|(p, i)| describe(*p, i, 0))
-                    .collect();
+                let described: Vec<Value> =
+                    rest.iter().filter_map(|row| describe(row, 0)).collect();
                 let more = described.len() > limit;
                 let page: Vec<Value> = described.into_iter().take(limit).collect();
                 let next = more
@@ -728,8 +719,8 @@ impl T3Api for OrchestratorApi {
                 let before = input.before_position;
                 let described: Vec<Value> = positioned
                     .iter()
-                    .filter(|(p, _)| before.is_none_or(|b| *p < b))
-                    .filter_map(|(p, i)| describe(*p, i, 0))
+                    .filter(|row| before.is_none_or(|b| row.position < b))
+                    .filter_map(|row| describe(row, 0))
                     .collect();
                 let skip = described.len().saturating_sub(limit);
                 let earlier = if skip > 0 {
@@ -1475,6 +1466,14 @@ impl T3Api for OrchestratorApi {
         input: ThreadConfigureInput,
     ) -> ToolResult {
         self.thread_configure_impl(caller, input).await
+    }
+
+    async fn thread_transfer(
+        &self,
+        caller: &CallerContext,
+        input: ThreadTransferInput,
+    ) -> ToolResult {
+        self.thread_transfer_impl(caller, input).await
     }
 
     async fn thread_update(&self, caller: &CallerContext, input: ThreadUpdateInput) -> ToolResult {

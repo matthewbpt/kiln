@@ -134,6 +134,7 @@ fn in_turn(item: &TranscriptItem) -> bool {
         ItemKind::UserMessage { .. }
         | ItemKind::ProposedPlan { .. }
         | ItemKind::Handoff { .. }
+        | ItemKind::Fork { .. }
         | ItemKind::HtmlRender(_)
         | ItemKind::TurnChanges(_)
         | ItemKind::Notice {

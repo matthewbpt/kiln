@@ -3730,6 +3730,66 @@
   }
  },
  {
+  "name": "t3_thread_transfer",
+  "description": "Move context between threads. Omit `threadId` for this thread. fork: copy it from `sourcePoint` (default latest stable run) into a new thread with the same setup; no turn runs yet. merge_back: merge it from `sourcePoint` into a related `targetThreadId` in the same project. status: its context transfers.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "fork",
+      "merge_back",
+      "status"
+     ]
+    },
+    "environmentId": {
+     "type": "string"
+    },
+    "threadId": {
+     "type": "string"
+    },
+    "sourcePoint": {
+     "type": "object",
+     "properties": {
+      "type": {
+       "type": "string",
+       "enum": [
+        "latest_stable",
+        "run",
+        "checkpoint"
+       ]
+      },
+      "runId": {
+       "type": "string"
+      },
+      "checkpointId": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "type"
+     ]
+    },
+    "targetThreadId": {
+     "type": "string"
+    },
+    "title": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "idempotentHint": false,
+   "openWorldHint": true
+  }
+ },
+ {
   "name": "t3_thread_organize",
   "title": "Organize a thread",
   "description": "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active.",

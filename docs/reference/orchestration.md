@@ -434,7 +434,10 @@ provider:
   `tokenUsage?`, `turnTokenUsage?` and `model?`.
 - `ContextHandoff` (`:1314`) and `ContextTransfer` (`:274`): fork, provider switch and merge-back
   context. A thread's `contextTransfers` hold those it is the source **or** the target of
-  (`ProjectionStore.ts:4731`). Fork: #47. Merge-back: #48.
+  (`ProjectionStore.ts:4731`). Merge-back: #48.
+- Kiln's fork (`decide/transfer.rs`): the first message forks the source's session natively when the
+  adapter can and the source turn has native refs, else sends the history. Rewinding the fork to
+  before its own first turn keeps the source's conversation either way.
 - `CheckpointScope` and `Checkpoint`: see §5.3.
 
 ### 1.10 Provider capabilities and steering
@@ -1618,7 +1621,7 @@ What runs today, and where it differs from upstream.
   its first time. Rejections are not recorded as receipts (so a retry after the cause is fixed works).
 - **Thread locks** (`orchestrator/locks.rs`) are dropped when idle.
 
-**Deferred**: `prepared-run.retry`, steer-restart, forks, rollback,
+**Deferred**: `prepared-run.retry`, steer-restart, merge-back,
 `projects.listIgnoredFiles`, `workspace.*` task folders,
 `subscribeWorktreeSetup`, settled-row pruning of the outbox, and re-running a `preparing` run's workspace preparation after a restart (recovery interrupts
 it).

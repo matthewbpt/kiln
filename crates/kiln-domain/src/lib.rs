@@ -31,7 +31,8 @@ mod shell;
 
 pub use caps::{Caps, HandoffCaps, InstanceCaps, TurnCaps};
 pub use decide::{
-    OTHER_CONVERSATION_MESSAGE, PROVIDER_CHANGED_MESSAGE, SHARED_WORKSPACE_RESTORE_MESSAGE, decide,
+    NativeFork, OTHER_CONVERSATION_MESSAGE, PROVIDER_CHANGED_MESSAGE,
+    SHARED_WORKSPACE_RESTORE_MESSAGE, decide, fork_head, native_fork, pending_fork,
 };
 pub use delegation::{
     RemoteTaskChild, RemoteTaskRequest, TaskSnapshot, TaskStatus, WAKE_INLINE_BYTES, WorkState,
@@ -40,7 +41,7 @@ pub use delegation::{
 };
 pub use effect::{Effect, PendingEffect, TitleKind};
 pub use ids::{IdSource, SequentialIds};
-pub use ingest::{ProviderInput, RollbackApplied, TurnOutcome, TurnStarted, ingest};
+pub use ingest::{ForkDelivery, ProviderInput, RollbackApplied, TurnOutcome, TurnStarted, ingest};
 pub use limit_recovery::{
     LIMIT_RESUME_TEXT, LimitRecoveryPrefs, MAX_OVERDUE_ARM, limit_recovery_command,
     limit_recovery_wake_at,
@@ -50,7 +51,9 @@ pub use native_subagent::{
     is_native_subagent_request, is_provider_native_subagent_thread, native_subagent_node,
     orphaned_subagents, subagent_child_thread,
 };
-pub use projection::{apply, empty_projection, refresh_visible_turn_items};
+pub use projection::{
+    apply, empty_projection, fork_timeline, forked_run, refresh_visible_turn_items,
+};
 pub use query::{
     blocking_run, is_provider_wake, promote_steers, queued_in_delivery_order, run_message,
 };

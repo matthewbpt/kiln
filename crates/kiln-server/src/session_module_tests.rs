@@ -57,6 +57,7 @@ async fn request_of(
         .find(|m| m.id == run.user_message_id)
         .unwrap();
     let turn = Turn {
+        fork: None,
         projection,
         run,
         cwd,

@@ -15,7 +15,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use kiln_domain::{ProviderInput, TurnStarted, handoff};
+use kiln_domain::{ForkDelivery, NativeFork, ProviderInput, TurnStarted, handoff};
 use kiln_protocol::ids::{
     self, ProviderInstanceId, ProviderSessionId, ProviderTurnId, RunId, RuntimeRequestId, ThreadId,
 };
@@ -60,6 +60,8 @@ struct LiveSession {
     /// When the thread was told that reopening this session would end its background work.
     warned_at: Mutex<Option<Timestamp>>,
     session: RwLock<Option<Box<dyn ProviderSession>>>,
+    /// The session began as a native fork of another thread's conversation.
+    forked: bool,
     pump: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
@@ -81,6 +83,7 @@ impl LiveSession {
             selection: Mutex::new(selection),
             warned_at: Mutex::new(None),
             session: RwLock::new(Some(session)),
+            forked: false,
             pump: Mutex::new(None),
         }
     }
@@ -398,6 +401,17 @@ pub(crate) struct Turn<'a> {
     pub attachments: &'a [ChatAttachment],
     /// The provider began this turn by itself: it is shown, not sent.
     pub wake: bool,
+    /// The turn's session may branch another thread's conversation.
+    pub fork: Option<NativeForkTurn>,
+}
+
+/// A fork's first turn, when its provider can fork the source conversation itself.
+pub(crate) struct NativeForkTurn {
+    pub native: NativeFork,
+    /// The source's runs, to tell the history with should the fork fail.
+    pub source_runs: Vec<Run>,
+    /// No attempt follows this one: a fork that fails falls back to the history.
+    pub last_attempt: bool,
 }
 
 /// Finds, opens, resumes or reuses the thread's session and carries the turn through to the
@@ -420,6 +434,7 @@ pub(crate) async fn run_turn(
         message: mut turn_message,
         attachments,
         wake,
+        mut fork,
     } = turn;
     let thread_id = &projection.thread.id;
     let run_id = &run.id;
@@ -472,15 +487,44 @@ pub(crate) async fn run_turn(
             .await
             .map_err(|error| error.to_string());
     }
-    let live = session_for(
+    let opened = session_for(
         orchestrator,
         for_session,
         run,
         cwd,
         wake,
         terminal_head.as_deref(),
+        fork.as_ref().map(|fork| &fork.native),
     )
-    .await?;
+    .await;
+    // A native fork that keeps failing gives way to a session of its own, told the history.
+    let reloaded;
+    let (for_session, live) = match opened {
+        Ok(live) => (for_session, live),
+        Err(reason) => {
+            let Some(failed) = fork.take_if(|fork| fork.last_attempt) else {
+                return Err(reason);
+            };
+            let input = ProviderInput::ForkResolved {
+                run_id: run_id.clone(),
+                delivery: ForkDelivery::NativeFailed {
+                    source_runs: failed.source_runs,
+                    reason,
+                },
+            };
+            orchestrator
+                .ingest(thread_id, input)
+                .await
+                .map_err(|error| error.to_string())?;
+            reloaded = orchestrator
+                .projection(thread_id)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or("The thread no longer exists.")?;
+            let live = session_for(orchestrator, &reloaded, run, cwd, wake, None, None).await?;
+            (&reloaded, live)
+        }
+    };
     let handoffs = if wake {
         None
     } else {
@@ -553,6 +597,22 @@ pub(crate) async fn run_turn(
         )
         .await
         .map_err(|error| error.to_string())?;
+
+    // The fork's context arrived with the session, now or on an attempt that stopped here.
+    if let Some(fork) = &fork
+        && (live.forked || native_session_id(for_session, run).is_some())
+    {
+        let input = ProviderInput::ForkResolved {
+            run_id: run_id.clone(),
+            delivery: ForkDelivery::Native {
+                forked_from: fork.native.forked_from.clone(),
+            },
+        };
+        orchestrator
+            .ingest(thread_id, input)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
 
     if session_gone {
         notice(
@@ -991,6 +1051,7 @@ async fn session_for(
     cwd: &std::path::Path,
     wake: bool,
     terminal_head: Option<&str>,
+    fork: Option<&NativeFork>,
 ) -> std::result::Result<Arc<LiveSession>, String> {
     let thread = &projection.thread;
     // Its CLI holds the conversation, which must never have two writers.
@@ -1020,9 +1081,16 @@ async fn session_for(
         .get(&instance_id)
         .ok_or_else(|| format!("Provider instance {instance_id} is not available."))?;
     let provider_session_id = Orchestrator::provider_session_id(&thread.id, &instance_id);
-    let native = native_session_id(projection, run)
-        .map(NativeThread::Resume)
-        .unwrap_or_else(NativeThread::start_new);
+    let native = match (native_session_id(projection, run), fork) {
+        (Some(session), _) => NativeThread::Resume(session),
+        (None, Some(fork)) => NativeThread::Fork {
+            source: fork.source_native_id.clone(),
+            through: fork.through.clone(),
+            id: uuid::Uuid::new_v4().to_string(),
+        },
+        (None, None) => NativeThread::start_new(),
+    };
+    let forked = matches!(native, NativeThread::Fork { .. });
     // A rewound (or just finished) Claude thread resumes at its head, not at the newest
     // message in its transcript, which a rollback may have discarded.
     let resume_session_at = match (&native, spec.driver == "claudeAgent") {
@@ -1100,14 +1168,17 @@ async fn session_for(
     ) {
         mapper.set_session(record);
     }
-    let live = Arc::new(LiveSession::new(
-        instance_id,
-        provider_session_id,
-        cwd.to_path_buf(),
-        selection,
-        session,
-        mapper,
-    ));
+    let live = Arc::new(LiveSession {
+        forked,
+        ..LiveSession::new(
+            instance_id,
+            provider_session_id,
+            cwd.to_path_buf(),
+            selection,
+            session,
+            mapper,
+        )
+    });
     orchestrator
         .inner
         .sessions

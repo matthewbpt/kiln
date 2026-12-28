@@ -9,9 +9,10 @@ use std::sync::LazyLock;
 
 use kiln_protocol::ids::{ProviderThreadId, RunId, ThreadId, TurnItemId};
 use kiln_protocol::orchestration::{
-    Actor, AppThread, ChatAttachment, ContextHandoff, ContextHandoffStatus, CoveredRunOrdinals,
-    CreationSource, HandoffStrategy, KnownTurnItem, MessageRole, ProviderThread, Run, RunStatus,
-    ThreadHistoryOrigin, ThreadProjection, TurnItem, TurnItemBody, UserMessageItem,
+    Actor, AppThread, ChatAttachment, ContextHandoff, ContextHandoffStatus, ContextTransferKind,
+    CoveredRunOrdinals, CreationSource, HandoffStrategy, KnownTurnItem, MessageRole,
+    ProviderThread, Run, RunStatus, ThreadHistoryOrigin, ThreadProjection, TurnItem, TurnItemBody,
+    UserMessageItem,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -633,6 +634,25 @@ fn history_of(handoff: &ContextHandoff) -> Option<History> {
     serde_json::from_value(handoff.history.clone()?).ok()
 }
 
+/// A fork's history whose turn was rewound away: the session it went to is gone or cut back,
+/// and nothing else brings the source's conversation (`isForkHistoryOfRewoundRun`).
+fn is_rewound_fork_history(
+    projection: &ThreadProjection,
+    handoff: &ContextHandoff,
+    run: &Run,
+) -> bool {
+    run.fresh_context != Some(true)
+        && projection.context_transfers.iter().any(|transfer| {
+            transfer.kind == ContextTransferKind::Fork
+                && handoff.transfer_id.clone().flatten().as_ref() == Some(&transfer.id)
+        })
+        && projection.runs.iter().any(|target| {
+            target.id == handoff.target_run_id
+                && target.status == RunStatus::RolledBack
+                && target.ordinal >= context_boundary(projection)
+        })
+}
+
 /// The handoffs `run`'s turn still owes its provider (`isPendingForRun`): its own, and those an
 /// earlier run on the same provider thread never delivered.
 pub fn pending_handoffs<'a>(
@@ -646,7 +666,8 @@ pub fn pending_handoffs<'a>(
             if handoff.status != ContextHandoffStatus::Ready {
                 return false;
             }
-            if handoff.target_run_id == run.id {
+            if handoff.target_run_id == run.id || is_rewound_fork_history(projection, handoff, run)
+            {
                 return true;
             }
             if Some(&handoff.to_provider_thread_id) != run.provider_thread_id.as_ref() {

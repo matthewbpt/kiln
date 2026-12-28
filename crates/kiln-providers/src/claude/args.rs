@@ -89,11 +89,23 @@ pub fn cli_args(input: &OpenSessionInput) -> Vec<String> {
     // T3 installs a permission callback in every mode: it must see AskUserQuestion,
     // ExitPlanMode and the user's ask rules even under bypass.
     push(&["--permission-prompt-tool", "stdio"]);
-    if let NativeThread::Resume(id) = &input.native_thread {
-        push(&["--resume", id]);
-        if let Some(message) = &input.resume_session_at {
-            push(&["--resume-session-at", message]);
+    match &input.native_thread {
+        NativeThread::Resume(id) => {
+            push(&["--resume", id]);
+            if let Some(message) = &input.resume_session_at {
+                push(&["--resume-session-at", message]);
+            }
         }
+        NativeThread::Fork {
+            source, through, ..
+        } => push(&[
+            "--resume",
+            source,
+            "--fork-session",
+            "--resume-session-at",
+            through,
+        ]),
+        NativeThread::Start(_) => {}
     }
     if input.mcp.is_some() {
         push(&["--allowedTools", T3_MCP_TOOL_WILDCARD]);
@@ -113,7 +125,7 @@ pub fn cli_args(input: &OpenSessionInput) -> Vec<String> {
     for dir in &input.additional_directories {
         push(&["--add-dir", &dir.to_string_lossy()]);
     }
-    if let NativeThread::Start(id) = &input.native_thread {
+    if let NativeThread::Start(id) | NativeThread::Fork { id, .. } = &input.native_thread {
         push(&["--session-id", id]);
     }
     push(&["--settings", &settings(thinking).to_string()]);

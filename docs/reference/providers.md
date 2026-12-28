@@ -354,7 +354,7 @@ listed** in `--help`. They are hidden but used by the SDK. `--permission-prompt-
 verified to work (see 2.4). `--thinking adaptive --thinking-display summarized` and `--settings
 '{"showThinkingSummaries":true}'` were verified on 2.1.332 by the `kiln-providers` live smoke test
 (2026-11-29), as was a stdin user line with a `uuid` and no `session_id`. `--resume-session-at`
-remains **UNVERIFIED**.
+was verified on 2.1.355 with `--resume`, alone and with `--fork-session --session-id` (2.6).
 
 ### 2.3 Driving `claude` from Rust (no SDK)
 
@@ -457,8 +457,10 @@ before the first user message.
   afterwards. Transcripts live under `~/.claude/projects/<cwd-slug>/<uuid>.jsonl`. Rollback and fork
   use the SDK's `forkSession` / `getSessionMessages` in a worker (`ClaudeAdapterV2.ts:1576-1630`,
   rollback `:16050`), which rewrite transcript files. In Rust, reimplement them with
-  `--resume <id> --fork-session --resume-session-at <assistant-msg-uuid>`. **UNVERIFIED** whether the
-  CLI flags alone reproduce the SDK helpers; the helpers operate on JSONL files directly.
+  `--resume <id> --fork-session --resume-session-at <assistant-msg-uuid> --session-id <new>`. Kiln
+  forks with those flags (verified on 2.1.355, `claude_live.rs`): the new transcript holds the source
+  up to that message, under the same message uuids, so the fork can be rewound to it later. A missing
+  source session or message makes the CLI exit before it answers `initialize`.
 - **Turns added outside Kiln** (`claude --resume` in a terminal; `kiln-server/src/terminal_turns.rs`).
   T3 restarts an open process that missed messages, but never a session with a pinned head
   (`liveProcessMissedTranscriptMessages`). Kiln checks before every turn it sends, open session or

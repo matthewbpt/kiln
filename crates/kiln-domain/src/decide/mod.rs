@@ -14,6 +14,7 @@ mod run;
 mod secret;
 mod switch;
 mod thread;
+mod transfer;
 
 use kiln_protocol::orchestration::{Command, PullRequestKey, ThreadIssueKey, ThreadProjection};
 use kiln_protocol::time::Timestamp;
@@ -27,6 +28,8 @@ pub use checkpoint::{
 pub(crate) use message::{dispatch as dispatch_message, typed_in_cli};
 pub(crate) use queue::cancel as cancel_queued_run_by_id;
 pub(crate) use queue::{hold_queue, start_next_queued};
+pub(crate) use transfer::deliver as deliver_fork;
+pub use transfer::{NativeFork, fork_head, native_fork, pending_fork};
 
 /// Decides one command against the thread it names.
 ///
@@ -42,6 +45,10 @@ pub fn decide(
 ) -> Result<Plan, Rejection> {
     if let Command::ThreadCreate { .. } = command {
         return thread::create(command, thread, caps, now, ids);
+    }
+    // The projection is the source's: the thread a fork makes does not exist yet.
+    if let Command::ThreadFork { .. } = command {
+        return transfer::fork(command, thread, caps, now, ids);
     }
     if let Command::DelegatedTaskRequest { .. } = command {
         return crate::delegation::request(command, thread, caps, now, ids);

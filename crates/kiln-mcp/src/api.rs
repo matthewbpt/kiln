@@ -284,6 +284,16 @@ pub trait T3Api: Send + Sync + 'static {
         Err(unsupported("Configuring threads"))
     }
 
+    /// `t3_thread_transfer` after access and argument checks. Returns `{transfers}` or
+    /// `{sequence, targetThreadId}`.
+    async fn thread_transfer(
+        &self,
+        _caller: &CallerContext,
+        _input: ThreadTransferInput,
+    ) -> ToolResult {
+        Err(unsupported("Moving context between threads"))
+    }
+
     /// Renames a thread or regenerates its title.
     async fn thread_update(
         &self,

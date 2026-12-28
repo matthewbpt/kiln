@@ -510,6 +510,13 @@ impl Session {
                 Err(error) => return Err(error),
             },
             NativeThread::Start(_) => None,
+            // A Terminal thread is never made by a fork.
+            NativeThread::Fork { .. } => {
+                return Err(ProviderError::Unsupported {
+                    driver: "codex",
+                    operation: "fork_in_terminal",
+                });
+            }
         };
         let native_thread_id = match resumed {
             Some(id) => id,

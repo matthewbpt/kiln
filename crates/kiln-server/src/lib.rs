@@ -43,6 +43,7 @@ mod mcp_queue;
 mod mcp_requests;
 mod mcp_secrets;
 mod mcp_sign_in;
+mod mcp_transfer;
 mod methods;
 pub mod oauth;
 mod orchestration_rpc;

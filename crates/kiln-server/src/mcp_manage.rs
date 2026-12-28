@@ -29,9 +29,15 @@ pub(crate) fn dispatch_failure(error: DispatchError) -> McpFailure {
     }
 }
 
-/// The first line of a title, as upstream stores it.
-fn first_line(title: &str) -> String {
-    title.lines().next().unwrap_or_default().trim().to_owned()
+/// The first line of a title that says something, as upstream stores it (`firstLineTitle`);
+/// empty if none does.
+pub(crate) fn first_line(title: &str) -> String {
+    title
+        .split(['\r', '\n', '\u{2028}', '\u{2029}'])
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// The caller may act on this thread: it is within the caller's mode limits and, for a fenced

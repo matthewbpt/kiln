@@ -1644,6 +1644,15 @@ fn transcript_item(
                 notification: false,
             },
         ),
+        B::Fork(f) => match &f.source {
+            wire::ThreadForkedFrom::Run { thread_id, .. } => (
+                item.id.as_str(),
+                ItemKind::Fork {
+                    source: ThreadId::new(thread_id.as_str()),
+                },
+            ),
+            _ => return None,
+        },
         B::Handoff(h) => (
             item.id.as_str(),
             ItemKind::Handoff {
@@ -3027,7 +3036,12 @@ pub fn checkpoints(projection: &wire::ThreadProjection) -> ThreadCheckpoints {
         .map(|run| &run.id)
         .collect();
 
-    let mut rows: Vec<&wire::ProjectedTurnItem> = projection.visible_turn_items.iter().collect();
+    // A fork's inherited rows are its source's: there is nothing here to rewind to.
+    let mut rows: Vec<&wire::ProjectedTurnItem> = projection
+        .visible_turn_items
+        .iter()
+        .filter(|row| row.visibility != wire::TurnItemVisibility::Inherited)
+        .collect();
     rows.sort_by_key(|row| row.position);
     let mut reverts = HashMap::new();
     let mut targets: HashMap<&wire_ids::RunId, Option<&wire::Checkpoint>> = HashMap::new();

@@ -6,9 +6,11 @@
 
 use std::sync::Arc;
 
+use kiln_protocol::ids::{RunId, ThreadId, TurnItemId};
 use kiln_protocol::orchestration::{
-    AppThread, DomainEvent, EventBody, InputIntent, KnownTurnItem, ProjectedTurnItem, Run,
-    RunAttemptStatus, RunStatus, ThreadChange, ThreadProjection, TurnItem, TurnItemBody,
+    AppThread, DomainEvent, EventBody, ForkItem, InputIntent, ItemStatus, KnownTurnItem,
+    ProjectedTurnItem, Run, RunAttemptStatus, RunStatus, ThreadChange, ThreadForkedFrom,
+    ThreadHistoryOrigin, ThreadProjection, ThreadRelationship, TurnItem, TurnItemBody,
     TurnItemVisibility,
 };
 use kiln_protocol::time::Timestamp;
@@ -263,10 +265,115 @@ pub(crate) fn turn_item_id(item: &TurnItem) -> Option<&str> {
     }
 }
 
+/// The rows a fork shows ahead of its own: what its source showed up to the run forked from,
+/// then the marker (`ProjectionStore.ts:1649`). `source` carries its own inherited rows, so a
+/// fork of a fork shows both markers.
+pub fn fork_timeline(fork: &ThreadProjection, source: &ThreadProjection) -> Vec<ProjectedTurnItem> {
+    let Some((source_thread_id, run_id)) = forked_run(&fork.thread) else {
+        return vec![];
+    };
+    let Some(fork_run) = source.runs.iter().find(|run| run.id == *run_id) else {
+        return vec![fork_marker(fork, source_thread_id, run_id)];
+    };
+    let mut rows: Vec<ProjectedTurnItem> = source
+        .visible_turn_items
+        .iter()
+        .filter(|row| row.visibility != TurnItemVisibility::Local)
+        .cloned()
+        .collect();
+    // A run rolled back since the fork was made is still part of its history.
+    let member = |run: &Run| {
+        run.ordinal <= fork_run.ordinal
+            && !(run.status == RunStatus::RolledBack
+                && run
+                    .completed_at
+                    .is_some_and(|at| at < fork.thread.created_at))
+    };
+    let imported = source.thread.history_origin == Some(ThreadHistoryOrigin::V1Import);
+    let mut own: Vec<(&TurnItem, &KnownTurnItem)> = source
+        .turn_items
+        .iter()
+        .filter_map(|item| item.known().map(|known| (item, known)))
+        .filter(|(_, known)| match &known.run_id {
+            Some(id) => source.runs.iter().any(|run| &run.id == id && member(run)),
+            None => imported,
+        })
+        .filter(|(_, known)| !is_held_message(source, known))
+        .filter(|(_, known)| !is_superseded_interrupt(source, known))
+        .collect();
+    own.sort_by(|(_, a), (_, b)| (a.ordinal, a.id.as_str()).cmp(&(b.ordinal, b.id.as_str())));
+    rows.extend(own.into_iter().map(|(item, known)| ProjectedTurnItem {
+        position: 0,
+        visibility: TurnItemVisibility::Inherited,
+        source_thread_id: known.thread_id.clone(),
+        source_item_id: known.id.clone(),
+        item: item.clone(),
+    }));
+    rows.push(fork_marker(fork, source_thread_id, run_id));
+    for (position, row) in rows.iter_mut().enumerate() {
+        row.position = position as u64;
+    }
+    rows
+}
+
+/// The thread and run a fork was made from.
+pub fn forked_run(thread: &AppThread) -> Option<(&ThreadId, &RunId)> {
+    if thread.lineage.relationship_to_parent != Some(ThreadRelationship::Fork) {
+        return None;
+    }
+    match &thread.forked_from {
+        Some(ThreadForkedFrom::Run { thread_id, run_id }) => Some((thread_id, run_id)),
+        _ => None,
+    }
+}
+
+fn fork_marker(
+    fork: &ThreadProjection,
+    source_thread_id: &ThreadId,
+    run_id: &RunId,
+) -> ProjectedTurnItem {
+    let thread = &fork.thread;
+    let id = TurnItemId::new(format!("turn-item:fork:{}", thread.id));
+    let item = KnownTurnItem {
+        deferred_work: None,
+        tool_non_execution_kind: None,
+        tool_surface: None,
+        tool_icon: None,
+        tool_source: None,
+        id: id.clone(),
+        thread_id: thread.id.clone(),
+        run_id: None,
+        node_id: None,
+        provider_thread_id: None,
+        provider_turn_id: None,
+        native_item_ref: None,
+        parent_item_id: None,
+        ordinal: 0,
+        status: ItemStatus::Completed,
+        title: Some("Forked from conversation".to_owned()),
+        started_at: None,
+        completed_at: Some(thread.created_at),
+        updated_at: thread.created_at,
+        body: TurnItemBody::Fork(ForkItem {
+            source: ThreadForkedFrom::Run {
+                thread_id: source_thread_id.clone(),
+                run_id: run_id.clone(),
+            },
+            target_thread_id: thread.id.clone(),
+        }),
+    };
+    ProjectedTurnItem {
+        position: 0,
+        visibility: TurnItemVisibility::Synthetic,
+        source_thread_id: thread.id.clone(),
+        source_item_id: id,
+        item: item.into(),
+    }
+}
+
 /// Rebuilds the local timeline (`visibleTurnItems`): every turn item that is not hidden
 /// (rolled-back runs, held queued messages, superseded interrupt results), numbered by position.
-/// Rows a fork inherited are not modelled yet, so they are dropped like the server's
-/// `withLocalVisibleTurnItems` does.
+/// The rows a fork inherited ([`fork_timeline`]) stay ahead of them.
 pub fn refresh_visible_turn_items(projection: &mut ThreadProjection) {
     // Ordered by ordinal, then id, as the client reducer orders them: a queued run's user row
     // gets its ordinal when the run starts, so insertion order alone can disagree.
@@ -277,17 +384,24 @@ pub fn refresh_visible_turn_items(projection: &mut ThreadProjection) {
         .filter(|(_, known)| is_visible(projection, known))
         .collect();
     visible.sort_by(|(_, a), (_, b)| (a.ordinal, a.id.as_str()).cmp(&(b.ordinal, b.id.as_str())));
-    let rows: Vec<ProjectedTurnItem> = visible
+    let mut rows: Vec<ProjectedTurnItem> = projection
+        .visible_turn_items
+        .iter()
+        .filter(|row| row.visibility != TurnItemVisibility::Local)
+        .cloned()
+        .collect();
+    let inherited = rows.len();
+    let local = visible
         .into_iter()
         .enumerate()
         .map(|(position, (item, known))| ProjectedTurnItem {
-            position: position as u64,
+            position: (inherited + position) as u64,
             visibility: TurnItemVisibility::Local,
             source_thread_id: known.thread_id.clone(),
             source_item_id: known.id.clone(),
             item: item.clone(),
-        })
-        .collect();
+        });
+    rows.extend(local);
     projection.visible_turn_items = Arc::new(rows);
 }
 
@@ -299,26 +413,25 @@ fn is_held_run(run: &Run) -> bool {
 
 /// `isOrchestrationV2TurnItemVisible`.
 fn is_visible(projection: &ThreadProjection, item: &KnownTurnItem) -> bool {
-    if let Some(run_id) = &item.run_id {
-        if projection
+    if let Some(run_id) = &item.run_id
+        && projection
             .runs
             .iter()
             .any(|run| &run.id == run_id && run.status == RunStatus::RolledBack)
-        {
-            return false;
-        }
-        // A queued steer waits out of the transcript until its run starts.
-        if let TurnItemBody::UserMessage(message) = &item.body
-            && message.input_intent == InputIntent::QueuedTurn
-            && projection
-                .runs
-                .iter()
-                .any(|run| &run.id == run_id && is_held_run(run))
-        {
-            return false;
-        }
+    {
+        return false;
     }
-    !is_superseded_interrupt(projection, item)
+    !is_held_message(projection, item) && !is_superseded_interrupt(projection, item)
+}
+
+/// A queued steer waits out of the transcript until its run starts.
+fn is_held_message(projection: &ThreadProjection, item: &KnownTurnItem) -> bool {
+    matches!(&item.body, TurnItemBody::UserMessage(message)
+        if message.input_intent == InputIntent::QueuedTurn)
+        && projection
+            .runs
+            .iter()
+            .any(|run| item.run_id.as_ref() == Some(&run.id) && is_held_run(run))
 }
 
 /// A stop-then-steer result is shown; a legacy plain-steer result without its request is not.

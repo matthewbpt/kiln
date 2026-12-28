@@ -65,6 +65,7 @@ pub fn caps(turns: TurnCaps) -> Caps {
         checkpoint_restore_isolated: true,
         session_busy: false,
         terminal: false,
+        fork_from: None,
         instances: Default::default(),
     }
 }

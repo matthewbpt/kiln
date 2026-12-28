@@ -11,7 +11,8 @@
 
 use kiln_protocol::orchestration::{
     AppThread, KnownTurnItem, LatestVisibleMessage, PendingRuntimeRequestSummary, Run, RunStatus,
-    ShellSnapshot, ShellThreadStatus, ThreadShell, TurnItem, TurnItemBody,
+    ShellSnapshot, ShellThreadStatus, ThreadRelationship, ThreadShell, TurnItem, TurnItemBody,
+    TurnItemVisibility,
 };
 use kiln_protocol::time::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -305,13 +306,43 @@ pub(crate) fn refresh(
         let Some(json) = json else { continue };
         let thread: AppThread = serde_json::from_str(&json)
             .map_err(|e| StoreError::Corrupt(format!("thread {thread_id}: {e}")))?;
-        let shell = derive(conn, thread)?;
+        let mut shell = derive(conn, thread)?;
+        shell.visible_item_count = shell.item_count + inherited_count(conn, &shell)?;
         conn.execute(
             "UPDATE projection_threads SET shell_json = ?1 WHERE thread_id = ?2",
             params![serde_json::to_string(&shell)?, thread_id],
         )?;
     }
     Ok(())
+}
+
+/// How many rows a fork shows ahead of its own. It is settled when the fork is made, so it is
+/// read from the source once and carried from the stored shell after that.
+fn inherited_count(conn: &Connection, shell: &ThreadShell) -> Result<u64> {
+    if shell.lineage.relationship_to_parent != Some(ThreadRelationship::Fork) {
+        return Ok(0);
+    }
+    let previous: Option<Option<String>> = conn
+        .query_row(
+            "SELECT shell_json FROM projection_threads WHERE thread_id = ?1",
+            params![shell.id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(json) = previous.flatten() {
+        let previous: ThreadShell = serde_json::from_str(&json)?;
+        return Ok(previous
+            .visible_item_count
+            .saturating_sub(previous.item_count));
+    }
+    let projection = projection::load_projection(conn, shell.id.as_str())?;
+    Ok(projection.map_or(0, |projection| {
+        projection
+            .visible_turn_items
+            .iter()
+            .filter(|row| row.visibility != TurnItemVisibility::Local)
+            .count() as u64
+    }))
 }
 
 fn thread_shells(conn: &Connection, archived: bool) -> Result<Vec<ThreadShell>> {

@@ -209,6 +209,7 @@ fn kinds(items: &[TranscriptItem]) -> Vec<&'static str> {
             ItemKind::Interrupted => "interrupted",
             ItemKind::HtmlRender(_) => "html render",
             ItemKind::Handoff { .. } => "handoff",
+            ItemKind::Fork { .. } => "fork",
         })
         .collect()
 }
@@ -3227,6 +3228,62 @@ fn a_subagent_carries_its_progress() {
             "2026-12-05T10:02:00Z".parse().unwrap()
         ))
     );
+}
+
+// ---- forks ------------------------------------------------------------------------------------
+
+/// A fork of `thr-src`: the source's prompt, the fork marker, then the fork's own prompt.
+fn fork_projection() -> wire::ThreadProjection {
+    let prompt = |id: &str, run: u64| {
+        json!({"id": id, "runId": format!("run-{run}"), "ordinal": run * 10, "status": "completed",
+            "type": "user_message", "messageId": format!("m-{id}"), "text": id,
+            "inputIntent": "turn_start", "attachments": [], "createdBy": "user", "creationSource": "web"})
+    };
+    let mut value = serde_json::to_value(limit_projection(
+        &[(1, "completed")],
+        vec![
+            prompt("theirs", 9),
+            json!({"id": "marker", "runId": null, "ordinal": 0, "status": "completed",
+                "type": "fork", "targetThreadId": "thr-fork",
+                "source": {"type": "run", "threadId": "thr-src", "runId": "run-9"}}),
+            prompt("mine", 1),
+        ],
+    ))
+    .unwrap();
+    value["visibleTurnItems"][0]["visibility"] = json!("inherited");
+    value["visibleTurnItems"][1]["visibility"] = json!("synthetic");
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn a_fork_marker_maps_to_the_thread_it_came_from() {
+    let rows = transcript(&fork_projection());
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows[1].kind,
+        ItemKind::Fork {
+            source: ThreadId::new("thr-src")
+        }
+    );
+}
+
+#[test]
+fn an_inherited_prompt_is_no_place_to_rewind_to() {
+    let mut value = serde_json::to_value(fork_projection()).unwrap();
+    let mut start = serde_json::to_value(&projections()[0]).unwrap()["checkpoints"][0].clone();
+    start["ordinalWithinScope"] = json!(0);
+    start["appRunOrdinal"] = Value::Null;
+    start["runId"] = Value::Null;
+    start["status"] = json!("ready");
+    value["checkpoints"] = json!([start]);
+    value["checkpointScopes"] =
+        serde_json::to_value(&projections()[0]).unwrap()["checkpointScopes"].clone();
+    let reverts = checkpoints(&serde_json::from_value(value).unwrap()).reverts;
+    assert!(
+        !reverts.contains_key(&ItemId::new("m-theirs")),
+        "{reverts:?}"
+    );
+    assert_eq!(reverts.get(&ItemId::new("m-mine")).map(|r| r.turn), Some(0));
 }
 
 // ---- usage-limit rows (BG1) -------------------------------------------------------------------

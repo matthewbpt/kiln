@@ -3,8 +3,8 @@
 //! conversation it continues, the history it is handed, and the end of the session it leaves.
 
 use kiln_protocol::ids::{
-    CommandId, ContextHandoffId, ContextTransferId, ProviderInstanceId, RunId, encode_part,
-    run_signal_turn_item,
+    CommandId, ContextHandoffId, ProviderInstanceId, ProviderThreadId, RunId, context_handoff,
+    context_transfer, run_signal_turn_item,
 };
 use kiln_protocol::orchestration::{
     Actor, ContextHandoff, ContextHandoffStatus, ContextSourcePoint, ContextTransfer,
@@ -272,39 +272,18 @@ pub(super) fn prepare_handoff(
         HandoffStrategy::DeltaSinceTargetLastSeen
     };
 
-    let mut from_threads = vec![];
-    let mut from_instances = vec![];
-    let mut from_selections: Vec<ModelSelection> = vec![];
-    for run in &runs {
-        if let Some(id) = &run.provider_thread_id
-            && !from_threads.contains(id)
-        {
-            from_threads.push(id.clone());
-        }
-        if !from_instances.contains(&run.provider_instance_id) {
-            from_instances.push(run.provider_instance_id.clone());
-        }
-        let selection = &run.model_selection;
-        match from_selections.iter_mut().find(|known| {
-            known.instance_id == selection.instance_id && known.model == selection.model
-        }) {
-            Some(known) => *known = selection.clone(),
-            None => from_selections.push(selection.clone()),
-        }
-    }
-
-    let transfer_id = ContextTransferId::new(format!(
-        "context-transfer:type:provider_handoff:source-thread:{0}:target-thread:{0}:{1}",
-        encode_part(thread_id.as_str()),
-        uuids.0
-    ));
-    let handoff_id = ContextHandoffId::new(format!(
-        "context-handoff:thread:{}:from-provider-instance:{}:to-provider-instance:{}:{}",
-        encode_part(thread_id.as_str()),
-        encode_part(latest.provider_instance_id.as_str()),
-        encode_part(selection.instance_id.as_str()),
-        uuids.1
-    ));
+    let Origins {
+        from_threads,
+        from_instances,
+        from_selections,
+    } = Origins::of(&runs);
+    let transfer_id = context_transfer("provider_handoff", &thread_id, &thread_id, &uuids.0);
+    let handoff_id = context_handoff(
+        &thread_id,
+        Some(&latest.provider_instance_id),
+        &selection.instance_id,
+        &uuids.1,
+    );
     // An imported conversation comes before every run, for a provider that remembers nothing.
     let mut items = if full && boundary == 0 {
         imported_items(projection)
@@ -375,8 +354,42 @@ pub(super) fn prepare_handoff(
     }))
 }
 
+/// Where the runs a handoff covers ran, each once (a model's later options replace earlier ones).
+#[derive(Default)]
+pub(crate) struct Origins {
+    pub from_threads: Vec<ProviderThreadId>,
+    pub from_instances: Vec<ProviderInstanceId>,
+    pub from_selections: Vec<ModelSelection>,
+}
+
+impl Origins {
+    pub fn of(runs: &[&Run]) -> Self {
+        let mut origins = Self::default();
+        for run in runs {
+            if let Some(id) = &run.provider_thread_id
+                && !origins.from_threads.contains(id)
+            {
+                origins.from_threads.push(id.clone());
+            }
+            if !origins.from_instances.contains(&run.provider_instance_id) {
+                origins
+                    .from_instances
+                    .push(run.provider_instance_id.clone());
+            }
+            let selection = &run.model_selection;
+            match origins.from_selections.iter_mut().find(|known| {
+                known.instance_id == selection.instance_id && known.model == selection.model
+            }) {
+                Some(known) => *known = selection.clone(),
+                None => origins.from_selections.push(selection.clone()),
+            }
+        }
+        origins
+    }
+}
+
 /// `contextSourcePointForRun`.
-fn source_point(projection: &ThreadProjection, run: &Run) -> ContextSourcePoint {
+pub(super) fn source_point(projection: &ThreadProjection, run: &Run) -> ContextSourcePoint {
     ContextSourcePoint {
         thread_id: projection.thread.id.clone(),
         run_id: Some(run.id.clone()),

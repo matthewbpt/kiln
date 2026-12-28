@@ -109,6 +109,11 @@ pub enum ProviderInput {
         run_id: RunId,
         handoffs: Vec<ContextHandoff>,
     },
+    /// The run of a fork's first message has its context: see [`ForkDelivery`].
+    ForkResolved {
+        run_id: RunId,
+        delivery: ForkDelivery,
+    },
     /// The provider session's own state changed (its phase, a failure, or its end).
     SessionUpdated(Box<ProviderSession>),
     /// The session a `provider-session.detach` effect let go of is closed. Its row went with the
@@ -156,6 +161,22 @@ pub enum ProviderInput {
     /// goes through [`crate::ingest_subagent`], which also takes that thread; [`ingest`]
     /// refuses it.
     NativeSubagent(crate::SubagentInput),
+}
+
+/// How a fork's first run gets the context it was forked with.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ForkDelivery {
+    /// The provider branched the source's native conversation.
+    Native {
+        forked_from: kiln_protocol::orchestration::ProviderThreadForkedFrom,
+    },
+    /// The history goes ahead of the prompt. `source_runs` are the source thread's.
+    Portable { source_runs: Vec<Run> },
+    /// Branching failed for good (`reason`), so it is [`ForkDelivery::Portable`] after all.
+    NativeFailed {
+        source_runs: Vec<Run>,
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -268,6 +289,10 @@ pub fn ingest(
         ProviderInput::HandoffsUpdated { run_id, handoffs } => {
             let run = find_run(&ctx, run_id)?;
             handoffs_updated(&mut ctx, &run, handoffs)
+        }
+        ProviderInput::ForkResolved { run_id, delivery } => {
+            let run = find_run(&ctx, run_id)?;
+            crate::decide::deliver_fork(&mut ctx, &run, delivery)
         }
         ProviderInput::SessionDetached {
             provider_session_id,
