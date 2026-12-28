@@ -1,6 +1,7 @@
 #!/bin/sh
 # Checks the two programs of a package against each other: `kiln-server` has built-in Tailscale if
-# `kiln` has it, starts on an empty home, answers and stops. The other package checks use this.
+# `kiln` has it, is of the same build, starts on an empty home, answers and stops. The other package
+# checks use this.
 #
 #   scripts/check-server-program.sh KILN KILN_SERVER
 set -eu
@@ -20,6 +21,11 @@ else
   ! has_tailscale "$server" || fail "kiln-server has built-in Tailscale, but kiln doesn't"
   tailscale="built-in Tailscale in neither"
 fi
+
+# "kiln 0.1.0 (66374e2c0, built …)": the app takes a server of another build for an older one.
+build=$("$app" --version) && build=${build#kiln }
+[ "$("$server" --version)" = "kiln-server $build" ] ||
+  fail "kiln is $build, but kiln-server is another build: $("$server" --version)"
 
 home=$(mktemp -d)
 pid=
@@ -47,4 +53,4 @@ echo "$status" | grep -q "pid $pid," || fail "another server answered: $status"
 "$server" stop >/dev/null 2>&1 || fail "kiln-server did not stop"
 wait "$pid" || fail "kiln-server failed as it stopped"
 pid=
-echo "  ok: kiln-server starts and stops; $tailscale"
+echo "  ok: kiln-server starts and stops; same build ($build); $tailscale"

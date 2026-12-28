@@ -288,7 +288,7 @@ fn an_older_server_is_announced_with_its_work_and_restarted_from_there(cx: &mut 
         assert!(said.contains("older build"), "{said}");
         assert!(said.contains("2 turns and `npm` in a terminal"), "{said}");
         let button = window.find("server-build-restart");
-        assert_eq!(button.label().as_deref(), Some("Restart the server now"));
+        assert_eq!(button.label(), Some("Restart the server now"));
     });
     page.click(cx, "server-build-restart");
     assert_eq!(
