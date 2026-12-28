@@ -26,5 +26,6 @@ reqwest = { workspace = true, features = ["rustls"] }
 
 [dev-dependencies]
 kiln-server = { path = "../kiln-server" }
+kiln-providers = { path = "../kiln-providers" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
