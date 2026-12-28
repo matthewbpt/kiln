@@ -12,12 +12,13 @@ use kiln_app::backend::Backend as _;
 use kiln_app::host::{HostStatus, Hosting, ServerControl};
 use kiln_app::launch::{Launch, LaunchOptions, launch};
 use kiln_app::model::network::ServerAction;
-use kiln_app::model::{ConnectionState, Update};
+use kiln_app::model::{Command, ConnectionState, Update};
 use kiln_client::connection::WsConnector;
 use kiln_client::credentials::MemoryCredentialStore;
 use kiln_client::pairing::{ClientIdentity, PairingTarget};
 use kiln_client::registry::EnvironmentRegistry;
 use kiln_client::supervisor::{self, BackoffPolicy};
+use kiln_client::terminal::{LaunchOptions as Shell, TerminalRef};
 use kiln_server::auth::{PairingOptions, issue_pairing_credential};
 use kiln_server::{App, ServerOptions, detached, home_lock};
 use separate::StopsServer;
@@ -299,5 +300,64 @@ async fn a_server_that_could_not_start_can_be_started_once_the_reason_is_gone() 
         .unwrap();
 
     local_is(&updates, true).await;
-    assert_eq!(home_lock::in_use(home.path()).unwrap().is_some(), true);
+    assert!(home_lock::in_use(home.path()).unwrap().is_some());
+}
+
+/// The buttons of the Server section.
+#[tokio::test]
+async fn a_restart_asks_first_when_a_command_runs_and_not_when_nothing_does() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let (app, host) = open(home.path()).await;
+    let restart = |confirmed| {
+        app.backend.execute(Command::ControlServer {
+            action: ServerAction::Restart,
+            confirmed,
+        });
+    };
+    let first = pid(&host.status());
+    let replaced = |old: u32| {
+        move |status: &HostStatus| {
+            let process = status.server.process.as_ref();
+            process.is_some_and(|process| process.pid != old) && status.server.action.is_none()
+        }
+    };
+
+    restart(false);
+    let idle = status_where(&host, "the restart", replaced(first)).await;
+
+    let device = device(home.path(), idle.port).await;
+    device_is_ready(&device, &idle.environment_id).await;
+    let terminals = device
+        .get(&idle.environment_id)
+        .unwrap()
+        .terminals()
+        .unwrap();
+    let terminal = TerminalRef::new("thread-1", "term-1");
+    let shell = Shell::in_dir(home.path().display().to_string()).size(80, 24);
+    terminals.open(&terminal, &shell).await.unwrap();
+    terminals.write(&terminal, "sleep 60\n").await.unwrap();
+    let runs = async {
+        while host.work().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    within("the command", runs).await;
+
+    let updates = app.backend.subscribe();
+    restart(false);
+    let asked = async {
+        loop {
+            if let Update::ConfirmServerAction { action, work } = updates.recv().await.unwrap() {
+                return (action, work.unwrap());
+            }
+        }
+    };
+    let (action, work) = within("the question", asked).await;
+    assert_eq!(action, ServerAction::Restart);
+    assert_eq!(work.commands.len(), 1, "{work:?}");
+    assert_eq!(pid(&host.status()), pid(&idle), "it waits for the answer");
+
+    restart(true);
+    status_where(&host, "the restart", replaced(pid(&idle))).await;
 }

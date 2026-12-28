@@ -17,6 +17,8 @@ use kiln_app::model::{Command, LimitRecoverySetting, LimitRecoverySettings, Thre
 use kiln_app::terminal::remote::{RemoteCommand, RemoteEvent, RemoteLink};
 use kiln_app::ui::Workspace;
 
+#[path = "ui/server.rs"]
+mod server;
 #[path = "ui/terminal_threads.rs"]
 mod terminal_threads;
 

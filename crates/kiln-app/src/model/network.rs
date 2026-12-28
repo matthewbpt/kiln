@@ -82,8 +82,21 @@ pub struct LocalServer {
     pub action: Option<ServerAction>,
     /// It ended without being stopped; [`NetworkAccess::notice`] says how.
     pub crashed: bool,
+    /// The app can start one, as a process of its own.
+    pub can_start: bool,
     /// The log of a server that an app started.
     pub log: Option<std::path::PathBuf>,
+}
+
+impl LocalServer {
+    /// What stays true when another server, or none, takes this one's place.
+    pub fn next(&self) -> LocalServer {
+        LocalServer {
+            action: self.action,
+            can_start: self.can_start,
+            ..LocalServer::default()
+        }
+    }
 }
 
 /// What Settings shows about this computer's server.
@@ -183,14 +196,6 @@ impl NetworkAccess {
     /// Network access can be switched here only when this app runs the server.
     pub fn can_toggle(&self) -> bool {
         self.hosting == Hosting::Embedded && !self.switching
-    }
-
-    /// Why this computer's server is not running, when it should be.
-    pub fn server_problem(&self) -> Option<&str> {
-        match self.hosting {
-            Hosting::Stopped => self.notice.as_deref(),
-            _ => None,
-        }
     }
 
     /// The address a pairing link is made for when none is picked: the first beyond this

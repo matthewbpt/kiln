@@ -1178,6 +1178,7 @@ impl Backend for DemoBackend {
             | Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
             | Command::SetBuiltInTailscale { .. }
+            | Command::ControlServer { .. }
             | Command::SetTailscaleHostname { .. }
             | Command::CreatePairingLink { .. }
             | Command::RevokeDevice { .. }

@@ -47,6 +47,7 @@ pub mod question;
 pub mod queue;
 pub mod scheduled;
 pub mod search;
+pub mod server;
 pub mod settings_nav;
 pub mod sidebar;
 pub mod snooze;
@@ -284,6 +285,12 @@ pub enum Update {
     TitleRegenerationNotice(String),
     /// The answer to a [`Command::CreatePairingLink`].
     PairingLinkCreated(Result<CreatedPairing, String>),
+    /// A [`Command::ControlServer`] would cut this work off (`None`: the server did not say), so
+    /// it waits for the user's word.
+    ConfirmServerAction {
+        action: network::ServerAction,
+        work: Option<kiln_server::control::Work>,
+    },
     /// The machines a [`Command::DiscoverMachines`] found.
     MachinesDiscovered(Vec<AvailableMachine>),
     /// This computer's server's access requests changed.
@@ -884,6 +891,12 @@ pub enum Command {
     },
     RemoveEnvironment {
         environment_id: EnvironmentId,
+    },
+    /// Start, stop or restart this computer's server. Unless `confirmed`, one that would cut work
+    /// off is answered with [`Update::ConfirmServerAction`] instead.
+    ControlServer {
+        action: network::ServerAction,
+        confirmed: bool,
     },
     /// Look at the network addresses again (answered by [`Update::NetworkAccessChanged`]).
     RefreshNetworkAccess,
@@ -1695,6 +1708,8 @@ impl AppState {
                 self.finish_provider_update(&target, error);
             }
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
+            // The workspace asks.
+            Update::ConfirmServerAction { .. } => {}
             Update::MachinesDiscovered(machines) => {
                 self.available_machines = machines;
                 self.discovering = false;

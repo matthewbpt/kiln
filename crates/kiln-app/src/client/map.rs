@@ -2403,6 +2403,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::RefreshNetworkAccess
         | Command::SetRemoteAccess { .. }
         | Command::SetBuiltInTailscale { .. }
+        | Command::ControlServer { .. }
         | Command::SetTailscaleHostname { .. }
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }

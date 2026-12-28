@@ -197,7 +197,10 @@ impl ServerControl {
             endpoints: Vec::new(),
             switching: false,
             tailscale: tailscale_state,
-            server: LocalServer::default(),
+            server: LocalServer {
+                can_start: options.separate.is_some(),
+                ..LocalServer::default()
+            },
         };
         let mut server = None;
         match settled {
@@ -618,8 +621,7 @@ impl Settled {
                 status.notice = Some(reason);
                 status.server = LocalServer {
                     log: log.exists().then_some(log),
-                    action: status.server.action,
-                    ..LocalServer::default()
+                    ..status.server.next()
                 };
             }
         }

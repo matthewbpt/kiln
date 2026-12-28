@@ -42,8 +42,7 @@ impl HostStatus {
             }),
             // Any other server writes to its own terminal.
             log: self.started_by_app.then(|| detached::log_file(home)),
-            action: self.server.action,
-            ..LocalServer::default()
+            ..self.server.next()
         };
     }
 
