@@ -24,7 +24,7 @@ while [ $# -gt 0 ]; do
     --install) install_dir=/Applications ;;
     --install-dir) [ $# -ge 2 ] || die "--install-dir needs a directory"; install_dir=$2; shift ;;
     --skip-build) build= ;;
-    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
   shift

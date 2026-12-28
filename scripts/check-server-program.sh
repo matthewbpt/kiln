@@ -44,7 +44,7 @@ until status=$("$server" status 2>/dev/null); do
   sleep 0.2
 done
 echo "$status" | grep -q "pid $pid," || fail "another server answered: $status"
-"$server" stop >/dev/null || fail "kiln-server did not stop"
+"$server" stop >/dev/null 2>&1 || fail "kiln-server did not stop"
 wait "$pid" || fail "kiln-server failed as it stopped"
 pid=
 echo "  ok: kiln-server starts and stops; $tailscale"
