@@ -27,6 +27,7 @@ pub mod effects;
 pub mod environment;
 pub mod git_actions;
 pub mod home;
+pub mod home_lock;
 mod http;
 pub mod import;
 pub mod issues;
@@ -325,6 +326,8 @@ impl ServerState {
 
 /// A server that has loaded its home directory but is not listening yet.
 pub struct App {
+    /// Shared with whoever ends the providers after the server is gone; see [`App::home_lock`].
+    home_lock: Arc<home_lock::HomeLock>,
     state: Arc<ServerState>,
     options: ServerOptions,
     shutdown: watch::Sender<bool>,
@@ -339,10 +342,20 @@ pub struct App {
 }
 
 impl App {
+    /// Fails with a [`home_lock::HomeInUse`] in the error, having changed nothing, when another
+    /// server runs on the home.
     pub fn open(options: ServerOptions) -> anyhow::Result<App> {
         if let Some(user_home) = std::env::home_dir() {
             home::refuse_t3_home(&options.home, &user_home).map_err(anyhow::Error::msg)?;
         }
+        // Before anything else: all that follows belongs to the one server of this home.
+        let home_lock = Arc::new(match home_lock::HomeLock::acquire(&options.home) {
+            Ok(lock) => lock,
+            Err(home_lock::LockError::InUse(in_use)) => return Err(in_use.into()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("in {}", options.home.display()));
+            }
+        });
         let environment_id = environment::load_or_create_environment_id(&options.home)
             .with_context(|| format!("reading environment id in {}", options.home.display()))?;
         let label = options
@@ -464,6 +477,7 @@ impl App {
         let telegram =
             telegram::Service::new(state.clone(), &options.home, options.telegram.clone());
         Ok(App {
+            home_lock,
             state,
             options,
             shutdown,
@@ -558,6 +572,12 @@ impl App {
         &self.state.orchestrator
     }
 
+    /// The home stays locked while a copy of this is held, for a caller that still has the
+    /// server's processes to end once the server itself is dropped.
+    pub fn home_lock(&self) -> Arc<home_lock::HomeLock> {
+        self.home_lock.clone()
+    }
+
     /// Binds and starts serving in the background.
     pub async fn serve(self, registry: Registry) -> anyhow::Result<RunningServer> {
         let listener =
@@ -568,6 +588,9 @@ impl App {
         self.state
             .update_runtime(|runtime| runtime.port = addr.port())
             .context("writing runtime state")?;
+        self.home_lock
+            .listening_on(addr.port())
+            .context("writing the home's lock")?;
         let orchestrator = self.state.orchestrator.clone();
         let _ = orchestrator
             .inner
@@ -732,6 +755,7 @@ impl App {
         let cwd = PathBuf::from(&self.state.cwd);
         tokio::spawn(async move { probe.inner.providers.probe_models(cwd).await });
         Ok(RunningServer {
+            home_lock: self.home_lock,
             addr: std::sync::Mutex::new(addr),
             rebinder,
             tailnet,
@@ -750,6 +774,8 @@ impl App {
 }
 
 pub struct RunningServer {
+    /// Dropped last by [`RunningServer::shutdown`], when nothing of the server runs any more.
+    home_lock: Arc<home_lock::HomeLock>,
     addr: std::sync::Mutex<SocketAddr>,
     rebinder: listener::RebindHandle,
     tailnet: Arc<tailnet::Tailnet>,
@@ -858,6 +884,7 @@ impl RunningServer {
     /// Closes every RPC socket, stops listening, and ends every provider process. Bounded: a
     /// request or an effect that does not finish cannot keep the providers running.
     pub async fn shutdown(self) {
+        let _home_lock = self.home_lock;
         let processes = self.orchestrator.inner.providers.processes().clone();
         if tokio::time::timeout(SHUTDOWN_WAIT, self.tailnet.set(None))
             .await
@@ -920,6 +947,12 @@ impl RunningServer {
     pub async fn wait(self) {
         let _ = self.task.await;
     }
+}
+
+pub(crate) fn process_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn is_loopback_host(host: &str) -> bool {

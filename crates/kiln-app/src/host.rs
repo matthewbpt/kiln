@@ -1,6 +1,6 @@
 //! The app's own server: started in-process on a stable port so the T3 mobile app and other
-//! machines can pair with it, or, when a `kiln-server` of the same home already runs on that port,
-//! used as it is.
+//! machines can pair with it, or, when a server of the same home already runs (it holds the home's
+//! lock), used as it is, whatever port it is on.
 //!
 //! Like T3's desktop app it listens on loopback only until network access is switched on (saved in
 //! `desktop-settings.json`); switching moves the listener on the same port without restarting
@@ -10,8 +10,10 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use kiln_server::home_lock::{HomeInUse, HomeLock, LockError};
 use kiln_server::{App, RunningServer, ServerOptions, environment, runtime_state};
 use tokio::sync::watch;
 
@@ -115,72 +117,50 @@ impl ServerControl {
             .await
             .unwrap_or_default();
 
-        let mut notice = None;
-        let mut port = options.port;
-        if port != 0 {
-            match network::probe_port(port, &environment_id).await {
-                PortProbe::Free => {}
-                PortProbe::OurServer => {
-                    let status = HostStatus {
-                        hosting: Hosting::Attached,
-                        environment_id,
-                        port,
-                        exposure: attached_exposure(&options.home, port),
-                        notice: Some(format!(
-                            "Using the kiln-server already running on port {port}. Network access is set \
-                             by how that server was started (`--host`)."
-                        )),
-                        endpoints: Vec::new(),
-                        switching: false,
-                        tailscale: attached_tailnet(&options.home, port),
-                    };
-                    return Ok(Self::finish(options.home, status, None, tailscale));
-                }
-                PortProbe::Occupied { what } => {
-                    notice = Some(format!(
-                        "Port {port} is used by {what}, so this app's server listens on a free port instead. \
-                         Devices paired with the usual port need re-pairing."
-                    ));
-                    port = 0;
-                }
+        let settled = loop {
+            let error = match settle(&options, exposure, &environment_id, &embedded).await {
+                Ok(settled) => break settled,
+                Err(error) => error,
+            };
+            let Some(in_use) = error.downcast_ref::<HomeInUse>() else {
+                break Settled::Stopped(format!("The server could not start: {error:#}"));
+            };
+            match find_holder(in_use.clone(), &environment_id).await {
+                Found::Server(port) => break Settled::Attached(port),
+                Found::Gone => {}
+                Found::Unreachable(reason) => break Settled::Stopped(reason),
             }
-        }
+        };
 
         let mut status = HostStatus {
             hosting: Hosting::Stopped,
             environment_id,
-            port,
+            port: options.port,
             exposure,
-            notice,
+            notice: None,
             endpoints: Vec::new(),
             switching: false,
             tailscale: tailscale_state,
         };
         let mut server = None;
-        match start_embedded(&options.home, exposure, port, &embedded).await {
-            Ok(running) => {
+        match settled {
+            Settled::Embedded { running, notice } => {
                 status.hosting = Hosting::Embedded;
                 status.port = running.local_addr().port();
-                server = Some(running);
+                status.notice = notice;
+                server = Some(*running);
             }
-            // A port taken between the probe and the bind: same fallback.
-            Err(error) if port != 0 && is_address_in_use(&error) => {
-                match start_embedded(&options.home, exposure, 0, &embedded).await {
-                    Ok(running) => {
-                        status.hosting = Hosting::Embedded;
-                        status.port = running.local_addr().port();
-                        status.notice = Some(format!(
-                            "Port {port} is in use, so this app's server listens on port {} instead.",
-                            status.port
-                        ));
-                        server = Some(running);
-                    }
-                    Err(error) => {
-                        status.notice = Some(format!("The server could not start: {error:#}"))
-                    }
-                }
+            Settled::Attached(port) => {
+                status.hosting = Hosting::Attached;
+                status.port = port;
+                status.exposure = attached_exposure(&options.home, port);
+                status.tailscale = attached_tailnet(&options.home, port);
+                status.notice = Some(format!(
+                    "Using the kiln-server already running on port {port}. Network access is set \
+                     by how that server was started (`--host`)."
+                ));
             }
-            Err(error) => status.notice = Some(format!("The server could not start: {error:#}")),
+            Settled::Stopped(reason) => status.notice = Some(reason),
         }
         Ok(Self::finish(options.home, status, server, tailscale))
     }
@@ -460,6 +440,114 @@ async fn follow_tailnet(
         drop(control);
         if tailnet.changed().await.is_err() {
             return;
+        }
+    }
+}
+
+/// Where this machine's server turned out to run.
+enum Settled {
+    Embedded {
+        running: Box<RunningServer>,
+        /// Why it is not on the usual port.
+        notice: Option<String>,
+    },
+    /// Another process runs it, on this port.
+    Attached(u16),
+    /// Nowhere, and why.
+    Stopped(String),
+}
+
+/// Uses the server of this home on the usual port, or starts one: there, or on a free port when
+/// something else has it. Fails with [`HomeInUse`] when this home's server is somewhere else.
+async fn settle(
+    options: &HostOptions,
+    exposure: Exposure,
+    environment_id: &str,
+    embedded: &EmbeddedSetup,
+) -> anyhow::Result<Settled> {
+    let start = |port| start_embedded(&options.home, exposure, port, embedded);
+    let port = options.port;
+    let probe = match port {
+        0 => PortProbe::Free,
+        port => network::probe_port(port, environment_id).await,
+    };
+    match probe {
+        PortProbe::OurServer => return Ok(Settled::Attached(port)),
+        PortProbe::Occupied { what } => {
+            return Ok(Settled::Embedded {
+                running: Box::new(start(0).await?),
+                notice: Some(format!(
+                    "Port {port} is used by {what}, so this app's server listens on a free port instead. \
+                     Devices paired with the usual port need re-pairing."
+                )),
+            });
+        }
+        PortProbe::Free => {}
+    }
+    let (running, notice) = match start(port).await {
+        Ok(running) => (running, None),
+        // A port taken between the probe and the bind: same fallback.
+        Err(error) if port != 0 && is_address_in_use(&error) => {
+            let running = start(0).await?;
+            let notice = format!(
+                "Port {port} is in use, so this app's server listens on port {} instead.",
+                running.local_addr().port()
+            );
+            (running, Some(notice))
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(Settled::Embedded {
+        running: Box::new(running),
+        notice,
+    })
+}
+
+/// How long another server of this home, which may be starting too, has to answer.
+const HOLDER_WAIT: Duration = Duration::from_secs(30);
+/// How long a server that says it listens may refuse connections, as it does for a moment while
+/// it switches network access.
+const REFUSED_WAIT: Duration = Duration::from_secs(3);
+
+enum Found {
+    /// It answers on this port.
+    Server(u16),
+    /// It went away: the home is free.
+    Gone,
+    Unreachable(String),
+}
+
+/// Waits until the server that holds the home answers.
+async fn find_holder(mut in_use: HomeInUse, environment_id: &str) -> Found {
+    let deadline = Instant::now() + HOLDER_WAIT;
+    let mut refused_since = None;
+    loop {
+        let mut refused = false;
+        if let Some(port) = in_use.holder.and_then(|holder| holder.port) {
+            match network::probe_port(port, environment_id).await {
+                PortProbe::OurServer => return Found::Server(port),
+                PortProbe::Free => refused = true,
+                // Listening, but not answering yet.
+                PortProbe::Occupied { .. } => {}
+            }
+        }
+        let now = Instant::now();
+        if !refused {
+            refused_since = None;
+        }
+        let gave_up =
+            refused && now.duration_since(*refused_since.get_or_insert(now)) >= REFUSED_WAIT;
+        if gave_up || now >= deadline {
+            return Found::Unreachable(format!(
+                "{in_use}, which does not answer on 127.0.0.1. Stop that server, or start it with \
+                 `--host 127.0.0.1` or `--host 0.0.0.0`."
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        match HomeLock::acquire(&in_use.home) {
+            Err(LockError::InUse(still)) => in_use = still,
+            // Free, or a failure that starting a server will report.
+            _ => return Found::Gone,
         }
     }
 }

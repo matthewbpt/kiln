@@ -13,8 +13,11 @@ use kiln_protocol::time::Timestamp;
 use url::Url;
 
 use crate::auth::{PairingOptions, issue_pairing_credential};
+use crate::home_lock::HomeInUse;
 use crate::peer::PeerLinks;
-use crate::{App, DEFAULT_PORT, ServerOptions, default_home, environment, runtime_state};
+use crate::{
+    App, DEFAULT_PORT, ServerOptions, default_home, environment, process_alive, runtime_state,
+};
 
 #[derive(Parser)]
 #[command(
@@ -206,7 +209,12 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     }
     // Listening before anything starts, so that no signal ends the server with providers running.
     let mut stop = StopSignals::listen()?;
-    let app = App::open(options)?;
+    let app = tokio::select! {
+        app = open(options) => app?,
+        _ = stop.next() => return Ok(()),
+    };
+    // Until this process has ended its providers, which it may do after dropping the server.
+    let _home_lock = app.home_lock();
     let environment_id = app.environment().environment_id.clone();
     let registry = app.default_registry();
     let providers: Vec<String> = app
@@ -260,6 +268,28 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
         _ = stop.next() => processes.shutdown().await,
     }
     Ok(())
+}
+
+/// How long a start waits to learn which server has the home, when that one is starting too.
+const HOLDER_WAIT: Duration = Duration::from_secs(10);
+
+/// [`App::open`], except that a home in use is only refused once the other server says where it
+/// listens, so that the message can. One that goes away meanwhile leaves the home to this one.
+async fn open(options: ServerOptions) -> anyhow::Result<App> {
+    let deadline = tokio::time::Instant::now() + HOLDER_WAIT;
+    loop {
+        let error = match App::open(options.clone()) {
+            Ok(app) => return Ok(app),
+            Err(error) => error,
+        };
+        let starting = error
+            .downcast_ref::<HomeInUse>()
+            .is_some_and(|in_use| in_use.holder.and_then(|holder| holder.port).is_none());
+        if !starting || tokio::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// The signals that ask Kiln to stop: SIGINT, SIGTERM and SIGHUP (the terminal went away).
@@ -357,12 +387,6 @@ fn status(home: &Path) -> (bool, String) {
         )),
     }
     (true, out)
-}
-
-fn process_alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
-    alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn pairing_create(home: &Path, args: PairingCreateArgs) -> anyhow::Result<String> {

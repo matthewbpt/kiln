@@ -166,3 +166,26 @@ fn a_restart_ends_the_providers_a_killed_server_left() {
         next.0.try_wait().unwrap().is_some()
     });
 }
+
+/// A start that finds the home in use ends none of the running server's providers.
+#[test]
+fn a_refused_start_leaves_the_providers_running() {
+    let world = World::new();
+    let mut server = world.serve();
+    let started = world.started();
+
+    let mut refused = world.serve();
+    let mut status = None;
+    wait_until("the second server to be refused", || {
+        status = refused.0.try_wait().unwrap();
+        status.is_some()
+    });
+    assert!(!status.unwrap().success());
+    assert_eq!(left(&started).len(), started.len());
+
+    // SAFETY: signals the server this test started.
+    unsafe { libc::kill(server.0.id() as libc::pid_t, libc::SIGTERM) };
+    wait_until("the server to exit", || {
+        server.0.try_wait().unwrap().is_some()
+    });
+}

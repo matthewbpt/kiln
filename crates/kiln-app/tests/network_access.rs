@@ -466,6 +466,80 @@ async fn a_kiln_server_already_on_the_port_is_used_not_fought() {
     server.shutdown().await;
 }
 
+fn host_options(home: &std::path::Path) -> HostOptions {
+    HostOptions {
+        home: home.to_path_buf(),
+        port: 0,
+        exposure: None,
+        session_env: None,
+        tailnet_launcher: None,
+    }
+}
+
+#[tokio::test]
+async fn a_server_of_this_home_is_found_on_whatever_port_it_is() {
+    let home = tempfile::tempdir().unwrap();
+    let mut server_options = ServerOptions::new(home.path().to_path_buf());
+    server_options.host = "127.0.0.1".into();
+    server_options.port = 0;
+    let app = App::open(server_options).unwrap();
+    let registry = app.default_registry();
+    let server = app.serve(registry).await.unwrap();
+    // The app's usual port, held by something else.
+    let squatter = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    let mut options = host_options(home.path());
+    options.port = squatter.local_addr().unwrap().port();
+    let host = within("the start", ServerControl::start(options))
+        .await
+        .unwrap();
+    let status = host.status();
+    assert_eq!(status.hosting, Hosting::Attached, "{:?}", status.notice);
+    assert_eq!(status.port, server.local_addr().port());
+    let notice = status.notice.unwrap();
+    assert!(notice.contains("already running"), "{notice}");
+    host.shutdown().await;
+    server.shutdown().await;
+}
+
+/// It listens on another address only, say. The app must not start a second server.
+#[tokio::test]
+async fn a_server_of_this_home_that_does_not_answer_is_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let lock = kiln_server::home_lock::HomeLock::acquire(home.path()).unwrap();
+    // Bound but not listening for connections: refused, and nobody else gets the port.
+    let bound = tokio::net::TcpSocket::new_v4().unwrap();
+    bound.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = bound.local_addr().unwrap().port();
+    lock.listening_on(port).unwrap();
+
+    let host = within("the start", ServerControl::start(host_options(home.path())))
+        .await
+        .unwrap();
+    let status = host.status();
+    assert_eq!(status.hosting, Hosting::Stopped);
+    let notice = status.notice.unwrap();
+    let pid = std::process::id();
+    assert!(
+        notice.contains(&format!("process ID {pid} on port {port}")),
+        "{notice}"
+    );
+}
+
+#[tokio::test]
+async fn two_apps_started_at_the_same_moment_share_one_server() {
+    let home = tempfile::tempdir().unwrap();
+    let start = || ServerControl::start(host_options(home.path()));
+    let (one, two) = within("both starts", async { tokio::join!(start(), start()) }).await;
+    let (one, two) = (one.unwrap(), two.unwrap());
+    let (a, b) = (one.status(), two.status());
+    assert_eq!(a.port, b.port, "{a:?} {b:?}");
+    let mut hosting = [a.hosting, b.hosting];
+    hosting.sort_by_key(|hosting| *hosting != Hosting::Embedded);
+    assert_eq!(hosting, [Hosting::Embedded, Hosting::Attached]);
+    tokio::join!(one.shutdown(), two.shutdown());
+}
+
 #[tokio::test]
 async fn a_port_held_by_something_else_falls_back_to_a_free_port_and_says_so() {
     let squatter = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
