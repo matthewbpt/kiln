@@ -507,3 +507,71 @@ async fn what_the_next_server_says_of_tailscale_is_not_lost() {
     .await;
     next.shutdown().await;
 }
+
+/// From an AppImage the server is a copy in the home, which outlives the image.
+#[tokio::test]
+async fn an_appimages_server_is_switched_and_a_restart_keeps_what_it_saved() {
+    use kiln_app::model::network::ServerAction;
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let image = tempfile::tempdir().unwrap();
+    let program = image.path().join("kiln-server");
+    std::fs::copy(separate::server(false).program, &program).unwrap();
+    let mut from_image = options(home.path(), false);
+    let separate = from_image.separate.as_mut().unwrap();
+    separate.program = program;
+    let mut env: Vec<_> = std::env::vars_os().collect();
+    env.push(("APPDIR".into(), image.path().into()));
+    separate.env = Some(env);
+    let runs_from_a_copy = || {
+        let pid = holder(home.path()).unwrap().to_string();
+        let ps = std::process::Command::new("ps")
+            .args(["-ww", "-o", "args=", "-p", &pid])
+            .output()
+            .unwrap();
+        let args = String::from_utf8(ps.stdout).unwrap();
+        assert!(args.contains("/server-copies/kiln-server-"), "{args}");
+    };
+    // Unsaved, so the restart drops it.
+    from_image.exposure = Some(Exposure::NetworkAccessible);
+    let host = start(from_image).await;
+    runs(&host.status());
+    runs_from_a_copy();
+    let port = host.status().port;
+    assert!(host.status().exposure.is_remote());
+    let name = |s: &HostStatus| s.tailscale.hostname.clone();
+    host.set_tailscale_hostname(Some("Studio".into()))
+        .await
+        .unwrap();
+
+    let restart = async |remote: bool| {
+        let before = holder(home.path());
+        within("the restart", host.perform(ServerAction::Restart))
+            .await
+            .unwrap();
+        assert_ne!(holder(home.path()), before);
+        runs_from_a_copy();
+        let status = status_where(&host, "the saved settings", |s| {
+            name(s) == "studio" && s.exposure.is_remote() == remote
+        })
+        .await;
+        assert_eq!(status.port, port);
+    };
+    restart(false).await;
+    host.set_remote_access(true).await.unwrap();
+    restart(true).await;
+
+    host.shutdown().await;
+    drop(host);
+    drop(image);
+    // The next app, updated or not, still switches that server.
+    let next = start(options(home.path(), false)).await;
+    runs(&next.status());
+    runs_from_a_copy();
+    assert_eq!(name(&next.status()), "studio");
+    next.set_remote_access(false).await.unwrap();
+    assert_eq!(next.status().exposure, Exposure::LocalOnly);
+    let saved = DesktopSettings::load(home.path());
+    assert_eq!(saved.server_exposure_mode, Exposure::LocalOnly);
+    assert_eq!(saved.tailscale().hostname.as_deref(), Some("studio"));
+}
