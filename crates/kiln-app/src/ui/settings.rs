@@ -80,6 +80,7 @@ impl Workspace {
         );
         theme::set_preference(prefs.theme, window, cx);
         self.usage.restore(prefs.usage_page);
+        self.quit_notice_dismissed = prefs.quit_notice_dismissed;
         cx.notify();
     }
 
@@ -112,6 +113,7 @@ impl Workspace {
             default_surfaces: self.state.default_surfaces().clone(),
             workspaces: self.state.workspace_preferences().clone(),
             usage_page: self.usage.preferences().clone(),
+            quit_notice_dismissed: self.quit_notice_dismissed,
         }
     }
 
