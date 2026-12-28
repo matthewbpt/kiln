@@ -1,0 +1,303 @@
+//! Restarting, stopping and starting the app's server, and noticing that it ended: as the Server
+//! section of Settings has it. Every server here is a real `kiln-server` process.
+
+#[path = "support/separate.rs"]
+mod separate;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kiln_app::backend::Backend as _;
+use kiln_app::host::{HostStatus, Hosting, ServerControl};
+use kiln_app::launch::{Launch, LaunchOptions, launch};
+use kiln_app::model::network::ServerAction;
+use kiln_app::model::{ConnectionState, Update};
+use kiln_client::connection::WsConnector;
+use kiln_client::credentials::MemoryCredentialStore;
+use kiln_client::pairing::{ClientIdentity, PairingTarget};
+use kiln_client::registry::EnvironmentRegistry;
+use kiln_client::supervisor::{self, BackoffPolicy};
+use kiln_server::auth::{PairingOptions, issue_pairing_credential};
+use kiln_server::{App, ServerOptions, detached, home_lock};
+use separate::StopsServer;
+
+async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(60), wait)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+/// No provider: this is about the server alone. Its login shell is a plain `/bin/sh` with the
+/// home's own profile.
+fn options(home: &Path) -> LaunchOptions {
+    let off = serde_json::json!({"enabled": false});
+    let settings = serde_json::json!({"providers": {
+        "claudeAgent": off, "codex": off, "antigravity": off, "vibe": off,
+    }});
+    std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+    let env = [
+        ("HOME", home.as_os_str()),
+        ("SHELL", "/bin/sh".as_ref()),
+        ("PATH", "/usr/bin:/bin".as_ref()),
+    ];
+    let mut separate = separate::server(false);
+    separate.env = Some(env.map(|(name, value)| (name.into(), value.into())).into());
+    let mut options = LaunchOptions::new(home.to_path_buf());
+    options.port = 0;
+    options.separate = Some(separate);
+    options
+}
+
+async fn open(home: &Path) -> (Launch, Arc<ServerControl>) {
+    let opened = launch(tokio::runtime::Handle::current(), options(home));
+    let app = within("the launch", opened).await.unwrap();
+    let host = app.host.clone().unwrap();
+    (app, host)
+}
+
+async fn status_where(
+    host: &ServerControl,
+    what: &str,
+    accept: impl FnMut(&HostStatus) -> bool,
+) -> HostStatus {
+    let mut changes = host.watch();
+    within(what, changes.wait_for(accept))
+        .await
+        .unwrap()
+        .clone()
+}
+
+fn pid(status: &HostStatus) -> u32 {
+    status.server.process.as_ref().expect("a server runs").pid
+}
+
+fn kill(status: &HostStatus) {
+    // SAFETY: a plain syscall, on a server this test started.
+    unsafe { libc::kill(pid(status) as i32, libc::SIGKILL) };
+}
+
+async fn local_is(updates: &async_channel::Receiver<Update>, connected: bool) {
+    let wait = async {
+        loop {
+            if let Update::EnvironmentUpserted(environment) = updates.recv().await.unwrap()
+                && environment.label == "Local"
+                && (environment.connection == ConnectionState::Connected) == connected
+            {
+                return;
+            }
+        }
+    };
+    within("the app's connection", wait).await;
+}
+
+/// A paired phone, say.
+async fn device(home: &Path, port: u16) -> Arc<EnvironmentRegistry> {
+    let registry = Arc::new(EnvironmentRegistry::new(
+        Arc::new(MemoryCredentialStore::default()),
+        Arc::new(WsConnector::default()),
+        BackoffPolicy::default(),
+    ));
+    let code = issue_pairing_credential(home, PairingOptions::default()).unwrap();
+    let target =
+        PairingTarget::from_host_and_code(&format!("127.0.0.1:{port}"), &code.credential).unwrap();
+    registry
+        .pair(&target, &ClientIdentity::default())
+        .await
+        .unwrap();
+    registry
+}
+
+async fn device_is_ready(registry: &EnvironmentRegistry, id: &str) {
+    let client = registry.get(id).unwrap();
+    let mut changes = client.connection_state().subscribe();
+    let ready = async {
+        while client.connection_state().get() != supervisor::ConnectionState::Ready {
+            changes.changed().await;
+        }
+    };
+    within("the device's connection", ready).await;
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_port_the_connection_and_the_paired_devices() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let (app, host) = open(home.path()).await;
+    let updates = app.backend.subscribe();
+    local_is(&updates, true).await;
+    let before = host.status();
+    let device = device(home.path(), before.port).await;
+    device_is_ready(&device, &before.environment_id).await;
+
+    within("the restart", host.perform(ServerAction::Restart))
+        .await
+        .unwrap();
+
+    let after = host.status();
+    assert_eq!(after.hosting, Hosting::Attached);
+    assert_eq!(after.port, before.port);
+    assert_ne!(pid(&after), pid(&before));
+    assert_eq!(after.server.action, None);
+    assert_eq!(after.notice, None);
+    local_is(&updates, false).await;
+    local_is(&updates, true).await;
+    device_is_ready(&device, &before.environment_id).await;
+}
+
+#[tokio::test]
+async fn a_restart_reads_the_login_shells_path_again() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let profile = |path: &str| {
+        std::fs::write(home.path().join(".profile"), format!("PATH={path}:$PATH\n")).unwrap();
+    };
+    let log = || std::fs::read_to_string(detached::log_file(home.path())).unwrap();
+    profile("/before");
+    let (_app, host) = open(home.path()).await;
+    assert!(log().contains("PATH=/before:"), "{}", log());
+
+    profile("/after");
+    within("the restart", host.perform(ServerAction::Restart))
+        .await
+        .unwrap();
+
+    assert!(log().contains("PATH=/after:"), "{}", log());
+    assert!(!log().contains("/before"), "{}", log());
+}
+
+#[tokio::test]
+async fn a_stopped_server_starts_again_from_the_app_and_with_the_next_launch() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let (app, host) = open(home.path()).await;
+    let updates = app.backend.subscribe();
+    let port = host.status().port;
+
+    within("the stop", host.perform(ServerAction::Stop))
+        .await
+        .unwrap();
+    let stopped = host.status();
+    assert_eq!(stopped.hosting, Hosting::Stopped);
+    assert_eq!((stopped.server.crashed, stopped.notice), (false, None));
+    local_is(&updates, false).await;
+
+    within("the start", host.perform(ServerAction::Start))
+        .await
+        .unwrap();
+    assert_eq!(host.status().hosting, Hosting::Attached);
+    assert_eq!(host.status().port, port);
+    local_is(&updates, true).await;
+
+    within("the stop", host.perform(ServerAction::Stop))
+        .await
+        .unwrap();
+    drop((app, host));
+    let (_app, host) = open(home.path()).await;
+    assert_eq!(host.status().hosting, Hosting::Attached);
+}
+
+/// `kiln-server stop`, then `kiln-server serve`, in a terminal.
+#[tokio::test]
+async fn a_stop_and_a_start_elsewhere_show_in_the_app() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let (app, host) = open(home.path()).await;
+    let updates = app.backend.subscribe();
+
+    kiln_server::stop::stop(home.path(), Duration::from_secs(30))
+        .await
+        .unwrap();
+    let stopped = status_where(&host, "the stop", |s| s.hosting == Hosting::Stopped).await;
+    assert_eq!((stopped.server.crashed, stopped.notice), (false, None));
+    local_is(&updates, false).await;
+
+    let mut server_options = ServerOptions::new(home.path().to_path_buf());
+    server_options.host = "127.0.0.1".into();
+    server_options.port = 0;
+    let server = App::open(server_options).unwrap();
+    let registry = server.default_registry();
+    let server = server.serve(registry).await.unwrap();
+    let started = status_where(&host, "the start", |s| s.hosting == Hosting::Attached).await;
+    assert_eq!(started.port, server.local_addr().port());
+    assert!(!started.started_by_app);
+    local_is(&updates, true).await;
+
+    // It is the user's now.
+    let refused = host.perform(ServerAction::Restart).await.unwrap_err();
+    assert!(refused.contains("not started by the app"), "{refused}");
+    assert_eq!(host.status().hosting, Hosting::Attached);
+    assert_eq!(host.status().server.action, None);
+    drop((app, host));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_killed_server_is_reported_as_crashed_and_can_be_restarted() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let (app, host) = open(home.path()).await;
+    let before = host.status();
+
+    kill(&before);
+
+    let crashed = status_where(&host, "the crash", |s| s.hosting == Hosting::Stopped).await;
+    assert!(crashed.server.crashed);
+    let notice = crashed.notice.unwrap();
+    assert!(notice.contains("crashed"), "{notice}");
+    assert!(notice.contains("SIGKILL"), "{notice}");
+    let log = crashed.server.log.unwrap();
+    assert!(log.exists());
+
+    let updates = app.backend.subscribe();
+    within("the restart", host.perform(ServerAction::Start))
+        .await
+        .unwrap();
+    let after = host.status();
+    assert_eq!(after.port, before.port);
+    assert!(!after.server.crashed);
+    assert_eq!(after.notice, None);
+    local_is(&updates, true).await;
+}
+
+/// The app is not its parent, so nobody tells it how the process ended.
+#[tokio::test]
+async fn a_killed_server_of_an_earlier_app_is_reported_as_crashed_too() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    drop(open(home.path()).await);
+    let (_app, host) = open(home.path()).await;
+
+    kill(&host.status());
+
+    let crashed = status_where(&host, "the crash", |s| s.hosting == Hosting::Stopped).await;
+    assert!(crashed.server.crashed);
+    let notice = crashed.notice.unwrap();
+    assert!(notice.contains("without shutting down"), "{notice}");
+}
+
+#[tokio::test]
+async fn a_server_that_could_not_start_can_be_started_once_the_reason_is_gone() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let database = home.path().join("state.sqlite");
+    std::fs::create_dir(&database).unwrap();
+    let (app, host) = open(home.path()).await;
+    let failed = host.status();
+    assert_eq!(failed.hosting, Hosting::Stopped);
+    assert!(!failed.server.crashed);
+    assert!(failed.server.log.unwrap().exists());
+    let error = within("the failure", host.perform(ServerAction::Start))
+        .await
+        .unwrap_err();
+    assert!(error.contains("opening the orchestration store"), "{error}");
+
+    std::fs::remove_dir(&database).unwrap();
+    let updates = app.backend.subscribe();
+    within("the start", host.perform(ServerAction::Start))
+        .await
+        .unwrap();
+
+    local_is(&updates, true).await;
+    assert_eq!(home_lock::in_use(home.path()).unwrap().is_some(), true);
+}

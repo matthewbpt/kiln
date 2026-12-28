@@ -92,6 +92,7 @@ pub fn view(status: &HostStatus, access: Option<&AccessState>) -> NetworkAccess 
             state: TailnetState::from_status(status.tailscale.status.as_ref()),
             can_toggle: status.controllable(),
         }),
+        server: status.server.clone(),
     }
 }
 
