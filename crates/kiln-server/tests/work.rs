@@ -183,10 +183,13 @@ async fn a_background_job_of_a_shell_is_work_until_it_ends() {
 #[tokio::test]
 async fn a_background_job_with_a_long_name_that_is_not_ascii_is_work() {
     let mut shell = Shell::open().await;
-    // A link: a program written here can be busy, held open by what another test is starting.
+    // A link: a program written here can be busy, held open by what another test is starting. To
+    // bash: Ubuntu's coreutils (from 25.10) are one program that goes by the name it is run with.
     let name = "überprüfungeé";
-    std::os::unix::fs::symlink("/bin/sleep", shell.folder.path().join(name)).unwrap();
-    shell.enter("./über* 60 &\n").await;
+    std::os::unix::fs::symlink("/bin/bash", shell.folder.path().join(name)).unwrap();
+    shell
+        .enter("mkfifo pipe; ./über* -c 'read < pipe' &\n")
+        .await;
     becomes(&shell.harness, commands(&[name])).await;
     shell.enter("kill %1\n").await;
     becomes(&shell.harness, Work::default()).await;
