@@ -204,7 +204,9 @@ generation, version and usage checks) starts through the registry's `Supervisor`
 - The server ends them on `RunningServer::shutdown` (bounded, even with a request or effect stuck).
   `kiln-server serve` and `kiln` shut down on SIGINT, SIGTERM and SIGHUP (a second signal stops
   waiting) and on `kiln-server stop` (`kiln-server/src/control.rs`); `kiln` also on quit, from
-  `on_app_quit` (macOS quit ends the process inside `run`).
+  `on_app_quit` (macOS quit ends the process inside `run`). With `--separate-server` they belong to a
+  `kiln-server` that goes on after `kiln` (`kiln-server/src/detached.rs`), unless
+  `--stop-server-on-quit` ties it to the app.
 - `<home>/processes/<pid>-<start>.json` records each one and the server that owns it: pid, group,
   start time (plus boot id on Linux), executable, and a count and hash of the arguments (they can
   hold tokens), and the socket it listens on, if any, which goes with it. At startup, and before opening a thread's session, records whose owner is gone are

@@ -10,9 +10,16 @@
 //! `kiln_server::login_shell`), so a `Kiln.app` started from Finder finds the provider CLIs.
 //!
 //! Flags:
-//!   --no-embedded-server       don't start the in-process server (remote environments only)
-//!   --remote-access            allow network access for this run (not saved)
-//!   --local-only               loopback only for this run (not saved)
+//!   --no-embedded-server       don't start a server (remote environments only)
+//!   --separate-server          run the server as a process of its own, the `kiln-server` beside
+//!                              this program, which goes on when the app quits (temporary: this
+//!                              will be the only way). It logs to $KILN_HOME/logs/server.log
+//!   --stop-server-on-quit      stop that server when the app ends, however it ends, if this app
+//!                              started it
+//!   --remote-access            allow network access (not saved), until the server stops or the
+//!                              setting is changed; ignored, with a notice, for a kiln-server that
+//!                              no app started
+//!   --local-only               loopback only (not saved), likewise
 //!   --pair <link>              pair with a server on startup (pairing link)
 //!   --install-desktop-entry    (Linux) install `kiln.desktop`, launching this binary, and the
 //!                              icons under $XDG_DATA_HOME (default ~/.local/share), then exit
@@ -22,10 +29,12 @@
 //!   KILN_PORT=N                server port (default 3774; 0: any free port)
 //!   KILN_DEMO=1                in-memory demo data instead of real servers
 //!   KILN_APPEARANCE=light|dark force an appearance instead of following the system
-//!   KILN_EXIT_AFTER=N          quit after N seconds (scripted screenshots)
+//!   KILN_EXIT_AFTER=N          quit after N seconds (scripted screenshots); implies
+//!                              --stop-server-on-quit
 //!   KILN_WINDOW_DECORATIONS=server  (Linux) ask the window manager for its title bar instead
 //!                              of drawing ours (the compositor may not offer one)
 
+use std::ffi::OsString;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,7 +42,7 @@ use std::time::Duration;
 use gpui_kit::*;
 use kiln_app::backend::Backend;
 use kiln_app::demo::DemoBackend;
-use kiln_app::host::ServerControl;
+use kiln_app::host::{SeparateServer, ServerControl};
 use kiln_app::launch::{Launch, LaunchOptions, launch};
 use kiln_app::network::Exposure;
 use kiln_app::theme;
@@ -41,7 +50,8 @@ use kiln_app::ui::Workspace;
 use kiln_server::cli::StopSignals;
 
 /// Flags and env → how to start. `None` means the demo backend.
-fn launch_options() -> Option<LaunchOptions> {
+/// `original_env`: this process's environment before it took the login shell's.
+fn launch_options(original_env: &[(OsString, OsString)]) -> Option<LaunchOptions> {
     if kiln_server::env_var("KILN_DEMO").is_some_and(|v| !v.is_empty() && v != "0") {
         return None;
     }
@@ -49,17 +59,39 @@ fn launch_options() -> Option<LaunchOptions> {
     if let Some(port) = kiln_server::env_var("KILN_PORT").and_then(|p| p.parse().ok()) {
         options.port = port;
     }
+    let mut separate = false;
+    let mut stop_on_quit = exit_after().is_some();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--no-embedded-server" => options.embedded = false,
+            "--separate-server" => separate = true,
+            "--stop-server-on-quit" => stop_on_quit = true,
             "--remote-access" => options.exposure = Some(Exposure::NetworkAccessible),
             "--local-only" => options.exposure = Some(Exposure::LocalOnly),
             "--pair" => options.pair = args.next(),
             other => eprintln!("kiln: ignoring unknown argument {other:?}"),
         }
     }
+    if separate {
+        match SeparateServer::beside_this_program() {
+            Ok(server) => {
+                options.separate = Some(SeparateServer {
+                    env: Some(original_env.to_vec()),
+                    stop_on_quit,
+                    ..server
+                });
+            }
+            Err(error) => tracing::error!("--separate-server: {error}"),
+        }
+    }
     Some(options)
+}
+
+/// `KILN_EXIT_AFTER`.
+fn exit_after() -> Option<Duration> {
+    let seconds = std::env::var("KILN_EXIT_AFTER").ok()?.parse().ok()?;
+    Some(Duration::from_secs(seconds))
 }
 
 /// `--install-desktop-entry`: puts Kiln in the desktop's launcher with its icon.
@@ -103,8 +135,9 @@ fn init_logging() {
     ));
 }
 
-/// Stops the server and exits on SIGINT, SIGTERM, SIGHUP or `kiln-server stop`. Send it the server
-/// once it has started; a signal that arrives earlier waits for that.
+/// Stops the server, if it is to stop with the app, and exits on SIGINT, SIGTERM, SIGHUP or
+/// `kiln-server stop`. Send it the server once it has started; a signal that arrives earlier waits
+/// for that.
 fn stop_on_signal(
     runtime: &tokio::runtime::Runtime,
 ) -> tokio::sync::watch::Sender<Option<Option<Arc<ServerControl>>>> {
@@ -160,6 +193,7 @@ fn main() {
         }
         return;
     }
+    let original_env: Vec<_> = std::env::vars_os().collect();
     // Launched from Finder, the Dock or a launcher, PATH is launchd's minimal one: take the
     // user's login-shell environment (as T3 does) so `claude`, `codex` and `agy` are found.
     // SAFETY: first thing in main; no other thread exists yet.
@@ -185,8 +219,10 @@ fn main() {
 
     // UI preferences (theme, default and last-used models) live next to the server data; the
     // demo world keeps none.
-    let preferences_path = launch_options().map(|options| options.home.join("ui-preferences.json"));
-    let (backend, launched): (Rc<dyn Backend>, Option<Launch>) = match launch_options() {
+    let preferences_path =
+        launch_options(&original_env).map(|options| options.home.join("ui-preferences.json"));
+    let (backend, launched): (Rc<dyn Backend>, Option<Launch>) = match launch_options(&original_env)
+    {
         None => (Rc::new(DemoBackend::new(handle.clone())), None),
         Some(options) => match runtime.block_on(launch(handle.clone(), options)) {
             Ok(launched) => (
@@ -240,6 +276,7 @@ fn main() {
                     if let Some(appearance) = theme::forced_appearance() {
                         theme::apply(appearance, cx);
                     }
+                    kiln_app::ui::install_quit(&workspace, window.window_handle(), cx);
                     workspace
                 },
             )
@@ -248,14 +285,9 @@ fn main() {
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             cx.activate(true);
 
-            if let Some(secs) = std::env::var("KILN_EXIT_AFTER")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-            {
+            if let Some(wait) = exit_after() {
                 cx.spawn(async move |cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(secs))
-                        .await;
+                    cx.background_executor().timer(wait).await;
                     cx.update(|cx| cx.quit());
                 })
                 .detach();

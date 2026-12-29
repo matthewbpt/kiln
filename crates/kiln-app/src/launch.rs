@@ -20,7 +20,7 @@ use kiln_server::{DEFAULT_PORT, EmbeddedOpenError};
 use tokio::runtime::Handle;
 
 use crate::client::ClientBackend;
-use crate::host::{HostOptions, Hosting, ServerControl};
+use crate::host::{HostOptions, HostStatus, Hosting, SeparateServer, ServerControl};
 use crate::network::Exposure;
 
 #[derive(Clone, Debug)]
@@ -38,6 +38,9 @@ pub struct LaunchOptions {
     pub pair: Option<String>,
     /// Where the session import looks for transcripts (tests); `None`: this computer's own.
     pub session_env: Option<kiln_server::import::sessions::SessionEnv>,
+    /// Run the app's server as a process of its own, which goes on when the app quits. `None`:
+    /// in this process.
+    pub separate: Option<SeparateServer>,
 }
 
 impl LaunchOptions {
@@ -49,12 +52,14 @@ impl LaunchOptions {
             exposure: None,
             pair: None,
             session_env: None,
+            separate: None,
         }
     }
 }
 
-/// The running backend and the server behind it. Dropping it leaves the server running until the
-/// process exits; [`Launch::shutdown`] stops it gracefully.
+/// The running backend and the server behind it. Dropping it leaves an in-process server running
+/// until the process exits; [`Launch::shutdown`] stops it gracefully. A separate server goes on
+/// after either, unless it is to [stop with the app](SeparateServer::stop_on_quit).
 pub struct Launch {
     pub backend: Arc<ClientBackend>,
     pub host: Option<Arc<ServerControl>>,
@@ -86,6 +91,7 @@ pub async fn launch(handle: Handle, options: LaunchOptions) -> anyhow::Result<La
             exposure: options.exposure,
             session_env: options.session_env.clone(),
             tailnet_launcher: None,
+            separate: options.separate.clone(),
         })
         .await
         {
@@ -98,10 +104,8 @@ pub async fn launch(handle: Handle, options: LaunchOptions) -> anyhow::Result<La
     if let Some(notice) = status.as_ref().and_then(|status| status.notice.as_deref()) {
         tracing::warn!("{notice}");
     }
-    let local_id = status
-        .as_ref()
-        .filter(|status| status.hosting != Hosting::Stopped)
-        .map(|status| status.environment_id.clone());
+    // Also while it is stopped: it can be started from the app.
+    let local_id = status.as_ref().map(|status| status.environment_id.clone());
 
     // Without a server of its own the app does not show this machine's own saved record.
     let own_id = kiln_server::environment::load_or_create_environment_id(&options.home).ok();
@@ -137,6 +141,9 @@ pub async fn launch(handle: Handle, options: LaunchOptions) -> anyhow::Result<La
         && let Err(error) = pair_local(&options.home, addr, local_id, &registry).await
     {
         tracing::error!("pairing with the server failed: {error:#}");
+    }
+    if let Some(host) = &launch.host {
+        handle_changes(host, options.home.clone(), &registry);
     }
     if let Some(link) = &options.pair {
         match PairingTarget::parse(link) {
@@ -228,6 +235,38 @@ impl CredentialStore for SkipEnvironment {
     fn remove(&self, id: &str) -> std::io::Result<()> {
         self.inner.remove(id)
     }
+}
+
+/// Connects to whatever server has the home next: restarted, or started after a stop or a crash,
+/// from this app or elsewhere.
+fn handle_changes(host: &Arc<ServerControl>, home: PathBuf, registry: &Arc<EnvironmentRegistry>) {
+    let mut changes = host.watch();
+    let registry = Arc::downgrade(registry);
+    let server = |status: &HostStatus| {
+        let process = status.server.process.as_ref()?;
+        (status.hosting != Hosting::Stopped).then_some((process.pid, status.port))
+    };
+    let mut known = server(&changes.borrow_and_update());
+    tokio::spawn(async move {
+        while changes.changed().await.is_ok() {
+            let status = changes.borrow_and_update().clone();
+            let now = server(&status);
+            if now == known {
+                continue;
+            }
+            known = now;
+            let Some(registry) = registry.upgrade() else {
+                return;
+            };
+            if now.is_some() {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], status.port));
+                let paired = pair_local(&home, addr, &status.environment_id, &registry).await;
+                if let Err(error) = paired {
+                    tracing::error!("pairing with the server failed: {error:#}");
+                }
+            }
+        }
+    });
 }
 
 /// Connects the app to its own server. A session kept from an earlier run is reused while the

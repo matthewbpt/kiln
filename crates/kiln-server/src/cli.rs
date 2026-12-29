@@ -13,9 +13,11 @@ use kiln_protocol::time::Timestamp;
 use url::Url;
 
 use crate::auth::{PairingOptions, issue_pairing_credential};
-use crate::control::{self, Reply, StopRequests};
-use crate::home_lock::{self, HomeInUse};
+use crate::control::StopRequests;
+use crate::detached::{self, Startup};
+use crate::home_lock::{HomeInUse, HomeLock};
 use crate::peer::PeerLinks;
+use crate::stop::{self, Stopped};
 use crate::{
     App, DEFAULT_PORT, ServerOptions, default_home, environment, process_alive, runtime_state,
 };
@@ -127,12 +129,19 @@ struct ServeArgs {
     /// a browser. Needed once: the login is kept in <home>/tailscale.
     #[arg(long, value_name = "FILE", requires = "tailscale")]
     tailscale_auth_key_file: Option<String>,
+    /// The desktop app starts this server as a process of its own: it writes to
+    /// <home>/logs/server.log, and apps may control it.
+    #[arg(long = detached::STARTED_BY_APP, hide = true)]
+    started_by_app: bool,
+    /// Stop once standard input closes, as when the app that started this server ends.
+    #[arg(long = detached::STOP_WITH_STDIN, hide = true, requires = "started_by_app")]
+    stop_with_stdin: bool,
 }
 
 #[derive(Args)]
 struct StopArgs {
     /// Seconds to wait for the server to stop.
-    #[arg(long, value_name = "SECONDS", default_value_t = SHUTDOWN_PATIENCE.as_secs())]
+    #[arg(long, value_name = "SECONDS", default_value_t = stop::PATIENCE.as_secs())]
     timeout: u64,
 }
 
@@ -168,10 +177,44 @@ struct PairingCreateArgs {
     scopes: Vec<String>,
 }
 
-pub async fn run(cli: Cli) -> anyhow::Result<()> {
+/// The `kiln-server` program.
+///
+/// # Safety
+///
+/// Changes the process environment: call it first in `main`, before any other thread exists.
+pub unsafe fn main() -> anyhow::Result<()> {
+    // Like T3's `fixPath`: take PATH etc. from the user's login shell.
+    // SAFETY: the caller guarantees that this is the only thread.
+    let shell_env = unsafe { crate::login_shell::hydrate_process_environment() };
+    let cli = Cli::parse();
     let home = cli.home.unwrap_or_else(default_home);
-    match cli.command {
-        Command::Serve(args) => serve(home, args).await,
+    // Before anything is logged: this is what says where to.
+    let startup = match &cli.command {
+        Command::Serve(args) if args.started_by_app => Some(detached::begin(&home)?),
+        _ => None,
+    };
+    tracing_subscriber::util::SubscriberInitExt::init(crate::log_subscriber_with(
+        crate::log_filter("info"),
+        std::io::stderr,
+        startup.is_none(),
+    ));
+    crate::login_shell::log_outcome(&shell_env);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(home, cli.command, startup))
+}
+
+async fn run(home: PathBuf, command: Command, startup: Option<Startup>) -> anyhow::Result<()> {
+    match command {
+        Command::Serve(args) => {
+            let app = startup.as_ref().map(Startup::app).transpose()?;
+            let served = serve(home, args, startup.map(|startup| startup.lock)).await;
+            if let (Some(app), Err(error)) = (&app, &served) {
+                detached::report(app, error);
+            }
+            served
+        }
         Command::Status => {
             let (running, report) = status(&home);
             print!("{report}");
@@ -195,14 +238,17 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
-async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
+/// `lock`: the home's, when it is locked already.
+async fn serve(home: PathBuf, args: ServeArgs, lock: Option<HomeLock>) -> anyhow::Result<()> {
     let mut options = ServerOptions::new(home.clone());
     options.host = args.host;
     options.port = args.port;
     options.label = args.label;
+    options.started_by_app = args.started_by_app;
     if args.tailscale {
+        // The app asks for what is saved, and shows why the device is missing.
         anyhow::ensure!(
-            kiln_tailnet::AVAILABLE,
+            kiln_tailnet::AVAILABLE || args.started_by_app,
             "--tailscale: this kiln-server was built without the `tailscale` feature"
         );
         let auth_key = match &args.tailscale_auth_key_file {
@@ -223,11 +269,17 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     }
     // Listening before anything starts, so that no signal ends the server with providers running.
     let mut stop = StopSignals::listen()?;
-    let app = tokio::select! {
-        app = open(options) => app?,
-        _ = stop.next() => return Ok(()),
+    let app = match lock {
+        Some(lock) => App::open_locked(options, lock)?,
+        None => tokio::select! {
+            app = open(options) => app?,
+            _ = stop.next() => return Ok(()),
+        },
     };
-    let mut asked = app.stop_requests();
+    let mut asked = vec![app.stop_requests()];
+    if args.stop_with_stdin {
+        asked.push(detached::stop_with_stdin());
+    }
     // Until this process has ended its providers, which it may do after dropping the server.
     let _home_lock = app.home_lock();
     let environment_id = app.environment().environment_id.clone();
@@ -285,77 +337,57 @@ async fn serve(home: PathBuf, args: ServeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A signal, or `kiln-server stop`.
-async fn told_to_stop(signals: &mut StopSignals, asked: &mut StopRequests) {
+/// A signal, `kiln-server stop`, or the end of the app that this server is to end with.
+async fn told_to_stop(signals: &mut StopSignals, asked: &mut [StopRequests]) {
+    let asked = asked.iter_mut().map(|asked| Box::pin(asked.requested()));
     tokio::select! {
         _ = signals.next() => {}
-        () = asked.requested() => {}
+        _ = futures::future::select_all(asked) => {}
     }
 }
 
-/// How long to wait for a server that is stopping: longer than a shutdown takes.
-const SHUTDOWN_PATIENCE: Duration = Duration::from_secs(30);
-
 /// `kiln-server stop`: stops the server of `home`, and what to say about it.
 async fn stop(home: &Path, patience: Duration) -> anyhow::Result<String> {
-    let shown = home.display();
-    let in_use =
-        || home_lock::in_use(home).with_context(|| format!("looking for the server of {shown}"));
-    let Some(found) = in_use()? else {
-        return Ok(format!("No server is running for {shown}."));
-    };
-    let mut pid = found.holder.map(|holder| holder.pid);
-    let stopped = async {
-        let mut asked = false;
-        // Until the lock is free, or another server's.
-        while let Some(now) = in_use()? {
-            let holder = now.holder.map(|holder| holder.pid);
-            if pid.is_some() && holder.is_some() && holder != pid {
-                break;
-            }
-            pid = pid.or(holder);
-            // No answer: it is still starting, or ending already.
-            if !asked && let Ok(reply) = control::request(home, &control::Request::Stop).await {
-                match reply {
-                    Reply::Stopping { pid: answered } => pid = Some(answered),
-                    Reply::Refused { reason } => anyhow::bail!("The server refused: {reason}."),
-                }
-                asked = true;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Ok(())
-    };
-    let in_time = tokio::time::timeout(patience, stopped).await;
-    let server = match pid {
-        Some(pid) => format!("the server of {shown} (process ID {pid})"),
-        None => format!("the server of {shown}"),
-    };
-    match in_time {
-        Ok(result) => result.map(|()| format!("Stopped {server}.")),
-        Err(_) => anyhow::bail!(
-            "{server} did not stop within {} seconds. It is still running.",
-            patience.as_secs()
-        ),
-    }
+    Ok(match stop::stop(home, patience).await? {
+        Stopped::NotRunning => format!("No server is running for {}.", home.display()),
+        Stopped::Was { pid } => format!("Stopped {}.", stop::describe(home, pid)),
+    })
 }
 
 /// [`App::open`], except that a home in use is only refused once the other server says where it
 /// listens, so that the message can. One that was stopping leaves the home to this one.
 async fn open(options: ServerOptions) -> anyhow::Result<App> {
-    let deadline = tokio::time::Instant::now() + SHUTDOWN_PATIENCE;
+    let deadline = tokio::time::Instant::now() + stop::PATIENCE;
     loop {
         let error = match App::open(options.clone()) {
             Ok(app) => return Ok(app),
             Err(error) => error,
         };
-        let unsettled = error
-            .downcast_ref::<HomeInUse>()
-            .is_some_and(|in_use| in_use.holder.and_then(|holder| holder.port).is_none());
-        if !unsettled || tokio::time::Instant::now() >= deadline {
+        if !unsettled(&error) || tokio::time::Instant::now() >= deadline {
             return Err(error);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Another server has the home, but does not say where it listens.
+fn unsettled(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<HomeInUse>()
+        .is_some_and(|in_use| in_use.holder.and_then(|holder| holder.port).is_none())
+}
+
+/// Locks the home as [`open`] does, before there is a runtime. Nothing has started, so a signal
+/// may simply end the process.
+pub(crate) fn wait_for_home(home: &Path) -> anyhow::Result<HomeLock> {
+    let deadline = std::time::Instant::now() + stop::PATIENCE;
+    loop {
+        match crate::lock_home(home) {
+            Err(error) if unsettled(&error) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            locked => return locked,
+        }
     }
 }
 

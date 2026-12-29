@@ -12,6 +12,9 @@
 //!       [--settings-section usage --usage cost|tokens|limits|day|24h|model:NAME]
 //!       [--import PATH [--import-steps N]] [--cite offer|comment|sent] [--hold SECS]
 //!       [--diff-comment written|added|sent] [--project PATH] [--terminal-thread choice|TEXT]
+//!       [--separate-server]
+//! `--separate-server` runs the server as a process of its own, the built `kiln-server`, until the
+//! example ends.
 //! `--import PATH` opens the import wizard on a T3 data folder; `--import-steps N` presses
 //! Continue N times (2 s apart) before the capture.
 //! `--settle SECS` waits that long after opening the thread before the shot (default 3; an
@@ -49,6 +52,7 @@ use std::time::Duration;
 use gpui_kit::*;
 use kiln_app::backend::Backend;
 use kiln_app::demo::DemoBackend;
+use kiln_app::host::SeparateServer;
 use kiln_app::launch::{LaunchOptions, launch};
 use kiln_app::theme;
 use kiln_app::ui::Workspace;
@@ -206,6 +210,15 @@ fn main() {
             "--turn-diff" => turn_diff = args.next().and_then(|s| s.parse().ok()),
             "--tab" => tab = args.next().and_then(|s| s.parse().ok()),
             "--no-embedded-server" => options.embedded = false,
+            "--separate-server" => {
+                // Examples are built into a folder of their own beside the programs.
+                let beside = std::env::current_exe().expect("this program's path");
+                options.separate = Some(SeparateServer {
+                    program: beside.with_file_name("../kiln-server"),
+                    env: None,
+                    stop_on_quit: true,
+                });
+            }
             other => panic!("unknown argument {other}"),
         }
     }

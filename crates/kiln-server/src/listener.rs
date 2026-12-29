@@ -2,6 +2,7 @@
 //! runs (switching network access on or off). Only the accepting socket changes: connections
 //! already accepted, and everything behind them, carry on.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -35,6 +36,8 @@ impl RebindHandle {
 
 pub(crate) struct SwitchableListener {
     listener: Option<TcpListener>,
+    /// Accepted while switching, not handed out yet.
+    accepted: VecDeque<(TcpStream, SocketAddr)>,
     requests: mpsc::UnboundedReceiver<Rebind>,
 }
 
@@ -43,6 +46,7 @@ pub(crate) fn switchable(listener: TcpListener) -> (SwitchableListener, RebindHa
     (
         SwitchableListener {
             listener: Some(listener),
+            accepted: VecDeque::new(),
             requests,
         },
         RebindHandle(sender),
@@ -64,7 +68,14 @@ impl SwitchableListener {
             match TcpListener::bind(addr).await {
                 Ok(listener) => {
                     let addr = listener.local_addr()?;
+                    self.release();
                     self.listener = Some(listener);
+                    if old.ip().is_loopback()
+                        && addr.ip().is_unspecified()
+                        && old.is_ipv4() == addr.is_ipv4()
+                    {
+                        self.wait_for_loopback(old).await;
+                    }
                     return Ok(addr);
                 }
                 Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
@@ -87,7 +98,7 @@ impl SwitchableListener {
         // In use, most likely by the old socket itself: the same host again, or loopback and
         // wildcard on one port, which conflict on Linux. Then the old socket has to go first.
         // Accepted connections are separate sockets and stay open.
-        self.listener = None;
+        self.release();
         match bind_once_free((host, old.port())).await {
             Ok(listener) => {
                 let addr = listener.local_addr()?;
@@ -105,6 +116,55 @@ impl SwitchableListener {
                 )),
             },
         }
+    }
+
+    /// Closes the current socket, keeping the connections that already waited there: closing it
+    /// would reset them.
+    fn release(&mut self) {
+        // Not through tokio, which may not have noticed the newest yet.
+        let Some(Ok(listener)) = self.listener.take().map(TcpListener::into_std) else {
+            return;
+        };
+        while let Ok((stream, peer)) = listener.accept() {
+            let stream = stream
+                .set_nonblocking(true)
+                .and_then(|()| TcpStream::from_std(stream));
+            self.accepted
+                .extend(stream.ok().map(|stream| (stream, peer)));
+        }
+    }
+
+    /// Waits until the current wildcard socket gets the loopback connections. macOS lets it be
+    /// bound beside the old loopback socket, and while another copy of that is open (see
+    /// [`bind_once_free`]) gives them to the copy, to be reset when it closes. Nothing but a
+    /// connection tells, so this makes some.
+    async fn wait_for_loopback(&mut self, old: SocketAddr) {
+        let Some(listener) = &self.listener else {
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + RELEASE_GRACE;
+        while tokio::time::Instant::now() < deadline {
+            let Ok(probe) = TcpStream::connect(old).await else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            };
+            let arrived = async {
+                loop {
+                    match listener.accept().await {
+                        Ok((_, peer)) if probe.local_addr().is_ok_and(|own| own == peer) => return,
+                        Ok(connection) => self.accepted.push_back(connection),
+                        Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    }
+                }
+            };
+            if tokio::time::timeout(Duration::from_millis(50), arrived)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+        tracing::warn!(%old, "another process still holds the old loopback socket");
     }
 }
 
@@ -135,6 +195,9 @@ impl axum::serve::Listener for SwitchableListener {
 
     async fn accept(&mut self) -> (TcpStream, SocketAddr) {
         loop {
+            if let Some(connection) = self.accepted.pop_front() {
+                return connection;
+            }
             let accepted = async {
                 match &self.listener {
                     Some(listener) => listener.accept().await,
@@ -255,5 +318,47 @@ mod tests {
         });
         assert_eq!(listener.switch("127.0.0.1").await.unwrap(), addr);
         assert!(TcpStream::connect(addr).await.is_ok());
+    }
+
+    /// macOS gives a loopback connection to a copy of the old loopback socket rather than to the
+    /// wildcard one, and resets it when the copy closes. So the switch is not done before that.
+    #[tokio::test]
+    async fn after_the_switch_no_connection_goes_to_a_copy_of_the_old_socket() {
+        let std = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std.set_nonblocking(true).unwrap();
+        let copy = std.try_clone().unwrap();
+        let (mut listener, _handle) = switchable(TcpListener::from_std(std).unwrap());
+        let addr = axum::serve::Listener::local_addr(&listener).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(copy);
+        });
+
+        listener.switch("0.0.0.0").await.unwrap();
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let accepted = tokio::time::timeout(
+            Duration::from_secs(5),
+            axum::serve::Listener::accept(&mut listener),
+        );
+        let (_, peer) = accepted.await.expect("the new socket gets it");
+        assert_eq!(peer, client.local_addr().unwrap());
+    }
+
+    /// A client that has connected but was not accepted yet is not cut off.
+    #[tokio::test]
+    async fn a_connection_waiting_at_the_old_socket_is_served() {
+        let (mut listener, _handle) = switchable(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = axum::serve::Listener::local_addr(&listener).unwrap();
+        let waiting = TcpStream::connect(addr).await.unwrap();
+
+        listener.switch("0.0.0.0").await.unwrap();
+
+        let accepted = tokio::time::timeout(
+            Duration::from_secs(5),
+            axum::serve::Listener::accept(&mut listener),
+        );
+        let (_, peer) = accepted.await.expect("it is accepted");
+        assert_eq!(peer, waiting.local_addr().unwrap());
     }
 }

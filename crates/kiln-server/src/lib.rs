@@ -21,6 +21,7 @@ mod branch_names;
 mod capability_models;
 pub mod cli;
 pub mod control;
+pub mod detached;
 pub mod editor;
 #[cfg(test)]
 mod effect_result_tests;
@@ -30,6 +31,7 @@ pub mod git_actions;
 pub mod home;
 pub mod home_lock;
 mod http;
+mod image_copy;
 pub mod import;
 pub mod issues;
 pub mod limit_recovery;
@@ -47,6 +49,7 @@ mod mcp_secrets;
 mod mcp_sign_in;
 mod mcp_transfer;
 mod methods;
+pub mod network;
 pub mod oauth;
 mod orchestration_rpc;
 pub mod orchestrator;
@@ -71,6 +74,7 @@ mod sessions;
 pub mod settings_store;
 pub mod settle_scripts;
 pub mod settlement;
+pub mod stop;
 pub mod tailnet;
 pub mod telegram;
 pub mod terminal;
@@ -84,6 +88,7 @@ mod thread_titles;
 pub mod usage;
 mod vcs_rpc;
 mod wire;
+mod work;
 mod workspace;
 mod workspace_assets;
 mod worktrunk_terminal;
@@ -169,6 +174,9 @@ pub struct ServerOptions {
     pub version: String,
     /// Environment label; defaults to the host name.
     pub label: Option<String>,
+    /// The desktop app started this server as a process of its own; said in
+    /// `server-runtime.json`.
+    pub started_by_app: bool,
     /// Interval of the unsolicited `Pong` heartbeat on RPC sockets.
     pub heartbeat_interval: Duration,
     /// Which provider instances the server offers.
@@ -229,6 +237,7 @@ impl ServerOptions {
             port: DEFAULT_PORT,
             version: env!("CARGO_PKG_VERSION").into(),
             label: None,
+            started_by_app: false,
             heartbeat_interval: Duration::from_secs(20),
             providers: ProviderSetup::Detect,
             effect_workers: 4,
@@ -325,6 +334,19 @@ impl ServerState {
     }
 }
 
+/// Locks `home` for a server, refusing real T3 Code's. Fails with a [`home_lock::HomeInUse`] in the
+/// error when a server runs on it.
+pub(crate) fn lock_home(home: &std::path::Path) -> anyhow::Result<home_lock::HomeLock> {
+    if let Some(user_home) = std::env::home_dir() {
+        home::refuse_t3_home(home, &user_home).map_err(anyhow::Error::msg)?;
+    }
+    match home_lock::HomeLock::acquire(home) {
+        Ok(lock) => Ok(lock),
+        Err(home_lock::LockError::InUse(in_use)) => Err(in_use.into()),
+        Err(error) => Err(error).with_context(|| format!("in {}", home.display())),
+    }
+}
+
 /// A server that has loaded its home directory but is not listening yet.
 pub struct App {
     /// Shared with whoever ends the providers after the server is gone; see [`App::home_lock`].
@@ -348,17 +370,17 @@ impl App {
     /// Fails with a [`home_lock::HomeInUse`] in the error, having changed nothing, when another
     /// server runs on the home.
     pub fn open(options: ServerOptions) -> anyhow::Result<App> {
-        if let Some(user_home) = std::env::home_dir() {
-            home::refuse_t3_home(&options.home, &user_home).map_err(anyhow::Error::msg)?;
-        }
         // Before anything else: all that follows belongs to the one server of this home.
-        let home_lock = Arc::new(match home_lock::HomeLock::acquire(&options.home) {
-            Ok(lock) => lock,
-            Err(home_lock::LockError::InUse(in_use)) => return Err(in_use.into()),
-            Err(error) => {
-                return Err(error).with_context(|| format!("in {}", options.home.display()));
-            }
-        });
+        let home_lock = lock_home(&options.home)?;
+        App::open_locked(options, home_lock)
+    }
+
+    /// [`App::open`], for a caller that has locked `options.home`.
+    pub(crate) fn open_locked(
+        options: ServerOptions,
+        home_lock: home_lock::HomeLock,
+    ) -> anyhow::Result<App> {
+        let home_lock = Arc::new(home_lock);
         let environment_id = environment::load_or_create_environment_id(&options.home)
             .with_context(|| format!("reading environment id in {}", options.home.display()))?;
         let label = options
@@ -446,6 +468,9 @@ impl App {
                 host: options.host.clone(),
                 port: options.port,
                 pid: std::process::id(),
+                started_by_app: options.started_by_app,
+                server_version: Some(options.version.clone()),
+                started_at: Some(Utc::now()),
                 tailscale: None,
             }),
             tailnet_status: watch::channel(None).0,
@@ -597,10 +622,17 @@ impl App {
         let addr = listener.local_addr()?;
         // Before the port is published: whoever finds that can use the socket.
         let stop_requests = self.stop_requests();
-        let control = control::ControlSocket::listen(&self.state.home, self.stop_requested)
-            // It serves anyway: signals still stop it.
-            .inspect_err(|error| tracing::error!(%error, "the control socket did not open"))
-            .ok();
+        let (network_ready, network) = watch::channel(None);
+        let state = self.state.clone();
+        let work: control::AskWork = Arc::new(move || {
+            let state = state.clone();
+            Box::pin(async move { work::current(&state).await })
+        });
+        let control =
+            control::ControlSocket::listen(&self.state.home, self.stop_requested, work, network)
+                // It serves anyway: signals still stop it.
+                .inspect_err(|error| tracing::error!(%error, "the control socket did not open"))
+                .ok();
         self.state
             .update_runtime(|runtime| runtime.port = addr.port())
             .context("writing runtime state")?;
@@ -671,11 +703,11 @@ impl App {
         if let Some(extra) = self.extra_routes {
             router = router.merge(extra);
         }
-        let tailnet = Arc::new(tailnet::Tailnet::new(
+        let tailnet = tailnet::Tailnet::new(
             self.options.tailnet_launcher.clone(),
             self.state.clone(),
             router.clone(),
-        ));
+        );
         if let Some(options) = self.options.tailscale.clone()
             && let Err(error) = tailnet.set(Some(options)).await
         {
@@ -683,6 +715,14 @@ impl App {
             tracing::error!(%error, "built-in Tailscale did not start");
         }
         let (listener, rebinder) = listener::switchable(listener);
+        let network = Arc::new(network::Network::new(
+            self.state.clone(),
+            rebinder,
+            addr,
+            tailnet,
+            self.options.tailscale.as_ref(),
+        ));
+        network_ready.send_replace(Some(network.clone()));
         let mut stopping = self.state.shutdown.clone();
         let task = tokio::spawn(async move {
             // Linking back reads the address a request came from.
@@ -774,9 +814,7 @@ impl App {
             control,
             stop_requests,
             home_lock: self.home_lock,
-            addr: std::sync::Mutex::new(addr),
-            rebinder,
-            tailnet,
+            network,
             registry,
             state: self.state.clone(),
             shutdown: self.shutdown,
@@ -796,9 +834,7 @@ pub struct RunningServer {
     control: Option<control::ControlSocket>,
     stop_requests: control::StopRequests,
     home_lock: Arc<home_lock::HomeLock>,
-    addr: std::sync::Mutex<SocketAddr>,
-    rebinder: listener::RebindHandle,
-    tailnet: Arc<tailnet::Tailnet>,
+    network: Arc<network::Network>,
     registry: Arc<Registry>,
     state: Arc<ServerState>,
     shutdown: watch::Sender<bool>,
@@ -866,7 +902,7 @@ impl RunningServer {
     }
 
     pub fn local_addr(&self) -> SocketAddr {
-        *self.addr.lock().unwrap()
+        self.network.local_addr()
     }
 
     /// Listens on `host` instead, on the same port, without stopping anything else: running
@@ -874,26 +910,19 @@ impl RunningServer {
     /// the host (remote clients need pairing either way). On failure the old address keeps
     /// serving.
     pub async fn rebind(&self, host: &str) -> anyhow::Result<SocketAddr> {
-        let addr = self
-            .rebinder
-            .rebind(host)
-            .await
-            .with_context(|| format!("listening on {host}:{}", self.local_addr().port()))?;
-        *self.addr.lock().unwrap() = addr;
-        self.state
-            .update_runtime(|runtime| {
-                runtime.host = host.to_owned();
-                runtime.port = addr.port();
-            })
-            .context("writing runtime state")?;
-        Ok(addr)
+        self.network.rebind(host).await
     }
 
     /// Puts the server's own device on the tailnet (built-in Tailscale) with `options`, or
     /// (`None`) takes it off, without stopping anything else. Its progress (a sign-in link, the
     /// `ts.net` address, a failure) is in [`Self::tailnet_status`] and `server-runtime.json`.
     pub async fn set_tailscale(&self, options: Option<TailscaleOptions>) -> anyhow::Result<()> {
-        self.tailnet.set(options).await
+        self.network.set_tailscale(options).await
+    }
+
+    /// Network access and built-in Tailscale, for whoever may switch them.
+    pub fn network(&self) -> Arc<network::Network> {
+        self.network.clone()
     }
 
     /// The tailnet device's state, now and as it changes (`None`: off).
@@ -914,7 +943,7 @@ impl RunningServer {
             tracing::warn!(%error, "writing the home's lock");
         }
         let processes = self.orchestrator.inner.providers.processes().clone();
-        if tokio::time::timeout(SHUTDOWN_WAIT, self.tailnet.set(None))
+        if tokio::time::timeout(SHUTDOWN_WAIT, self.network.close())
             .await
             .is_err()
         {

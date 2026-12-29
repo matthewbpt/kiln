@@ -47,6 +47,7 @@ pub mod question;
 pub mod queue;
 pub mod scheduled;
 pub mod search;
+pub mod server;
 pub mod settings_nav;
 pub mod sidebar;
 pub mod snooze;
@@ -284,6 +285,14 @@ pub enum Update {
     TitleRegenerationNotice(String),
     /// The answer to a [`Command::CreatePairingLink`].
     PairingLinkCreated(Result<CreatedPairing, String>),
+    /// A [`Command::ControlServer`] would cut this work off (`None`: the server did not say), so
+    /// it waits for the user's word.
+    ConfirmServerAction {
+        action: network::ServerAction,
+        work: Option<kiln_server::control::Work>,
+    },
+    /// The answer to [`Command::StopServer`]: it has stopped, or why it goes on.
+    ServerStopped(Result<(), String>),
     /// The machines a [`Command::DiscoverMachines`] found.
     MachinesDiscovered(Vec<AvailableMachine>),
     /// This computer's server's access requests changed.
@@ -885,6 +894,15 @@ pub enum Command {
     RemoveEnvironment {
         environment_id: EnvironmentId,
     },
+    /// Start, stop or restart this computer's server. Unless `confirmed`, one that would cut work
+    /// off is answered with [`Update::ConfirmServerAction`] instead.
+    ControlServer {
+        action: network::ServerAction,
+        confirmed: bool,
+    },
+    /// Stop this computer's server, which runs as a process of its own that an app started
+    /// (answered by [`Update::ServerStopped`]).
+    StopServer,
     /// Look at the network addresses again (answered by [`Update::NetworkAccessChanged`]).
     RefreshNetworkAccess,
     /// Let devices on the network connect to this computer's server (or only this computer).
@@ -1695,6 +1713,10 @@ impl AppState {
                 self.finish_provider_update(&target, error);
             }
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
+            // The workspace asks.
+            Update::ConfirmServerAction { .. } => {}
+            // The window's quit dialog asked, and acts on it.
+            Update::ServerStopped(_) => {}
             Update::MachinesDiscovered(machines) => {
                 self.available_machines = machines;
                 self.discovering = false;
@@ -1824,6 +1846,16 @@ impl AppState {
     /// The catalog a task on `environment` picks its model from.
     pub fn catalog_for(&self, environment: &EnvironmentId) -> &Catalog {
         self.catalog_of_environment(environment)
+    }
+
+    /// How many threads of this computer's server have a turn that stopping it would cut off.
+    pub fn threads_in_a_turn_here(&self) -> usize {
+        let here = |id: &&ThreadId| {
+            self.environment_of(id)
+                .is_some_and(|environment| environment.kind == EnvironmentKind::Local)
+        };
+        let threads = self.threads.keys().filter(here);
+        threads.filter(|id| self.in_a_turn(id)).count()
     }
 
     pub fn network_access(&self) -> Option<&NetworkAccess> {
@@ -2817,6 +2849,13 @@ impl AppState {
             "Open settings",
             &shortcut(","),
         ));
+        if self.network_access().is_some_and(NetworkAccess::can_stop) {
+            items.push(PaletteItem::action(
+                A::QuitAndStopServer,
+                "Quit and Stop Server",
+                "",
+            ));
+        }
         items.push(PaletteItem::action(A::OpenUsage, "Usage", &shortcut("U")));
         items.push(PaletteItem::action(
             A::OpenScheduledTasks,

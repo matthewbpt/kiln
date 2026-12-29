@@ -206,6 +206,9 @@ fn write_runtime(home: &std::path::Path, tailscale: Option<kiln_tailnet::Status>
             host: "127.0.0.1".into(),
             port: 3774,
             pid: std::process::id(),
+            started_by_app: false,
+            server_version: None,
+            started_at: None,
             tailscale,
         },
     )

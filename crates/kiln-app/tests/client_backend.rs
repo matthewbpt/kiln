@@ -1,6 +1,9 @@
 //! `ClientBackend` against in-process t3-servers: the embedded "Local" one, then a second
 //! server added through the dialog's command and removed again.
 
+#[path = "support/separate.rs"]
+mod separate;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -2055,6 +2058,317 @@ async fn a_terminal_threads_cli_comes_back_when_the_app_is_opened_again() {
     assert_eq!(session("--resume").await, conversation);
     assert_eq!(interactive_launches(launches.path(), 2).await, 2);
     within("quitting the app", app.shutdown()).await;
+}
+
+/// `kiln --separate-server`: the server is a process of its own, and a turn that runs in it goes on
+/// while no app is open.
+#[tokio::test]
+async fn a_turn_goes_on_in_a_separate_server_while_the_app_is_closed() {
+    let home = tempfile::tempdir().unwrap();
+    let launches = tempfile::tempdir().unwrap();
+    stand_in_claude(home.path(), launches.path());
+    let thread = ThreadId::new("t-separate");
+    let _ends = separate::StopsServer(home.path());
+    let open_app = async || {
+        let mut options = local_options(home.path());
+        options.separate = Some(separate::server(false));
+        let opening = launch(tokio::runtime::Handle::current(), options);
+        let app = within("opening the app", opening).await.unwrap();
+        let rx = app.backend.subscribe();
+        let local = next(&rx, |update| {
+            connected(update, "Local").filter(|e| e.terminal_threads.is_some())
+        })
+        .await;
+        (app, rx, local)
+    };
+    let pane = |environment: &Environment| kiln_app::backend::TerminalRequest {
+        environment_id: environment.id.clone(),
+        thread_id: thread.clone(),
+        terminal_id: kiln_protocol::terminal::AGENT_TERMINAL_ID.into(),
+        cwd: String::new(),
+        cols: 80,
+        rows: 24,
+    };
+    let status = async |app: &kiln_app::launch::Launch, expected: SessionStatus| {
+        let rx = app.backend.subscribe();
+        let shows = |shell: &ThreadShell| {
+            (shell.id == thread && shell.session == Some(expected)).then_some(())
+        };
+        next(&rx, |u| match u {
+            Update::ThreadUpserted(shell) => shows(shell),
+            Update::Snapshot(known) => known.threads.iter().find_map(shows),
+            _ => None,
+        })
+        .await;
+    };
+
+    let mut first_app = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "an_app_that_is_killed", "--ignored"])
+        .env(KILLED_APP_HOME, home.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    within("the first app's server", async {
+        while !kiln_server::runtime_state::read(home.path()).is_some_and(|state| state.port != 0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let (app, rx, local) = open_app().await;
+    app.backend
+        .execute(terminal_launch(thread.as_str(), &local, claude()));
+    next(&rx, |u| match u {
+        Update::CliLaunched { start_error, .. } => {
+            assert_eq!(*start_error, None);
+            Some(())
+        }
+        Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
+        _ => None,
+    })
+    .await;
+    let link = app.backend.open_terminal(pane(&local)).unwrap();
+    let (pid, _) = attached_pid(&link).await;
+    interactive_launches(launches.path(), 1).await;
+    let prompt = serde_json::json!({"prompt": "work"});
+    claude_hook(launches.path(), "UserPromptSubmit", prompt).await;
+    status(&app, SessionStatus::Running).await;
+    within("quitting the app", app.shutdown()).await;
+    drop((link, rx));
+
+    // The app that started the server crashes.
+    first_app.kill().unwrap();
+    first_app.wait().unwrap();
+
+    let (app, _rx, local) = open_app().await;
+    status(&app, SessionStatus::Running).await;
+    let link = app.backend.open_terminal(pane(&local)).unwrap();
+    assert_eq!(attached_pid(&link).await, (pid, false));
+    within("quitting the app", app.shutdown()).await;
+    drop(link);
+
+    // It ends while no app is there to see it.
+    let done = serde_json::json!({"last_assistant_message": "done"});
+    claude_hook(launches.path(), "Stop", done).await;
+
+    let (app, _rx, local) = open_app().await;
+    status(&app, SessionStatus::Ready).await;
+    let link = app.backend.open_terminal(pane(&local)).unwrap();
+    assert_eq!(attached_pid(&link).await, (pid, false));
+    assert_eq!(interactive_launches(launches.path(), 1).await, 1);
+    within("quitting the app", app.shutdown()).await;
+}
+
+/// An update while the server runs: `replace` puts the app's files at the place of `program`'s anew.
+/// The server goes on, and starts a chat thread's session and a Terminal thread's CLI.
+async fn a_server_goes_on_when_its_files_are_replaced(
+    program: std::path::PathBuf,
+    replace: impl FnOnce(),
+) {
+    let home = tempfile::tempdir().unwrap();
+    let launches = tempfile::tempdir().unwrap();
+    stand_in_claude(home.path(), launches.path());
+    let _ends = separate::StopsServer(home.path());
+    let open_app = async || {
+        let mut options = local_options(home.path());
+        options.separate = Some(kiln_app::host::SeparateServer {
+            program: program.clone(),
+            ..separate::server(false)
+        });
+        let opening = launch(tokio::runtime::Handle::current(), options);
+        let app = within("opening the app", opening).await.unwrap();
+        let rx = app.backend.subscribe();
+        let local = next(&rx, |update| {
+            connected(update, "Local").filter(|e| e.terminal_threads.is_some())
+        })
+        .await;
+        (app, rx, local)
+    };
+    let server = || kiln_server::runtime_state::read(home.path()).unwrap().pid;
+    let (app, ..) = open_app().await;
+    let before = server();
+    within("quitting the app", app.shutdown()).await;
+
+    replace();
+
+    let (app, rx, local) = open_app().await;
+    assert_eq!(server(), before);
+    app.backend
+        .execute(terminal_launch("t-terminal", &local, claude()));
+    next(&rx, |u| match u {
+        Update::CliLaunched { start_error, .. } => {
+            assert_eq!(*start_error, None);
+            Some(())
+        }
+        Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
+        _ => None,
+    })
+    .await;
+    interactive_launches(launches.path(), 1).await;
+    let mut chat = terminal_launch("t-chat", &local, claude());
+    if let Command::LaunchThread { surface, .. } = &mut chat {
+        *surface = Surface::Chat;
+    }
+    app.backend.execute(chat);
+    // A probe of the CLI has no session.
+    let session = |dir: std::path::PathBuf| {
+        let args = std::fs::read_to_string(dir.join("args")).unwrap_or_default();
+        args.contains("stream-json") && args.split('\0').any(|arg| arg == "--session-id")
+    };
+    within("the chat thread's session", async {
+        while !(1..20).any(|n: u32| session(launches.path().join(n.to_string()))) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(server(), before);
+    within("quitting the app", app.shutdown()).await;
+}
+
+#[tokio::test]
+async fn replacing_the_apps_files_does_not_disturb_the_server_that_runs_from_them() {
+    let installed = tempfile::tempdir().unwrap();
+    let folder = installed.path().join("app");
+    let program = folder.join("kiln-server");
+    let install = || {
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::copy(separate::server(false).program, &program).unwrap();
+    };
+    install();
+    a_server_goes_on_when_its_files_are_replaced(program.clone(), || {
+        std::fs::remove_dir_all(&folder).unwrap();
+        install();
+    })
+    .await;
+}
+
+/// The same with the real bundle and its installer, into a temporary folder.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "needs the release build (scripts/bundle-macos.sh)"]
+async fn installing_kiln_app_again_does_not_disturb_the_server_that_runs_from_it() {
+    let installed = tempfile::tempdir().unwrap();
+    let install = || {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/bundle-macos.sh");
+        let done = std::process::Command::new(script)
+            .args(["--skip-build", "--install-dir"])
+            .arg(installed.path())
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    };
+    install();
+    let program = installed.path().join("Kiln.app/Contents/MacOS/kiln-server");
+    a_server_goes_on_when_its_files_are_replaced(program, install).await;
+}
+
+/// `--stop-server-on-quit`.
+#[tokio::test]
+async fn an_app_that_stops_its_separate_server_leaves_no_cli_behind() {
+    let home = tempfile::tempdir().unwrap();
+    let launches = tempfile::tempdir().unwrap();
+    stand_in_claude(home.path(), launches.path());
+    let _ends = separate::StopsServer(home.path());
+    let mut options = local_options(home.path());
+    options.separate = Some(separate::server(true));
+    let opening = launch(tokio::runtime::Handle::current(), options);
+    let app = within("opening the app", opening).await.unwrap();
+    let rx = app.backend.subscribe();
+    let local = next(&rx, |update| {
+        connected(update, "Local").filter(|e| e.terminal_threads.is_some())
+    })
+    .await;
+    app.backend
+        .execute(terminal_launch("t-ends", &local, claude()));
+    next(&rx, |u| match u {
+        Update::CliLaunched { start_error, .. } => {
+            assert_eq!(*start_error, None);
+            Some(())
+        }
+        Update::LaunchFailed { message, .. } => panic!("launch refused: {message}"),
+        _ => None,
+    })
+    .await;
+    interactive_launches(launches.path(), 1).await;
+    let prompt = serde_json::json!({"prompt": "work"});
+    claude_hook(launches.path(), "UserPromptSubmit", prompt).await;
+
+    within("quitting the app", app.shutdown()).await;
+
+    assert_eq!(kiln_server::home_lock::in_use(home.path()).unwrap(), None);
+    for launched in std::fs::read_dir(launches.path()).unwrap() {
+        let Ok(pid) = std::fs::read_to_string(launched.unwrap().path().join("ready")) else {
+            continue;
+        };
+        let found = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap()
+            .stdout;
+        let found = String::from_utf8(found).unwrap();
+        assert!(
+            found.is_empty() || found.starts_with('Z'),
+            "{pid} runs: {found}"
+        );
+    }
+}
+
+const KILLED_APP_HOME: &str = "KILN_TEST_KILLED_APP_HOME";
+
+/// Not a test: an app in a process of its own, for
+/// `a_turn_goes_on_in_a_separate_server_while_the_app_is_closed` to `kill -9`.
+#[tokio::test]
+#[ignore = "run by another test"]
+async fn an_app_that_is_killed() {
+    let Some(home) = std::env::var_os(KILLED_APP_HOME) else {
+        return;
+    };
+    let mut options = local_options(std::path::Path::new(&home));
+    options.separate = Some(separate::server(false));
+    let _app = launch(tokio::runtime::Handle::current(), options)
+        .await
+        .unwrap();
+    // Should the other test fail before it kills this.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+}
+
+/// Reports `event` to the server as the one interactive stand-in CLI would.
+async fn claude_hook(launches: &std::path::Path, event: &str, extra: serde_json::Value) {
+    let read = |dir: &std::path::Path, name: &str| std::fs::read_to_string(dir.join(name));
+    let (settings, session) = within("the CLI", async {
+        loop {
+            for n in 1..20 {
+                let dir = launches.join(n.to_string());
+                let args = read(&dir, "args").unwrap_or_default();
+                let mut session = args.split('\0').skip_while(|arg| *arg != "--session-id");
+                if dir.join("ready").exists()
+                    && !args.contains("stream-json")
+                    && let Some(session) = session.nth(1)
+                {
+                    return (read(&dir, "file--settings").unwrap(), session.to_owned());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+    let hook = &settings["hooks"][event][0]["hooks"][0];
+    let mut payload = serde_json::json!({
+        "hook_event_name": event, "session_id": session, "prompt_id": "p1",
+    });
+    let fields = payload.as_object_mut().unwrap();
+    fields.extend(extra.as_object().unwrap().clone());
+    let answer = reqwest::Client::new()
+        .post(hook["url"].as_str().unwrap())
+        .header(
+            "Authorization",
+            hook["headers"]["Authorization"].as_str().unwrap(),
+        )
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 204);
 }
 
 /// The app beside a `kiln-server` of its own home, and a second machine. (A server inside the app

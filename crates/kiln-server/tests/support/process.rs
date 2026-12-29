@@ -23,8 +23,8 @@ pub fn serve(home: &Path) -> Server {
     serve_with_umask(home, "022")
 }
 
-pub fn serve_with_umask(home: &Path, umask: &str) -> Server {
-    // No provider: this is about the server alone.
+/// No provider: for what is about the server alone.
+pub fn without_providers(home: &Path) {
     std::fs::create_dir_all(home).unwrap();
     std::fs::write(
         home.join("settings.json"),
@@ -32,6 +32,10 @@ pub fn serve_with_umask(home: &Path, umask: &str) -> Server {
             "antigravity": {"enabled": false}, "vibe": {"enabled": false}}}"#,
     )
     .unwrap();
+}
+
+pub fn serve_with_umask(home: &Path, umask: &str) -> Server {
+    without_providers(home);
     Server(
         Command::new("/bin/sh")
             .args(["-c", r#"umask "$0" && exec "$@""#, umask])

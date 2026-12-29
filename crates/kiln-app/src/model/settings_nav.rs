@@ -16,6 +16,7 @@ pub enum SettingsSection {
     ScheduledTasks,
     Environments,
     Access,
+    Server,
     Telegram,
     Workspaces,
     Labs,
@@ -47,7 +48,7 @@ pub const NAV_GROUPS: [NavGroup; 4] = {
         NavGroup {
             heading: "Connections",
             heading_hidden: false,
-            sections: &[Environments, Access, Telegram],
+            sections: &[Environments, Access, Server, Telegram],
         },
         NavGroup {
             heading: "More",
@@ -59,7 +60,7 @@ pub const NAV_GROUPS: [NavGroup; 4] = {
 
 impl SettingsSection {
     /// Every section in nav order.
-    pub const ALL: [SettingsSection; 14] = {
+    pub const ALL: [SettingsSection; 15] = {
         use SettingsSection::*;
         [
             General,
@@ -72,6 +73,7 @@ impl SettingsSection {
             ScheduledTasks,
             Environments,
             Access,
+            Server,
             Telegram,
             Workspaces,
             Labs,
@@ -92,6 +94,7 @@ impl SettingsSection {
             Self::ScheduledTasks => "Scheduled tasks",
             Self::Environments => "Environments",
             Self::Access => "Sharing & access",
+            Self::Server => "Server",
             Self::Telegram => "Telegram",
             Self::Workspaces => "Workspaces",
             Self::Labs => "Labs",
@@ -112,6 +115,7 @@ impl SettingsSection {
             Self::ScheduledTasks => "scheduled-tasks",
             Self::Environments => "connections",
             Self::Access => "access",
+            Self::Server => "server",
             Self::Telegram => "telegram",
             Self::Workspaces => "workspaces",
             Self::Labs => "labs",
@@ -203,7 +207,7 @@ mod tests {
                 (
                     "Connections",
                     false,
-                    vec!["Environments", "Sharing & access", "Telegram"]
+                    vec!["Environments", "Sharing & access", "Server", "Telegram"]
                 ),
                 ("More", true, vec!["Workspaces", "Labs", "Archive"]),
             ]

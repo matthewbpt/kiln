@@ -19,6 +19,7 @@ fn host_options(home: &std::path::Path) -> HostOptions {
         exposure: None,
         session_env: None,
         tailnet_launcher: None,
+        separate: None,
     }
 }
 

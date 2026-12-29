@@ -56,10 +56,57 @@ pub struct PendingPairing {
     pub expires_at: DateTime<Utc>,
 }
 
+/// What the user can have the app do to this computer's server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+/// The process that runs this computer's server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerProcess {
+    pub pid: u32,
+    /// `None`: a server from before it said.
+    pub version: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+}
+
+/// This computer's server as something that runs, and ends.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalServer {
+    /// `None`: none runs, or it could not be told which.
+    pub process: Option<ServerProcess>,
+    /// What the app is doing to it.
+    pub action: Option<ServerAction>,
+    /// It ended without being stopped; [`NetworkAccess::notice`] says how.
+    pub crashed: bool,
+    /// The app can start one, as a process of its own.
+    pub can_start: bool,
+    /// The log of a server that an app started.
+    pub log: Option<std::path::PathBuf>,
+}
+
+impl LocalServer {
+    /// What stays true when another server, or none, takes this one's place.
+    pub fn next(&self) -> LocalServer {
+        LocalServer {
+            action: self.action,
+            can_start: self.can_start,
+            ..LocalServer::default()
+        }
+    }
+}
+
 /// What Settings shows about this computer's server.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetworkAccess {
     pub hosting: Hosting,
+    /// The server is a process of its own that this app, or an earlier one, started.
+    pub started_by_app: bool,
+    /// It stops when this app quits.
+    pub stops_on_quit: bool,
     pub port: u16,
     /// Whether devices on the network (not just this computer) can connect now.
     pub remote_access: bool,
@@ -75,6 +122,8 @@ pub struct NetworkAccess {
     pub devices_error: Option<String>,
     /// Built-in Tailscale; `None` when this build has no Tailscale built in.
     pub tailscale: Option<BuiltInTailscale>,
+    /// Its process, for the Server section.
+    pub server: LocalServer,
 }
 
 /// The server as its own device on the tailnet (Kiln-only).
@@ -85,7 +134,7 @@ pub struct BuiltInTailscale {
     /// The device name (`kiln` → `kiln.<tailnet>.ts.net`).
     pub hostname: String,
     pub state: TailnetState,
-    /// Only when this app runs the server.
+    /// Only when this app, or an earlier one, started the server.
     pub can_toggle: bool,
 }
 
@@ -146,9 +195,46 @@ impl TailnetState {
 }
 
 impl NetworkAccess {
-    /// Network access can be switched here only when this app runs the server.
+    /// Network access can be switched here only when this app, or an earlier one, started the
+    /// server.
     pub fn can_toggle(&self) -> bool {
-        self.hosting == Hosting::Embedded && !self.switching
+        self.controllable() && !self.switching
+    }
+
+    fn controllable(&self) -> bool {
+        match self.hosting {
+            Hosting::Embedded => true,
+            Hosting::Attached => self.started_by_app,
+            Hosting::Stopped => false,
+        }
+    }
+
+    /// Why network access can't be switched here, when it can't.
+    pub fn access_is_fixed(&self) -> Option<&'static str> {
+        self.fixed("Set by how kiln-server was started (`--host 0.0.0.0` or `--host 127.0.0.1`).")
+    }
+
+    /// Why built-in Tailscale can't be switched here, when it can't.
+    pub fn tailscale_is_fixed(&self) -> Option<&'static str> {
+        self.fixed("Set by how kiln-server was started (`--tailscale` and `--tailscale-hostname`).")
+    }
+
+    fn fixed(&self, by_the_user: &'static str) -> Option<&'static str> {
+        match self.hosting {
+            Hosting::Stopped => Some("Unavailable while the server is not running."),
+            _ if self.controllable() => None,
+            _ => Some(by_the_user),
+        }
+    }
+
+    /// The server goes on when this app quits.
+    pub fn outlives_the_app(&self) -> bool {
+        self.hosting == Hosting::Attached && !self.stops_on_quit
+    }
+
+    /// The app may stop the server: a process of its own that an app started, not the user.
+    pub fn can_stop(&self) -> bool {
+        self.hosting == Hosting::Attached && self.started_by_app
     }
 
     /// The address a pairing link is made for when none is picked: the first beyond this
