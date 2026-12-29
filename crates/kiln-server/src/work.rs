@@ -54,8 +54,8 @@ impl Drop for Starting {
 }
 
 /// A turn that waits for an approval or an answer counts as that alone. A Terminal thread's counts
-/// as its CLI, which reports its turns itself. The app's `AppState::threads_in_a_turn_here` counts
-/// the same threads.
+/// as its CLI, which reports its turns itself. The app's `AppState::threads_in_a_turn_here` goes by
+/// the same rules, with Terminal threads among them.
 fn of_threads(store: &Store) -> Result<Work, DispatchError> {
     let shells = store.shell_snapshot()?;
     let terminal = store.terminal_ids()?;
