@@ -55,6 +55,26 @@ pub fn server(stop_on_quit: bool) -> SeparateServer {
     }
 }
 
+/// Pauses the process with SIGSTOP, and returns once it has stopped: until then it can still
+/// answer.
+pub async fn pause(pid: i32) {
+    // SAFETY: a plain syscall, on a process the test started.
+    unsafe { libc::kill(pid, libc::SIGSTOP) };
+    let stopped = || {
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        ps.stdout.trim_ascii().starts_with(b"T")
+    };
+    within("the process to stop", async {
+        while !stopped() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
 /// Stops whatever server a home still has at the end of a test, passed or failed.
 pub struct StopsServer<'a>(pub &'a Path);
 

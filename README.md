@@ -24,8 +24,10 @@ cargo build -p kiln-app -p kiln-server && target/debug/kiln
 The app starts its server, the `kiln-server` beside it, as a process of its own. The server goes on
 working when the app quits or crashes, and the next start of the app finds it; so build both
 programs. Stop it with *Quit and Stop Server*, in Settings → Server, or with `kiln-server stop`; until
-then it lasts, at most until the computer restarts. Logging out may not stop it: that depends on the
-system (on Linux on systemd's `KillUserProcesses`; untested on macOS), and `kiln-server stop` does.
+then it lasts, at most until the computer restarts. Logging out may not stop it (untested on macOS),
+and `kiln-server stop` does. On Linux, logging out stops a server whose app was started from GNOME's
+launcher, as systemd ends that app's scope with the session. For one started from a terminal it
+depends on systemd's `KillUserProcesses` and on lingering (`loginctl enable-linger`).
 The first time you quit, the app says that the server goes on. `--stop-server-on-quit`, implied by `KILN_EXIT_AFTER`, has the app stop a server that it
 started, however the app ends. Use it for development, with a home and port of your own:
 
