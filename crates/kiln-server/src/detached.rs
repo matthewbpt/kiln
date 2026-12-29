@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _};
+use std::os::fd::{AsFd as _, AsRawFd as _, RawFd};
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -106,17 +106,18 @@ impl DetachedServer {
                 .arg(format!("--{STOP_WITH_STDIN}"))
                 .stdin(Stdio::piped());
         }
+        let open = open_descriptors();
         // Its own session: the terminal the app was started from can close, or send Ctrl-C.
         // SAFETY: setsid and fcntl are async-signal-safe and touch no memory.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 // Nothing the app was started with: an AppImage stays mounted while its runtime's
-                // pipe is open. Those are among the first; the app's own close by themselves.
-                for inherited in 3..256 {
-                    libc::fcntl(inherited, libc::F_SETFD, libc::FD_CLOEXEC);
+                // pipe and folder are open. What the app opened since closes by itself.
+                for inherited in &open {
+                    libc::fcntl(*inherited, libc::F_SETFD, libc::FD_CLOEXEC);
                 }
                 Ok(())
             });
@@ -200,6 +201,17 @@ impl DetachedServer {
         let ended = exited.wait_for(Option::is_some);
         tokio::time::timeout(patience, ended).await.is_ok()
     }
+}
+
+/// What this process has open, besides its standard input and output.
+fn open_descriptors() -> Vec<RawFd> {
+    let Ok(open) = std::fs::read_dir("/dev/fd") else {
+        // Up to the one that an AppImage's runtime keeps its folder open as.
+        return (3..1024).collect();
+    };
+    open.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|descriptor| *descriptor > libc::STDERR_FILENO)
+        .collect()
 }
 
 /// Starts it, waiting out a child of another thread that was forked while a copy of the server was

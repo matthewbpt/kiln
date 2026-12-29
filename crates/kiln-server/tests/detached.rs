@@ -349,16 +349,22 @@ async fn an_appimages_old_copies_go_but_never_one_that_a_server_runs_from() {
     });
 }
 
-/// The runtime of an AppImage unmounts it once everything that has its pipe is gone.
+/// The runtime of an AppImage unmounts it once everything that has its pipe is gone, and nothing
+/// uses its folder, which it leaves open as 1023.
 #[test]
 fn it_keeps_nothing_open_that_the_app_was_started_with() {
     let home = tempfile::tempdir().unwrap();
     let mut ends = [0; 2];
-    // SAFETY: `ends` has room for both; they are owned right after. Without close-on-exec, as a
-    // runtime leaves its own.
+    // SAFETY: `ends` has room for both; they are owned right after, and so is the copy. No other
+    // test here opens a thousand files. Without close-on-exec, as a runtime leaves its own.
     let (mut read, write) = unsafe {
         assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
-        (File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1]))
+        assert_eq!(libc::dup2(ends[1], 1023), 1023);
+        let high = File::from_raw_fd(1023);
+        (
+            File::from_raw_fd(ends[0]),
+            [File::from_raw_fd(ends[1]), high],
+        )
     };
     let server = DetachedServer::start(&options(home.path())).unwrap();
     listening(&server, home.path());
