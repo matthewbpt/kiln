@@ -1,8 +1,8 @@
 //! Quit, and Quit and Stop Server.
 //!
 //! A server that is a process of its own goes on when the app quits. Quit, and closing the window,
-//! say so until the user ticks "Don't show again". Quit and Stop Server stops it first, and stays
-//! open if it doesn't stop.
+//! say so until the user ticks "Don't show again". Quit and Stop Server stops it first, asking as
+//! Settings does if that cuts work off, and stays open if it doesn't stop.
 //!
 //! Only what the user does in the app asks: logging out, a signal and the Dock's Quit end the app
 //! without coming through here, so the notice can't hold them up.
@@ -12,9 +12,12 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use kiln_server::control::Work;
 
 use super::backdrop::modal_backdrop;
 use super::{Quit, QuitAndStopServer, Workspace};
+use crate::model::network::ServerAction;
+use crate::model::server::confirmation;
 use crate::model::{Command, NetworkAccess};
 use crate::theme::ActiveTokens as _;
 
@@ -31,37 +34,44 @@ enum Step {
     Notice {
         never_again: bool,
     },
-    /// Stopping the server would cut off the turns of this many threads.
-    TurnsRunning(usize),
+    /// The server is to say what stopping it would cut off.
+    Asking,
+    /// Stopping the server would cut this off. `None`: it did not say.
+    CutsOff(Option<Work>),
     Stopping,
     /// The server goes on, against the user's wish, and why.
     NotStopped(String),
 }
 
 impl Step {
-    fn title(&self) -> &'static str {
-        match self {
-            Step::Notice { .. } => "The server keeps running",
-            Step::TurnsRunning(_) => "Stop the server while agents are working?",
-            Step::Stopping => "Stopping the server…",
-            Step::NotStopped(_) => "The server did not stop",
-        }
-    }
-
-    fn detail(&self) -> String {
-        match self {
-            Step::Notice { .. } => "Agents, Telegram and your phone keep working after you quit. \
-                                    Open Kiln again to pick up where they are."
-                .to_owned(),
-            Step::TurnsRunning(1) => "A turn is running in 1 thread. Stopping the server cuts it \
-                                      off."
-                .to_owned(),
-            Step::TurnsRunning(threads) => format!(
-                "Turns are running in {threads} threads. Stopping the server cuts them off."
+    /// `network`: of the server that is asked about.
+    fn title_and_detail(&self, network: Option<&NetworkAccess>) -> (String, String) {
+        let (title, detail) = match self {
+            Step::Notice { .. } => {
+                let mut detail = "Agents, Telegram and your phone keep working after you quit. \
+                                  Open Kiln again to pick up where they are."
+                    .to_owned();
+                if let Some(reachable) = network.and_then(NetworkAccess::stays_reachable) {
+                    detail.push(' ');
+                    detail.push_str(reachable);
+                }
+                ("The server keeps running", detail)
+            }
+            Step::Asking => (
+                "Stop the server?",
+                "Finding out what is running, which a stop would cut off…".to_owned(),
             ),
-            Step::Stopping => "Kiln quits once the server has stopped.".to_owned(),
-            Step::NotStopped(reason) => reason.clone(),
-        }
+            Step::CutsOff(work) => {
+                let asked = confirmation(ServerAction::Stop, work.as_ref());
+                return (asked.title, asked.detail.join(" "));
+            }
+            Step::Stopping => (
+                "Stopping the server…",
+                "Kiln quits once the server has stopped.".to_owned(),
+            ),
+            Step::NotStopped(reason) => ("The server did not stop", reason.clone()),
+        };
+        (title.to_owned(), detail)
     }
 }
 
@@ -121,20 +131,36 @@ impl Workspace {
     pub(super) fn quit_and_stop_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let asking = matches!(
             self.quit_dialog.as_ref().map(|dialog| &dialog.step),
-            Some(Step::TurnsRunning(_) | Step::Stopping)
+            Some(Step::Asking | Step::CutsOff(_) | Step::Stopping)
         );
         if asking || !self.server_can_stop() {
             return;
         }
-        match self.state.threads_in_a_turn_here() {
-            0 => self.stop_server_and_quit(window, cx),
-            threads => self.show_quit_step(Step::TurnsRunning(threads), window, cx),
+        self.show_quit_step(Step::Asking, window, cx);
+        self.backend.execute(Command::AskServerWork);
+    }
+
+    /// The server's answer to what a stop would cut off: the user decides, unless that is nothing.
+    pub(super) fn server_work(&mut self, work: Option<Work>) {
+        let Some(dialog) = &mut self.quit_dialog else {
+            return;
+        };
+        if !matches!(dialog.step, Step::Asking) {
+            return;
+        }
+        if work.as_ref().is_some_and(Work::is_empty) {
+            self.stop_server_and_quit();
+        } else {
+            dialog.step = Step::CutsOff(work);
         }
     }
 
-    fn stop_server_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_quit_step(Step::Stopping, window, cx);
-        self.backend.execute(Command::StopServer);
+    /// The dialog is open: it says how that goes.
+    fn stop_server_and_quit(&mut self) {
+        if let Some(dialog) = &mut self.quit_dialog {
+            dialog.step = Step::Stopping;
+            self.backend.execute(Command::StopServer);
+        }
     }
 
     /// The server's answer: whether the app is to quit now.
@@ -204,7 +230,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tokens = *cx.tokens();
-        let (title, detail) = (dialog.step.title(), dialog.step.detail());
+        let (title, detail) = dialog.step.title_and_detail(self.state.network_access());
         let stop = |cx: &mut Context<Self>| {
             Button::new("quit-stop-server")
                 .danger()
@@ -212,9 +238,12 @@ impl Workspace {
                 .label("Quit and Stop Server")
                 .on_click(cx.listener(|this, _, window, cx| match &this.quit_dialog {
                     Some(QuitDialog {
-                        step: Step::TurnsRunning(_),
+                        step: Step::CutsOff(_),
                         ..
-                    }) => this.stop_server_and_quit(window, cx),
+                    }) => {
+                        this.stop_server_and_quit();
+                        cx.notify();
+                    }
                     _ => {
                         this.answer_quit_notice(cx);
                         this.quit_and_stop_server(window, cx);
@@ -241,13 +270,14 @@ impl Workspace {
                     .when(self.server_can_stop(), |buttons| buttons.child(stop(cx)))
                     .child(leave.label("Quit").track_focus(&dialog.focus)),
             ),
-            Step::TurnsRunning(_) => Some(
+            Step::CutsOff(_) => Some(
                 buttons
                     .child(cancel.track_focus(&dialog.focus))
                     .child(stop(cx)),
             ),
             Step::Stopping => None,
-            Step::NotStopped(_) => Some(
+            // Nobody has to wait for the server's answer.
+            Step::Asking | Step::NotStopped(_) => Some(
                 buttons
                     .child(cancel.track_focus(&dialog.focus))
                     .child(leave.label("Quit Anyway")),

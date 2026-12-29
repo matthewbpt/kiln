@@ -2542,6 +2542,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RefreshLinks
         | Command::RefreshNetworkAccess
         | Command::SetRemoteAccess { .. }
+        | Command::AskServerWork
         | Command::StopServer
         | Command::SetBuiltInTailscale { .. }
         | Command::ControlServer { .. }
@@ -2889,6 +2890,7 @@ impl Backend for ClientBackend {
             } => self.refresh_limits(environment_ids, automatic),
             command @ (Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
+            | Command::AskServerWork
             | Command::StopServer
             | Command::SetBuiltInTailscale { .. }
             | Command::ControlServer { .. }

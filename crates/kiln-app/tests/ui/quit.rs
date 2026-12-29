@@ -2,9 +2,11 @@
 
 use gpui_kit::VisualTestContext;
 use gpui_kit::test::TestQueryExt as _;
-use kiln_app::model::SessionStatus;
-use kiln_app::model::network::{Hosting, NetworkAccess, ServerAction};
+use kiln_app::model::network::{
+    BuiltInTailscale, Hosting, NetworkAccess, ServerAction, TailnetState,
+};
 use kiln_app::ui::{Quit, QuitAndStopServer};
+use kiln_server::control::Work;
 
 use super::*;
 
@@ -34,7 +36,6 @@ struct Opened {
     pushed: Pushed,
 }
 
-/// A window whose threads are all idle.
 fn opened(cx: &mut TestAppContext, network: Option<NetworkAccess>) -> Opened {
     let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
     let opened = Opened {
@@ -43,21 +44,6 @@ fn opened(cx: &mut TestAppContext, network: Option<NetworkAccess>) -> Opened {
         commands,
         pushed,
     };
-    let mut snapshot = demo_snapshot(Utc::now());
-    for thread in &mut snapshot.threads {
-        thread.session = None;
-        thread.has_pending_approval = false;
-        thread.activity.run_active = false;
-        thread.activity.running_subagent_count = None;
-    }
-    // A request still open in a transcript counts as a turn.
-    snapshot.transcripts.clear();
-    for thread in &snapshot.threads {
-        let thread_id = thread.id.clone();
-        let items = Vec::new();
-        opened.push(cx, Update::TranscriptLoaded { thread_id, items });
-    }
-    opened.push(cx, Update::Snapshot(snapshot));
     if let Some(network) = network {
         opened.push(cx, Update::NetworkAccessChanged(Box::new(network)));
     }
@@ -127,23 +113,22 @@ impl Opened {
     }
 
     fn stops_asked(&self) -> usize {
-        let commands = self.commands.borrow();
-        commands
-            .iter()
-            .filter(|command| **command == Command::StopServer)
-            .count()
+        self.asked(&Command::StopServer)
     }
 
-    fn start_a_turn(&self, cx: &mut TestAppContext) {
-        let snapshot = demo_snapshot(Utc::now());
-        let mut thread = snapshot
-            .threads
-            .into_iter()
-            .find(|thread| thread.id == ThreadId::new("t-relay"))
-            .unwrap();
-        thread.session = Some(SessionStatus::Running);
-        thread.activity.run_active = true;
-        self.push(cx, Update::ThreadUpserted(thread));
+    /// How often `wanted` was asked of the backend.
+    fn asked(&self, wanted: &Command) -> usize {
+        let commands = self.commands.borrow();
+        commands.iter().filter(|command| *command == wanted).count()
+    }
+
+    /// The server says what a stop would cut off, as it was asked to.
+    fn says(&self, cx: &mut TestAppContext, work: Option<Work>) {
+        self.push(cx, Update::ServerWork(work));
+    }
+
+    fn says_nothing_runs(&self, cx: &mut TestAppContext) {
+        self.says(cx, Some(Work::default()));
     }
 }
 
@@ -219,6 +204,7 @@ fn quit_and_stop_server_waits_until_the_server_has_stopped(cx: &mut TestAppConte
     app.quit(cx);
 
     app.click(cx, "Quit and Stop Server");
+    app.says_nothing_runs(cx);
 
     assert_eq!(app.stops_asked(), 1);
     let said = app.dialog(cx).expect("the wait");
@@ -240,6 +226,9 @@ fn quit_and_stop_server_during_a_restart_stops_the_server_that_comes(cx: &mut Te
     restarting.server.action = Some(ServerAction::Restart);
     let app = opened(cx, Some(restarting));
     app.quit_and_stop(cx);
+    // None answers.
+    app.says(cx, None);
+    app.click(cx, "Quit and Stop Server");
     assert_eq!(app.stops_asked(), 1);
     let dialog = app.dialog(cx).unwrap();
     assert!(dialog.contains("Stopping the server"), "{dialog}");
@@ -249,30 +238,132 @@ fn quit_and_stop_server_during_a_restart_stops_the_server_that_comes(cx: &mut Te
     assert!(!app.is_open(cx));
 }
 
+/// Whatever Settings names before a stop, with the same words.
 #[gpui_kit::test]
-fn quit_and_stop_server_asks_first_only_when_turns_are_running(cx: &mut TestAppContext) {
+fn quit_and_stop_server_asks_before_it_cuts_any_work_off(cx: &mut TestAppContext) {
     let app = opened(cx, Some(server(true)));
-    app.start_a_turn(cx);
-
-    app.quit_and_stop(cx);
-    let said = app.dialog(cx).expect("the question");
-    assert!(said.contains("1 thread"), "{said}");
-    assert_eq!(app.stops_asked(), 0);
-    app.click(cx, "Cancel");
-    assert!(app.dialog(cx).is_none() && app.is_open(cx));
+    for (work, named) in [
+        (
+            Work {
+                turns: 1,
+                ..Work::default()
+            },
+            "This cuts off 1 turn.",
+        ),
+        (
+            Work {
+                commands: vec!["npm".into()],
+                ..Work::default()
+            },
+            "This cuts off `npm` in a terminal.",
+        ),
+        (
+            Work {
+                git_actions: 1,
+                ..Work::default()
+            },
+            "This cuts off 1 Git action.",
+        ),
+        (
+            Work {
+                starting: true,
+                ..Work::default()
+            },
+            "This cuts off a thread that is still starting.",
+        ),
+    ] {
+        app.quit_and_stop(cx);
+        app.says(cx, Some(work));
+        let said = app.dialog(cx).expect("the question");
+        assert!(said.contains("Stop the server?"), "{said}");
+        assert!(said.contains(named), "{said}");
+        assert!(said.contains("Ordinary terminals end for good"), "{said}");
+        assert_eq!(app.stops_asked(), 0);
+        app.click(cx, "Cancel");
+        assert!(app.dialog(cx).is_none() && app.is_open(cx));
+    }
 
     // The notice's button asks too.
     app.quit(cx);
     app.click(cx, "Quit and Stop Server");
+    let turn = Work {
+        turns: 1,
+        ..Work::default()
+    };
+    app.says(cx, Some(turn));
     assert_eq!(app.stops_asked(), 0);
     app.click(cx, "Quit and Stop Server");
     assert_eq!(app.stops_asked(), 1);
 }
 
 #[gpui_kit::test]
+fn quit_and_stop_server_asks_when_the_server_does_not_say_what_runs(cx: &mut TestAppContext) {
+    let app = opened(cx, Some(server(true)));
+    app.quit_and_stop(cx);
+    app.says(cx, None);
+    let said = app.dialog(cx).expect("the question");
+    assert!(said.contains("didn't say what is running"), "{said}");
+    assert_eq!(app.stops_asked(), 0);
+    app.click(cx, "Quit and Stop Server");
+    assert_eq!(app.stops_asked(), 1);
+}
+
+#[gpui_kit::test]
+fn quitting_goes_on_while_the_server_has_not_said_what_runs(cx: &mut TestAppContext) {
+    let app = opened(cx, Some(server(true)));
+    app.quit_and_stop(cx);
+    app.quit_and_stop(cx);
+    assert_eq!(app.asked(&Command::AskServerWork), 1, "it is asked once");
+    app.click(cx, "Cancel");
+    assert!(app.dialog(cx).is_none());
+    // Too late: the user has changed their mind.
+    app.says_nothing_runs(cx);
+    assert!(app.dialog(cx).is_none() && app.is_open(cx));
+
+    app.quit_and_stop(cx);
+    app.click(cx, "Quit Anyway");
+    assert!(!app.is_open(cx));
+    assert_eq!(app.stops_asked(), 0);
+}
+
+#[gpui_kit::test]
+fn the_notice_says_when_other_devices_can_still_reach_the_server(cx: &mut TestAppContext) {
+    let tailscale = |state| BuiltInTailscale {
+        enabled: state != TailnetState::Off,
+        hostname: "kiln".into(),
+        state,
+        can_toggle: true,
+    };
+    let serving = TailnetState::Serving {
+        url: "https://kiln.tail1234.ts.net".into(),
+    };
+    for (remote_access, state, reached_by) in [
+        (false, TailnetState::Off, None),
+        (true, TailnetState::Off, Some("Network access stays on")),
+        (false, serving.clone(), Some("Tailscale stays on")),
+        (true, serving, Some("Network access and Tailscale stay on")),
+    ] {
+        let network = NetworkAccess {
+            remote_access,
+            tailscale: Some(tailscale(state)),
+            ..server(true)
+        };
+        let app = opened(cx, Some(network));
+        app.quit(cx);
+        let said = app.dialog(cx).expect("the notice");
+        let reachable = "other devices can still reach the server";
+        assert_eq!(said.contains(reachable), reached_by.is_some(), "{said}");
+        assert!(said.contains(reached_by.unwrap_or_default()), "{said}");
+        app.click(cx, "Quit");
+    }
+}
+
+#[gpui_kit::test]
 fn quit_and_stop_server_does_not_ask_when_nothing_runs(cx: &mut TestAppContext) {
     let app = opened(cx, Some(server(true)));
     app.quit_and_stop(cx);
+    assert_eq!(app.stops_asked(), 0, "the server has not said yet");
+    app.says_nothing_runs(cx);
     assert_eq!(app.stops_asked(), 1);
 }
 
@@ -280,6 +371,7 @@ fn quit_and_stop_server_does_not_ask_when_nothing_runs(cx: &mut TestAppContext) 
 fn a_server_that_did_not_stop_is_reported_and_the_app_stays(cx: &mut TestAppContext) {
     let app = opened(cx, Some(server(true)));
     app.quit_and_stop(cx);
+    app.says_nothing_runs(cx);
 
     app.push(cx, Update::ServerStopped(Err("It is stuck.".into())));
 

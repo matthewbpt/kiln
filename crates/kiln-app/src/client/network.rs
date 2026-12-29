@@ -139,6 +139,9 @@ impl ClientBackend {
                         shared.broadcast(Update::ActionFailed { message });
                     }
                 }
+                Command::AskServerWork => {
+                    shared.broadcast(Update::ServerWork(host.work().await.ok()));
+                }
                 Command::StopServer => {
                     let result = host.stop_server().await;
                     shared.broadcast(Update::ServerStopped(result));

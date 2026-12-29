@@ -329,3 +329,44 @@ async fn worktree_handoff_moves_the_thread_into_a_new_worktree_and_continues_the
     );
     drop(scene.repo);
 }
+
+#[tokio::test]
+async fn a_handoff_is_a_git_action_until_the_worktree_is_there() {
+    use kiln_server::control::{self, Reply, Request};
+    use std::os::unix::fs::PermissionsExt as _;
+    let Scene {
+        harness,
+        repo,
+        mut mcp,
+        ..
+    } = scene().await;
+    let gate = tempfile::tempdir().unwrap();
+    let (reached, go) = (gate.path().join("reached"), gate.path().join("go"));
+    let hook = repo.path().join(".git/hooks/post-checkout");
+    let script = format!(
+        "#!/bin/sh\ntouch '{}'\nuntil [ -e '{}' ]; do sleep 0.02; done\n",
+        reached.display(),
+        go.display()
+    );
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, script).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let git_actions = async || match control::request(harness.home.path(), &Request::Work).await {
+        Ok(Reply::Work(work)) => work.git_actions,
+        other => panic!("{other:?}"),
+    };
+
+    let handoff = json!({"branch": "topic", "startFromOrigin": false});
+    let (handed, during) = tokio::join!(mcp.tool("t3_worktree_handoff", handoff), async {
+        while !reached.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let during = git_actions().await;
+        std::fs::write(&go, "").unwrap();
+        during
+    });
+
+    handed.unwrap();
+    assert_eq!(during, 1);
+    assert_eq!(git_actions().await, 0);
+}

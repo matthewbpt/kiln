@@ -2402,6 +2402,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::ReconnectEnvironment { .. }
         | Command::RefreshNetworkAccess
         | Command::SetRemoteAccess { .. }
+        | Command::AskServerWork
         | Command::StopServer
         | Command::SetBuiltInTailscale { .. }
         | Command::ControlServer { .. }

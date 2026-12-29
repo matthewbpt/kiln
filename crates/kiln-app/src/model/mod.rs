@@ -291,6 +291,8 @@ pub enum Update {
         action: network::ServerAction,
         work: Option<kiln_server::control::Work>,
     },
+    /// The answer to [`Command::AskServerWork`]. `None`: the server did not say, or not in time.
+    ServerWork(Option<kiln_server::control::Work>),
     /// The answer to [`Command::StopServer`]: it has stopped, or why it goes on.
     ServerStopped(Result<(), String>),
     /// The machines a [`Command::DiscoverMachines`] found.
@@ -903,6 +905,9 @@ pub enum Command {
     /// Restart this computer's server once that cuts nothing off, or (`false`) no longer wait for
     /// that.
     RestartServerWhenIdle(bool),
+    /// Find out what stopping this computer's server would cut off (answered by
+    /// [`Update::ServerWork`], within seconds).
+    AskServerWork,
     /// Stop this computer's server, which runs as a process of its own that an app started
     /// (answered by [`Update::ServerStopped`]).
     StopServer,
@@ -1719,7 +1724,7 @@ impl AppState {
             // The workspace asks.
             Update::ConfirmServerAction { .. } => {}
             // The window's quit dialog asked, and acts on it.
-            Update::ServerStopped(_) => {}
+            Update::ServerWork(_) | Update::ServerStopped(_) => {}
             Update::MachinesDiscovered(machines) => {
                 self.available_machines = machines;
                 self.discovering = false;
@@ -1849,16 +1854,6 @@ impl AppState {
     /// The catalog a task on `environment` picks its model from.
     pub fn catalog_for(&self, environment: &EnvironmentId) -> &Catalog {
         self.catalog_of_environment(environment)
-    }
-
-    /// How many threads of this computer's server have a turn that stopping it would cut off.
-    pub fn threads_in_a_turn_here(&self) -> usize {
-        let here = |id: &&ThreadId| {
-            self.environment_of(id)
-                .is_some_and(|environment| environment.kind == EnvironmentKind::Local)
-        };
-        let threads = self.threads.keys().filter(here);
-        threads.filter(|id| self.in_a_turn(id)).count()
     }
 
     pub fn network_access(&self) -> Option<&NetworkAccess> {

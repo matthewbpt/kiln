@@ -41,9 +41,22 @@ enum Replacement {
     Done,
     /// It goes on, because of this work. Empty: a shell may be about to start a command.
     Busy(Work),
+    /// It had gone already. Whatever has the home now was not looked at, so it is left alone.
+    Gone,
 }
 
+/// Why a server isn't restarted that the user chose that for.
+const REPLACED_MEANWHILE: &str = "The server has stopped or another server has taken its place, so \
+     it won't be restarted.";
+/// The answer to cancelling a restart that can't be prevented any more.
+const RESTART_HAS_BEGUN: &str = "The restart has already begun.";
+
 impl HostStatus {
+    /// The process ID of the server that is shown.
+    fn pid(&self) -> Option<u32> {
+        self.server.process.as_ref().map(|process| process.pid)
+    }
+
     /// Uses the home's server on `port`.
     pub(super) fn attach(&mut self, options: &HostOptions, port: u16) {
         let home = &options.home;
@@ -161,6 +174,7 @@ impl ServerControl {
     pub(super) async fn replace_older(&self) {
         let status = self.status();
         let older = |other: &OtherBuild| other.age == Age::Older;
+        let Some(pid) = status.pid() else { return };
         if !status.server.other_build.as_ref().is_some_and(older)
             || !status.started_by_app
             // Said in the notice already.
@@ -173,13 +187,17 @@ impl ServerControl {
             self.can_replace().await?;
             let since = Instant::now();
             loop {
-                match self.replace_if_idle(self.options.exposure).await? {
+                match self.replace_if_idle(pid, self.options.exposure).await? {
                     Replacement::Busy(work)
                         if work.is_only_starting() && since.elapsed() < SETTLE_WAIT =>
                     {
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                     Replacement::Busy(_) | Replacement::Done => return Ok(()),
+                    Replacement::Gone => {
+                        self.look().await;
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -187,20 +205,49 @@ impl ServerControl {
         self.not_replaced(replaced);
     }
 
-    /// Restarts the server as soon as that cuts nothing off, or no longer waits for that.
+    /// Restarts the server as soon as that cuts nothing off, or (`false`) no longer waits for that.
+    /// An error says why it won't, or that it is too late to cancel.
     pub async fn restart_when_idle(&self, wait: bool) -> Result<(), String> {
-        if wait {
-            self.can_replace().await?;
+        if !wait {
+            return self.cancel_restart().await;
         }
+        let chosen = self.status().pid();
+        self.can_replace().await?;
+        let mut replaced = false;
         self.status.send_if_modified(|status| {
+            replaced = status.pid() != chosen;
             // Under way: too late to change.
-            if status.server.action.is_some() || status.hosting != Hosting::Attached {
+            if replaced || status.server.action.is_some() || status.hosting != Hosting::Attached {
                 return false;
             }
             status.server.not_replaced = None;
-            std::mem::replace(&mut status.server.waits_for_idle, wait) != wait
+            !std::mem::replace(&mut status.server.waits_for_idle, true)
         });
-        Ok(())
+        match replaced {
+            true => Err(REPLACED_MEANWHILE.to_owned()),
+            false => Ok(()),
+        }
+    }
+
+    /// The server may have been asked to stop if it is idle, and stops even if nobody waits for
+    /// its answer. So only that answer tells whether the restart was prevented.
+    async fn cancel_restart(&self) -> Result<(), String> {
+        let mut changes = self.status.subscribe();
+        let begun = tokio::select! {
+            biased;
+            under_way = changes.wait_for(|status| status.server.action.is_some()) => {
+                under_way.is_ok_and(|status| status.server.action == Some(ServerAction::Restart))
+            }
+            // Not being asked any more, or it is all over.
+            _one = self.changing.lock() => {
+                self.status.send_modify(|status| status.server.waits_for_idle = false);
+                self.status.borrow().server.replaced_another
+            }
+        };
+        match begun {
+            true => Err(RESTART_HAS_BEGUN.to_owned()),
+            false => Ok(()),
+        }
     }
 
     /// Restarts the server if the user waits for it to be idle, and it is.
@@ -209,8 +256,12 @@ impl ServerControl {
         let Ok(_one) = self.changing.try_lock() else {
             return;
         };
-        if self.status().server.waits_for_idle {
-            let replaced = self.replace_if_idle(None).await;
+        let status = self.status();
+        if let Some(pid) = status.pid()
+            && status.server.waits_for_idle
+        {
+            // Of one that is gone, the next look tells.
+            let replaced = self.replace_if_idle(pid, None).await;
             self.not_replaced(replaced.map(|_| ()));
         }
     }
@@ -263,13 +314,19 @@ impl ServerControl {
         ))
     }
 
-    /// Has the server stop if that cuts nothing off, and starts this app's own in its place. The
-    /// caller holds [`Self::changing`]. `exposure`: instead of the saved one.
-    async fn replace_if_idle(&self, exposure: Option<Exposure>) -> Result<Replacement, String> {
-        let asked = control::request(&self.home, &Request::StopIfIdle);
+    /// Has the server with this process ID stop if that cuts nothing off, and starts this app's own
+    /// in its place. The caller holds [`Self::changing`]. `exposure`: instead of the saved one.
+    async fn replace_if_idle(
+        &self,
+        pid: u32,
+        exposure: Option<Exposure>,
+    ) -> Result<Replacement, String> {
+        let request = Request::StopIfIdle { pid };
+        let asked = control::request(&self.home, &request);
         // It stops even if nobody hears the answer, so it gets as long as a stop.
-        let pid = match tokio::time::timeout(stop::PATIENCE, asked).await {
-            Ok(Ok(Reply::Stopping { pid })) => pid,
+        match tokio::time::timeout(stop::PATIENCE, asked).await {
+            Ok(Ok(Reply::Stopping { .. })) => {}
+            Ok(Ok(Reply::AnotherServer)) => return Ok(Replacement::Gone),
             Ok(Ok(Reply::Busy { work })) => {
                 self.status.send_if_modified(|status| {
                     let Some(other) = &mut status.server.other_build else {
@@ -280,13 +337,15 @@ impl ServerControl {
                 });
                 return Ok(Replacement::Busy(work));
             }
+            // Nobody answers between the end of one server and the start of the next.
+            Ok(Err(_)) if self.is_gone(pid) => return Ok(Replacement::Gone),
             answer => {
                 tracing::warn!(?answer, "asking the server to stop if it is idle");
                 return Err(
                     "The server can't restart by itself when nothing is running.".to_owned(),
                 );
             }
-        };
+        }
         self.status
             .send_modify(|status| status.server.action = Some(ServerAction::Restart));
         let result = async {
@@ -303,6 +362,15 @@ impl ServerControl {
                 status.hosting == Hosting::Attached && status.server.other_build.is_none();
         });
         result.map(|()| Replacement::Done)
+    }
+
+    /// Whether the server with this process ID no longer has the home.
+    fn is_gone(&self, pid: u32) -> bool {
+        match home_lock::in_use(&self.home) {
+            Ok(Some(in_use)) => in_use.holder.is_some_and(|holder| holder.pid != pid),
+            Ok(None) => true,
+            Err(_) => false,
+        }
     }
 
     /// Starts the server where it was, with what is saved now, or uses one that runs by now.

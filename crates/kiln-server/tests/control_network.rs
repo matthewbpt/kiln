@@ -210,7 +210,7 @@ async fn a_paired_device_cannot_change_them() {
     let mut device = harness.rpc().await;
 
     for request in [
-        Request::Stop,
+        Request::Stop { pid: None },
         Request::WatchNetwork,
         Request::ChangeNetwork {
             change: access(Exposure::NetworkAccessible, true),

@@ -21,9 +21,19 @@ pub enum Stopped {
     },
 }
 
-/// Asks the server of `home` to stop, and returns once it has. An error says why it is still
-/// running.
+/// Asks the server of `home` to stop, whichever that is, and returns once it has. An error says why
+/// it is still running.
 pub async fn stop(home: &Path, patience: Duration) -> anyhow::Result<Stopped> {
+    ask(home, None, patience).await
+}
+
+/// [`stop`], as an app does it: only the server with this process ID, and only if an app started
+/// it. One that has the home in its place by now is left alone.
+pub async fn stop_the_apps(home: &Path, pid: u32, patience: Duration) -> anyhow::Result<Stopped> {
+    ask(home, Some(pid), patience).await
+}
+
+async fn ask(home: &Path, only: Option<u32>, patience: Duration) -> anyhow::Result<Stopped> {
     let in_use = || {
         home_lock::in_use(home)
             .with_context(|| format!("looking for the server of {}", home.display()))
@@ -31,7 +41,7 @@ pub async fn stop(home: &Path, patience: Duration) -> anyhow::Result<Stopped> {
     let Some(found) = in_use()? else {
         return Ok(Stopped::NotRunning);
     };
-    let mut pid = found.holder.map(|holder| holder.pid);
+    let mut pid = only.or(found.holder.map(|holder| holder.pid));
     let stopped = async {
         let mut asked = false;
         // Until the lock is free, or another server's.
@@ -42,8 +52,10 @@ pub async fn stop(home: &Path, patience: Duration) -> anyhow::Result<Stopped> {
             }
             pid = pid.or(holder);
             // No answer: it is still starting, or ending already.
-            if !asked && let Ok(reply) = control::request(home, &Request::Stop).await {
+            if !asked && let Ok(reply) = control::request(home, &Request::Stop { pid: only }).await
+            {
                 match reply {
+                    Reply::AnotherServer => break,
                     Reply::Stopping { pid: answered } => pid = Some(answered),
                     Reply::Refused { reason } => anyhow::bail!("The server refused: {reason}."),
                     other => anyhow::bail!("The server answered {other:?}."),

@@ -599,6 +599,7 @@ impl App {
             &self.state.attachments,
             &self.state.orchestrator,
         );
+        work::hold_for_git_actions(&mut registry, &self.state.orchestrator.inner.work_gate);
         registry
     }
 
@@ -649,11 +650,16 @@ impl App {
                 Box::pin(async move { work::close_if_idle(&state).await })
             }),
         };
-        let control =
-            control::ControlSocket::listen(&self.state.home, self.stop_requested, work, network)
-                // It serves anyway: signals still stop it.
-                .inspect_err(|error| tracing::error!(%error, "the control socket did not open"))
-                .ok();
+        let control = control::ControlSocket::listen(
+            &self.state.home,
+            self.options.started_by_app,
+            self.stop_requested,
+            work,
+            network,
+        )
+        // It serves anyway: signals still stop it.
+        .inspect_err(|error| tracing::error!(%error, "the control socket did not open"))
+        .ok();
         self.state
             .update_runtime(|runtime| runtime.port = addr.port())
             .context("writing runtime state")?;

@@ -693,6 +693,10 @@ impl Workspace {
                 self.ask_server_action(action, work.as_ref());
                 return;
             }
+            Update::ServerWork(work) => {
+                self.server_work(work);
+                return;
+            }
             Update::ServerStopped(result) => {
                 self.quit_now |= self.server_stopped(result);
                 return;

@@ -23,9 +23,10 @@ cargo build -p kiln-app -p kiln-server && target/debug/kiln
 
 The app starts its server, the `kiln-server` beside it, as a process of its own. The server goes on
 working when the app quits or crashes, and the next start of the app finds it; so build both
-programs. It lasts until you stop it, log out or restart the computer: from *Quit and Stop Server*, in
-Settings → Server, or with `kiln-server stop`. The first time you quit, the app says that the server
-goes on. `--stop-server-on-quit`, implied by `KILN_EXIT_AFTER`, has the app stop a server that it
+programs. Stop it with *Quit and Stop Server*, in Settings → Server, or with `kiln-server stop`; until
+then it lasts, at most until the computer restarts. Logging out may not stop it: that depends on the
+system (on Linux on systemd's `KillUserProcesses`; untested on macOS), and `kiln-server stop` does.
+The first time you quit, the app says that the server goes on. `--stop-server-on-quit`, implied by `KILN_EXIT_AFTER`, has the app stop a server that it
 started, however the app ends. Use it for development, with a home and port of your own:
 
 ```sh
@@ -178,7 +179,8 @@ port it is on. The lock ends with the process, so there is nothing to clean up a
 
 `kiln-server stop` stops the home's server as SIGTERM does and waits until it has stopped (30 s, or
 `--timeout <seconds>`). The command uses
-`control.sock`, a Unix socket that only your account can open; paired devices can't reach it.
+`control.sock`, a Unix socket that only your account can open. Paired devices can't reach it, but
+whatever runs as you can, such as an agent without a sandbox.
 
 ### Built-in Tailscale
 

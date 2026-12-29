@@ -1,6 +1,7 @@
 //! The control socket, `<home>/control.sock`: how this user's own programs on this machine ask the
 //! home's server for what no RPC client may, such as stopping it. It is no part of the RPC
-//! protocol, so paired devices, remote apps and agents can't reach it.
+//! protocol, so paired devices and remote apps can't reach it, and no tool gives agents access. An
+//! agent that runs as this user without a sandbox can open it all the same, as any program can.
 //!
 //! One JSON [`Request`] per line, answered with one JSON [`Reply`] per line, in order. Only
 //! [`Request::WatchNetwork`] has more answers, until the connection closes.
@@ -27,7 +28,12 @@ const STAGING: &str = ".control-new";
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Request {
     /// Stop as on SIGTERM. Asking again doesn't hurry it, unlike a second signal.
-    Stop,
+    Stop {
+        /// How an app asks: only the server with this process ID stops, and only if an app started
+        /// it. Any other goes on, answered with [`Reply::AnotherServer`] or [`Reply::Refused`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+    },
     /// Answered with [`Reply::Network`] at once and at each change. Takes over the connection.
     WatchNetwork,
     /// Answered with [`Reply::Network`] once made. Refused by a server that no app started.
@@ -35,8 +41,8 @@ pub enum Request {
     /// What stopping now would cut off.
     Work,
     /// Stop if that cuts nothing off, and otherwise go on: answered with [`Reply::Busy`]. No work
-    /// starts between the look and the stop. Refused by a server that no app started.
-    StopIfIdle,
+    /// starts between the look and the stop. `pid` is as for an app's [`Request::Stop`].
+    StopIfIdle { pid: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +58,9 @@ pub enum Reply {
     Busy {
         work: Work,
     },
+    /// Not stopping: the request was for a server with another process ID, which this one has
+    /// replaced.
+    AnotherServer,
     /// Not done, and why.
     Refused {
         reason: String,
@@ -70,6 +79,9 @@ pub struct Work {
     pub agents: usize,
     /// The commands that run in ordinary terminals, by name, also in the background or stopped.
     pub commands: Vec<String>,
+    /// Git actions that run: whatever a client or an agent has asked to change a repository or its
+    /// worktrees.
+    pub git_actions: usize,
     /// A thread is on its way that the rest doesn't show yet, such as one whose worktree is being
     /// set up.
     pub starting: bool,
@@ -129,6 +141,7 @@ impl ControlSocket {
     /// Replaces whatever a crashed server left. The caller holds the home's lock.
     pub fn listen(
         home: &Path,
+        started_by_app: bool,
         stop: watch::Sender<bool>,
         work: AskWork,
         network: NetworkSlot,
@@ -142,7 +155,8 @@ impl ControlSocket {
                     accepted = listener.accept() => match accepted {
                         Ok((stream, _)) => {
                             let (stop, work, network) = (stop.clone(), work.clone(), network.clone());
-                            connections.spawn(answer(stream, own_uid(), stop, work, network));
+                            let answers = answer(stream, own_uid(), started_by_app, stop, work, network);
+                            connections.spawn(answers);
                         }
                         Err(error) => {
                             tracing::warn!(%error, "accepting on the control socket");
@@ -232,6 +246,7 @@ fn own_uid() -> libc::uid_t {
 async fn answer(
     stream: UnixStream,
     owner: libc::uid_t,
+    started_by_app: bool,
     stop: watch::Sender<bool>,
     work: AskWork,
     mut network: NetworkSlot,
@@ -245,7 +260,16 @@ async fn answer(
             _ if !allowed => Reply::Refused {
                 reason: "this server belongs to another user".to_owned(),
             },
-            Ok(Request::Stop) => Reply::Stopping {
+            // Before all else: a server that wasn't meant has nothing more to say.
+            Ok(Request::Stop { pid: Some(pid) } | Request::StopIfIdle { pid })
+                if *pid != std::process::id() =>
+            {
+                Reply::AnotherServer
+            }
+            Ok(Request::Stop { pid: Some(_) } | Request::StopIfIdle { .. }) if !started_by_app => {
+                not_the_apps()
+            }
+            Ok(Request::Stop { .. }) => Reply::Stopping {
                 pid: std::process::id(),
             },
             Ok(Request::WatchNetwork) => match ready(&mut network).await {
@@ -280,8 +304,7 @@ async fn answer(
                 Ok(work) => Reply::Work(work),
                 Err(error) => cannot_tell(&error),
             },
-            Ok(Request::StopIfIdle) => match ready(&mut network).await {
-                Ok(network) if !network.started_by_app() => not_the_apps(),
+            Ok(Request::StopIfIdle { .. }) => match ready(&mut network).await {
                 Ok(_) => match (work.close_if_idle)().await {
                     Ok(None) => Reply::Stopping {
                         pid: std::process::id(),
@@ -400,7 +423,8 @@ mod tests {
             current: Arc::new(|| Box::pin(async { Ok(Work::default()) })),
             close_if_idle: Arc::new(|| Box::pin(async { Ok(None) })),
         };
-        tokio::spawn(answer(server, owner, stop, work, watch::channel(None).1));
+        let network = watch::channel(None).1;
+        tokio::spawn(answer(server, owner, true, stop, work, network));
         let (reader, mut writer) = client.into_split();
         writer
             .write_all(format!("{line}\n").as_bytes())

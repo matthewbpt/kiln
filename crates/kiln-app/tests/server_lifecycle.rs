@@ -563,6 +563,184 @@ async fn a_busy_older_server_is_left_alone_until_the_user_chooses() {
     local_is(&updates, true).await;
 }
 
+/// The app's own server program, which holds `--version` up until it is let go on.
+struct SlowProgram {
+    dir: tempfile::TempDir,
+}
+
+impl SlowProgram {
+    fn new() -> SlowProgram {
+        use std::os::unix::fs::PermissionsExt as _;
+        let slow = SlowProgram {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then\n\
+             touch '{asked}'; until [ -e '{go}' ]; do sleep 0.05; done\nfi\nexec '{server}' \"$@\"\n",
+            asked = slow.file("asked").display(),
+            go = slow.file("go").display(),
+            server = separate::server(false).program.display(),
+        );
+        std::fs::write(slow.file("kiln-server"), script).unwrap();
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(slow.file("kiln-server"), executable).unwrap();
+        slow
+    }
+
+    fn file(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// Starts the app with this program.
+    async fn open(&self, home: &Path) -> (Launch, Arc<ServerControl>) {
+        let mut options = options(home);
+        options.separate.as_mut().unwrap().program = self.file("kiln-server");
+        let opened = launch(tokio::runtime::Handle::current(), options);
+        let app = within("the launch", opened).await.unwrap();
+        let host = app.host.clone().unwrap();
+        (app, host)
+    }
+
+    async fn asked(&self) {
+        let asked = async {
+            while !self.file("asked").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        within("the question for its version", asked).await;
+    }
+
+    fn go(&self) {
+        std::fs::write(self.file("go"), "").unwrap();
+    }
+}
+
+/// Between an older app's look at the server's age and its request to stop.
+#[tokio::test]
+async fn an_app_leaves_the_server_alone_that_another_app_has_put_in_the_place_of_the_older_one() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    drop(open(home.path()).await);
+    pretend_the_server_is(home.path(), Some(built(-1)));
+    let program = SlowProgram::new();
+
+    let (slow, new) = tokio::join!(program.open(home.path()), async {
+        program.asked().await;
+        let (app, host) = open(home.path()).await;
+        assert!(host.status().server.replaced_another);
+        let new = pid(&host.status());
+        drop((app, host));
+        // Newer than the app that is still looking.
+        pretend_the_server_is(home.path(), Some(built(1)));
+        program.go();
+        new
+    });
+
+    let (app, host) = slow;
+    let attached = |status: &HostStatus| {
+        status.hosting == Hosting::Attached
+            && status.server.process.as_ref().map(|process| process.pid) == Some(new)
+    };
+    let found = status_where(&host, "the other app's server", attached).await;
+    assert_eq!(age(&found), Some(Age::Newer));
+    assert_eq!(found.server.not_replaced, None);
+    local_is(&app.backend.subscribe(), true).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(attached(&host.status()), "{:?}", host.status());
+}
+
+/// The user chose it for the server that the app showed then.
+#[tokio::test]
+async fn a_restart_when_idle_is_not_carried_over_to_another_server() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    drop(open(home.path()).await);
+    pretend_the_server_is(home.path(), Some(built(1)));
+    let program = SlowProgram::new();
+    let (_app, host) = program.open(home.path()).await;
+
+    let (chosen, new) = tokio::join!(host.restart_when_idle(true), async {
+        program.asked().await;
+        let (_other_app, other) = open(home.path()).await;
+        let restarted = other.perform(ServerAction::Restart);
+        within("the restart", restarted).await.unwrap();
+        let new = pid(&other.status());
+        pretend_the_server_is(home.path(), Some(built(1)));
+        let shown = |status: &HostStatus| {
+            status.server.process.as_ref().map(|process| process.pid) == Some(new)
+        };
+        status_where(&host, "the other app's server", shown).await;
+        program.go();
+        new
+    });
+
+    let error = chosen.unwrap_err();
+    assert!(error.contains("another server"), "{error}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(pid(&host.status()), new);
+    assert!(!host.status().server.waits_for_idle);
+}
+
+/// Pauses the server, and lets it go on when dropped.
+struct Paused(i32);
+
+impl Paused {
+    fn new(status: &HostStatus) -> Paused {
+        let server = pid(status) as i32;
+        // SAFETY: a plain syscall, on a server this test started.
+        unsafe { libc::kill(server, libc::SIGSTOP) };
+        Paused(server)
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
+
+/// The server has been asked to stop if it is idle, but has not answered yet.
+#[tokio::test]
+async fn a_cancelled_restart_either_does_not_happen_or_is_said_to_have_begun() {
+    for busy in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let _ends = StopsServer(home.path());
+        drop(open(home.path()).await);
+        pretend_the_server_is(home.path(), Some(built(1)));
+        let (_app, host) = open(home.path()).await;
+        let sleeping = match busy {
+            true => Some(Sleeping::start(home.path(), &host).await),
+            false => None,
+        };
+        let old = pid(&host.status());
+        let paused = Paused::new(&host.status());
+        host.restart_when_idle(true).await.unwrap();
+        // Long enough for the app to have asked.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let (cancelled, ()) = tokio::join!(host.restart_when_idle(false), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(paused);
+        });
+
+        match sleeping {
+            Some(sleeping) => {
+                cancelled.unwrap();
+                sleeping.end().await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                assert_eq!(pid(&host.status()), old);
+                assert!(!host.status().server.waits_for_idle);
+            }
+            None => {
+                let error = cancelled.unwrap_err();
+                assert!(error.contains("already begun"), "{error}");
+                status_where(&host, "the restart", replaced(old)).await;
+            }
+        }
+    }
+}
+
 /// Which it is told apart by not being started by an app, whatever its build.
 #[tokio::test]
 async fn the_users_own_older_server_is_not_replaced() {

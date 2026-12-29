@@ -200,7 +200,9 @@ async fn without_a_server_of_its_own_the_app_starts_none() {
 }
 
 async fn stopped(home: &Path) {
-    control::request(home, &Request::Stop).await.unwrap();
+    control::request(home, &Request::Stop { pid: None })
+        .await
+        .unwrap();
     within("the server to stop", async {
         while home_lock::in_use(home).unwrap().is_some() {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -553,7 +555,7 @@ async fn a_server_that_does_not_stop_is_reported() {
 
 /// What the window's Quit and Stop Server asks for, and waits for.
 #[tokio::test]
-async fn the_window_hears_once_the_server_has_stopped() {
+async fn the_window_hears_what_runs_and_once_the_server_has_stopped() {
     let home = tempfile::tempdir().unwrap();
     let _ends = StopsServer(home.path());
     // For its settings: no provider.
@@ -564,6 +566,24 @@ async fn the_window_hears_once_the_server_has_stopped() {
     let launching = launch(tokio::runtime::Handle::current(), options);
     let app = within("the launch", launching).await.unwrap();
     let updates = app.backend.subscribe();
+    let work = async || {
+        app.backend.execute(Command::AskServerWork);
+        within("what runs", async {
+            loop {
+                if let Update::ServerWork(work) = updates.recv().await.unwrap() {
+                    return work;
+                }
+            }
+        })
+        .await
+    };
+    assert_eq!(work().await, Some(Default::default()));
+    let server = holder(home.path()).unwrap() as i32;
+    // SAFETY: plain syscalls, on the process this test started.
+    unsafe { libc::kill(server, libc::SIGSTOP) };
+    let unknown = work().await;
+    unsafe { libc::kill(server, libc::SIGCONT) };
+    assert_eq!(unknown, None);
 
     app.backend.execute(Command::StopServer);
 

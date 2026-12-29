@@ -90,6 +90,12 @@ impl OrchestratorApi {
         )
     }
 
+    /// Held while a tool changes a repository or its worktrees.
+    fn git_action(&self) -> Result<crate::work::Held, McpFailure> {
+        let git_action = self.orchestrator.inner.work_gate.git_action();
+        git_action.ok_or_else(|| McpFailure::orchestration_error(crate::work::CLOSED))
+    }
+
     pub(crate) async fn shell(&self, id: &ThreadId) -> Result<Option<ThreadShell>, McpFailure> {
         let id = id.clone();
         self.orchestrator
@@ -580,6 +586,7 @@ impl T3Api for OrchestratorApi {
     }
 
     async fn project_clone(&self, _caller: &CallerContext, input: ProjectCloneInput) -> ToolResult {
+        let _git_action = self.git_action()?;
         crate::mcp_projects::clone(input).await
     }
 
@@ -1439,6 +1446,7 @@ impl T3Api for OrchestratorApi {
         caller: &CallerContext,
         input: WorktreeHandoffInput,
     ) -> ToolResult {
+        let _git_action = self.git_action()?;
         self.worktree_handoff_impl(caller, input).await
     }
 

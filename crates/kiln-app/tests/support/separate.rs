@@ -68,7 +68,7 @@ impl Drop for StopsServer<'_> {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let _ = control::request(&home, &control::Request::Stop).await;
+                let _ = control::request(&home, &control::Request::Stop { pid: None }).await;
                 for _ in 0..400 {
                     if matches!(kiln_server::home_lock::in_use(&home), Ok(None)) {
                         return;

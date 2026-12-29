@@ -180,6 +180,54 @@ impl Registry {
         );
     }
 
+    /// Has the registered method `name` hold what `admit` gives it, from before its first step until
+    /// it has ended or was interrupted. `admit` sees the payload, and may refuse the request.
+    pub(crate) fn hold_during<G: Send + Sync + 'static>(
+        &mut self,
+        name: &str,
+        admit: impl Fn(&Value) -> RpcResult<G> + Send + Sync + 'static,
+    ) {
+        let method = self.get(name).expect("a registered method");
+        let admit = Arc::new(admit);
+        self.insert(name, method.scope, move |payload| {
+            let request = payload.clone();
+            let prepared = (method.prepare)(payload)?;
+            let admit = admit.clone();
+            Ok(Box::new(move |ctx| {
+                let held = match admit(&request) {
+                    Ok(held) => held,
+                    Err(refused) => return Invocation::Unary(async { Err(refused) }.boxed()),
+                };
+                match prepared(ctx) {
+                    Invocation::Unary(work) => Invocation::Unary(
+                        async move {
+                            // Dropped after the work, also when that is interrupted.
+                            let _held = held;
+                            work.await
+                        }
+                        .boxed(),
+                    ),
+                    Invocation::Stream(items) => Invocation::Stream(
+                        // The items are dropped before the closure that holds it.
+                        items
+                            .map(move |item| {
+                                let _held = &held;
+                                item
+                            })
+                            .boxed(),
+                    ),
+                }
+            }))
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn methods_with(&self, scope: AuthScope) -> Vec<&str> {
+        let methods = self.methods.iter();
+        let with = methods.filter(|(_, method)| method.scope == scope);
+        with.map(|(name, _)| name.as_str()).collect()
+    }
+
     pub(crate) fn get(&self, name: &str) -> Option<Arc<Method>> {
         self.methods.get(name).cloned()
     }

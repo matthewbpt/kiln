@@ -385,11 +385,16 @@ impl ServerControl {
         let deadline = Instant::now() + patience;
         // Whose server has the home now, once it says where it listens: not always the one this
         // app found at its start. One that is stopping leaves the home free.
+        let mut checked = None;
         while let Some(in_use) = home_lock::in_use(&self.home).map_err(|error| error.to_string())? {
             match in_use.holder {
                 Some(Holder {
-                    port: Some(port), ..
-                }) if attached_to_an_apps(&self.home, port) => break,
+                    pid,
+                    port: Some(port),
+                }) if attached_to_an_apps(&self.home, port) => {
+                    checked = Some(pid);
+                    break;
+                }
                 Some(Holder { port: Some(_), .. }) => {
                     return Err(
                         "The server was not started by the app: stop it where it was \
@@ -403,9 +408,11 @@ impl ServerControl {
                 _ => tokio::time::sleep(Duration::from_millis(50)).await,
             }
         }
-        stop::stop(&self.home, patience)
-            .await
-            .map_err(|error| format!("{error:#}"))?;
+        if let Some(pid) = checked {
+            stop::stop_the_apps(&self.home, pid, patience)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        }
         self.status.send_modify(|status| {
             status.hosting = Hosting::Stopped;
             status.notice = None;

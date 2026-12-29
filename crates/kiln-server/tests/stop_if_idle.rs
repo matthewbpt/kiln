@@ -19,7 +19,8 @@ async fn server(fake: &FakeProvider, started_by_app: bool) -> Harness {
 }
 
 async fn ask(harness: &Harness) -> Reply {
-    control::request(harness.home.path(), &Request::StopIfIdle)
+    let pid = std::process::id();
+    control::request(harness.home.path(), &Request::StopIfIdle { pid })
         .await
         .unwrap()
 }
@@ -147,6 +148,42 @@ async fn a_server_that_the_user_started_refuses() {
     let reply = ask(&harness).await;
     assert!(matches!(reply, Reply::Refused { .. }), "{reply:?}");
     assert!(!is_stopping(&harness).await);
+}
+
+/// As when a newer app has replaced the server since an older app looked at it.
+#[tokio::test]
+async fn a_server_that_was_not_the_one_checked_goes_on() {
+    let harness = server(&FakeProvider::new(), true).await;
+    let checked = std::process::id() + 1;
+    for request in [
+        Request::StopIfIdle { pid: checked },
+        Request::Stop { pid: Some(checked) },
+    ] {
+        let reply = control::request(harness.home.path(), &request).await;
+        assert_eq!(reply.unwrap(), Reply::AnotherServer, "{request:?}");
+        assert!(!is_stopping(&harness).await, "{request:?}");
+    }
+    // It still takes work.
+    let mut rpc = harness.rpc().await;
+    let folder = tempfile::tempdir().unwrap();
+    let open = terminal(json!({"cwd": folder.path()}));
+    rpc.ok("terminal.open", open).await;
+}
+
+#[tokio::test]
+async fn an_app_stops_the_server_it_checked_but_never_the_users_own() {
+    let pid = Some(std::process::id());
+    for started_by_app in [true, false] {
+        let harness = server(&FakeProvider::new(), started_by_app).await;
+        let request = Request::Stop { pid };
+        let reply = control::request(harness.home.path(), &request).await;
+        let reply = reply.unwrap();
+        match started_by_app {
+            true => assert_eq!(reply, stopping()),
+            false => assert!(matches!(reply, Reply::Refused { .. }), "{reply:?}"),
+        }
+        assert_eq!(is_stopping(&harness).await, started_by_app);
+    }
 }
 
 /// Either the turn is there and the server goes on, or the server stops and the turn never was.

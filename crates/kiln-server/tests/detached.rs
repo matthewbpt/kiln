@@ -115,7 +115,7 @@ async fn one_that_is_not_tied_to_the_app_goes_on() {
     std::thread::sleep(Duration::from_millis(500));
     let holder = home_lock::in_use(home.path()).unwrap().unwrap().holder;
     assert_eq!(holder.unwrap().pid, pid);
-    let stop = kiln_server::control::Request::Stop;
+    let stop = kiln_server::control::Request::Stop { pid: None };
     kiln_server::control::request(home.path(), &stop)
         .await
         .unwrap();
@@ -335,7 +335,7 @@ async fn an_appimages_old_copies_go_but_never_one_that_a_server_runs_from() {
     drop(refused);
     assert!(old_copy.exists());
 
-    let stop = kiln_server::control::Request::Stop;
+    let stop = kiln_server::control::Request::Stop { pid: None };
     kiln_server::control::request(home.path(), &stop)
         .await
         .unwrap();

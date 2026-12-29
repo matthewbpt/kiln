@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use kiln_server::control::Work;
 
 use super::manage::{Confirmation, ConfirmedAction, plural};
-use super::network::{Age, CutsOff, Hosting, NetworkAccess, ServerAction};
+use super::network::{Age, CutsOff, Hosting, NetworkAccess, ServerAction, TailnetState};
 
 /// What becomes of the terminals, in Settings and before a stop.
 pub const TERMINALS: &str = "Ordinary terminals end for good when the server stops. Terminal threads' CLIs reopen in the same conversation \
@@ -172,6 +172,29 @@ impl NetworkAccess {
         ))
     }
 
+    /// That devices other than this computer can reach the server, also once this app has quit.
+    pub fn stays_reachable(&self) -> Option<&'static str> {
+        let tailscale = self.tailscale.as_ref().is_some_and(|tailscale| {
+            !matches!(
+                tailscale.state,
+                TailnetState::Off | TailnetState::Failed { .. }
+            )
+        });
+        match (self.remote_access, tailscale) {
+            (false, false) => None,
+            (true, false) => {
+                Some("Network access stays on, so other devices can still reach the server.")
+            }
+            (false, true) => {
+                Some("Tailscale stays on, so other devices can still reach the server.")
+            }
+            (true, true) => Some(
+                "Network access and Tailscale stay on, so other devices can still reach the \
+                 server.",
+            ),
+        }
+    }
+
     /// The server doesn't run, and the app can start it.
     pub fn can_start_server(&self) -> bool {
         self.hosting == Hosting::Stopped && self.server.action.is_none()
@@ -227,6 +250,9 @@ pub fn describe_work(work: &Work) -> String {
             "terminals"
         };
         parts.push(format!("{} in {place}", names.join(", ")));
+    }
+    if work.git_actions > 0 {
+        parts.push(plural(work.git_actions, "Git action", "Git actions"));
     }
     if work.starting {
         parts.push("a thread that is still starting".to_owned());
@@ -349,6 +375,14 @@ mod tests {
                 },
                 "A restart cuts off a thread that is still starting.",
             ),
+            (
+                Work {
+                    turns: 1,
+                    git_actions: 1,
+                    ..Work::default()
+                },
+                "A restart cuts off 1 turn and 1 Git action.",
+            ),
         ] {
             let text = cutting_off(CutsOff::Work(work));
             assert!(text.ends_with(named), "{text}");
@@ -421,7 +455,7 @@ mod tests {
             waiting: 1,
             agents: 1,
             commands: vec!["cargo".into(), "npm".into()],
-            starting: false,
+            ..Work::default()
         };
         let asked = confirmation(ServerAction::Restart, Some(&work));
         assert_eq!(asked.title, "Restart the server?");
