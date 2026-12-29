@@ -116,8 +116,10 @@ mod imp {
     use super::Proc;
 
     pub fn read(pid: i32) -> Option<Proc> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // The name, in parentheses, may hold spaces and parentheses itself.
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        // The name, in parentheses, may hold spaces and parentheses itself, and end in half a
+        // letter: it is cut off after 15 bytes.
+        let stat = String::from_utf8_lossy(&stat);
         let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
         if matches!(*fields.first()?, "Z" | "X") {
             return None;

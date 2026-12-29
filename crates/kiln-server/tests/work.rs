@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
 use kiln_providers::events::{ItemStatus, NativeSubagent, ProviderEvent, TurnStatus};
@@ -175,6 +176,19 @@ async fn a_background_job_of_a_shell_is_work_until_it_ends() {
     let mut shell = Shell::open().await;
     shell.enter("sleep 60 &\n").await;
     becomes(&shell.harness, commands(&["sleep"])).await;
+    shell.enter("kill %1\n").await;
+    becomes(&shell.harness, Work::default()).await;
+}
+
+/// Linux keeps the first 15 bytes of a program's name, here with half a letter at the end.
+#[tokio::test]
+async fn a_background_job_with_a_long_name_that_is_not_ascii_is_work() {
+    let mut shell = Shell::open().await;
+    let script = shell.folder.path().join("überprüfungeé");
+    std::fs::write(&script, "#!/bin/sh\nsleep 60\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    shell.enter("./über* &\n").await;
+    becomes(&shell.harness, commands(&["sh"])).await;
     shell.enter("kill %1\n").await;
     becomes(&shell.harness, Work::default()).await;
 }
