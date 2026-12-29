@@ -322,7 +322,7 @@ impl Workspace {
             // Coming back to the window reads what finished while it was in the background.
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_active = window.is_window_active();
-                this.flush_visits(window, false);
+                this.flush_visits(window);
                 cx.notify();
             }),
         ];
@@ -354,7 +354,7 @@ impl Workspace {
                         this.set_composer_text(&draft, window, cx);
                     }
                     this.process_notifications(Utc::now());
-                    this.flush_visits(window, false);
+                    this.flush_visits(window);
                     cx.notify();
                 });
                 if applied.is_err() {
@@ -756,7 +756,7 @@ impl Workspace {
             self.execute(command);
         }
         if moved != SelectionOutcome::default() {
-            self.take_selection(moved, cx);
+            self.apply_selection_outcome(moved, cx);
         }
         let selected = self.state.selected().cloned();
         self.sync_backend_selection();
@@ -897,12 +897,11 @@ impl Workspace {
         }
     }
 
-    /// Tells the server about the thread on screen: opened, or finished while it is shown.
-    /// `by_user` is for a thread the user just picked (that is a visit whatever the window
-    /// says); otherwise only while the window is the one in front, so a run that ends while the
+    /// Tells the server about a run that finished on the thread on screen, or an open that waited
+    /// for the window: only while the window is the one in front, so a run that ends while the
     /// app is in the background stays *Done*.
-    fn flush_visits(&mut self, window: &Window, by_user: bool) {
-        if (by_user || window.is_window_active())
+    fn flush_visits(&mut self, window: &Window) {
+        if window.is_window_active()
             && let Some(command) = self.state.pending_visit(chrono::Utc::now())
         {
             self.backend.execute(command);
@@ -916,13 +915,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.take_selection(outcome, cx);
+        self.apply_selection_outcome(outcome, cx);
         self.refill_composer(window, cx);
     }
 
     /// The only consumer of a [`SelectionOutcome`]. It needs no window, so updates use it too;
     /// [`Self::refill_composer`] does the part that does.
-    fn take_selection(&mut self, outcome: SelectionOutcome, cx: &mut Context<Self>) {
+    fn apply_selection_outcome(&mut self, outcome: SelectionOutcome, cx: &mut Context<Self>) {
         for command in outcome.commands {
             self.backend.execute(command);
         }

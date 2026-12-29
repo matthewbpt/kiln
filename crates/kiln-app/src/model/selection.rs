@@ -112,6 +112,8 @@ impl AppState {
         self.selection.0 = id;
         if changed {
             self.dismiss_citation_notice();
+            // A refill still owed to the thread being left would land in the next composer.
+            self.composer_reset = None;
             // Also after a linked thread, which is never reported itself.
             self.visit_opened = None;
         }

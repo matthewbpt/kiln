@@ -1270,9 +1270,7 @@ impl AppState {
     pub fn apply(&mut self, update: Update) -> ApplyOutcome {
         let mut out = self.apply_changes(update);
         let left = self.leave_removed_thread();
-        if left.composer_retargeted {
-            out.selection = left;
-        }
+        out.selection = std::mem::take(&mut out.selection).then(left);
         out
     }
 

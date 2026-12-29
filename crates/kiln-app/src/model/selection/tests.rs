@@ -539,3 +539,18 @@ fn an_updates_move_is_visited_once_the_view_asks() {
         Some(Command::VisitThread { opened: true, .. })
     ));
 }
+
+#[test]
+fn a_snapshot_leaves_an_open_draft_up() {
+    let now = Utc::now();
+    let mut s = world(threads(), now);
+    let _ = s.start_draft(DraftTarget::Project(pid("docs")));
+    s.set_draft("half a thought");
+
+    let applied = s.apply(Update::Snapshot(snapshot(threads())));
+    let outcome = applied.selection.then(s.open_first_thread(now));
+
+    assert_eq!(outcome, SelectionOutcome::default());
+    assert_eq!(s.draft(), "half a thought");
+    assert_eq!(s.selected(), None);
+}
