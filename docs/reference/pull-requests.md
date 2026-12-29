@@ -223,6 +223,33 @@ tied to thread tracking: `pullRequests.invalidate {reference?}` and `pullRequest
 `pullRequests.linkedThreads {…ref}` → `{threads:[{id, projectId, title, archivedAt, settled?}]}`.
 Linking and unlinking from the UI are plain `orchestration.dispatchCommand`s.
 
+### 6.1 `detail` and `checks`
+
+Both take a `PullRequestRef` `{projectId, host?, repository, number}` and need `orchestration:read`.
+`pullRequests.detail` answers `PullRequestDetail`, `pullRequests.checks` answers `PullRequestChecks`
+`{observedAt, state, checks}` (types in `kiln-protocol/src/pull_request.rs`). Here:
+
+- One GraphQL read (`gh_facts.rs`, T3's `PullRequestCore`) serves both, from one cache by
+  `host/repository#number` (`reads.rs`): a detail may be 60 seconds old, or 10 minutes once merged;
+  checks 15 seconds. So a read for either refreshes both. Callers asking at once share the read and
+  its failure; failures are not kept. T3 may answer `detail` with a held older copy while it reads
+  again (`allowStale`); ours never does, and ignores the field and `expectedAccountId`.
+- `pullRequests.invalidate` and `reportState` clear the pull request's entry (`invalidate` with no
+  reference clears all of them, with `filesViewedOnly` none). So does a refresh sweep that finds the
+  link's snapshot changed, before clients see the new snapshot.
+- The project is the one that owns the repository, else one on the same host; any project can read
+  github.com (`requireProject`). A host that no GitHub project is on is `provider-unsupported`.
+- `capabilities`, `viewerPermissions` and `mergeCapabilities` refuse everything by name, because T3
+  reads an absent permission as granted. Only `checksAlwaysReport` is true.
+- The first 100 checks are read (T3 pages to 1,000). T3 has no truncation flag for checks, so when
+  there are more, the list ends in a check with `placeholder: true`, status `action-required` and the
+  name "More checks". A client must not count a placeholder as a check.
+- No `gh` or no login is `PullRequestUnavailableError` (`cli-missing`, `cli-unauthenticated`) with
+  the setup instruction as `requirement`. Anything else is `PullRequestOperationError`, with
+  `reason: "not-found"` when GitHub has no such pull request.
+- The environment advertises `pullRequestChecks`, and not `pullRequests`: T3 mobile offers its pull
+  request browser with that.
+
 ## 7. Web UI
 
 - **Sidebar row** (`ThreadStatusIndicators.tsx`, `pullRequestIcons.tsx`): a badge from the thread's
@@ -248,7 +275,7 @@ Done: types, all link/unlink/sync/watch commands and their events, projection of
 rate-limit pause, branch → PR discovery, a shell `gh pr create` linked as `created`,
 settle-on-merge/close and keep-PR rules (with per-project overrides read from `settings.json`),
 the seven link/watch MCP tools plus PR counts on thread list/read, `pullRequests.invalidate |
-reportState | linkedThreads | preview`, sidebar badge and thread header chip that open the PR, and a
+reportState | linkedThreads | preview | detail | checks`, sidebar badge and thread header chip that open the PR, and a
 thread-menu *Pull requests* submenu (open, unlink, watch). PRW1 added the watch reactor (§5.1):
 the pure rules and wake texts, `thread.pull-request-watch.sync`, the `gh` GraphQL read, the stop-race
 guard, watch tasks in pending background work, the `threadPullRequestWatch` capability, and in the
@@ -285,7 +312,10 @@ Deferred:
 - A thread whose PR was only discovered through its branch (never linked) does not settle on merge:
   T3 reads that PR in the settlement sweep, ours only reads links. Linking (agent, `gh pr create`,
   the user) is what makes a thread settle on merge.
-- `pullRequests.detail|checks|activity|…` (the detail panel), `pull_request_read|list|create|update|
+- Workflow runs with no check yet: T3 asks the Actions REST API for those awaiting approval or not
+  finished and adds a check for each, with `workflowApprovalsRequired`. `detail` and `checks` leave
+  that field out.
+- `pullRequests.activity|threadComments|diff|…` (the rest of the detail panel), `pull_request_read|list|create|update|
   respond|review|merge`, review guides, `ci_logs`, `ci_rerun`, the legacy
   `thread.metadata.update {linkedPullRequest}`.
 - App: a link-by-URL dialog, the PR list a stack or multi-PR badge opens in T3 (here a tooltip

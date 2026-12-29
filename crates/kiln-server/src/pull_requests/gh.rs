@@ -17,6 +17,7 @@ use kiln_protocol::orchestration::{
     ChecksState, Mergeability, PullRequestActor, PullRequestKey, PullRequestState, ReviewDecision,
     parse_pull_request_url,
 };
+use kiln_protocol::pull_request::PullRequestFacts;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
@@ -55,6 +56,15 @@ impl GhCli {
     }
 
     pub(crate) async fn run(&self, cwd: &Path, args: &[&str]) -> Result<String, SourceError> {
+        self.run_for_output(cwd, args).await?.into_result()
+    }
+
+    /// Runs `gh` and returns what it printed, also when it says it failed.
+    pub(super) async fn run_for_output(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+    ) -> Result<Output, SourceError> {
         let _permit = self.limit.acquire().await.expect("never closed");
         let mut command = Command::new(&self.program);
         command
@@ -70,7 +80,8 @@ impl GhCli {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = command.spawn().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
+            // A missing folder fails the same way as a missing program.
+            if error.kind() == std::io::ErrorKind::NotFound && cwd.is_dir() {
                 SourceError::CliMissing
             } else {
                 SourceError::Failed(format!("could not run {}: {error}", self.program))
@@ -95,8 +106,29 @@ impl GhCli {
                 TIMEOUT.as_secs()
             ))),
             Ok(Err(error)) => Err(SourceError::Failed(error)),
-            Ok(Ok((status, out, _))) if status.success() => Ok(out),
-            Ok(Ok((_, _, err))) => Err(classify_failure(&err)),
+            Ok(Ok((status, stdout, stderr))) => Ok(Output {
+                success: status.success(),
+                stdout,
+                stderr,
+            }),
+        }
+    }
+}
+
+/// What a finished `gh` run printed.
+pub(super) struct Output {
+    pub(super) success: bool,
+    pub(super) stdout: String,
+    stderr: String,
+}
+
+impl Output {
+    /// What it printed, or why it failed.
+    pub(super) fn into_result(self) -> Result<String, SourceError> {
+        if self.success {
+            Ok(self.stdout)
+        } else {
+            Err(classify_failure(&self.stderr))
         }
     }
 }
@@ -132,7 +164,13 @@ pub fn classify_failure(stderr: &str) -> SourceError {
     {
         return SourceError::NotFound;
     }
-    SourceError::Failed(text.lines().next().unwrap_or("gh failed").to_owned())
+    SourceError::Failed(
+        text.lines()
+            .next()
+            .unwrap_or("gh failed")
+            .trim_end()
+            .to_owned(),
+    )
 }
 
 fn host_in(text: &str) -> Option<String> {
@@ -171,6 +209,14 @@ impl SourceControl for GhCli {
         _url: &str,
     ) -> Result<super::source::WatchDetail, SourceError> {
         self.read_for_watch(cwd, key).await
+    }
+
+    async fn pull_request_facts(
+        &self,
+        cwd: &Path,
+        key: &PullRequestKey,
+    ) -> Result<PullRequestFacts, SourceError> {
+        self.read_facts(cwd, key).await
     }
 
     async fn branch_pull_request(
@@ -417,6 +463,7 @@ pub(super) struct Check {
     name: Option<String>,
     context: Option<String>,
     workflow_name: Option<String>,
+    pub(super) description: Option<String>,
     status: Option<String>,
     conclusion: Option<String>,
     state: Option<String>,
@@ -488,7 +535,18 @@ impl Check {
         }
     }
 
-    fn workflow(&self) -> &str {
+    /// GraphQL's `checkSuite { workflowRun { event runNumber workflow { id } } }`: the workflow
+    /// and event it runs for, and which run it is.
+    pub(super) fn run(&self) -> Option<(&str, &str, u64)> {
+        let run = self.check_suite.as_ref()?.get("workflowRun")?;
+        Some((
+            run.pointer("/workflow/id")?.as_str()?,
+            run.get("event")?.as_str()?,
+            run.get("runNumber")?.as_u64()?,
+        ))
+    }
+
+    pub(super) fn workflow(&self) -> &str {
         self.workflow_name
             .as_deref()
             .or_else(|| {
@@ -502,7 +560,7 @@ impl Check {
 }
 
 /// Re-runs repeat a check, so only the newest of each workflow + name counts (`dedupeChecks`).
-pub(super) fn newest_checks(checks: &[Check]) -> Vec<&Check> {
+pub(super) fn newest_checks<'a>(checks: impl IntoIterator<Item = &'a Check>) -> Vec<&'a Check> {
     let mut newest: Vec<(&str, &str, &Check)> = vec![];
     for check in checks {
         let Some(name) = check.label() else { continue };
@@ -542,7 +600,7 @@ fn rollup(checks: &[Check]) -> Option<ChecksState> {
         .then_some(ChecksState::Passing)
 }
 
-fn state_of(text: &str) -> Option<PullRequestState> {
+pub(super) fn state_of(text: &str) -> Option<PullRequestState> {
     match text.trim().to_uppercase().as_str() {
         "OPEN" => Some(PullRequestState::Open),
         "CLOSED" => Some(PullRequestState::Closed),
@@ -711,6 +769,7 @@ mod tests {
             name: Some(name.into()),
             context: None,
             workflow_name: Some("CI".into()),
+            description: None,
             status: Some(status.into()),
             conclusion: Some(conclusion.into()),
             state: None,
@@ -768,6 +827,7 @@ mod tests {
             name: None,
             context: Some("ci/legacy".into()),
             workflow_name: None,
+            description: None,
             status: None,
             conclusion: None,
             state: Some("FAILURE".into()),

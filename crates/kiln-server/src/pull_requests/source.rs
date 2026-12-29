@@ -13,6 +13,7 @@ use kiln_protocol::orchestration::{
     ChecksState, Mergeability, PullRequestActor, PullRequestKey, PullRequestSnapshot,
     PullRequestState, ReviewDecision,
 };
+use kiln_protocol::pull_request::PullRequestFacts;
 
 /// What the host said about one pull request (T3's `PullRequestSummary`, minus what threads do
 /// not keep).
@@ -253,6 +254,15 @@ pub trait SourceControl: Debug + Send + Sync + 'static {
         _key: &PullRequestKey,
         _url: &str,
     ) -> Result<WatchDetail, SourceError> {
+        Err(SourceError::UnknownProvider)
+    }
+
+    /// Reads a pull request's details and the newest result of each check on its head.
+    async fn pull_request_facts(
+        &self,
+        _cwd: &Path,
+        _key: &PullRequestKey,
+    ) -> Result<PullRequestFacts, SourceError> {
         Err(SourceError::UnknownProvider)
     }
 

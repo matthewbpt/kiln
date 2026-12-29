@@ -20,6 +20,7 @@ use kiln_protocol::orchestration::{
 use kiln_protocol::time::Timestamp;
 use tokio::sync::{Notify, watch};
 
+use super::reads::PullRequestReads;
 use super::source::{PullRequestSummary, SourceControl, SourceError};
 use crate::orchestrator::Orchestrator;
 
@@ -70,6 +71,7 @@ struct Pause {
 pub(super) struct Inner {
     pub(super) orchestrator: Orchestrator,
     pub(super) source: Arc<dyn SourceControl>,
+    reads: PullRequestReads,
     state: Mutex<State>,
     pub(super) wake: Notify,
 }
@@ -128,6 +130,7 @@ impl PullRequestSync {
         PullRequestSync {
             inner: Arc::new(Inner {
                 orchestrator,
+                reads: PullRequestReads::new(source.clone()),
                 source,
                 state: Mutex::new(State::default()),
                 wake: Notify::new(),
@@ -159,6 +162,11 @@ impl PullRequestSync {
     /// The source this service reads through.
     pub fn source(&self) -> &Arc<dyn SourceControl> {
         &self.inner.source
+    }
+
+    /// What clients read of single pull requests, cached.
+    pub fn reads(&self) -> &PullRequestReads {
+        &self.inner.reads
     }
 
     fn is_due(state: &State, group: &Group, entries: &[Entry], now_ms: i64) -> bool {
@@ -434,6 +442,8 @@ impl PullRequestSync {
             }
         }
         let key = entry.link.key();
+        // Clients that see the new snapshot read the pull request again.
+        self.inner.reads.invalidate(&key);
         self.inner
             .orchestrator
             .dispatch(Command::ThreadPullRequestLinkSync {

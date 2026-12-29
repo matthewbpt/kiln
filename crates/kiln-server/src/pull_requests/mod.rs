@@ -11,8 +11,10 @@ mod created;
 mod discovery;
 pub mod fake;
 mod gh;
+mod gh_facts;
 mod gh_issues;
 mod gh_watch;
+mod reads;
 mod rpc;
 mod source;
 mod sync;
@@ -21,9 +23,11 @@ mod watch_calls;
 
 pub use created::{Closes, CreatedPullRequest, pull_requests_closed_by, pull_requests_created_by};
 pub use fake::{
-    FakeSourceControl, IssueWrite, issue_read as fake_issue_read, summary as fake_summary,
+    FakeSourceControl, IssueWrite, facts as fake_facts, issue_read as fake_issue_read,
+    summary as fake_summary,
 };
 pub use gh::GhCli;
+pub use reads::PullRequestReads;
 pub(crate) use rpc::register;
 pub use source::{
     Availability, BranchPullRequest, CreatedIssue, IssueQuery, IssueRead, IssueTarget, NewIssue,
