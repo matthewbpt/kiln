@@ -53,7 +53,7 @@ fn on(instance: &str) -> ModelSelection {
 
 fn draft(environment: &str, instance: &str) -> AppState {
     let mut s = world();
-    s.start_draft(DraftTarget::NoProject(EnvironmentId::new(environment)));
+    s.draft_for(DraftTarget::NoProject(EnvironmentId::new(environment)));
     s.set_composer_model(on(instance));
     s
 }
@@ -99,7 +99,7 @@ fn opened(environment: &str) -> (AppState, ThreadId) {
     }));
     let id = ThreadId::new("t");
     s.apply(Update::ThreadUpserted(shell(&id, "p")));
-    s.select(&id);
+    s.go_to(&id);
     (s, id)
 }
 
@@ -150,7 +150,7 @@ fn world_with_codex() -> AppState {
 fn a_new_thread_starts_as_its_providers_default_until_the_user_picks() {
     let mut s = world_with_codex();
     s.set_default_surface("claudeAgent", Surface::Terminal);
-    s.start_draft(DraftTarget::NoProject(EnvironmentId::new("kiln")));
+    s.draft_for(DraftTarget::NoProject(EnvironmentId::new("kiln")));
     // It follows the provider, whichever of its instances is picked.
     for (instance, surface) in [
         ("codex", Surface::Chat),
@@ -273,7 +273,7 @@ fn the_server_is_asked_once_what_an_opened_thread_runs_in() {
     });
     assert!(s.shows_terminal(&id));
     // It never changes, so opening the thread again asks nothing.
-    s.select(&id);
+    s.go_to(&id);
     assert_eq!(surface_reads(&mut s), 0);
 }
 
@@ -289,7 +289,7 @@ fn a_failed_question_is_asked_again_when_the_thread_is_opened_or_its_machine_is_
     assert_eq!(surface_reads(&mut s), 1);
     fail(&mut s);
     assert_eq!(surface_reads(&mut s), 0, "not in a loop");
-    s.select(&id);
+    s.go_to(&id);
     assert_eq!(surface_reads(&mut s), 1);
     fail(&mut s);
     s.apply(Update::EnvironmentUpserted(Environment {
@@ -398,7 +398,7 @@ fn an_archived_threads_cli_is_not_offered_to_be_resumed() {
     });
     let exited = ProgramStatus::Exited { failed: false };
     assert!(s.can_resume_cli(&id, exited));
-    s.archive_thread(&id);
+    s.archive(&id);
     assert!(!s.can_resume_cli(&id, exited));
 }
 

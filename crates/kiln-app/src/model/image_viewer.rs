@@ -53,7 +53,7 @@ impl AppState {
 
     /// Opens the `position`th image of a message of the open thread.
     pub fn open_image(&mut self, message: &ItemId, position: usize) {
-        let Some(thread) = self.selected.clone() else {
+        let Some(thread) = self.selected().cloned() else {
             return;
         };
         if position < self.message_images(&thread, message).len() {
@@ -88,7 +88,7 @@ impl AppState {
     /// no longer exists in the selected thread.
     pub fn image_view(&self) -> Option<ImageView> {
         let open = self.image_viewer.as_ref()?;
-        if self.selected.as_ref() != Some(&open.thread) {
+        if self.selected() != Some(&open.thread) {
             return None;
         }
         let images = self.message_images(&open.thread, &open.message);

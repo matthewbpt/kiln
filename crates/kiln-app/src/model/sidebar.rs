@@ -605,7 +605,7 @@ impl AppState {
             rows
         } else {
             rows.into_iter()
-                .filter(|r| self.selected.as_ref() == Some(&r.thread.id))
+                .filter(|r| self.selected() == Some(&r.thread.id))
                 .collect()
         };
         SidebarShelf {
@@ -639,7 +639,12 @@ impl AppState {
     /// a thread looking unread. (T3's tracker follows the shell's own timestamps for the same
     /// reason.)
     pub fn pending_visit(&mut self, now: DateTime<Utc>) -> Option<Command> {
-        let Some(id) = self.selected.clone() else {
+        self.visit(now, None)
+    }
+
+    /// [`Self::pending_visit`], with the search the thread was just opened from.
+    pub(super) fn visit(&mut self, now: DateTime<Utc>, pick: Option<String>) -> Option<Command> {
+        let Some(id) = self.selected().cloned() else {
             self.visit_opened = None;
             return None;
         };
@@ -661,11 +666,7 @@ impl AppState {
             shell.activity.last_visited_at = Some(visited_at);
         }
         self.visit_opened = Some(id.clone());
-        let search_query = if opened {
-            self.take_pick_for(&id)
-        } else {
-            None
-        };
+        let search_query = pick.filter(|_| opened);
         Some(Command::VisitThread {
             thread_id: id,
             visited_at,
@@ -699,7 +700,7 @@ impl AppState {
 
     /// T3's `thread.settle` key: settles the open thread, or brings it back when it is settled.
     pub fn toggle_selected_settled(&self) -> Option<Command> {
-        let id = self.selected.as_ref()?;
+        let id = self.selected()?;
         let settled = self.threads.get(id)?.activity.settled;
         if !settled && !self.can_settle(id) {
             return None;

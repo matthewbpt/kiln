@@ -3,6 +3,9 @@
 //! name becomes the title, a folder that already is a project opens that project instead, and
 //! the new project is opened with a fresh thread once the server reports it.
 
+use chrono::{DateTime, Utc};
+
+use super::selection::{Cause, Destination, OpenDraft, SelectionOutcome};
 use super::sidebar::project_group_key;
 use super::{
     AppState, Command, ConnectionState, DraftTarget, EnvironmentId, EnvironmentKind, Project,
@@ -16,12 +19,9 @@ use super::{
 #[derive(Debug, PartialEq)]
 pub enum AddProject {
     /// The folder already is a project here: its latest thread is selected, or a new-thread
-    /// draft is open when it has none (`command` loads the draft's refs). Adding an archived
-    /// project's folder brings the project back: send `unarchive` first.
-    Existing {
-        unarchive: Option<Command>,
-        command: Option<Command>,
-    },
+    /// draft is open when it has none. Adding an archived project's folder brings the project
+    /// back. The selection outcome holds the commands for both.
+    Existing,
     /// Send this command. The project opens (with a new-thread draft) once the server reports it.
     Creating(Command),
 }
@@ -57,6 +57,19 @@ impl AppState {
         &mut self,
         environment_id: &EnvironmentId,
         raw_path: &str,
+        now: DateTime<Utc>,
+    ) -> (Result<AddProject, String>, SelectionOutcome) {
+        let mut outcome = SelectionOutcome::default();
+        let added = self.add_project_folder(environment_id, raw_path, now, &mut outcome);
+        (added, outcome)
+    }
+
+    fn add_project_folder(
+        &mut self,
+        environment_id: &EnvironmentId,
+        raw_path: &str,
+        now: DateTime<Utc>,
+        outcome: &mut SelectionOutcome,
     ) -> Result<AddProject, String> {
         let Some(environment) = self.environments.iter().find(|e| &e.id == environment_id) else {
             return Err("The selected environment is not connected.".into());
@@ -92,16 +105,18 @@ impl AppState {
             } else {
                 None
             };
-            let command = match latest {
+            *outcome = match latest {
                 Some(thread) => {
                     self.expand_project_group(&project_id);
-                    self.selected = Some(thread);
-                    self.stash_draft();
-                    None
+                    let to = Destination::of(Some(thread), now);
+                    self.move_selection(to, OpenDraft::SetAside, Cause::User)
                 }
                 None => self.start_draft(DraftTarget::Project(project_id)),
             };
-            return Ok(AddProject::Existing { unarchive, command });
+            if let Some(unarchive) = unarchive {
+                outcome.commands.insert(0, unarchive);
+            }
+            return Ok(AddProject::Existing);
         }
 
         let project_id = ProjectId::new(uuid::Uuid::new_v4().to_string());

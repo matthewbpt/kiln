@@ -225,7 +225,7 @@ mod tests {
             }
         );
         assert!(s.pending_revert().is_none());
-        s.select(&thread);
+        s.go_to(&thread);
         assert_eq!(s.draft(), "fix the build");
     }
 
@@ -233,7 +233,7 @@ mod tests {
     fn the_message_goes_after_what_is_already_typed() {
         let (thread, message) = ids();
         let mut s = state(true, None, point(true));
-        s.select(&thread);
+        s.go_to(&thread);
         s.set_draft("also run the tests");
         s.begin_revert(&thread, &message);
         s.confirm_revert(false).unwrap();
@@ -271,7 +271,7 @@ mod tests {
         s.begin_revert(&thread, &message);
         s.cancel_revert();
         assert!(s.pending_revert().is_none());
-        s.select(&thread);
+        s.go_to(&thread);
         assert_eq!(s.draft(), "");
     }
 }

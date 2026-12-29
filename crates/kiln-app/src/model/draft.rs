@@ -16,12 +16,14 @@ mod worktrees;
 pub use worktrees::{WorktreeChoice, WorktreePicker, WorktreeSelection};
 
 use super::projects::comparable;
+use super::selection::{Cause, Destination, OpenDraft, SelectionOutcome};
 use super::sidebar::project_group_key;
 use super::{
     AppState, Command, ConnectionState, DefaultWorkspace, Environment, EnvironmentId,
     EnvironmentKind, ItemId, ModelSelection, Project, ProjectId, RuntimeMode, Surface, ThreadId,
     ThreadShell, palette,
 };
+use chrono::{DateTime, Utc};
 
 /// Where a draft's thread will live.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -503,26 +505,14 @@ impl AppState {
     ///
     /// An unsent draft for the same project (or repository, on any machine) comes back as it was
     /// left; a draft left empty is not kept.
-    pub fn start_draft(&mut self, target: DraftTarget) -> Option<Command> {
-        let (environment_id, project_id) = match target {
-            DraftTarget::Project(id) => {
-                let project = self.project(&id)?;
-                if self.is_scratch(project) {
-                    (project.environment_id.clone(), None)
-                } else {
-                    (project.environment_id.clone(), Some(id))
-                }
-            }
-            DraftTarget::NoProject(environment) => {
-                self.environment(&environment)
-                    .filter(|e| e.scratch_root.is_some())?;
-                (environment, None)
-            }
+    pub fn start_draft(&mut self, target: DraftTarget) -> SelectionOutcome {
+        let Some((environment_id, project_id)) = self.draft_destination(target) else {
+            return SelectionOutcome::default();
         };
         let key = self.draft_key(&environment_id, project_id.as_ref());
         if self.new_draft.as_ref().map(|d| self.key_of(d)) == Some(key.clone()) {
             // Already on it.
-            return self.refs_command();
+            return SelectionOutcome::sending(self.refs_command());
         }
         self.stash_draft();
         if let Some(mut draft) = self.stashed_drafts.remove(&key)
@@ -531,19 +521,20 @@ impl AppState {
             if let Some(project) = &draft.project_id {
                 self.expand_project_group(project);
             }
-            self.selected = None;
+            let mut outcome = self.leave_for_draft();
             draft.recheck_worktree = draft.existing_worktree.is_some();
             if draft.recheck_worktree {
                 draft.refs_pending.push((String::new(), 0));
             }
             self.new_draft = Some(draft);
-            return self.refs_command();
+            outcome.commands.extend(self.refs_command());
+            return outcome;
         }
         let (model, runtime_mode) = self.initial_selection(project_id.as_ref(), &environment_id);
         if let Some(project) = &project_id {
             self.expand_project_group(project);
         }
-        self.selected = None;
+        let mut outcome = self.leave_for_draft();
         let project = project_id.as_ref().and_then(|id| self.project(id));
         let workspace = project.map_or(WorkspaceMode::CurrentCheckout, |p| {
             self.default_workspace(p)
@@ -581,7 +572,36 @@ impl AppState {
         if !allowed && let Some(draft) = &mut self.new_draft {
             draft.workspace = WorkspaceMode::CurrentCheckout;
         }
-        self.refs_command()
+        outcome.commands.extend(self.refs_command());
+        outcome
+    }
+
+    /// The machine and project a draft for `target` would be on, if it can start one.
+    fn draft_destination(&self, target: DraftTarget) -> Option<(EnvironmentId, Option<ProjectId>)> {
+        Some(match target {
+            DraftTarget::Project(id) => {
+                let project = self.project(&id)?;
+                if self.is_scratch(project) {
+                    (project.environment_id.clone(), None)
+                } else {
+                    (project.environment_id.clone(), Some(id))
+                }
+            }
+            DraftTarget::NoProject(environment) => {
+                self.environment(&environment)
+                    .filter(|e| e.scratch_root.is_some())?;
+                (environment, None)
+            }
+        })
+    }
+
+    /// Leaves the open thread for a draft about to be put up.
+    fn leave_for_draft(&mut self) -> SelectionOutcome {
+        let mut outcome =
+            self.move_selection(Destination::Nothing, OpenDraft::SetAside, Cause::User);
+        // Another draft even with no thread left.
+        outcome.composer_retargeted = true;
+        outcome
     }
 
     /// The key an unsent draft is kept under: its repository (or project), or "No project" on
@@ -663,10 +683,7 @@ impl AppState {
         project: Option<&ProjectId>,
         environment: &EnvironmentId,
     ) -> (ModelSelection, RuntimeMode) {
-        let inherited = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.composer_selection(id));
+        let inherited = self.selected().and_then(|id| self.composer_selection(id));
         let remembered = project
             .and_then(|p| self.last_model.get(p))
             .or(self.default_model.as_ref())
@@ -728,27 +745,17 @@ impl AppState {
 
     /// Moves the draft to the same repository on another machine, keeping the message, its
     /// attachments, the runtime mode and a workspace the user picked.
-    pub fn set_draft_machine(&mut self, environment_id: &EnvironmentId) -> Option<Command> {
-        let draft = self.new_draft.as_ref()?;
-        if &draft.environment_id == environment_id {
-            return None;
-        }
-        let target = match &draft.project_id {
-            Some(_) => {
-                let machine = self
-                    .draft_machines()
-                    .into_iter()
-                    .find(|m| &m.environment_id == environment_id)?;
-                let project = self.project_groups().into_iter().flatten().find(|p| {
-                    &p.environment_id == environment_id
-                        && Some(&p.workspace_root) == machine.path.as_ref()
-                })?;
-                DraftTarget::Project(project.id.clone())
-            }
-            None => DraftTarget::NoProject(environment_id.clone()),
+    pub fn set_draft_machine(&mut self, environment_id: &EnvironmentId) -> SelectionOutcome {
+        let Some(target) = self.target_on_machine(environment_id) else {
+            return SelectionOutcome::default();
         };
-        let mut moved = self.new_draft.take()?;
-        let command = self.start_draft(target);
+        // Taken out first, so that nothing is set aside.
+        let Some(mut moved) = self.new_draft.take() else {
+            return SelectionOutcome::default();
+        };
+        let mut outcome = self.start_draft(target);
+        // The same message goes on: its text, caret and focus stay as they are.
+        outcome.composer_retargeted = false;
         if let Some(draft) = &mut self.new_draft {
             draft.text = std::mem::take(&mut moved.text);
             draft.branch_name = std::mem::take(&mut moved.branch_name);
@@ -769,7 +776,29 @@ impl AppState {
                 draft.workspace_explicit = true;
             }
         }
-        command
+        outcome
+    }
+
+    /// The open draft's target on another machine, if there is one.
+    fn target_on_machine(&self, environment_id: &EnvironmentId) -> Option<DraftTarget> {
+        let draft = self.new_draft.as_ref()?;
+        if &draft.environment_id == environment_id {
+            return None;
+        }
+        Some(match &draft.project_id {
+            Some(_) => {
+                let machine = self
+                    .draft_machines()
+                    .into_iter()
+                    .find(|m| &m.environment_id == environment_id)?;
+                let project = self.project_groups().into_iter().flatten().find(|p| {
+                    &p.environment_id == environment_id
+                        && Some(&p.workspace_root) == machine.path.as_ref()
+                })?;
+                DraftTarget::Project(project.id.clone())
+            }
+            None => DraftTarget::NoProject(environment_id.clone()),
+        })
     }
 
     /// The project's most recently used worktree: where "Previous worktree" goes.
@@ -1219,16 +1248,20 @@ impl AppState {
     }
 
     /// The server reported `shell`: when it is the thread the draft launched, open it.
-    pub(super) fn finish_launch(&mut self, shell: &ThreadShell) -> Option<ThreadId> {
+    pub(super) fn finish_launch(
+        &mut self,
+        shell: &ThreadShell,
+        now: DateTime<Utc>,
+    ) -> Option<SelectionOutcome> {
         self.forget_launched_stash(shell);
         let launching = self.new_draft.as_ref()?.launching.as_ref()?;
         if *launching != shell.id {
             return None;
         }
-        self.new_draft = None;
         self.expand_project_group(&shell.project_id);
-        self.selected = Some(shell.id.clone());
-        Some(shell.id.clone())
+        let to = Destination::of(Some(shell.id.clone()), now);
+        // Discarded, not set aside: a launching draft would count as worth keeping.
+        Some(self.move_selection(to, OpenDraft::Discard, Cause::User))
     }
 
     /// The server reported `shell`: a set-aside draft that launched it is done with.

@@ -73,8 +73,7 @@ fn referenced(text: &str) -> Vec<String> {
 impl AppState {
     /// What the selected thread's draft quotes.
     pub fn composer_excerpts(&self) -> &[Excerpt] {
-        self.selected
-            .as_ref()
+        self.selected()
             .and_then(|id| self.composer_excerpts.get(id))
             .map_or(&[], Vec::as_slice)
     }
@@ -83,7 +82,7 @@ impl AppState {
     /// machine, nor a subagent its provider runs, nor one that runs in the terminal.
     pub fn has_message_field(&self) -> bool {
         self.new_draft.is_none()
-            && self.selected.as_ref().is_some_and(|id| {
+            && self.selected().is_some_and(|id| {
                 !self.is_linked(id) && self.subagent_bar(id).is_none() && !self.runs_in_terminal(id)
             })
     }
@@ -93,17 +92,14 @@ impl AppState {
     /// is plain text, so an excerpt could not ride along with it.
     pub fn can_add_to_message(&self) -> bool {
         self.new_draft.is_none()
-            && self
-                .selected
-                .as_ref()
-                .is_some_and(|id| !self.runs_in_terminal(id))
+            && self.selected().is_some_and(|id| !self.runs_in_terminal(id))
             && self.pending_question().is_none()
     }
 
     /// Stores `excerpt` in the selected thread's draft and returns the link to put in its text.
     /// `None` when [`Self::can_add_to_message`] says no.
     pub fn add_excerpt(&mut self, thread: &ThreadId, excerpt: Excerpt) -> Option<String> {
-        if self.selected.as_ref() != Some(thread) || !self.can_add_to_message() {
+        if self.selected() != Some(thread) || !self.can_add_to_message() {
             return None;
         }
         let reference = excerpt.reference();

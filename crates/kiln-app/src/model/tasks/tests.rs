@@ -322,8 +322,8 @@ fn a_new_snapshot_forgets_the_tasks_of_threads_that_are_gone() {
 #[test]
 fn archiving_a_task_you_are_in_leaves_you_on_the_thread_that_started_it() {
     let mut s = world(vec![thread("p", "app"), child("c", "app", "p")]);
-    s.select(&ThreadId::new("c"));
-    s.archive_thread(&ThreadId::new("c"));
+    s.go_to(&ThreadId::new("c"));
+    s.archive(&ThreadId::new("c"));
     assert_eq!(s.selected(), Some(&ThreadId::new("p")));
 }
 
@@ -341,7 +341,7 @@ fn opening_a_project_again_opens_its_latest_listed_thread_not_a_task() {
     let mut newer_task = child("c", "app", "p");
     newer_task.updated_at = t(50);
     let mut s = world(vec![thread("p", "app"), newer_task]);
-    s.add_project(&EnvironmentId::new("mac"), "/src/app")
+    s.add_folder(&EnvironmentId::new("mac"), "/src/app")
         .unwrap();
     assert_eq!(s.selected(), Some(&ThreadId::new("p")));
 }
@@ -394,7 +394,7 @@ fn a_task_on_a_machine_this_client_is_not_connected_to_opens_as_a_read_through_t
 
     // It can be selected like a thread: a child of the one that delegated it, never listed, and
     // the task's row is still the only one for it.
-    s.select(&id);
+    s.go_to(&id);
     assert_eq!(s.selected(), Some(&id));
     let shell = s.thread(&id).unwrap();
     assert_eq!(shell.title, "Run the benchmarks");
@@ -585,7 +585,7 @@ fn earlier_turns_load_one_page_at_a_time() {
 fn a_new_snapshot_keeps_the_reads_and_losing_the_machine_drops_them() {
     let mut s = world(vec![thread("p", "app")]);
     let id = opened_read(&mut s);
-    s.select(&id);
+    s.go_to(&id);
     s.apply(Update::Snapshot(Snapshot {
         environments: s.environments().to_vec(),
         projects: vec![project("app", "mac")],
@@ -913,4 +913,20 @@ fn counts_leave_out_linked_reads() {
     });
     // The read is a working subagent shell of `p`, yet not one of its tasks.
     assert_eq!(assert_counts_match(&s, "p"), counts(0, 0));
+}
+
+#[test]
+fn going_to_a_linked_thread_and_back_reports_the_first_thread_as_opened_again() {
+    let mut s = world(vec![thread("p", "app")]);
+    let row = remote_task("r1", "yoga", "far-thread");
+    load(&mut s, "p", vec![row.clone()]);
+    let Some(RemoteOpening::Linked(id)) = open_remote(&mut s, "p", &row) else {
+        panic!("read over the link");
+    };
+    assert!(s.visit_of(&ThreadId::new("p"), t(1)).is_some());
+    assert_eq!(s.visit_of(&id, t(2)), None);
+    assert!(matches!(
+        s.visit_of(&ThreadId::new("p"), t(3)),
+        Some(Command::VisitThread { opened: true, .. })
+    ));
 }

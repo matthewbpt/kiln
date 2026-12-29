@@ -1035,6 +1035,104 @@ fn the_palette_lists_messages_that_match_and_opens_the_thread_on_one(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn a_snapshot_without_the_open_thread_shows_the_next_threads_own_draft(cx: &mut TestAppContext) {
+    let (window, workspace, _, _, pushed) = open_with_hooks(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        workspace
+            .read(cx)
+            .composer_focus_handle(cx)
+            .focus(window, cx);
+        window.input("for the old thread", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, _, cx| {
+        assert_eq!(workspace.read(cx).composer_value(cx), "for the old thread");
+    })
+    .unwrap();
+    let mut snapshot = demo_snapshot(Utc::now());
+    snapshot.threads.retain(|t| t.id.as_str() != "t-sidebar");
+    let tx = pushed.borrow().clone().unwrap();
+    tx.try_send(Update::Snapshot(snapshot)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let workspace = workspace.read(cx);
+        assert_ne!(
+            workspace.state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
+        assert_eq!(workspace.composer_value(cx), "");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn next_thread_reports_the_visit_and_points_the_backend_at_it(cx: &mut TestAppContext) {
+    let (window, workspace, _, selections, _) = open_with_hooks(cx);
+    VISITS.with(|v| v.borrow_mut().clear());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("secondary-alt-down", cx);
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let next = workspace.read(cx).state().selected().cloned().unwrap();
+        assert_ne!(next, ThreadId::new("t-sidebar"), "moved on");
+        assert_eq!(selections.borrow().last(), Some(&Some(next.clone())));
+        let visited = VISITS.with(|v| {
+            v.borrow().iter().any(|c| {
+                matches!(c, Command::VisitThread { thread_id, opened: true, .. } if *thread_id == next)
+            })
+        });
+        assert!(visited);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_palette_asks_before_archiving_when_the_setting_is_on(cx: &mut TestAppContext) {
+    let (window, workspace, commands) = open(cx);
+    let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| f(window, cx))
+            .unwrap();
+    };
+    step(cx, &|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.edit_workspaces(
+                |state| {
+                    let mut confirmations = state.confirmations();
+                    confirmations.thread_archive = true;
+                    state.set_confirmations(confirmations);
+                },
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        window.press("secondary-k", cx);
+        window.render_frame(cx);
+        window.input("archive thread:", cx);
+    });
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+    });
+    step(cx, &|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("confirm-accept").is_some(), "asked first");
+        assert!(commands.borrow().is_empty());
+        window.click("confirm-accept", cx);
+    });
+    assert_eq!(
+        commands.borrow().clone(),
+        vec![Command::ArchiveThread {
+            thread_id: ThreadId::new("t-sidebar")
+        }]
+    );
+}
+
+#[gpui_kit::test]
 fn the_palette_archives_the_selected_thread(cx: &mut TestAppContext) {
     let (window, workspace, commands) = open(cx);
     let step = |cx: &mut TestAppContext, f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {

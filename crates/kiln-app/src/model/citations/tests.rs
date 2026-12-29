@@ -11,7 +11,7 @@ const THERE: &str = "t-relay";
 fn state() -> AppState {
     let mut s = AppState::default();
     s.apply(Update::Snapshot(crate::demo::demo_snapshot(Utc::now())));
-    s.select(&ThreadId::new(HERE));
+    s.go_to(&ThreadId::new(HERE));
     load(&mut s, HERE, vec![reply("m-here", "Use a **mutex** here.")]);
     s
 }
@@ -110,7 +110,7 @@ fn only_responses_of_a_thread_with_a_composer_can_be_cited() {
     );
     assert!(s.can_cite());
     let project = s.selected_thread().unwrap().project_id.clone();
-    s.start_draft(crate::model::draft::DraftTarget::Project(project));
+    s.draft_for(crate::model::draft::DraftTarget::Project(project));
     assert!(!s.can_cite());
 }
 
@@ -118,7 +118,7 @@ fn only_responses_of_a_thread_with_a_composer_can_be_cited() {
 fn a_quote_opens_its_response_in_another_thread_once_it_has_loaded() {
     let mut s = state();
     let quote = citation(&environment(&s, THERE), THERE, "m-late");
-    s.open_citation(&quote);
+    s.open_quote(&quote);
     assert_eq!(s.selected(), Some(&ThreadId::new(THERE)));
     // What was held of the thread does not have it; the read under way may.
     assert_eq!(s.step_citation(), CitationStep::Wait);
@@ -139,7 +139,7 @@ fn a_response_already_held_is_shown_at_once_and_again_after_its_thread_is_read()
     let mut s = state();
     let quote = citation(&environment(&s, THERE), THERE, "m-1");
     load(&mut s, THERE, vec![reply("m-1", "a")]);
-    s.open_citation(&quote);
+    s.open_quote(&quote);
     let show = CitationStep::Show {
         item: 0,
         citation: quote,
@@ -165,7 +165,7 @@ fn a_response_on_a_machine_that_is_offline_says_so_unless_it_is_held() {
         ..s.environment_of(&ThreadId::new(THERE)).unwrap().clone()
     };
     s.apply(Update::EnvironmentUpserted(offline));
-    s.open_citation(&citation(&here, THERE, "m-late"));
+    s.open_quote(&citation(&here, THERE, "m-late"));
     s.step_citation();
     assert_eq!(
         s.citation_notice().unwrap().title,
@@ -181,7 +181,7 @@ fn a_missing_response_or_thread_leaves_the_saved_quote() {
         citation(&here, HERE, "m-gone"),
         citation(&here, "t-gone", "m-here"),
     ] {
-        s.open_citation(&quote);
+        s.open_quote(&quote);
         assert_eq!(s.step_citation(), CitationStep::Wait);
         let notice = s.citation_notice().unwrap();
         assert_eq!(notice.title, "The cited response is unavailable");
@@ -195,11 +195,11 @@ fn a_missing_response_or_thread_leaves_the_saved_quote() {
 #[test]
 fn going_elsewhere_ends_the_search_for_a_response() {
     let mut s = state();
-    s.open_citation(&citation(&environment(&s, THERE), THERE, "m-late"));
-    s.select(&ThreadId::new(HERE));
+    s.open_quote(&citation(&environment(&s, THERE), THERE, "m-late"));
+    s.go_to(&ThreadId::new(HERE));
     assert_eq!(s.step_citation(), CitationStep::Wait);
     load(&mut s, THERE, vec![reply("m-late", "b")]);
-    s.select(&ThreadId::new(THERE));
+    s.go_to(&ThreadId::new(THERE));
     assert_eq!(s.step_citation(), CitationStep::Wait);
 }
 
@@ -216,7 +216,7 @@ fn read(history: LinkedHistory, more_history: bool) -> LinkedRead {
 /// Opens a quote of a thread only a linked environment has.
 fn open_linked(s: &mut AppState) -> (ThreadId, AssistantCitation) {
     let quote = citation("env-far", "t-far", "m-old");
-    s.open_citation(&quote);
+    s.open_quote(&quote);
     let id = s.selected().unwrap().clone();
     assert!(s.is_linked(&id));
     assert_eq!(s.step_citation(), CitationStep::Wait, "nothing read yet");
