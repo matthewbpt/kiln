@@ -541,7 +541,7 @@ async fn a_server_that_does_not_stop_is_reported() {
     let _ends = StopsServer(home.path());
     let host = start(options(home.path(), false)).await;
     let server = holder(home.path()).unwrap() as i32;
-    pause(server).await;
+    pause(server);
 
     let stopped = within("the wait", host.stop_server_within(Duration::from_secs(1))).await;
 
@@ -578,7 +578,7 @@ async fn the_window_hears_what_runs_and_once_the_server_has_stopped() {
     };
     assert_eq!(work().await, Some(Default::default()));
     let server = holder(home.path()).unwrap() as i32;
-    pause(server).await;
+    pause(server);
     let unknown = work().await;
     // SAFETY: a plain syscall, on the process this test started.
     unsafe { libc::kill(server, libc::SIGCONT) };
