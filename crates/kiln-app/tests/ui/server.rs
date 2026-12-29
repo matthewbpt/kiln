@@ -29,7 +29,6 @@ fn running() -> NetworkAccess {
                 build: Some(kiln_build::Build::this().clone()),
                 started_at: Some(Utc::now() - chrono::Duration::minutes(125)),
             }),
-            can_start: true,
             log: Some("/k/my logs/server.log".into()),
             ..LocalServer::default()
         },

@@ -122,14 +122,12 @@ impl NetworkAccess {
                 when_idle: None,
             });
         }
-        let restart = self.started_by_app && self.server.can_start;
+        let restart = self.started_by_app;
         if other.age == Age::Newer {
             say("Update the app, or have the server run the app's older build.");
         }
         say(if restart {
             "Restarting the server replaces it with this app's own."
-        } else if self.started_by_app {
-            "To replace it, run `kiln-server stop` and open Kiln again."
         } else {
             "To replace it, stop it where you started it, or with `kiln-server stop`. Then start \
              the `kiln-server` that came with this app, or open Kiln again."
@@ -176,7 +174,7 @@ impl NetworkAccess {
 
     /// The server doesn't run, and the app can start it.
     pub fn can_start_server(&self) -> bool {
-        self.hosting == Hosting::Stopped && self.server.can_start && self.server.action.is_none()
+        self.hosting == Hosting::Stopped && self.server.action.is_none()
     }
 
     /// The button that starts the server again.
@@ -297,7 +295,6 @@ mod tests {
             devices_error: None,
             tailscale: None,
             server: LocalServer {
-                can_start: true,
                 other_build: Some(OtherBuild {
                     age,
                     cuts_off: CutsOff::Work(Work::default()),

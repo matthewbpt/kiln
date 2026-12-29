@@ -72,11 +72,11 @@ impl Workspace {
             .children(self.render_server_problem(&tokens, cx))
             .children(self.render_replacement_notice(&tokens, cx))
             .children(self.render_build_notice(
-                [
-                    "server-build-notice",
-                    "server-build-restart",
-                    "server-build-when-idle",
-                ],
+                super::server::BuildNoticeIds {
+                    text: "server-build-notice",
+                    restart: "server-build-restart",
+                    when_idle: "server-build-when-idle",
+                },
                 &tokens,
                 cx,
             ));

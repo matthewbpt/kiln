@@ -19,6 +19,7 @@ use kiln_client::supervisor::BackoffPolicy;
 use kiln_protocol::auth::AuthScope;
 use kiln_server::auth::{PairingOptions, issue_pairing_credential};
 use kiln_server::{App, RunningServer, ServerOptions};
+use separate::within;
 
 /// Tests never take the app's real port: each server listens on a free one. It stops with the app.
 fn local_options(home: &std::path::Path) -> LaunchOptions {
@@ -53,13 +54,6 @@ async fn next<T>(
     tokio::time::timeout(Duration::from_secs(20), wait)
         .await
         .expect("timed out waiting for an update")
-}
-
-/// `step`, failing the test with its name if it takes over 30 seconds instead of hanging the run.
-async fn within<T>(step: &str, work: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(30), work)
-        .await
-        .unwrap_or_else(|_| panic!("timed out: {step}"))
 }
 
 fn connected(update: &Update, label: &str) -> Option<Environment> {

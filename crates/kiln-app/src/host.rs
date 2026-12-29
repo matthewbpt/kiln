@@ -26,6 +26,7 @@ use kiln_server::network::{NetworkChange, NetworkState};
 use kiln_server::{environment, runtime_state, stop};
 use tokio::sync::watch;
 
+pub use crate::model::network::Hosting;
 use crate::model::network::{LocalServer, ServerAction};
 use crate::network::{self, DesktopSettings, Endpoint, Exposure, PortProbe};
 
@@ -40,16 +41,6 @@ pub struct TailnetDevice {
     pub hostname: String,
     /// What the device is doing (`None`: off).
     pub status: Option<kiln_tailnet::Status>,
-}
-
-/// How this machine's server is run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Hosting {
-    /// By a process of the same home, which this app uses: the server an app started
-    /// ([`HostStatus::started_by_app`]), or the user's own `kiln-server serve`.
-    Attached,
-    /// Not running; see [`HostStatus::notice`].
-    Stopped,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -180,10 +171,7 @@ impl ServerControl {
             endpoints: Vec::new(),
             switching: false,
             tailscale: tailscale_state,
-            server: LocalServer {
-                can_start: true,
-                ..LocalServer::default()
-            },
+            server: LocalServer::default(),
         };
         // One that this app starts gets the flag at its start.
         let found = matches!(settled, Settled::Attached(_));

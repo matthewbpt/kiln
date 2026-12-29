@@ -23,22 +23,12 @@ use kiln_client::supervisor::{self, BackoffPolicy};
 use kiln_client::terminal::{LaunchOptions as Shell, TerminalRef};
 use kiln_server::auth::{PairingOptions, issue_pairing_credential};
 use kiln_server::{App, ServerOptions, detached, home_lock, runtime_state};
-use separate::StopsServer;
-
-async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(60), wait)
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
-}
+use separate::{StopsServer, status_where, within, without_providers};
 
 /// No provider: this is about the server alone. Its login shell is a plain `/bin/sh` with the
 /// home's own profile.
 fn options(home: &Path) -> LaunchOptions {
-    let off = serde_json::json!({"enabled": false});
-    let settings = serde_json::json!({"providers": {
-        "claudeAgent": off, "codex": off, "antigravity": off, "vibe": off,
-    }});
-    std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+    without_providers(home);
     let env = [
         ("HOME", home.as_os_str()),
         ("SHELL", "/bin/sh".as_ref()),
@@ -56,18 +46,6 @@ async fn open(home: &Path) -> (Launch, Arc<ServerControl>) {
     let app = within("the launch", opened).await.unwrap();
     let host = app.host.clone().unwrap();
     (app, host)
-}
-
-async fn status_where(
-    host: &ServerControl,
-    what: &str,
-    accept: impl FnMut(&HostStatus) -> bool,
-) -> HostStatus {
-    let mut changes = host.watch();
-    within(what, changes.wait_for(accept))
-        .await
-        .unwrap()
-        .clone()
 }
 
 fn pid(status: &HostStatus) -> u32 {

@@ -131,21 +131,19 @@ fn init_logging() {
 }
 
 /// Exits on SIGINT, SIGTERM or SIGHUP, after stopping the server if that is to stop with the app.
-/// Send it the server once it has started; a signal that arrives earlier waits for that.
+/// Send it the server, if there is one, once the app has started; a signal that arrives earlier
+/// waits for that.
 fn stop_on_signal(
     runtime: &tokio::runtime::Runtime,
-) -> tokio::sync::watch::Sender<Option<Option<Arc<ServerControl>>>> {
-    let (server, started) = tokio::sync::watch::channel(None::<Option<Arc<ServerControl>>>);
+) -> tokio::sync::oneshot::Sender<Option<Arc<ServerControl>>> {
+    let (server, started) = tokio::sync::oneshot::channel::<Option<Arc<ServerControl>>>();
     let _guard = runtime.enter();
     match StopSignals::listen() {
         Ok(mut stop) => {
             runtime.spawn(async move {
                 let code = 128 + stop.next().await;
                 let stopped = async {
-                    let mut started = started;
-                    let server = started.wait_for(Option::is_some).await;
-                    let server = server.ok().and_then(|server| server.clone().flatten());
-                    if let Some(server) = server {
+                    if let Ok(Some(server)) = started.await {
                         server.shutdown().await;
                     }
                 };
@@ -226,7 +224,7 @@ fn main() {
     };
 
     let server = launched.as_ref().and_then(|launched| launched.host.clone());
-    let _ = server_to_stop.send(Some(server.clone()));
+    let _ = server_to_stop.send(server.clone());
 
     gpui_kit::application()
         .with_assets(kiln_app::assets::AppAssets)

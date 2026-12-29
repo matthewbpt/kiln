@@ -16,6 +16,38 @@ use crate::model::network::{NetworkAccess, ServerAction};
 use crate::model::server::{TERMINALS, WhenIdle, confirmation, uptime};
 use crate::theme::{ActiveTokens as _, Tokens};
 
+/// The elements of the notice about a server from another build, which the sidebar and Settings
+/// both show.
+pub(super) struct BuildNoticeIds {
+    pub text: &'static str,
+    /// The button that restarts now.
+    pub restart: &'static str,
+    /// The button for when nothing runs.
+    pub when_idle: &'static str,
+}
+
+/// A small card that says `text`, for buttons to be added to.
+fn notice_card(id: &'static str, role: Role, text: SharedString) -> Div {
+    div()
+        .flex_none()
+        .my_2()
+        .p_2()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap_2()
+        .rounded_md()
+        .text_xs()
+        .child(
+            div()
+                .id(id)
+                .test_support()
+                .role(role)
+                .aria_label(text.clone())
+                .child(text),
+        )
+}
+
 impl Workspace {
     fn control_server(&mut self, action: ServerAction) {
         self.backend.execute(Command::ControlServer {
@@ -75,25 +107,9 @@ impl Workspace {
             .flatten();
         let buttons = start.is_some() || log.is_some();
         Some(
-            div()
-                .flex_none()
-                .my_2()
-                .p_2()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .rounded_md()
-                .text_xs()
+            notice_card("server-problem", Role::Alert, reason.into())
                 .bg(tokens.warning_surface)
                 .text_color(tokens.warning_foreground)
-                .child(
-                    div()
-                        .id("server-problem")
-                        .test_support()
-                        .role(Role::Alert)
-                        .aria_label(reason.clone())
-                        .child(reason),
-                )
                 .when(buttons, |d| {
                     d.child(div().flex().gap_2().children(start).children(log))
                 }),
@@ -108,26 +124,9 @@ impl Workspace {
     ) -> Option<impl IntoElement + use<>> {
         let (pid, text) = self.state.network_access()?.replacement_notice()?;
         (self.replacement_seen != Some(pid)).then(|| {
-            div()
-                .flex_none()
-                .my_2()
-                .p_2()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap_2()
-                .rounded_md()
+            notice_card("server-replaced", Role::Status, text.into())
                 .border_1()
                 .border_color(tokens.border)
-                .text_xs()
-                .child(
-                    div()
-                        .id("server-replaced")
-                        .test_support()
-                        .role(Role::Status)
-                        .aria_label(text)
-                        .child(text),
-                )
                 .child(
                     Button::new("server-replaced-dismiss")
                         .outline()
@@ -142,17 +141,15 @@ impl Workspace {
         })
     }
 
-    /// That the server is from an older or newer build than this app, and the way out. `ids`: for
-    /// the text, the button that restarts now, and the one for when nothing runs.
+    /// That the server is from an older or newer build than this app, and the way out.
     pub(super) fn render_build_notice(
         &self,
-        ids: [&'static str; 3],
+        ids: BuildNoticeIds,
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let network = self.state.network_access()?;
         let notice = network.build_notice()?;
-        let text = SharedString::from(notice.text);
         let busy = network.server.action.is_some();
         let when_idle = notice.when_idle.map(|when_idle| {
             let (label, name, wait) = match when_idle {
@@ -167,7 +164,7 @@ impl Workspace {
                     false,
                 ),
             };
-            Button::new(ids[2])
+            Button::new(ids.when_idle)
                 .outline()
                 .small()
                 .label(label)
@@ -178,28 +175,11 @@ impl Workspace {
                 }))
         });
         Some(
-            div()
-                .flex_none()
-                .my_2()
-                .p_2()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap_2()
-                .rounded_md()
-                .text_xs()
+            notice_card(ids.text, Role::Status, notice.text.into())
                 .bg(tokens.warning_surface)
                 .text_color(tokens.warning_foreground)
-                .child(
-                    div()
-                        .id(ids[0])
-                        .test_support()
-                        .role(Role::Status)
-                        .aria_label(text.clone())
-                        .child(text),
-                )
                 .when(notice.restart, |d| {
-                    let now = Button::new(ids[1])
+                    let now = Button::new(ids.restart)
                         .primary()
                         .small()
                         .label("Restart now")
@@ -337,11 +317,11 @@ impl Workspace {
                     }),
             )
             .children(self.render_build_notice(
-                [
-                    "settings-server-build-notice",
-                    "settings-server-build-restart",
-                    "settings-server-build-when-idle",
-                ],
+                BuildNoticeIds {
+                    text: "settings-server-build-notice",
+                    restart: "settings-server-build-restart",
+                    when_idle: "settings-server-build-when-idle",
+                },
                 &tokens,
                 cx,
             ))

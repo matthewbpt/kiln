@@ -8,13 +8,7 @@ use std::time::Duration;
 
 use kiln_app::host::{HostOptions, Hosting, ServerControl};
 use kiln_server::{App, ServerOptions};
-use separate::StopsServer;
-
-async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(20), wait)
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
-}
+use separate::{StopsServer, within};
 
 fn host_options(home: &std::path::Path) -> HostOptions {
     HostOptions {

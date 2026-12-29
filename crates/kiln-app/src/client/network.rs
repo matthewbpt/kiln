@@ -13,9 +13,9 @@ use kiln_protocol::auth::{
 use kiln_server::control::Work;
 
 use super::{ClientBackend, Shared};
-use crate::host::{self, HostStatus, ServerControl};
+use crate::host::{HostStatus, ServerControl};
 use crate::model::network::{
-    Address, AddressKind, BuiltInTailscale, Hosting, NetworkAccess, PairedDevice, PendingPairing,
+    Address, AddressKind, BuiltInTailscale, NetworkAccess, PairedDevice, PendingPairing,
     ServerAction, TailnetState,
 };
 use crate::model::{Command, CreatedPairing, Update};
@@ -67,10 +67,7 @@ fn pending(link: &AuthPairingLink) -> PendingPairing {
 pub fn view(status: &HostStatus, access: Option<&AccessState>) -> NetworkAccess {
     let snapshot = access.and_then(|access| access.snapshot.as_ref());
     NetworkAccess {
-        hosting: match status.hosting {
-            host::Hosting::Attached => Hosting::Attached,
-            host::Hosting::Stopped => Hosting::Stopped,
-        },
+        hosting: status.hosting,
         started_by_app: status.started_by_app,
         stops_on_quit: status.stops_on_quit,
         port: status.port,

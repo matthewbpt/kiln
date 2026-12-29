@@ -163,7 +163,6 @@ impl ServerControl {
         let older = |other: &OtherBuild| other.age == Age::Older;
         if !status.server.other_build.as_ref().is_some_and(older)
             || !status.started_by_app
-            || !status.server.can_start
             // Said in the notice already.
             || status.server.cant_restart.is_some()
         {

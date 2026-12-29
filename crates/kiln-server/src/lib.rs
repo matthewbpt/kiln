@@ -886,11 +886,6 @@ impl RunningServer {
         self.network.set_tailscale(options).await
     }
 
-    /// Network access and built-in Tailscale, for whoever may switch them.
-    pub fn network(&self) -> Arc<network::Network> {
-        self.network.clone()
-    }
-
     /// The tailnet device's state, now and as it changes (`None`: off).
     pub fn tailnet_status(&self) -> watch::Receiver<Option<kiln_tailnet::Status>> {
         self.state.tailnet_status.subscribe()

@@ -16,21 +16,11 @@ use kiln_server::control::{self, Request};
 use kiln_server::{App, RunningServer, ServerOptions, detached, home_lock};
 use kiln_tailnet::Status;
 use kiln_tailnet::fake::FakeLauncher;
-use separate::StopsServer;
-
-async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(60), wait)
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
-}
+use separate::{StopsServer, status_where, within, without_providers};
 
 /// No provider: this is about the server alone.
 fn options(home: &Path, stop_on_quit: bool) -> HostOptions {
-    let off = serde_json::json!({"enabled": false});
-    let settings = serde_json::json!({"providers": {
-        "claudeAgent": off, "codex": off, "antigravity": off, "vibe": off,
-    }});
-    std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
+    without_providers(home);
     HostOptions {
         home: home.to_path_buf(),
         port: 0,
@@ -217,18 +207,6 @@ async fn stopped(home: &Path) {
         }
     })
     .await;
-}
-
-async fn status_where(
-    host: &ServerControl,
-    what: &str,
-    accept: impl FnMut(&HostStatus) -> bool,
-) -> HostStatus {
-    let mut changes = host.watch();
-    within(what, changes.wait_for(accept))
-        .await
-        .unwrap()
-        .clone()
 }
 
 #[tokio::test]

@@ -5,11 +5,13 @@ use chrono::{DateTime, Utc};
 use kiln_build::Build;
 use kiln_server::control::Work;
 
-/// How this computer's server runs.
+/// How this computer's server is run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hosting {
-    /// By a process of its own, which the app uses.
+    /// By a process of the app's home, which the app uses: the server an app started
+    /// ([`NetworkAccess::started_by_app`]), or the user's own `kiln-server serve`.
     Attached,
+    /// Not running; see [`NetworkAccess::notice`].
     Stopped,
 }
 
@@ -124,8 +126,6 @@ pub struct LocalServer {
     pub action: Option<ServerAction>,
     /// It ended without being stopped; [`NetworkAccess::notice`] says how.
     pub crashed: bool,
-    /// The app can start one, as a process of its own.
-    pub can_start: bool,
     /// The server that runs is not of this app's build.
     pub other_build: Option<OtherBuild>,
     /// Why this app's own server could not take over from the one that runs.
@@ -155,7 +155,6 @@ impl LocalServer {
     pub fn next(&self) -> LocalServer {
         LocalServer {
             action: self.action,
-            can_start: self.can_start,
             ..LocalServer::default()
         }
     }
@@ -260,11 +259,7 @@ impl NetworkAccess {
     /// Network access can be switched here only when this app, or an earlier one, started the
     /// server.
     pub fn can_toggle(&self) -> bool {
-        self.controllable() && !self.switching
-    }
-
-    fn controllable(&self) -> bool {
-        self.can_stop()
+        self.can_stop() && !self.switching
     }
 
     /// Why network access can't be switched here, when it can't.
@@ -280,7 +275,7 @@ impl NetworkAccess {
     fn fixed(&self, by_the_user: &'static str) -> Option<&'static str> {
         match self.hosting {
             Hosting::Stopped => Some("Unavailable while the server is not running."),
-            _ if self.controllable() => None,
+            _ if self.can_stop() => None,
             _ => Some(by_the_user),
         }
     }

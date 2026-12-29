@@ -23,6 +23,7 @@ use kiln_protocol::auth::ClientDeviceType;
 use kiln_protocol::peer::{McpClientAccess, PairingPurpose};
 use kiln_server::auth::{PairingOptions, issue_pairing_credential};
 use kiln_server::{App, ServerOptions};
+use separate::within;
 
 /// One HTTP/1.1 request on a connection that stays open; the response head and body.
 async fn keep_alive_get(stream: &mut tokio::net::TcpStream) -> String {
@@ -36,12 +37,6 @@ async fn keep_alive_get(stream: &mut tokio::net::TcpStream) -> String {
         .await
         .unwrap();
     String::from_utf8_lossy(&buffer[..read]).into_owned()
-}
-
-async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(20), wait)
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
 }
 
 async fn next<T>(

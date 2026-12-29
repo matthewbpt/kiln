@@ -1,8 +1,8 @@
 //! Who can reach the running server: network access, and its own device on the tailnet (built-in
 //! Tailscale). Both can be switched while it runs, and the choice is saved for the next start.
 //!
-//! The desktop app asks for that, over the control socket ([`crate::control`]) or, with the server
-//! in its own process, directly. No RPC method does, so paired devices can't.
+//! The desktop app asks for that over the control socket ([`crate::control`]). No RPC method does,
+//! so paired devices can't.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

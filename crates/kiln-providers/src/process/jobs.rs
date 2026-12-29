@@ -38,14 +38,13 @@ impl Processes {
 }
 
 fn name(pid: i32) -> String {
-    let argument = || {
-        let first = os::arguments(pid)?.into_iter().next()?;
-        Some(String::from_utf8_lossy(&first).into_owned())
-    };
-    // Another user's program doesn't tell its path.
-    let program = os::executable(pid).or_else(argument).unwrap_or_default();
+    // As it was called: `sleep` may be one of the many names of a single program.
+    let called = os::arguments(pid)
+        .and_then(|arguments| arguments.into_iter().next())
+        .map(|first| String::from_utf8_lossy(&first).into_owned());
+    let program = called.or_else(|| os::executable(pid)).unwrap_or_default();
     match program.rsplit('/').next() {
-        Some(name) if !name.is_empty() => name.to_owned(),
+        Some(name) if !name.is_empty() => name.trim_start_matches('-').to_owned(),
         _ => "a background job".to_owned(),
     }
 }
