@@ -400,6 +400,34 @@ async fn a_settle_script_is_work_from_the_settlement_until_it_ends() {
     panic!("{:?}", work(&harness).await);
 }
 
+/// It keeps the script's output open, and the slot as long as a script may.
+#[tokio::test]
+async fn a_settle_script_that_has_ended_is_no_work_while_what_it_started_goes_on() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let worktree = add_worktree(repo.path(), "work");
+    let mut rpc = harness.rpc().await;
+    let command = "(echo started >> settled.marker; while [ -f \"$T3CODE_PROJECT_ROOT/hold\" ]; \
+                   do sleep 0.02; done) &";
+    let script = json!([{"id": "clean", "name": "Clean", "icon": "build",
+        "runOnWorktreeCreate": false, "runOnSettle": true, "command": command}]);
+    project(&mut rpc, repo.path(), script).await;
+    create_thread(&mut rpc, "t", Some(&worktree)).await;
+    std::fs::write(repo.path().join("hold"), "").unwrap();
+    settle(&mut rpc, "t", "settle-1").await;
+    until(|| runs_in(&worktree) == 1).await;
+
+    let idle = async {
+        while !work(&harness).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    let idle = tokio::time::timeout(Duration::from_secs(10), idle).await;
+    release(repo.path());
+    idle.expect("only what the script started still runs");
+}
+
 #[tokio::test]
 async fn t3_json_supplies_the_settle_script_when_the_project_has_none() {
     let fake = FakeProvider::new();

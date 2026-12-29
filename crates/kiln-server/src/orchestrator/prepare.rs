@@ -355,13 +355,16 @@ pub(super) async fn run_setup_script(
         let script = script.clone();
         let (root, worktree) = (root.to_path_buf(), worktree.to_path_buf());
         tokio::spawn(async move {
-            let _running = running;
             let context = ScriptContext {
                 project_root: &root,
                 worktree_path: Some(&worktree),
                 extra_env: Default::default(),
             };
-            if let Err(error) = kiln_git::scripts::run_project_script(&script, &context).await {
+            let run = match kiln_git::scripts::start_project_script(&script, &context) {
+                Ok(child) => kiln_git::scripts::wait_project_script(child, || drop(running)).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = run {
                 tracing::warn!(%error, "async setup script failed to run");
             }
         });

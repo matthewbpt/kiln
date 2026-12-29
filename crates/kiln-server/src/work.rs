@@ -73,7 +73,8 @@ impl Gate {
         self.hold(|state| &mut state.git_actions)
     }
 
-    /// To be held until a script of a project has ended that nobody waits for.
+    /// To be held until a script of a project has ended that nobody waits for. What it left
+    /// running doesn't count.
     pub fn script(&self) -> Option<Held> {
         self.hold(|state| &mut state.scripts)
     }

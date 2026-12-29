@@ -213,6 +213,22 @@ async fn a_watched_pull_request_is_no_work() {
     assert_eq!(work(&harness).await, left_running);
 }
 
+fn running_subagent(ctx: &TurnCtx) -> Step {
+    let subagent = NativeSubagent {
+        task_id: "agent-1".into(),
+        provider_turn_id: ctx.provider_turn_id.clone(),
+        owner_task_id: None,
+        title: Some("Long look".into()),
+        prompt: "Look for a long time".into(),
+        model: None,
+        status: ItemStatus::Running,
+        progress: None,
+        result: None,
+        ordinal: 1,
+    };
+    Step::Emit(ProviderEvent::SubagentUpdated { subagent })
+}
+
 /// The store still lists it then.
 #[tokio::test]
 async fn background_work_of_a_session_that_is_gone_is_no_work() {
@@ -222,22 +238,10 @@ async fn background_work_of_a_session_that_is_gone_is_no_work() {
     let mut rpc = harness.rpc().await;
     project(&mut rpc, repo.path()).await;
     fake.script(|ctx| {
-        let subagent = NativeSubagent {
-            task_id: "agent-1".into(),
-            provider_turn_id: ctx.provider_turn_id.clone(),
-            owner_task_id: None,
-            title: Some("Long look".into()),
-            prompt: "Look for a long time".into(),
-            model: None,
-            status: ItemStatus::Running,
-            progress: None,
-            result: None,
-            ordinal: 1,
-        };
         let command = background_task(BackgroundKind::Command, "shell-1");
         let agent = background_task(BackgroundKind::Subagent, "agent-1");
         let mut steps = leaves_running(ctx, &[command, agent]);
-        steps.insert(1, Step::Emit(ProviderEvent::SubagentUpdated { subagent }));
+        steps.insert(1, running_subagent(ctx));
         steps
     });
     rpc.ok("orchestration.launchThread", launch("c-1", "go"))
@@ -251,6 +255,164 @@ async fn background_work_of_a_session_that_is_gone_is_no_work() {
 
     fake.end_session(0);
     becomes(&harness, Work::default()).await;
+}
+
+/// Sends the thread its next message, and waits for that turn to end.
+async fn next_turn(rpc: &mut Rpc, thread: &str) {
+    let shown = json!({"threadId": thread});
+    let projection = rpc
+        .ok("orchestration.getThreadProjection", shown.clone())
+        .await;
+    let runs = projection["runs"].as_array().unwrap().len();
+    let id = format!("next-{runs}");
+    let message = json!({
+        "type": "message.dispatch", "commandId": id, "messageId": id, "threadId": thread,
+        "createdBy": "user", "creationSource": "web", "text": "And now?", "attachments": [],
+        "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+        "dispatchMode": {"type": "start_immediately"},
+    });
+    rpc.ok("orchestration.dispatchCommand", message).await;
+    let ended = async {
+        loop {
+            let now = rpc
+                .ok("orchestration.getThreadProjection", shown.clone())
+                .await;
+            if now["runs"][runs]["status"] == "completed" {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), ended)
+        .await
+        .expect("the next turn ends");
+}
+
+/// The background work the thread's clients are shown.
+fn listed(harness: &Harness, thread: &str) -> Vec<String> {
+    let shells = harness.server.orchestrator().store().shell_snapshot();
+    let shells = shells.unwrap().threads;
+    let shell = shells.into_iter().find(|shell| shell.id.as_str() == thread);
+    let tasks = shell.unwrap().pending_background_tasks.unwrap();
+    tasks.into_iter().map(|task| task.task_id).collect()
+}
+
+/// The session that the next message opens says nothing of it, only of what it runs itself.
+#[tokio::test]
+async fn background_work_of_a_session_that_is_gone_is_no_work_once_another_opens() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    fake.script(|ctx| {
+        let command = background_task(BackgroundKind::Command, "shell-1");
+        let agent = background_task(BackgroundKind::Subagent, "agent-1");
+        leaves_running(ctx, &[command, agent])
+    });
+    let launched = rpc
+        .ok("orchestration.launchThread", launch("c-1", "go"))
+        .await;
+    let thread = launched["threadId"].as_str().unwrap();
+    let left_running = Work {
+        turns: 1,
+        background_tasks: 1,
+        ..Work::default()
+    };
+    becomes(&harness, left_running).await;
+    fake.end_session(0);
+    becomes(&harness, Work::default()).await;
+
+    next_turn(&mut rpc, thread).await;
+    becomes(&harness, Work::default()).await;
+    assert_eq!(listed(&harness, thread), [""; 0]);
+
+    fake.script(|ctx| {
+        let monitor = background_task(BackgroundKind::Monitor, "monitor-1");
+        leaves_running(ctx, &[monitor])
+    });
+    next_turn(&mut rpc, thread).await;
+    let its_own = Work {
+        background_tasks: 1,
+        ..Work::default()
+    };
+    becomes(&harness, its_own).await;
+    fake.release("tasks");
+    becomes(&harness, Work::default()).await;
+}
+
+/// It had no time to say so: it was closed for the thread's new folder.
+#[tokio::test]
+async fn a_subagent_of_a_session_that_was_replaced_is_no_work() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    fake.script(|ctx| {
+        let agent = background_task(BackgroundKind::Subagent, "agent-1");
+        let mut steps = leaves_running(ctx, &[agent]);
+        steps.insert(1, running_subagent(ctx));
+        steps
+    });
+    let launched = rpc
+        .ok("orchestration.launchThread", launch("c-1", "go"))
+        .await;
+    let thread = launched["threadId"].as_str().unwrap();
+    let left_running = Work {
+        turns: 1,
+        ..Work::default()
+    };
+    becomes(&harness, left_running).await;
+
+    let folder = tempfile::tempdir().unwrap();
+    let elsewhere = json!({"type": "thread.metadata.update", "commandId": "move",
+        "threadId": thread, "worktreePath": folder.path()});
+    rpc.ok("orchestration.dispatchCommand", elsewhere).await;
+    next_turn(&mut rpc, thread).await;
+
+    assert_eq!(fake.opened().len(), 2);
+    becomes(&harness, Work::default()).await;
+}
+
+/// A watched pull request outlives the server, unlike what its agents ran.
+#[tokio::test]
+async fn background_work_from_before_a_restart_is_no_work_once_its_thread_goes_on() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    fake.script(|ctx| {
+        let command = background_task(BackgroundKind::Command, "shell-1");
+        leaves_running(ctx, &[command])
+    });
+    let launched = rpc
+        .ok("orchestration.launchThread", launch("c-1", "go"))
+        .await;
+    let thread = launched["threadId"].as_str().unwrap();
+    let left_running = Work {
+        background_tasks: 1,
+        ..Work::default()
+    };
+    becomes(&harness, left_running).await;
+    let watch = json!({
+        "type": "thread.pull-request.watch", "commandId": "watch", "threadId": thread,
+        "host": "github.com", "repository": "acme/app", "number": 7, "watching": true,
+        "link": {"url": "https://github.com/acme/app/pull/7", "source": "agent"},
+    });
+    rpc.ok("orchestration.dispatchCommand", watch).await;
+    let home = harness.stop().await;
+    let harness = Harness::start_fake_in(home, &fake).await;
+    let mut rpc = harness.rpc().await;
+    assert_eq!(work(&harness).await, Work::default());
+
+    next_turn(&mut rpc, thread).await;
+
+    becomes(&harness, Work::default()).await;
+    let watched = listed(&harness, thread);
+    assert_eq!(watched.len(), 1, "{watched:?}");
+    assert!(watched[0].starts_with("pull-request-watch:"), "{watched:?}");
 }
 
 fn commands(names: &[&str]) -> Work {
@@ -520,4 +682,37 @@ async fn an_open_cli_of_a_terminal_thread_is_work() {
 
     launch.tell("exit 0");
     becomes(&cli.harness, Work::default()).await;
+}
+
+/// A server for the agent to try things on, say. It keeps the script's output open.
+#[tokio::test]
+async fn a_setup_script_that_has_ended_is_no_work_while_what_it_started_goes_on() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    let folder = tempfile::tempdir().unwrap();
+    let running = folder.path().join("running");
+    // It ends with the folder.
+    let command = format!(
+        "(touch '{0}'; while [ -e '{0}' ]; do sleep 0.02; done) &",
+        running.display()
+    );
+    let update = json!({"type": "project.update", "commandId": "s", "projectId": "project-1",
+        "scripts": [{"id": "setup", "name": "Setup", "command": command, "icon": "play",
+                     "runOnWorktreeCreate": true, "async": true}]});
+    rpc.ok("projects.mutate", update).await;
+    rpc.ok("orchestration.launchThread", launch_in_a_worktree())
+        .await;
+    let started = async {
+        while !running.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), started)
+        .await
+        .expect("the script runs");
+
+    becomes(&harness, Work::default()).await;
 }

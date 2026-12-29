@@ -1155,6 +1155,15 @@ async fn session_for(
         .open_session(input)
         .await
         .map_err(|error| error.to_string())?;
+    // What the thread's last session still ran ended with it, often with nobody left to say so.
+    // Before this one is the thread's, and before it reports what it runs itself.
+    crate::effects::cancel_orphaned_subagents(orchestrator, vec![thread.id.clone()]).await;
+    let gone = ProviderInput::BackgroundTasksGone {
+        run_id: run.id.clone(),
+    };
+    if let Err(error) = orchestrator.ingest(&thread.id, gone).await {
+        tracing::warn!(thread = %thread.id, %error, "could not clear an ended session's background work");
+    }
     let mut mapper = EventMapper::new(
         thread.id.clone(),
         spec.driver.as_str().into(),

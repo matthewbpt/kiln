@@ -247,8 +247,7 @@ impl SettleScripts {
         let run = {
             let (thread_id, run_label) = (thread_id.clone(), run_label.clone());
             tokio::spawn(async move {
-                let _held = held;
-                match kiln_git::scripts::wait_project_script(child).await {
+                match kiln_git::scripts::wait_project_script(child, || drop(held)).await {
                     Ok(run) if run.exit_code == Some(0) => {}
                     Ok(run) => tracing::warn!(
                         thread = %thread_id, run_label, exit_code = ?run.exit_code,
