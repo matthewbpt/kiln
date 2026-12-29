@@ -34,6 +34,9 @@ pub enum Request {
     ChangeNetwork { change: NetworkChange },
     /// What stopping now would cut off.
     Work,
+    /// Stop if that cuts nothing off, and otherwise go on: answered with [`Reply::Busy`]. No work
+    /// starts between the look and the stop. Refused by a server that no app started.
+    StopIfIdle,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,6 +48,10 @@ pub enum Reply {
     },
     Network(NetworkState),
     Work(Work),
+    /// Not stopping, because of this work. Empty: something is only just starting.
+    Busy {
+        work: Work,
+    },
     /// Not done, and why.
     Refused {
         reason: String,
@@ -71,8 +78,16 @@ impl Work {
     }
 }
 
-/// Finds out for [`Request::Work`].
-pub(crate) type AskWork = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<Work>> + Send + Sync>;
+type Ask<T> = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<T>> + Send + Sync>;
+
+/// How the socket finds out about work.
+#[derive(Clone)]
+pub(crate) struct AskWork {
+    /// For [`Request::Work`].
+    pub current: Ask<Work>,
+    /// For [`Request::StopIfIdle`]: keeps work from starting and says `None`, or says what runs.
+    pub close_if_idle: Ask<Option<Work>>,
+}
 
 /// Tells whoever runs the server that it was asked to stop over the socket.
 #[derive(Debug, Clone)]
@@ -242,20 +257,27 @@ async fn answer(
                 Err(refused) => refused,
             },
             Ok(Request::ChangeNetwork { change }) => match ready(&mut network).await {
-                Ok(network) if !network.started_by_app() => Reply::Refused {
-                    reason: "This server was not started by the app.".to_owned(),
-                },
+                Ok(network) if !network.started_by_app() => not_the_apps(),
                 Ok(network) => match network.change(change.clone()).await {
                     Ok(state) => Reply::Network(state),
                     Err(reason) => Reply::Refused { reason },
                 },
                 Err(refused) => refused,
             },
-            Ok(Request::Work) => match work().await {
+            Ok(Request::Work) => match (work.current)().await {
                 Ok(work) => Reply::Work(work),
-                Err(error) => Reply::Refused {
-                    reason: format!("it could not tell what is running: {error:#}"),
+                Err(error) => cannot_tell(&error),
+            },
+            Ok(Request::StopIfIdle) => match ready(&mut network).await {
+                Ok(network) if !network.started_by_app() => not_the_apps(),
+                Ok(_) => match (work.close_if_idle)().await {
+                    Ok(None) => Reply::Stopping {
+                        pid: std::process::id(),
+                    },
+                    Ok(Some(work)) => Reply::Busy { work },
+                    Err(error) => cannot_tell(&error),
                 },
+                Err(refused) => refused,
             },
             Err(error) => Reply::Refused {
                 reason: format!("this server doesn't know the request: {error}"),
@@ -270,6 +292,18 @@ async fn answer(
         if written.is_err() {
             return;
         }
+    }
+}
+
+fn not_the_apps() -> Reply {
+    Reply::Refused {
+        reason: "This server was not started by the app.".to_owned(),
+    }
+}
+
+fn cannot_tell(error: &anyhow::Error) -> Reply {
+    Reply::Refused {
+        reason: format!("it could not tell what is running: {error:#}"),
     }
 }
 
@@ -350,7 +384,10 @@ mod tests {
     async fn ask(line: &str, owner: libc::uid_t) -> (Reply, bool) {
         let (client, server) = UnixStream::pair().unwrap();
         let (stop, asked) = watch::channel(false);
-        let work: AskWork = Arc::new(|| Box::pin(async { Ok(Work::default()) }));
+        let work = AskWork {
+            current: Arc::new(|| Box::pin(async { Ok(Work::default()) })),
+            close_if_idle: Arc::new(|| Box::pin(async { Ok(None) })),
+        };
         tokio::spawn(answer(server, owner, stop, work, watch::channel(None).1));
         let (reader, mut writer) = client.into_split();
         writer

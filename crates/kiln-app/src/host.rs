@@ -1,15 +1,13 @@
-//! The app's own server: started in-process on a stable port so the T3 mobile app and other
-//! machines can pair with it, or, when a server of the same home already runs (it holds the home's
-//! lock), used as it is, whatever port it is on.
+//! This computer's server, a process of its own ([`kiln_server::detached`]) that goes on when the app
+//! quits. It is on a stable port, so that the T3 mobile app and other machines can pair with it.
+//! When a server of the same home already runs (it holds the home's lock), that one is used,
+//! whatever port it is on.
 //!
-//! Like T3's desktop app it listens on loopback only until network access is switched on (saved in
-//! `desktop-settings.json`); switching moves the listener on the same port without restarting
+//! Like T3's desktop app's, it listens on loopback only until network access is switched on (saved
+//! in `desktop-settings.json`); switching moves the listener on the same port without restarting
 //! anything else. Built-in Tailscale (Kiln-only) is a second switch: the server also becomes its
-//! own device on the tailnet, again without a restart.
-//!
-//! With [`HostOptions::separate`] the server is a process of its own instead
-//! ([`kiln_server::detached`]), which goes on when the app quits. It is switched over its control
-//! socket ([`kiln_server::control`]) and saves the choices itself, as one in this process does.
+//! own device on the tailnet, again without a restart. Both are switched over the server's control
+//! socket ([`kiln_server::control`]), and the server saves the choices itself.
 
 mod lifecycle;
 
@@ -24,11 +22,11 @@ use kiln_build::Build;
 use kiln_server::control::{self, NetworkWatch, Reply, Request};
 use kiln_server::detached::{self, DetachedServer, StartOptions};
 use kiln_server::home_lock::{self, Holder, HomeInUse, HomeLock, LockError};
-use kiln_server::network::{NetworkChange, NetworkChanges, NetworkState};
-use kiln_server::{App, RunningServer, ServerOptions, environment, runtime_state, stop};
+use kiln_server::network::{NetworkChange, NetworkState};
+use kiln_server::{environment, runtime_state, stop};
 use tokio::sync::watch;
 
-use crate::model::network::{LocalServer, ServerProcess};
+use crate::model::network::LocalServer;
 use crate::network::{self, DesktopSettings, Endpoint, Exposure, PortProbe};
 
 /// Built-in Tailscale as the app shows it.
@@ -47,9 +45,7 @@ pub struct TailnetDevice {
 /// How this machine's server is run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hosting {
-    /// In this process.
-    Embedded,
-    /// By another process of the same home, which this app uses: the server an app started
+    /// By a process of the same home, which this app uses: the server an app started
     /// ([`HostStatus::started_by_app`]), or the user's own `kiln-server serve`.
     Attached,
     /// Not running; see [`HostStatus::notice`].
@@ -78,14 +74,9 @@ pub struct HostStatus {
 }
 
 impl HostStatus {
-    /// Network access and Tailscale can be switched here: the server is in this process, or is one
-    /// that an app started.
+    /// Network access and Tailscale can be switched here: an app started the server that runs.
     pub fn controllable(&self) -> bool {
-        match self.hosting {
-            Hosting::Embedded => true,
-            Hosting::Attached => self.started_by_app,
-            Hosting::Stopped => false,
-        }
+        self.hosting == Hosting::Attached && self.started_by_app
     }
 }
 
@@ -98,22 +89,7 @@ pub struct HostOptions {
     /// Overrides the saved exposure (not saved) until the server stops or it is switched. Ignored,
     /// with a notice, by a server that no app started.
     pub exposure: Option<Exposure>,
-    /// Where the session import looks for Claude Code and Codex transcripts (tests); `None`:
-    /// this computer's own.
-    pub session_env: Option<kiln_server::import::sessions::SessionEnv>,
-    /// What starts the tailnet device (tests); `None`: Tailscale built into this build.
-    pub tailnet_launcher: Option<Arc<dyn kiln_tailnet::Launcher>>,
-    /// Run the server as a process of its own. `None`: in this process.
-    pub separate: Option<SeparateServer>,
-}
-
-impl HostOptions {
-    /// The build of the server this app would start.
-    fn build(&self) -> &Build {
-        self.separate
-            .as_ref()
-            .map_or(Build::this(), |separate| &separate.build)
-    }
+    pub separate: SeparateServer,
 }
 
 /// How to start a server that outlives the app.
@@ -147,11 +123,9 @@ pub struct ServerControl {
     /// What the server was started with, to start it again.
     options: HostOptions,
     status: watch::Sender<HostStatus>,
-    /// Serializes switches and holds the in-process server.
-    running: tokio::sync::Mutex<Option<RunningServer>>,
-    /// The process this app started last, if the server is one.
+    /// The process this app started last, if it started any.
     started: std::sync::Mutex<Option<Arc<DetachedServer>>>,
-    /// Held while the server is started or stopped as a process of its own.
+    /// Held while the server is started or stopped.
     changing: tokio::sync::Mutex<()>,
     tailscale: std::sync::Mutex<Vec<std::net::Ipv4Addr>>,
     /// The newest [`NetworkState::revision`] shown.
@@ -175,47 +149,23 @@ impl ServerControl {
         let saved_tailscale = settings.tailscale();
         let hostname = saved_tailscale.effective_hostname();
         let tailscale_state = TailnetDevice {
-            available: kiln_tailnet::AVAILABLE || options.tailnet_launcher.is_some(),
+            available: kiln_tailnet::AVAILABLE,
             enabled: saved_tailscale.enabled,
             hostname: hostname.clone(),
             status: None,
-        };
-        let embedded = EmbeddedSetup {
-            session_env: options.session_env.clone(),
-            tailscale: saved_tailscale
-                .enabled
-                .then(|| kiln_server::TailscaleOptions::named(hostname)),
-            launcher: options.tailnet_launcher.clone(),
         };
         let tailscale = tokio::task::spawn_blocking(network::tailscale_addresses)
             .await
             .unwrap_or_default();
 
         let mut started = None;
-        let settled = loop {
-            if let Some(separate) = &options.separate {
-                let start = SeparateStart {
-                    options: &options,
-                    separate,
-                    exposure,
-                    environment_id: &environment_id,
-                    tailscale_hostname: embedded.tailscale.as_ref().map(|t| t.hostname.clone()),
-                };
-                break start.settle(&mut started).await;
-            }
-            let error = match settle(&options, exposure, &environment_id, &embedded).await {
-                Ok(settled) => break settled,
-                Err(error) => error,
-            };
-            let Some(in_use) = error.downcast_ref::<HomeInUse>() else {
-                break Settled::Stopped(format!("The server could not start: {error:#}"));
-            };
-            match find_holder(in_use.clone(), &environment_id).await {
-                Found::Server(port) => break Settled::Attached(port),
-                Found::Gone => {}
-                Found::Unreachable(reason) => break Settled::Stopped(reason),
-            }
+        let start = SeparateStart {
+            options: &options,
+            exposure,
+            environment_id: &environment_id,
+            tailscale_hostname: saved_tailscale.enabled.then_some(hostname),
         };
+        let settled = start.settle(&mut started).await;
 
         let mut status = HostStatus {
             hosting: Hosting::Stopped,
@@ -231,28 +181,13 @@ impl ServerControl {
             switching: false,
             tailscale: tailscale_state,
             server: LocalServer {
-                can_start: options.separate.is_some(),
+                can_start: true,
                 ..LocalServer::default()
             },
         };
-        let mut server = None;
         // One that this app starts gets the flag at its start.
         let found = matches!(settled, Settled::Attached(_));
-        match settled {
-            Settled::Embedded { running, notice } => {
-                status.hosting = Hosting::Embedded;
-                status.port = running.local_addr().port();
-                status.notice = notice;
-                status.server.process = Some(ServerProcess {
-                    pid: std::process::id(),
-                    version: Some(Build::this().version.clone()),
-                    build: Some(Build::this().clone()),
-                    started_at: Some(chrono::Utc::now()),
-                });
-                server = Some(*running);
-            }
-            settled => settled.show(&mut status, &options),
-        }
+        settled.show(&mut status, &options);
         let flag = options.exposure.filter(|_| found);
         if let (Some(exposure), false, Some(notice)) =
             (flag, status.started_by_app, &mut status.notice)
@@ -260,7 +195,7 @@ impl ServerControl {
             notice.push_str(&format!(" `{}` was ignored.", flag_name(exposure)));
         }
         let to_apply = flag.filter(|_| status.started_by_app);
-        let control = Self::finish(options, status, server, started, tailscale).await;
+        let control = Self::finish(options, status, started, tailscale).await;
         if let Some(exposure) = to_apply {
             let change = NetworkChange::Access {
                 exposure,
@@ -273,26 +208,23 @@ impl ServerControl {
                     .send_modify(|status| status.notice = Some(notice));
             }
         }
+        control.replace_older().await;
         Ok(control)
     }
 
     async fn finish(
         options: HostOptions,
         mut status: HostStatus,
-        server: Option<RunningServer>,
         started: Option<DetachedServer>,
         tailscale: Vec<std::net::Ipv4Addr>,
     ) -> Arc<ServerControl> {
         status.endpoints = endpoints(&status, &tailscale);
         let attached = status.hosting == Hosting::Attached;
-        let changes = server.as_ref().map(|server| server.network().watch());
         let (status, _) = watch::channel(status);
-        let separate = server.is_none();
         let control = Arc::new(ServerControl {
             home: options.home.clone(),
             options,
             status,
-            running: tokio::sync::Mutex::new(server),
             started: std::sync::Mutex::new(started.map(Arc::new)),
             changing: tokio::sync::Mutex::new(()),
             tailscale: std::sync::Mutex::new(tailscale),
@@ -301,20 +233,13 @@ impl ServerControl {
             follower: Default::default(),
         });
         let weak = Arc::downgrade(&control);
-        if let Some(changes) = changes {
-            let follow = follow_embedded(weak, changes);
-            control.follower.lock().unwrap().spawn(follow);
-        } else {
-            let watch = match attached {
-                true => control.watch_attached().await,
-                false => None,
-            };
-            let follow = follow_attached(weak, control.attached.clone(), watch);
-            control.follower.lock().unwrap().spawn(follow);
-        }
-        if separate {
-            tokio::spawn(lifecycle::follow(Arc::downgrade(&control)));
-        }
+        let watch = match attached {
+            true => control.watch_attached().await,
+            false => None,
+        };
+        let follow = follow_attached(weak.clone(), control.attached.clone(), watch);
+        control.follower.lock().unwrap().spawn(follow);
+        tokio::spawn(lifecycle::follow(weak));
         control
     }
 
@@ -327,16 +252,7 @@ impl ServerControl {
         self.status.subscribe()
     }
 
-    /// The RPC endpoint exists only when this app owns the running server.
-    pub async fn embedded_rpc(&self) -> Option<kiln_server::EmbeddedRpc> {
-        self.running
-            .lock()
-            .await
-            .as_ref()
-            .map(RunningServer::embedded_rpc)
-    }
-
-    /// The loopback address of the server (embedded or attached), when one runs.
+    /// The loopback address of the server, when one runs.
     pub fn loopback_addr(&self) -> Option<SocketAddr> {
         let status = self.status.borrow();
         (status.hosting != Hosting::Stopped)
@@ -387,13 +303,6 @@ impl ServerControl {
     async fn change_network(&self, change: NetworkChange) -> Result<(), String> {
         let status = self.status();
         let state = match status.hosting {
-            Hosting::Embedded => {
-                let server = self.running.lock().await;
-                let network = server.as_ref().map(RunningServer::network);
-                drop(server);
-                let network = network.ok_or("The server is not running.")?;
-                network.change(change).await?
-            }
             Hosting::Attached if status.started_by_app => {
                 match control::request(&self.home, &Request::ChangeNetwork { change }).await {
                     Ok(Reply::Network(state)) => state,
@@ -469,22 +378,7 @@ impl ServerControl {
         }
     }
 
-    /// Resolves when `kiln-server stop` asks the in-process server to stop; never for any other
-    /// server, which acts on that itself.
-    pub async fn stop_requested(&self) {
-        let requests = self
-            .running
-            .lock()
-            .await
-            .as_ref()
-            .map(RunningServer::stop_requests);
-        match requests {
-            Some(mut requests) => requests.requested().await,
-            None => std::future::pending().await,
-        }
-    }
-
-    /// Stops the server that an app started as a process of its own, and returns once it has
+    /// Stops the server that an app started, and returns once it has
     /// stopped. An error says why it goes on. The user's own `kiln-server` is never stopped.
     pub async fn stop_server(&self) -> Result<(), String> {
         self.stop_server_within(stop::PATIENCE).await
@@ -526,13 +420,8 @@ impl ServerControl {
         Ok(())
     }
 
-    /// Stops the in-process server (if any) and its providers, or the separate one that this app
-    /// started and is to stop. Any other goes on. A second call waits for the first.
+    /// Stops the server if this app started it and is to stop it. Any other goes on.
     pub async fn shutdown(&self) {
-        let mut running = self.running.lock().await;
-        if let Some(server) = running.take() {
-            server.shutdown().await;
-        }
         let started = self.started.lock().unwrap().clone();
         if let Some(started) = started
             && started.ends_with_starter()
@@ -594,14 +483,6 @@ fn attached_exposure(home: &std::path::Path, port: u16) -> Exposure {
     }
 }
 
-fn is_address_in_use(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse)
-    })
-}
-
 /// The addresses to show: the tailnet device's first (pairing links default to it), then the
 /// machine's own.
 fn endpoints(status: &HostStatus, tailscale: &[std::net::Ipv4Addr]) -> Vec<Endpoint> {
@@ -618,15 +499,6 @@ fn endpoints(status: &HostStatus, tailscale: &[std::net::Ipv4Addr]) -> Vec<Endpo
             tailscale,
         ))
         .collect()
-}
-
-async fn follow_embedded(control: Weak<ServerControl>, mut changes: NetworkChanges) {
-    while let Some(state) = changes.next().await {
-        let Some(control) = control.upgrade() else {
-            return;
-        };
-        control.show(state, false);
-    }
 }
 
 /// Goes on with the next server of the home when this one is gone, unless the app has stopped it.
@@ -663,12 +535,7 @@ async fn follow_attached(
 
 /// Where this machine's server turned out to run.
 enum Settled {
-    Embedded {
-        running: Box<RunningServer>,
-        /// Why it is not on the usual port.
-        notice: Option<String>,
-    },
-    /// Another process runs it, on this port.
+    /// It ran already, on this port.
     Attached(u16),
     /// The process that this app has just started, on this port.
     Separate {
@@ -681,11 +548,9 @@ enum Settled {
 }
 
 impl Settled {
-    /// Puts a server that is a process of its own, or none, into the status.
+    /// Puts the server, or that there is none, into the status.
     fn show(self, status: &mut HostStatus, options: &HostOptions) {
         match self {
-            // Shown by who holds it.
-            Settled::Embedded { .. } => {}
             Settled::Attached(port) => status.attach(options, port),
             Settled::Separate { port, notice } => {
                 status.attach(options, port);
@@ -705,49 +570,6 @@ impl Settled {
     }
 }
 
-/// Uses the server of this home on the usual port, or starts one: there, or on a free port when
-/// something else has it. Fails with [`HomeInUse`] when this home's server is somewhere else.
-async fn settle(
-    options: &HostOptions,
-    exposure: Exposure,
-    environment_id: &str,
-    embedded: &EmbeddedSetup,
-) -> anyhow::Result<Settled> {
-    let start = |port| start_embedded(&options.home, exposure, port, embedded);
-    let port = options.port;
-    let probe = match port {
-        0 => PortProbe::Free,
-        port => network::probe_port(port, environment_id).await,
-    };
-    match probe {
-        PortProbe::OurServer => return Ok(Settled::Attached(port)),
-        PortProbe::Occupied { what } => {
-            return Ok(Settled::Embedded {
-                running: Box::new(start(0).await?),
-                notice: Some(port_is_used(port, &what)),
-            });
-        }
-        PortProbe::Free => {}
-    }
-    let (running, notice) = match start(port).await {
-        Ok(running) => (running, None),
-        // A port taken between the probe and the bind: same fallback.
-        Err(error) if port != 0 && is_address_in_use(&error) => {
-            let running = start(0).await?;
-            let notice = format!(
-                "Port {port} is in use, so this app's server listens on port {} instead.",
-                running.local_addr().port()
-            );
-            (running, Some(notice))
-        }
-        Err(error) => return Err(error),
-    };
-    Ok(Settled::Embedded {
-        running: Box::new(running),
-        notice,
-    })
-}
-
 fn port_is_used(port: u16, what: &str) -> String {
     format!(
         "Port {port} is used by {what}, so this app's server listens on a free port instead. \
@@ -759,10 +581,9 @@ fn port_is_used(port: u16, what: &str) -> String {
 /// environment first, which alone may take most of a minute.
 const START_WAIT: Duration = Duration::from_secs(90);
 
-/// Finds this home's server, or starts one in a process of its own.
+/// Finds this home's server, or starts one.
 struct SeparateStart<'a> {
     options: &'a HostOptions,
-    separate: &'a SeparateServer,
     exposure: Exposure,
     environment_id: &'a str,
     tailscale_hostname: Option<String>,
@@ -775,7 +596,12 @@ impl SeparateStart<'_> {
         let mut lost_the_port = false;
         loop {
             match home_lock::in_use(&self.options.home) {
-                Ok(None) => {}
+                Ok(None) => {
+                    if let Some(port) = older_server(&self.options.home, self.environment_id).await
+                    {
+                        return Settled::Attached(port);
+                    }
+                }
                 Ok(Some(in_use)) => match find_holder(in_use, self.environment_id).await {
                     Found::Server(port) => return Settled::Attached(port),
                     Found::Gone => continue,
@@ -795,7 +621,7 @@ impl SeparateStart<'_> {
             let server = match self.start(port) {
                 Ok(server) => server,
                 Err(error) => {
-                    let program = self.separate.program.display();
+                    let program = self.options.separate.program.display();
                     return self.failed(&format!("{program}: {error}"));
                 }
             };
@@ -831,13 +657,13 @@ impl SeparateStart<'_> {
 
     fn start(&self, port: u16) -> std::io::Result<DetachedServer> {
         DetachedServer::start(&StartOptions {
-            program: self.separate.program.clone(),
+            program: self.options.separate.program.clone(),
             home: self.options.home.clone(),
             host: self.exposure.bind_host().into(),
             port,
             tailscale_hostname: self.tailscale_hostname.clone(),
-            env: self.separate.env.clone(),
-            ends_with_starter: self.separate.stop_on_quit,
+            env: self.options.separate.env.clone(),
+            ends_with_starter: self.options.separate.stop_on_quit,
         })
     }
 
@@ -864,6 +690,36 @@ impl SeparateStart<'_> {
             notice.push_str(&format!(" Its log is {}.", log.display()));
         }
         Settled::Stopped(notice)
+    }
+}
+
+/// What says that it serves `home` without holding its lock: a server from before there was one,
+/// such as the one inside an app of that time.
+fn without_a_lock(home: &std::path::Path) -> Option<Holder> {
+    runtime_state::read(home)
+        .filter(|state| state.build.is_none() && kiln_server::process_alive(state.pid))
+        .map(|state| Holder {
+            pid: state.pid,
+            port: Some(state.port),
+        })
+}
+
+/// How long such a server has to answer, when something listens where it says it does.
+const OLDER_WAIT: Duration = Duration::from_secs(5);
+
+/// The port of a server that runs without holding the home's lock. The process ID alone doesn't
+/// prove one: another process may have it by now.
+async fn older_server(home: &std::path::Path, environment_id: &str) -> Option<u16> {
+    let deadline = Instant::now() + OLDER_WAIT;
+    loop {
+        let port = without_a_lock(home)?.port?;
+        match network::probe_port(port, environment_id).await {
+            PortProbe::OurServer => return Some(port),
+            PortProbe::Occupied { .. } if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -914,30 +770,4 @@ async fn find_holder(mut in_use: HomeInUse, environment_id: &str) -> Found {
             _ => return Found::Gone,
         }
     }
-}
-
-/// What the in-process server starts with besides its address.
-struct EmbeddedSetup {
-    session_env: Option<kiln_server::import::sessions::SessionEnv>,
-    tailscale: Option<kiln_server::TailscaleOptions>,
-    launcher: Option<Arc<dyn kiln_tailnet::Launcher>>,
-}
-
-async fn start_embedded(
-    home: &std::path::Path,
-    exposure: Exposure,
-    port: u16,
-    embedded: &EmbeddedSetup,
-) -> anyhow::Result<RunningServer> {
-    let mut options = ServerOptions::new(home.to_path_buf());
-    options.session_env = embedded.session_env.clone();
-    options.tailscale = embedded.tailscale.clone();
-    if let Some(launcher) = &embedded.launcher {
-        options.tailnet_launcher = launcher.clone();
-    }
-    options.host = exposure.bind_host().into();
-    options.port = port;
-    let app = App::open(options)?;
-    let registry = app.default_registry();
-    app.serve(registry).await
 }

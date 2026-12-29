@@ -1,48 +1,34 @@
-//! Times what a user waits for, with the real server and client over each connection in turn.
+//! Times what a user waits for, with the real server and client.
 //!
-//! One server with a generated temporary home answers both connections, as in the app: the
-//! in-process client opens its session as `kiln-app`'s local connector does, the WebSocket one as
-//! for any other environment. A timing ends when the client's projection has the data, which is
-//! what the UI draws from; drawing is not included. Every run uses a new client, only one is
-//! connected at a time, and the connections take turns at going first.
+//! One server with a generated temporary home answers over WebSocket on loopback, as the app's does.
+//! A timing ends when the client's projection has the data, which is what the UI draws from; drawing
+//! is not included. Every run uses a new client, and only one is connected at a time.
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kiln_client::connection::{ConnectError, Connector, WsConnector, establish_session};
+use kiln_client::connection::WsConnector;
 use kiln_client::credentials::EnvironmentRecord;
 use kiln_client::environment::EnvironmentClient;
 use kiln_client::observable::Observable;
 use kiln_client::pairing::PairingTarget;
-use kiln_client::session::RpcSession;
 use kiln_client::shell::SyncStatus;
 use kiln_client::thread::ThreadState;
 use kiln_protocol::ids::ThreadId;
 use kiln_protocol::orchestration::{RunStatus, TurnItemBody};
-use kiln_protocol::server_config::ServerConfig;
 use kiln_providers::events::{ItemStatus, ProviderEvent, TurnItem, TurnItemKind, TurnStatus};
 use kiln_server::auth::{PairingOptions, issue_pairing_credential};
-use kiln_server::{App, EmbeddedRpc, RunningServer, ServerOptions};
+use kiln_server::{App, RunningServer, ServerOptions};
 use serde_json::json;
 
 use crate::fake_provider::{self, FakeProvider, Step, TurnCtx, assistant, terminal, turn_running};
 use crate::summary::Summary;
 use crate::support::{fast_policy, registry};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Connection {
-    InProcess,
-    WebSocket,
-}
-
-impl Connection {
-    pub const BOTH: [Connection; 2] = [Connection::InProcess, Connection::WebSocket];
-}
-
 /// How much data, and how often each case is timed.
 pub struct Sizes {
-    /// Timed runs of each case over each connection, after one that is not counted.
+    /// Timed runs of each case, after one that is not counted.
     pub runs: usize,
     /// Threads in the home, each with one finished turn, over [`PROJECTS`] projects.
     pub threads: usize,
@@ -76,25 +62,8 @@ const PATIENCE: Duration = Duration::from_secs(120);
 
 pub struct Case {
     pub name: String,
-    in_process: Vec<f64>,
-    web_socket: Vec<f64>,
-}
-
-impl Case {
     /// Milliseconds.
-    pub fn samples(&self, connection: Connection) -> &[f64] {
-        match connection {
-            Connection::InProcess => &self.in_process,
-            Connection::WebSocket => &self.web_socket,
-        }
-    }
-
-    fn samples_mut(&mut self, connection: Connection) -> &mut Vec<f64> {
-        match connection {
-            Connection::InProcess => &mut self.in_process,
-            Connection::WebSocket => &mut self.web_socket,
-        }
-    }
+    pub samples: Vec<f64>,
 }
 
 pub struct Report {
@@ -111,20 +80,14 @@ impl fmt::Display for Report {
         writeln!(
             f,
             "\nMilliseconds: median (min–max; 95th percentile).\n\n\
-             | Case | Samples | In-process | WebSocket | Median difference |\n|---|---|---|---|---|"
+             | Case | Samples | Time |\n|---|---|---|"
         )?;
         for case in &self.cases {
-            let [ours, socket] = Connection::BOTH.map(|c| Summary::of(case.samples(c)));
-            let cell =
-                |s: Summary| format!("{:.2} ({:.2}–{:.2}; {:.2})", s.median, s.min, s.max, s.p95);
+            let s = Summary::of(&case.samples);
             writeln!(
                 f,
-                "| {} | {} | {} | {} | {:+.2} |",
-                case.name,
-                ours.runs,
-                cell(ours),
-                cell(socket),
-                socket.median - ours.median,
+                "| {} | {} | {:.2} ({:.2}–{:.2}; {:.2}) |",
+                case.name, s.runs, s.median, s.min, s.max, s.p95
             )?;
         }
         Ok(())
@@ -139,7 +102,7 @@ pub async fn measure(sizes: &Sizes) -> Report {
     // A new server, as after launching the app: none of the generated turns' sessions are open.
     let bench = Bench::start(home.path(), &fake).await;
 
-    let client = bench.client(Connection::InProcess).await;
+    let client = bench.client().await;
     notes.push(format!(
         "{} threads in {PROJECTS} projects",
         client.shell().read().threads.len()
@@ -170,23 +133,19 @@ pub async fn measure(sizes: &Sizes) -> Report {
     notes.push(load("before timing"));
 
     let mut cases = vec![
-        timed(
-            sizes,
-            "Thread list, from connecting",
-            async |connection, _| {
-                let started = Instant::now();
-                let client = bench.client(connection).await;
-                let elapsed = ms(started.elapsed());
-                assert!(client.shell().read().threads.len() >= sizes.threads);
-                vec![elapsed]
-            },
-        )
+        timed(sizes, "Thread list, from connecting", async |_| {
+            let started = Instant::now();
+            let client = bench.client().await;
+            let elapsed = ms(started.elapsed());
+            assert!(client.shell().read().threads.len() >= sizes.threads);
+            vec![elapsed]
+        })
         .await,
     ];
     for (turns, thread) in &large {
         let name = format!("Open a thread of {} items", turns * sizes.items_per_turn);
-        let case = timed(sizes, &name, async |connection, _| {
-            let client = bench.client(connection).await;
+        let case = timed(sizes, &name, async |_| {
+            let client = bench.client().await;
             let started = Instant::now();
             let subscription = client.subscribe_thread(thread);
             until(subscription.state(), |s| s.status == SyncStatus::Live).await;
@@ -198,14 +157,12 @@ pub async fn measure(sizes: &Sizes) -> Report {
         });
         cases.push(case.await);
     }
-    let paced = timed(sizes, "Paced turn, delay of one update", async |c, run| {
-        bench.stream(sizes, c, &format!("paced-{run}"), true).await
+    let paced = timed(sizes, "Paced turn, delay of one update", async |run| {
+        bench.stream(sizes, &format!("paced-{run}"), true).await
     });
     cases.push(paced.await);
-    let unpaced = timed(sizes, "Unpaced turn, whole", async |c, run| {
-        bench
-            .stream(sizes, c, &format!("unpaced-{run}"), false)
-            .await
+    let unpaced = timed(sizes, "Unpaced turn, whole", async |run| {
+        bench.stream(sizes, &format!("unpaced-{run}"), false).await
     });
     cases.push(unpaced.await);
 
@@ -214,31 +171,19 @@ pub async fn measure(sizes: &Sizes) -> Report {
     Report { cases, notes }
 }
 
-/// Times `run` over both connections, alternating which goes first. The first pair of runs warms
-/// the caches and is not counted.
-async fn timed(
-    sizes: &Sizes,
-    name: &str,
-    run: impl AsyncFn(Connection, String) -> Vec<f64>,
-) -> Case {
+/// Times `run`. The first one warms the caches and is not counted.
+async fn timed(sizes: &Sizes, name: &str, run: impl AsyncFn(String) -> Vec<f64>) -> Case {
     let mut case = Case {
         name: name.to_owned(),
-        in_process: Vec::new(),
-        web_socket: Vec::new(),
+        samples: Vec::new(),
     };
     for round in 0..=sizes.runs {
-        let mut order = Connection::BOTH;
-        if round % 2 == 1 {
-            order.reverse();
+        let samples = run(round.to_string()).await;
+        if round > 0 {
+            case.samples.extend(samples);
         }
-        for connection in order {
-            let samples = run(connection, format!("{connection:?}-{round}")).await;
-            if round > 0 {
-                case.samples_mut(connection).extend(samples);
-            }
-            // Let the server see the client go before the next one comes.
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        // Let the server see the client go before the next one comes.
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     case
 }
@@ -273,14 +218,8 @@ impl Bench {
     }
 
     /// A new client whose thread list has loaded.
-    async fn client(&self, connection: Connection) -> EnvironmentClient {
-        let connector: Arc<dyn Connector> = match connection {
-            Connection::InProcess => Arc::new(InProcessConnector {
-                rpc: self.server.embedded_rpc(),
-                ws: WsConnector::default(),
-            }),
-            Connection::WebSocket => Arc::new(WsConnector::default()),
-        };
+    async fn client(&self) -> EnvironmentClient {
+        let connector = Arc::new(WsConnector::default());
         let client = EnvironmentClient::start(self.record.clone(), connector, fast_policy());
         until(client.shell(), |s| s.status == SyncStatus::Live).await;
         client
@@ -289,13 +228,7 @@ impl Bench {
     /// Streams one message into a new thread that the client has open. Paced: how long after the
     /// provider sent it each update was in the client's projection. Unpaced: how long the whole
     /// message took, sent as fast as the server takes it.
-    async fn stream(
-        &self,
-        sizes: &Sizes,
-        connection: Connection,
-        id: &str,
-        paced: bool,
-    ) -> Vec<f64> {
+    async fn stream(&self, sizes: &Sizes, id: &str, paced: bool) -> Vec<f64> {
         let updates = sizes.streamed_updates;
         // The gate each update waits at, first to last.
         let gates: Vec<String> = (1..=updates).map(|n| format!("{id}:{n}")).collect();
@@ -314,7 +247,7 @@ impl Bench {
                 steps
             }
         });
-        let client = self.client(connection).await;
+        let client = self.client().await;
         let thread = launch(&client, "project-0", id).await;
         let subscription = client.subscribe_thread(&thread);
         until(subscription.state(), |s| {
@@ -385,33 +318,6 @@ fn runs(state: &ThreadState, status: RunStatus) -> usize {
     runs.filter(|run| run.status == status).count()
 }
 
-/// Connects as `LocalConnector` in `kiln-app` does.
-struct InProcessConnector {
-    rpc: EmbeddedRpc,
-    ws: WsConnector,
-}
-
-#[async_trait::async_trait]
-impl Connector for InProcessConnector {
-    async fn connect(
-        &self,
-        record: &EnvironmentRecord,
-        config: &Observable<Option<ServerConfig>>,
-    ) -> Result<kiln_client::connection::Connection, ConnectError> {
-        self.ws.verify_environment(record).await?;
-        let (incoming, outgoing) = self
-            .rpc
-            .open(&record.token)
-            .map_err(|error| ConnectError::Network(error.to_string()))?;
-        establish_session(
-            RpcSession::start_embedded(incoming, outgoing),
-            &record.environment_id,
-            config,
-        )
-        .await
-    }
-}
-
 /// Fills `home` through the server's own commands. Returns the large threads by their turns.
 async fn generate(
     home: &std::path::Path,
@@ -419,7 +325,7 @@ async fn generate(
     sizes: &Sizes,
 ) -> Vec<(usize, ThreadId)> {
     let bench = Bench::start(home, fake).await;
-    let client = bench.client(Connection::InProcess).await;
+    let client = bench.client().await;
     for project in 0..PROJECTS {
         let root = home.join(format!("work/project-{project}"));
         std::fs::create_dir_all(&root).unwrap();

@@ -70,8 +70,13 @@ impl Workspace {
             .px_2()
             .pb_2()
             .children(self.render_server_problem(&tokens, cx))
+            .children(self.render_replacement_notice(&tokens, cx))
             .children(self.render_build_notice(
-                ["server-build-notice", "server-build-restart"],
+                [
+                    "server-build-notice",
+                    "server-build-restart",
+                    "server-build-when-idle",
+                ],
                 &tokens,
                 cx,
             ));

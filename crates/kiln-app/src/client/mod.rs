@@ -1,4 +1,4 @@
-//! The real [`Backend`]: `kiln-client` connections to T3 servers (the embedded one and remote
+//! The real [`Backend`]: `kiln-client` connections to T3 servers (this computer's own and remote
 //! ones) mapped into the view-model.
 //!
 //! One watcher task per environment mirrors its connection state and shell into
@@ -41,7 +41,7 @@ use crate::model::{
 use crate::terminal::remote::{RemoteCommand, RemoteEvent, RemoteLink};
 use retained::Retained;
 
-/// Label of the embedded server's environment.
+/// Label of this computer's server's environment.
 pub const LOCAL_LABEL: &str = "Local";
 
 // ---- pure mirroring --------------------------------------------------------------------
@@ -307,7 +307,7 @@ struct Shared {
 }
 
 impl Shared {
-    /// The embedded server's client.
+    /// This computer's server's client.
     fn local_client(&self) -> Option<Arc<EnvironmentClient>> {
         self.registry.get(self.local_environment_id.as_deref()?)
     }
@@ -1029,7 +1029,7 @@ pub struct ClientBackend {
 }
 
 impl ClientBackend {
-    /// `local_environment_id` is the embedded server's environment, labelled "Local".
+    /// `local_environment_id` is this computer's server's environment, labelled "Local".
     pub fn new(
         handle: Handle,
         registry: Arc<EnvironmentRegistry>,
@@ -1122,7 +1122,7 @@ impl ClientBackend {
         });
     }
 
-    /// The embedded server, which holds this computer's links.
+    /// This computer's server, which holds this computer's links.
     fn local_client(&self) -> Option<Arc<EnvironmentClient>> {
         self.shared
             .registry
@@ -2305,7 +2305,7 @@ impl ClientBackend {
         });
     }
 
-    /// Renames a remote environment (the embedded server's "Local" label is fixed).
+    /// Renames a remote environment (this computer's server's "Local" label is fixed).
     fn rename_environment(&self, id: &EnvironmentId, label: String) {
         let label = label.trim().to_owned();
         if label.is_empty() || self.shared.local_environment_id.as_deref() == Some(id.as_str()) {
@@ -2333,7 +2333,7 @@ impl ClientBackend {
     }
 }
 
-/// Asks the embedded server for its links and tells the view. A server that cannot answer
+/// Asks this computer's server for its links and tells the view. A server that cannot answer
 /// (not running, or too old for linked environments) leaves the list empty.
 async fn refresh_links(shared: &Arc<Shared>, client: Option<Arc<EnvironmentClient>>) {
     let links = match client {
@@ -2545,6 +2545,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::StopServer
         | Command::SetBuiltInTailscale { .. }
         | Command::ControlServer { .. }
+        | Command::RestartServerWhenIdle(_)
         | Command::SetTailscaleHostname { .. }
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }
@@ -2891,6 +2892,7 @@ impl Backend for ClientBackend {
             | Command::StopServer
             | Command::SetBuiltInTailscale { .. }
             | Command::ControlServer { .. }
+            | Command::RestartServerWhenIdle(_)
             | Command::SetTailscaleHostname { .. }
             | Command::CreatePairingLink { .. }
             | Command::RevokeDevice { .. }

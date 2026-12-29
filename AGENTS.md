@@ -15,8 +15,9 @@ client, libghostty terminals; macOS and Linux. `cargo metadata` lists what each 
   its T3 name (RPC and event names, `t3.json`, auth paths, MCP tool names, `t3-thread://`).
 - `~/.t3/userdata` is the user's live T3 install (port 3773): read only. Run dev servers with a
   temporary `KILN_HOME` on another port. Kill only PIDs you started, never by pattern.
-- Start an isolated Kiln app with `--stop-server-on-quit`, so that its server and providers end with
-  it (`KILN_EXIT_AFTER` implies it).
+- The app's server is a process of its own that outlives it. Start an isolated Kiln app with
+  `--stop-server-on-quit`, so that its server and providers end with it (`KILN_EXIT_AFTER` implies
+  it). It runs the `kiln-server` beside it: build both.
 - UI controls need an accessible name and a Click action routed like the pointer's; check them
   in the accessibility tree with headless `agent-desktop` against an isolated Kiln.
 - Done means `scripts/check.sh` passes. Commit on your branch; do not merge to main or push.

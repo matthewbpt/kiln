@@ -70,7 +70,12 @@ fn only_a_server_that_did_not_shut_down_ended_abruptly() {
     killed.listening(home.path());
     // `kill -9`.
     drop(killed);
-    assert!(ended_abruptly());
+    // A program that it was just starting has a copy of the lock until it runs.
+    let started = std::time::Instant::now();
+    while !ended_abruptly() {
+        assert!(started.elapsed() < DEADLINE, "it was killed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let mut next = serve(home.path());
     next.listening(home.path());

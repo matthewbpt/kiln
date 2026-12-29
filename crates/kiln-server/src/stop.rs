@@ -56,12 +56,34 @@ pub async fn stop(home: &Path, patience: Duration) -> anyhow::Result<Stopped> {
     };
     match tokio::time::timeout(patience, stopped).await {
         Ok(result) => result.map(|()| Stopped::Was { pid }),
-        Err(_) => anyhow::bail!(
-            "{} did not stop within {} seconds. It is still running.",
-            describe(home, pid),
-            patience.as_secs()
-        ),
+        Err(_) => Err(slow(home, pid, patience)),
     }
+}
+
+/// Waits until the server with this process ID, which is stopping, has left `home`. Whoever has it
+/// next is left alone.
+pub async fn wait(home: &Path, pid: u32, patience: Duration) -> anyhow::Result<()> {
+    let gone = async {
+        while let Some(now) = home_lock::in_use(home)? {
+            if now.holder.is_some_and(|holder| holder.pid != pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::Ok(())
+    };
+    match tokio::time::timeout(patience, gone).await {
+        Ok(result) => result,
+        Err(_) => Err(slow(home, Some(pid), patience)),
+    }
+}
+
+fn slow(home: &Path, pid: Option<u32>, patience: Duration) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} did not stop within {} seconds. It is still running.",
+        describe(home, pid),
+        patience.as_secs()
+    )
 }
 
 /// The server of `home`, for a message.

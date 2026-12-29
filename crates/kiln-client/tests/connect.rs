@@ -114,7 +114,7 @@ async fn a_different_environment_at_the_address_is_refused() {
 }
 
 #[tokio::test]
-async fn embedded_rpc_reaches_ready_and_closes_on_server_shutdown() {
+async fn a_session_answers_many_calls_at_once_and_closes_on_server_shutdown() {
     let mut server = TestServer::start().await;
     let http = reqwest::Client::new();
     let target =
@@ -123,17 +123,10 @@ async fn embedded_rpc_reaches_ready_and_closes_on_server_shutdown() {
     let record = pair(&http, &target, &ClientIdentity::default())
         .await
         .unwrap();
-    let running = server.server.take().unwrap();
-    let endpoint = running.embedded_rpc();
-    let (incoming, outgoing) = endpoint.open(&record.token).unwrap();
-    let session = kiln_client::session::RpcSession::start_embedded(incoming, outgoing);
-    let connection = kiln_client::connection::establish_session(
-        session,
-        &record.environment_id,
-        &Observable::new(None),
-    )
-    .await
-    .unwrap();
+    let connection = WsConnector::new(http)
+        .connect(&record, &Observable::new(None))
+        .await
+        .unwrap();
     let probe = connection
         .session
         .call("server.probe", serde_json::json!({}))
@@ -158,7 +151,7 @@ async fn embedded_rpc_reaches_ready_and_closes_on_server_shutdown() {
             .all(|result| matches!(result, Err(kiln_client::session::RpcError::Die(_))))
     );
 
-    running.shutdown().await;
+    server.server.take().unwrap().shutdown().await;
     assert_eq!(
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -168,8 +161,4 @@ async fn embedded_rpc_reaches_ready_and_closes_on_server_shutdown() {
         .unwrap(),
         kiln_client::session::SessionClosed::Remote
     );
-    assert!(matches!(
-        endpoint.open(&record.token),
-        Err(kiln_server::EmbeddedOpenError::ServerStopped)
-    ));
 }

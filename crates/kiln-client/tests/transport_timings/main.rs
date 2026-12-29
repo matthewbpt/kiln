@@ -1,4 +1,4 @@
-//! How much slower the client is over WebSocket on loopback than over in-process channels (#152).
+//! How long the client takes over WebSocket on loopback, as in the app (#152).
 //!
 //! The tests here only check that the measurement works. To take the timings:
 //!
@@ -6,8 +6,8 @@
 //! cargo test --release -p kiln-client --test transport_timings -- --ignored --nocapture
 //! ```
 //!
-//! That takes about five minutes and prints a Markdown table. Compare the two connections, not
-//! one run with another: the machine's load, which the report includes, moves both.
+//! That takes about five minutes and prints a Markdown table. To compare two
+//! versions, run them in turn: the machine's load, which the report includes, moves the times.
 
 #[allow(dead_code)]
 #[path = "../../../kiln-server/tests/support/fake_provider.rs"]
@@ -17,7 +17,7 @@ mod summary;
 #[path = "../support/mod.rs"]
 mod support;
 
-use measure::{Connection, Sizes, measure};
+use measure::{Sizes, measure};
 use summary::Summary;
 
 #[test]
@@ -33,7 +33,7 @@ fn a_summary_gives_the_median_the_95th_percentile_and_the_extremes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn every_case_is_timed_over_both_connections_on_the_same_data() {
+async fn every_case_is_timed() {
     let report = measure(&Sizes {
         runs: 2,
         threads: 6,
@@ -55,17 +55,15 @@ async fn every_case_is_timed_over_both_connections_on_the_same_data() {
         ]
     );
     for case in &report.cases {
-        for connection in Connection::BOTH {
-            let samples = case.samples(connection);
-            // Every update of the paced turn is a sample; a run of any other case is one.
-            let expected = if case.name.starts_with("Paced") {
-                10
-            } else {
-                2
-            };
-            assert_eq!(samples.len(), expected, "{} {connection:?}", case.name);
-            assert!(samples.iter().all(|ms| *ms > 0.0), "{samples:?}");
-        }
+        // Every update of the paced turn is a sample; a run of any other case is one.
+        let paced = case.name.starts_with("Paced");
+        assert_eq!(
+            case.samples.len(),
+            if paced { 10 } else { 2 },
+            "{}",
+            case.name
+        );
+        assert!(case.samples.iter().all(|ms| *ms > 0.0), "{}", case.name);
     }
     let text = report.to_string();
     assert!(text.contains("| Open a thread of 300 items |"), "{text}");

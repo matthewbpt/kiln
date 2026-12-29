@@ -51,7 +51,7 @@ fn sample(kind: Kind, environment: &str, value: u16) -> Update {
     let on = value % 2 == 1;
     match kind {
         Kind::NetworkAccess => Update::NetworkAccessChanged(Box::new(NetworkAccess {
-            hosting: network::Hosting::Embedded,
+            hosting: network::Hosting::Attached,
             started_by_app: false,
             stops_on_quit: false,
             port: value,

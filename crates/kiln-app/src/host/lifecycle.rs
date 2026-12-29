@@ -1,17 +1,18 @@
-//! Stopping, starting and restarting the server that runs as a process of its own, and noticing
-//! when it ends or another one takes the home.
+//! Stopping, starting and restarting the server, and noticing when it ends or another one takes the
+//! home.
 
 use std::os::unix::process::ExitStatusExt as _;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kiln_server::control::{self, Reply, Request, Work};
 use kiln_server::detached;
 use kiln_server::home_lock::{self, Holder};
+use kiln_server::stop;
 
 use super::{HostOptions, HostStatus, Hosting, SeparateStart, ServerControl, Settled};
-use crate::model::network::{CutsOff, LocalServer, OtherBuild, ServerAction, ServerProcess};
-use crate::network::{self, DesktopSettings, PortProbe};
+use crate::model::network::{Age, CutsOff, LocalServer, OtherBuild, ServerAction, ServerProcess};
+use crate::network::{self, DesktopSettings, Exposure, PortProbe};
 
 /// How often to look whether the server still has the home. While one does, a look takes no lock.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -21,8 +22,10 @@ const WORK_EVERY: u32 = 3;
 const WORK_WAIT: Duration = Duration::from_secs(5);
 /// How long a process whose lock is free takes to be reaped, so that its exit status is known.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
-
-const NOT_SEPARATE: &str = "This app doesn't run the server as a process of its own.";
+/// How long an app that starts gives something that is only just starting on the older server.
+const SETTLE_WAIT: Duration = Duration::from_secs(4);
+/// How long `kiln-server --version` may take.
+const VERSION_WAIT: Duration = Duration::from_secs(10);
 
 /// Why this app's own server could not take over the home.
 fn cant_restart(home: &std::path::Path) -> Option<String> {
@@ -31,6 +34,13 @@ fn cant_restart(home: &std::path::Path) -> Option<String> {
          so it can't take over. Update the app."
             .to_owned()
     })
+}
+
+/// What came of replacing the server if it is idle.
+enum Replacement {
+    Done,
+    /// It goes on, because of this work. Empty: something is only just starting.
+    Busy(Work),
 }
 
 impl HostStatus {
@@ -43,15 +53,20 @@ impl HostStatus {
         self.port = port;
         self.exposure = super::attached_exposure(home, port);
         self.tailscale = super::attached_tailnet(home, port);
-        self.notice = (!self.started_by_app).then(|| {
-            format!(
+        let build = state.as_ref().and_then(|state| state.build.as_ref());
+        self.notice = match build {
+            _ if self.started_by_app => None,
+            None => Some(format!(
+                "Using the server of an older version of Kiln, already running on port {port}. \
+                 Network access is set there."
+            )),
+            Some(_) => Some(format!(
                 "Using the kiln-server already running on port {port}. Network access is \
                  set by how that server was started (`--host`)."
-            )
-        });
-        let build = state.as_ref().and_then(|state| state.build.as_ref());
+            )),
+        };
         self.server = LocalServer {
-            other_build: OtherBuild::of(build, options.build()),
+            other_build: OtherBuild::of(build, &options.separate.build),
             cant_restart: cant_restart(home),
             process: state.map(|state| ServerProcess {
                 pid: state.pid,
@@ -88,29 +103,41 @@ impl ServerControl {
         }
     }
 
-    /// Does `action` to a server that is a process of its own, and returns once it is done.
+    /// Does `action` to the server, and returns once it is done.
     /// Refused for the user's own server and while another is under way.
     pub async fn perform(&self, action: ServerAction) -> Result<(), String> {
-        let Ok(_one) = self.changing.try_lock() else {
-            return Err("The server is already being started or stopped.".to_owned());
+        let _one = match self.changing.try_lock() {
+            Ok(one) => one,
+            Err(_) if self.status().server.action.is_some() => {
+                return Err("The server is already being started or stopped.".to_owned());
+            }
+            // It is only being asked whether it is idle.
+            Err(_) => {
+                let pid = |status: HostStatus| status.server.process.map(|process| process.pid);
+                let before = pid(self.status());
+                let one = self.changing.lock().await;
+                if action == ServerAction::Restart && pid(self.status()) != before {
+                    return Ok(());
+                }
+                one
+            }
         };
         // Before the stop: afterwards there would be no server at all.
-        if action == ServerAction::Restart {
-            if self.options.separate.is_none() {
-                return Err(NOT_SEPARATE.to_owned());
-            }
-            if let Some(reason) = cant_restart(&self.home) {
-                return Err(reason);
-            }
+        if action == ServerAction::Restart
+            && let Some(reason) = cant_restart(&self.home)
+        {
+            return Err(reason);
         }
-        self.status
-            .send_modify(|status| status.server.action = Some(action));
+        self.status.send_modify(|status| {
+            status.server.action = Some(action);
+            status.server.waits_for_idle = false;
+        });
         let result = async {
             if action != ServerAction::Start {
                 self.stop_server().await?;
             }
             if action != ServerAction::Stop {
-                self.start_again().await?;
+                self.start_again(None).await?;
             }
             Ok(())
         }
@@ -120,12 +147,158 @@ impl ServerControl {
         result
     }
 
-    /// Starts the server where it was, with what is saved now, or uses one that runs by now.
-    async fn start_again(&self) -> Result<(), String> {
-        let mut options = self.options.clone();
-        let Some(separate) = options.separate.clone() else {
-            return Err(NOT_SEPARATE.to_owned());
+    /// Replaces an older server that an app started, if it is idle, as this app starts. Tried once:
+    /// afterwards it is up to the user, so this app never replaces a server over and over.
+    pub(super) async fn replace_older(&self) {
+        let status = self.status();
+        let older = |other: &OtherBuild| other.age == Age::Older;
+        if !status.server.other_build.as_ref().is_some_and(older)
+            || !status.started_by_app
+            || !status.server.can_start
+            // Said in the notice already.
+            || status.server.cant_restart.is_some()
+        {
+            return;
+        }
+        let _one = self.changing.lock().await;
+        let replaced = async {
+            self.can_replace().await?;
+            let since = Instant::now();
+            loop {
+                match self.replace_if_idle(self.options.exposure).await? {
+                    Replacement::Busy(work) if work.is_empty() && since.elapsed() < SETTLE_WAIT => {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    Replacement::Busy(_) | Replacement::Done => return Ok(()),
+                }
+            }
+        }
+        .await;
+        self.not_replaced(replaced);
+    }
+
+    /// Restarts the server as soon as that cuts nothing off, or no longer waits for that.
+    pub async fn restart_when_idle(&self, wait: bool) -> Result<(), String> {
+        if wait {
+            self.can_replace().await?;
+        }
+        self.status.send_if_modified(|status| {
+            // Under way: too late to change.
+            if status.server.action.is_some() || status.hosting != Hosting::Attached {
+                return false;
+            }
+            status.server.not_replaced = None;
+            std::mem::replace(&mut status.server.waits_for_idle, wait) != wait
+        });
+        Ok(())
+    }
+
+    /// Restarts the server if the user waits for it to be idle, and it is.
+    async fn look_for_idle(&self) {
+        // Someone else is changing it: the next look tells.
+        let Ok(_one) = self.changing.try_lock() else {
+            return;
         };
+        if self.status().server.waits_for_idle {
+            let replaced = self.replace_if_idle(None).await;
+            self.not_replaced(replaced.map(|_| ()));
+        }
+    }
+
+    fn not_replaced(&self, result: Result<(), String>) {
+        let Err(reason) = result else { return };
+        tracing::warn!("the server was not replaced: {reason}");
+        self.status.send_modify(|status| {
+            status.server.waits_for_idle = false;
+            // Otherwise the notice says why none runs.
+            if status.hosting == Hosting::Attached {
+                status.server.not_replaced = Some(reason);
+            }
+        });
+    }
+
+    /// Whether this app's own server could take over, found out while the other still runs: it is
+    /// there, runs, is of this app's build, and can open the database.
+    async fn can_replace(&self) -> Result<(), String> {
+        let separate = &self.options.separate;
+        if let Some(reason) = cant_restart(&self.home) {
+            return Err(reason);
+        }
+        let program = separate.program.display();
+        let version = tokio::process::Command::new(&separate.program)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let output = match tokio::time::timeout(VERSION_WAIT, version).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                return Err(format!(
+                    "This app's own server can't run: {program}: {error}."
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "This app's own server, {program}, does not answer."
+                ));
+            }
+        };
+        let said = String::from_utf8_lossy(&output.stdout);
+        let own = format!("kiln-server {}", separate.build);
+        if said.trim() == own {
+            return Ok(());
+        }
+        Err(format!(
+            "This app's own server, {program}, is not of the app's build, so it was not used."
+        ))
+    }
+
+    /// Has the server stop if that cuts nothing off, and starts this app's own in its place. The
+    /// caller holds [`Self::changing`]. `exposure`: instead of the saved one.
+    async fn replace_if_idle(&self, exposure: Option<Exposure>) -> Result<Replacement, String> {
+        let asked = control::request(&self.home, &Request::StopIfIdle);
+        // It stops even if nobody hears the answer, so it gets as long as a stop.
+        let pid = match tokio::time::timeout(stop::PATIENCE, asked).await {
+            Ok(Ok(Reply::Stopping { pid })) => pid,
+            Ok(Ok(Reply::Busy { work })) => {
+                self.status.send_if_modified(|status| {
+                    let Some(other) = &mut status.server.other_build else {
+                        return false;
+                    };
+                    let cuts_off = CutsOff::Work(work.clone());
+                    std::mem::replace(&mut other.cuts_off, cuts_off.clone()) != cuts_off
+                });
+                return Ok(Replacement::Busy(work));
+            }
+            answer => {
+                tracing::warn!(?answer, "asking the server to stop if it is idle");
+                return Err(
+                    "The server can't restart by itself when nothing is running.".to_owned(),
+                );
+            }
+        };
+        self.status
+            .send_modify(|status| status.server.action = Some(ServerAction::Restart));
+        let result = async {
+            stop::wait(&self.home, pid, stop::PATIENCE)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            self.status.send_modify(|status| status.ended(None));
+            self.start_again(exposure).await
+        }
+        .await;
+        self.status.send_modify(|status| {
+            status.server.action = None;
+            status.server.replaced_another =
+                status.hosting == Hosting::Attached && status.server.other_build.is_none();
+        });
+        result.map(|()| Replacement::Done)
+    }
+
+    /// Starts the server where it was, with what is saved now, or uses one that runs by now.
+    /// `exposure`: instead of the saved one.
+    async fn start_again(&self, exposure: Option<Exposure>) -> Result<(), String> {
+        let mut options = self.options.clone();
         let before = self.status();
         // Paired devices know that port.
         options.port = before.port;
@@ -133,8 +306,7 @@ impl ServerControl {
         let tailscale = settings.tailscale();
         let start = SeparateStart {
             options: &options,
-            separate: &separate,
-            exposure: settings.server_exposure_mode,
+            exposure: exposure.unwrap_or(settings.server_exposure_mode),
             environment_id: &before.environment_id,
             tailscale_hostname: tailscale.enabled.then(|| tailscale.effective_hostname()),
         };
@@ -169,18 +341,24 @@ impl ServerControl {
         let Ok(found) = home_lock::in_use(&self.home) else {
             return;
         };
-        let Some(in_use) = found else {
-            if before.hosting == Hosting::Attached {
-                let crash = self.crash(&before).await;
-                self.change(&before, |status| status.ended(crash));
-            }
-            return;
+        let holder = match found {
+            Some(in_use) => in_use.holder,
+            None => match self.look_for_an_older(&before).await {
+                Some(older) => Some(older),
+                None => {
+                    if before.hosting == Hosting::Attached {
+                        let crash = self.crash(&before).await;
+                        self.change(&before, |status| status.ended(crash));
+                    }
+                    return;
+                }
+            },
         };
         // Without a port it is starting or stopping: the next look tells.
         let Some(Holder {
             pid,
             port: Some(port),
-        }) = in_use.holder
+        }) = holder
         else {
             return;
         };
@@ -200,10 +378,27 @@ impl ServerControl {
         }
     }
 
+    /// The server from before homes had a lock, if one runs. One that this app uses may be too busy
+    /// to answer.
+    async fn look_for_an_older(&self, before: &HostStatus) -> Option<Holder> {
+        let older = super::without_a_lock(&self.home)?;
+        let used = before.hosting == Hosting::Attached
+            && before.server.process.as_ref().map(|process| process.pid) == Some(older.pid);
+        match network::probe_port(older.port?, &before.environment_id).await {
+            PortProbe::OurServer => Some(older),
+            PortProbe::Occupied { .. } if used => Some(older),
+            _ => None,
+        }
+    }
+
     /// Finds out what a restart would cut off, while the app suggests one.
     async fn look_at_work(&self) {
         let before = self.status();
-        if before.server.other_build.is_none() || before.server.action.is_some() {
+        if before.server.other_build.is_none()
+            || before.server.action.is_some()
+            // Asked by [`Self::look_for_idle`] then.
+            || before.server.waits_for_idle
+        {
             return;
         }
         let cuts_off = self.work().await.map_or(CutsOff::Unknown, CutsOff::Work);
@@ -266,6 +461,7 @@ pub(super) async fn follow(control: Weak<ServerControl>) {
             return;
         };
         this.look().await;
+        this.look_for_idle().await;
         if looks.is_multiple_of(WORK_EVERY) {
             this.look_at_work().await;
         }

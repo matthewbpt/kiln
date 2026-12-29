@@ -68,7 +68,6 @@ pub fn view(status: &HostStatus, access: Option<&AccessState>) -> NetworkAccess 
     let snapshot = access.and_then(|access| access.snapshot.as_ref());
     NetworkAccess {
         hosting: match status.hosting {
-            host::Hosting::Embedded => Hosting::Embedded,
             host::Hosting::Attached => Hosting::Attached,
             host::Hosting::Stopped => Hosting::Stopped,
         },
@@ -135,6 +134,11 @@ impl ClientBackend {
                         }
                     }
                     if let Err(message) = host.perform(action).await {
+                        shared.broadcast(Update::ActionFailed { message });
+                    }
+                }
+                Command::RestartServerWhenIdle(wait) => {
+                    if let Err(message) = host.restart_when_idle(wait).await {
                         shared.broadcast(Update::ActionFailed { message });
                     }
                 }

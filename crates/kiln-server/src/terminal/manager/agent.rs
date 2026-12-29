@@ -187,7 +187,7 @@ impl TerminalManager {
         assert_valid_cwd(&cwd).map_err(|error| AgentStartError::Failed(error.to_string()))?;
         let key = key(&thread_id, AGENT_TERMINAL_ID);
         let mut state = self.lock();
-        if state.shut_down {
+        if state.shut_down || state.closed_idle {
             return Err(AgentStartError::Failed("Kiln is shutting down".into()));
         }
         let before = state.sessions.get(&key);

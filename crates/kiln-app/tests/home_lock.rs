@@ -1,10 +1,14 @@
 //! One server per home, as the app sees it: it uses the server that holds the home's lock, wherever
 //! that listens, and starts its own only when there is none.
 
+#[path = "support/separate.rs"]
+mod separate;
+
 use std::time::Duration;
 
 use kiln_app::host::{HostOptions, Hosting, ServerControl};
 use kiln_server::{App, ServerOptions};
+use separate::StopsServer;
 
 async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(20), wait)
@@ -17,9 +21,7 @@ fn host_options(home: &std::path::Path) -> HostOptions {
         home: home.to_path_buf(),
         port: 0,
         exposure: None,
-        session_env: None,
-        tailnet_launcher: None,
-        separate: None,
+        separate: separate::server(true),
     }
 }
 
@@ -60,6 +62,7 @@ async fn unused_port() -> u16 {
 #[tokio::test]
 async fn the_app_waits_for_a_server_that_is_stopping_and_then_runs_its_own() {
     let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
     let lock = kiln_server::home_lock::HomeLock::acquire(home.path()).unwrap();
     lock.listening_on(unused_port().await).unwrap();
     lock.stopping().unwrap();
@@ -73,7 +76,8 @@ async fn the_app_waits_for_a_server_that_is_stopping_and_then_runs_its_own() {
         .unwrap();
     assert!(stops.is_finished());
     let status = host.status();
-    assert_eq!(status.hosting, Hosting::Embedded, "{:?}", status.notice);
+    assert_eq!(status.hosting, Hosting::Attached, "{:?}", status.notice);
+    assert!(status.started_by_app);
     host.shutdown().await;
 }
 
@@ -96,38 +100,4 @@ async fn a_server_of_this_home_that_does_not_answer_is_reported() {
         notice.contains(&format!("process ID {pid} on port {port}")),
         "{notice}"
     );
-}
-
-#[tokio::test]
-async fn two_apps_started_at_the_same_moment_share_one_server() {
-    let home = tempfile::tempdir().unwrap();
-    let start = || ServerControl::start(host_options(home.path()));
-    let (one, two) = within("both starts", async { tokio::join!(start(), start()) }).await;
-    let (one, two) = (one.unwrap(), two.unwrap());
-    let (a, b) = (one.status(), two.status());
-    assert_eq!(a.port, b.port, "{a:?} {b:?}");
-    let mut hosting = [a.hosting, b.hosting];
-    hosting.sort_by_key(|hosting| *hosting != Hosting::Embedded);
-    assert_eq!(hosting, [Hosting::Embedded, Hosting::Attached]);
-    tokio::join!(one.shutdown(), two.shutdown());
-}
-
-/// Until the app no longer runs a server itself, `kiln-server stop` reaches the one inside it.
-#[tokio::test]
-async fn the_apps_own_server_can_be_asked_to_stop() {
-    use kiln_server::control::{Reply, Request, request};
-
-    let home = tempfile::tempdir().unwrap();
-    let host = within("the start", ServerControl::start(host_options(home.path())))
-        .await
-        .unwrap();
-    assert_eq!(host.status().hosting, Hosting::Embedded);
-
-    let reply = request(home.path(), &Request::Stop).await.unwrap();
-
-    let pid = std::process::id();
-    assert_eq!(reply, Reply::Stopping { pid });
-    within("the app to hear of it", host.stop_requested()).await;
-    within("the stop", host.shutdown()).await;
-    assert_eq!(kiln_server::home_lock::in_use(home.path()).unwrap(), None);
 }

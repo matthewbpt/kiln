@@ -1,22 +1,17 @@
-//! Starting the real backend: the app's own server (embedded, or a `kiln-server` of the same home
-//! already running), the credential store under the Kiln home, and the [`ClientBackend`] over both.
+//! Starting the real backend: this computer's server (started, or found running), the
+//! credential store under the Kiln home, and the [`ClientBackend`] over both.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use kiln_client::connection::{
-    ConnectError, Connection, Connector, WsConnector, establish_session,
-};
+use kiln_client::connection::WsConnector;
 use kiln_client::credentials::{CredentialStore, EnvironmentRecord, FileCredentialStore};
-use kiln_client::observable::Observable;
 use kiln_client::pairing::{ClientIdentity, PairingTarget};
 use kiln_client::registry::EnvironmentRegistry;
-use kiln_client::session::RpcSession;
 use kiln_client::supervisor::BackoffPolicy;
-use kiln_protocol::server_config::ServerConfig;
-use kiln_server::auth::{AuthError, PairingOptions, issue_pairing_credential};
-use kiln_server::{DEFAULT_PORT, EmbeddedOpenError};
+use kiln_server::DEFAULT_PORT;
+use kiln_server::auth::{PairingOptions, issue_pairing_credential};
 use tokio::runtime::Handle;
 
 use crate::client::ClientBackend;
@@ -27,8 +22,6 @@ use crate::network::Exposure;
 pub struct LaunchOptions {
     /// State directory (`KILN_HOME`): server data and saved environments.
     pub home: PathBuf,
-    /// Run the app's own server and register it as "Local".
-    pub embedded: bool,
     /// The server's port: [`DEFAULT_PORT`] unless told otherwise, so paired phones keep working.
     /// `0` picks a free one.
     pub port: u16,
@@ -36,30 +29,25 @@ pub struct LaunchOptions {
     pub exposure: Option<Exposure>,
     /// A pairing link to add on startup (scripted setups).
     pub pair: Option<String>,
-    /// Where the session import looks for transcripts (tests); `None`: this computer's own.
-    pub session_env: Option<kiln_server::import::sessions::SessionEnv>,
-    /// Run the app's server as a process of its own, which goes on when the app quits. `None`:
-    /// in this process.
+    /// This computer's server, registered as "Local": how to start it when none runs. `None`: only
+    /// remote environments.
     pub separate: Option<SeparateServer>,
 }
 
 impl LaunchOptions {
-    pub fn new(home: PathBuf) -> Self {
+    pub fn new(home: PathBuf, separate: Option<SeparateServer>) -> Self {
         LaunchOptions {
             home,
-            embedded: true,
             port: DEFAULT_PORT,
             exposure: None,
             pair: None,
-            session_env: None,
-            separate: None,
+            separate,
         }
     }
 }
 
-/// The running backend and the server behind it. Dropping it leaves an in-process server running
-/// until the process exits; [`Launch::shutdown`] stops it gracefully. A separate server goes on
-/// after either, unless it is to [stop with the app](SeparateServer::stop_on_quit).
+/// The running backend and the server behind it, which goes on after this is dropped or
+/// [shut down](Launch::shutdown), unless it is to [stop with the app](SeparateServer::stop_on_quit).
 pub struct Launch {
     pub backend: Arc<ClientBackend>,
     pub host: Option<Arc<ServerControl>>,
@@ -84,14 +72,12 @@ pub async fn launch(handle: Handle, options: LaunchOptions) -> anyhow::Result<La
         .with_context(|| format!("creating {}", options.home.display()))?;
 
     let mut host = None;
-    if options.embedded {
+    if let Some(separate) = &options.separate {
         match ServerControl::start(HostOptions {
             home: options.home.clone(),
             port: options.port,
             exposure: options.exposure,
-            session_env: options.session_env.clone(),
-            tailnet_launcher: None,
-            separate: options.separate.clone(),
+            separate: separate.clone(),
         })
         .await
         {
@@ -109,21 +95,12 @@ pub async fn launch(handle: Handle, options: LaunchOptions) -> anyhow::Result<La
 
     // Without a server of its own the app does not show this machine's own saved record.
     let own_id = kiln_server::environment::load_or_create_environment_id(&options.home).ok();
-    let ws = WsConnector::default();
-    let connector: Arc<dyn Connector> = match (&host, &local_id) {
-        (Some(host), Some(environment_id)) => Arc::new(LocalConnector {
-            environment_id: environment_id.clone(),
-            host: host.clone(),
-            ws,
-        }),
-        _ => Arc::new(ws),
-    };
     let registry = Arc::new(EnvironmentRegistry::new(
         Arc::new(SkipEnvironment {
             inner: FileCredentialStore::new(options.home.join("environments")),
             skipped: if local_id.is_none() { own_id } else { None },
         }),
-        connector,
+        Arc::new(WsConnector::default()),
         BackoffPolicy::default(),
     ));
     registry.load()?;
@@ -156,47 +133,6 @@ pub async fn launch(handle: Handle, options: LaunchOptions) -> anyhow::Result<La
         }
     }
     Ok(launch)
-}
-
-struct LocalConnector {
-    environment_id: String,
-    host: Arc<ServerControl>,
-    ws: WsConnector,
-}
-
-#[async_trait::async_trait]
-impl Connector for LocalConnector {
-    async fn connect(
-        &self,
-        record: &EnvironmentRecord,
-        config: &Observable<Option<ServerConfig>>,
-    ) -> Result<Connection, ConnectError> {
-        if record.environment_id == self.environment_id
-            && let Some(rpc) = self.host.embedded_rpc().await
-        {
-            self.ws.verify_environment(record).await?;
-            match rpc.open(&record.token) {
-                Ok((incoming, outgoing)) => {
-                    return establish_session(
-                        RpcSession::start_embedded(incoming, outgoing),
-                        &record.environment_id,
-                        config,
-                    )
-                    .await;
-                }
-                Err(EmbeddedOpenError::Auth(
-                    error @ (AuthError::InvalidCredential | AuthError::MissingCredential),
-                )) => {
-                    return Err(ConnectError::Auth(error.to_string()));
-                }
-                Err(EmbeddedOpenError::ServerStopped) => {
-                    // The server can shut down after we obtain the handle.
-                }
-                Err(error) => return Err(ConnectError::Network(error.to_string())),
-            }
-        }
-        self.ws.connect(record, config).await
-    }
 }
 
 /// The record of this machine's own server is only kept while the app runs it.

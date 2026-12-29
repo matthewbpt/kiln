@@ -1,4 +1,4 @@
-//! `kiln --separate-server`: how the app finds, starts and leaves a server of its own process.
+//! How the app finds, starts, switches and leaves its server, a process of its own.
 
 #[path = "support/separate.rs"]
 mod separate;
@@ -35,9 +35,7 @@ fn options(home: &Path, stop_on_quit: bool) -> HostOptions {
         home: home.to_path_buf(),
         port: 0,
         exposure: None,
-        session_env: None,
-        tailnet_launcher: None,
-        separate: Some(separate::server(stop_on_quit)),
+        separate: separate::server(stop_on_quit),
     }
 }
 
@@ -183,7 +181,7 @@ async fn a_server_that_cannot_start_is_reported_with_its_reason_and_its_log() {
 async fn a_missing_server_program_is_reported() {
     let home = tempfile::tempdir().unwrap();
     let mut options = options(home.path(), false);
-    options.separate.as_mut().unwrap().program = "/nowhere/kiln-server".into();
+    options.separate.program = "/nowhere/kiln-server".into();
 
     let status = start(options).await.status();
 
@@ -195,10 +193,8 @@ async fn a_missing_server_program_is_reported() {
 #[tokio::test]
 async fn without_a_server_of_its_own_the_app_starts_none() {
     let home = tempfile::tempdir().unwrap();
-    let mut options = LaunchOptions::new(home.path().to_path_buf());
+    let mut options = LaunchOptions::new(home.path().to_path_buf(), None);
     options.port = 0;
-    options.embedded = false;
-    options.separate = Some(separate::server(false));
 
     let app = within(
         "the launch",
@@ -356,6 +352,143 @@ async fn tailscale_is_switched_on_a_separate_server_and_its_progress_shows() {
     server.shutdown().await;
 }
 
+/// One request on a connection that stays open.
+async fn answers(stream: &mut tokio::net::TcpStream) -> bool {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let request = b"GET /.well-known/t3/environment HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    stream.write_all(request).await.unwrap();
+    let mut buffer = vec![0; 64 * 1024];
+    let read = within("a response", stream.read(&mut buffer))
+        .await
+        .unwrap();
+    buffer[..read].starts_with(b"HTTP/1.1 200")
+}
+
+/// Built-in Tailscale (TSN1): a switch of its own beside network access. It puts the server on the
+/// tailnet as its own device without a restart, lists the device's `https://…ts.net` address
+/// first (pairing links default to it), and is remembered under a Kiln-only key.
+#[tokio::test]
+async fn built_in_tailscale_switches_without_a_restart_and_is_remembered() {
+    let home = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new(Status::NeedsLogin {
+        url: Some("https://login.tailscale.com/a/abc".into()),
+    });
+    let options = options(home.path(), true);
+    let server = serve(home.path(), true, launcher.clone()).await;
+    let host = start(options.clone()).await;
+    assert!(!host.status().tailscale.enabled, "off until asked for");
+    let default = kiln_server::tailnet::default_hostname();
+    assert_eq!(host.status().tailscale.hostname, default);
+    let mut kept = tokio::net::TcpStream::connect(("127.0.0.1", host.status().port))
+        .await
+        .unwrap();
+
+    host.set_tailscale(true).await.unwrap();
+    let mut changes = host.watch();
+    let signing_in = within(
+        "the sign-in link",
+        changes.wait_for(|s| matches!(s.tailscale.status, Some(Status::NeedsLogin { .. }))),
+    )
+    .await
+    .unwrap()
+    .clone();
+    assert!(signing_in.tailscale.enabled);
+    launcher
+        .last()
+        .unwrap()
+        .set_status(FakeLauncher::running("kiln.tail1234.ts.net"));
+    let serving = within(
+        "the tailnet address",
+        changes.wait_for(|s| matches!(s.tailscale.status, Some(Status::Running { .. }))),
+    )
+    .await
+    .unwrap()
+    .clone();
+    let first = &serving.endpoints[0];
+    assert_eq!(first.url, "https://kiln.tail1234.ts.net");
+    assert_eq!(first.kind, EndpointKind::Tailscale);
+    assert!(answers(&mut kept).await);
+
+    // Network access is a separate switch, and saving one keeps the other.
+    host.set_remote_access(true).await.unwrap();
+    host.set_remote_access(false).await.unwrap();
+    let saved = std::fs::read_to_string(home.path().join(DESKTOP_SETTINGS_FILE)).unwrap();
+    assert!(
+        saved.contains(r#""serverExposureMode": "local-only""#),
+        "{saved}"
+    );
+    assert!(saved.contains("kilnBuiltInTailscale"), "{saved}");
+
+    host.set_tailscale(false).await.unwrap();
+    let off = host.status();
+    assert!(!off.tailscale.enabled);
+    assert_eq!(off.tailscale.status, None);
+    assert!(off.endpoints.iter().all(|e| !e.url.starts_with("https://")));
+    assert!(answers(&mut kept).await);
+
+    host.set_tailscale(true).await.unwrap();
+    host.shutdown().await;
+    server.shutdown().await;
+    // The next run puts the device back on the tailnet.
+    if kiln_tailnet::AVAILABLE {
+        eprintln!("not started again: this kiln-server would ask Tailscale for a device");
+        return;
+    }
+    let again = start(options).await;
+    runs(&again.status());
+    let tailscale = again.status().tailscale;
+    assert!(tailscale.enabled);
+    assert_eq!(tailscale.hostname, default);
+    again.shutdown().await;
+}
+
+/// The device is `kiln-<this machine>` unless renamed in Settings; renaming a device that is on
+/// puts it back on the tailnet under the new name, and clearing the name goes back to the default.
+#[tokio::test]
+async fn the_tailnet_device_is_named_after_the_machine_and_can_be_renamed() {
+    let home = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new(FakeLauncher::running("x.tail1234.ts.net"));
+    let options = options(home.path(), false);
+    let server = serve(home.path(), true, launcher.clone()).await;
+    let host = start(options).await;
+    let default = kiln_tailnet::default_device_name(&kiln_server::environment::default_label());
+    assert!(default.starts_with("kiln-"), "{default}");
+    assert_eq!(host.status().tailscale.hostname, default);
+
+    // Renaming while off only saves the name.
+    host.set_tailscale_hostname(Some("Work Mac".into()))
+        .await
+        .unwrap();
+    assert_eq!(host.status().tailscale.hostname, "work-mac");
+    assert!(launcher.configs().is_empty());
+
+    host.set_tailscale(true).await.unwrap();
+    assert_eq!(launcher.configs()[0].hostname, "work-mac");
+    host.set_tailscale_hostname(Some("studio".into()))
+        .await
+        .unwrap();
+    assert_eq!(launcher.configs()[1].hostname, "studio");
+    assert!(host.status().tailscale.enabled);
+    let saved = std::fs::read_to_string(home.path().join(DESKTOP_SETTINGS_FILE)).unwrap();
+    assert!(saved.contains(r#""hostname": "studio""#), "{saved}");
+
+    assert!(
+        host.set_tailscale_hostname(Some(" ✓ ".into()))
+            .await
+            .is_err()
+    );
+    host.set_tailscale_hostname(None).await.unwrap();
+    assert_eq!(host.status().tailscale.hostname, default);
+    assert_eq!(launcher.configs()[2].hostname, default);
+    let saved = std::fs::read_to_string(home.path().join(DESKTOP_SETTINGS_FILE)).unwrap();
+    assert!(
+        !saved.contains("hostname"),
+        "the default is not pinned: {saved}"
+    );
+    host.shutdown().await;
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_flag_is_ignored_with_a_notice_for_the_users_own_server() {
     for (exposure, flag) in [
@@ -447,9 +580,9 @@ async fn the_window_hears_once_the_server_has_stopped() {
     let _ends = StopsServer(home.path());
     // For its settings: no provider.
     options(home.path(), false);
-    let mut options = LaunchOptions::new(home.path().to_path_buf());
+    let server = Some(separate::server(false));
+    let mut options = LaunchOptions::new(home.path().to_path_buf(), server);
     options.port = 0;
-    options.separate = Some(separate::server(false));
     let launching = launch(tokio::runtime::Handle::current(), options);
     let app = within("the launch", launching).await.unwrap();
     let updates = app.backend.subscribe();
@@ -518,7 +651,7 @@ async fn an_appimages_server_is_switched_and_a_restart_keeps_what_it_saved() {
     let program = image.path().join("kiln-server");
     std::fs::copy(separate::server(false).program, &program).unwrap();
     let mut from_image = options(home.path(), false);
-    let separate = from_image.separate.as_mut().unwrap();
+    let separate = &mut from_image.separate;
     separate.program = program;
     let mut env: Vec<_> = std::env::vars_os().collect();
     env.push(("APPDIR".into(), image.path().into()));
@@ -574,4 +707,66 @@ async fn an_appimages_server_is_switched_and_a_restart_keeps_what_it_saved() {
     let saved = DesktopSettings::load(home.path());
     assert_eq!(saved.server_exposure_mode, Exposure::LocalOnly);
     assert_eq!(saved.tailscale().hostname.as_deref(), Some("studio"));
+}
+
+/// Stands in for the server inside an app from before the server was a process of its own, or for
+/// a `kiln-server` of that time: it answers, and says where it is, but takes no lock.
+struct OlderServer {
+    port: u16,
+    answers: tokio::task::JoinHandle<()>,
+}
+
+impl OlderServer {
+    async fn of(home: &Path) -> OlderServer {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let id = kiln_server::environment::load_or_create_environment_id(home).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = serde_json::json!({
+            "host": "127.0.0.1", "port": port, "pid": std::process::id(),
+        });
+        std::fs::write(home.join("server-runtime.json"), state.to_string()).unwrap();
+        let answers = tokio::spawn(async move {
+            let body = serde_json::json!({"environmentId": id}).to_string();
+            let length = body.len();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\
+                 Connection: close\r\n\r\n{body}"
+            );
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0; 4096]).await;
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        OlderServer { port, answers }
+    }
+}
+
+/// The app was updated while the old one is still open. Two servers would write to one home.
+#[tokio::test]
+async fn the_server_inside_an_older_app_that_is_still_open_is_used_until_that_app_quits() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let older = OlderServer::of(home.path()).await;
+
+    // It isn't on the usual port, so only `server-runtime.json` leads to it.
+    let host = start(options(home.path(), false)).await;
+
+    let status = host.status();
+    assert_eq!(status.hosting, Hosting::Attached, "{:?}", status.notice);
+    assert_eq!(status.port, older.port);
+    assert!(!status.controllable());
+    let notice = status.notice.unwrap();
+    assert!(notice.contains("older version of Kiln"), "{notice}");
+    // Longer than a few looks at whether the server is still there.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(host.status().hosting, Hosting::Attached);
+    assert_eq!(holder(home.path()), None, "a second server");
+
+    older.answers.abort();
+    let ended = status_where(&host, "the end", |s| s.hosting == Hosting::Stopped).await;
+    assert_eq!(ended.notice, None);
+    let start = host.perform(kiln_app::model::network::ServerAction::Start);
+    within("the start", start).await.unwrap();
+    runs(&host.status());
 }

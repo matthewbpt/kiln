@@ -1,20 +1,18 @@
 //! `kiln`: the desktop app.
 //!
-//! Starts the server in-process on port 3774 (the same as `kiln-server`), pairs with it and shows
-//! it as the "Local" environment next to any saved remote environments. It listens on loopback
-//! only until network access is switched on in Settings, which lets the T3 mobile app and other
-//! machines pair with it. When a `kiln-server` of the same home already runs on the port, the app
-//! uses that one.
+//! Runs the server as a process of its own, the `kiln-server` beside this program, on port 3774; pairs
+//! with it and shows it as the "Local" environment next to any saved remote environments. The
+//! server goes on when the app quits, and the next start uses it, as it does a `kiln-server` that the
+//! user started. It listens on loopback only until network access is switched on in Settings, which
+//! lets the T3 mobile app and other machines pair with it. It logs to
+//! `$KILN_HOME/logs/server.log`.
 //!
 //! Before anything else it takes PATH and friends from the user's login shell (as T3 does; see
 //! `kiln_server::login_shell`), so a `Kiln.app` started from Finder finds the provider CLIs.
 //!
 //! Flags:
 //!   --no-embedded-server       don't start a server (remote environments only)
-//!   --separate-server          run the server as a process of its own, the `kiln-server` beside
-//!                              this program, which goes on when the app quits (temporary: this
-//!                              will be the only way). It logs to $KILN_HOME/logs/server.log
-//!   --stop-server-on-quit      stop that server when the app ends, however it ends, if this app
+//!   --stop-server-on-quit      stop the server when the app ends, however it ends, if this app
 //!                              started it
 //!   --remote-access            allow network access (not saved), until the server stops or the
 //!                              setting is changed; ignored, with a notice, for a kiln-server that
@@ -56,36 +54,32 @@ fn launch_options(original_env: &[(OsString, OsString)]) -> Option<LaunchOptions
     if kiln_server::env_var("KILN_DEMO").is_some_and(|v| !v.is_empty() && v != "0") {
         return None;
     }
-    let mut options = LaunchOptions::new(kiln_server::default_home());
+    let mut separate = match SeparateServer::beside_this_program() {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("kiln: could not find this program's own folder: {error}");
+            std::process::exit(1);
+        }
+    };
+    separate.env = Some(original_env.to_vec());
+    separate.stop_on_quit = exit_after().is_some();
+    let mut options = LaunchOptions::new(kiln_server::default_home(), None);
     if let Some(port) = kiln_server::env_var("KILN_PORT").and_then(|p| p.parse().ok()) {
         options.port = port;
     }
-    let mut separate = false;
-    let mut stop_on_quit = exit_after().is_some();
+    let mut remote_only = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--no-embedded-server" => options.embedded = false,
-            "--separate-server" => separate = true,
-            "--stop-server-on-quit" => stop_on_quit = true,
+            "--no-embedded-server" => remote_only = true,
+            "--stop-server-on-quit" => separate.stop_on_quit = true,
             "--remote-access" => options.exposure = Some(Exposure::NetworkAccessible),
             "--local-only" => options.exposure = Some(Exposure::LocalOnly),
             "--pair" => options.pair = args.next(),
             other => eprintln!("kiln: ignoring unknown argument {other:?}"),
         }
     }
-    if separate {
-        match SeparateServer::beside_this_program() {
-            Ok(server) => {
-                options.separate = Some(SeparateServer {
-                    env: Some(original_env.to_vec()),
-                    stop_on_quit,
-                    ..server
-                });
-            }
-            Err(error) => tracing::error!("--separate-server: {error}"),
-        }
-    }
+    options.separate = (!remote_only).then_some(separate);
     Some(options)
 }
 
@@ -136,9 +130,8 @@ fn init_logging() {
     ));
 }
 
-/// Stops the server, if it is to stop with the app, and exits on SIGINT, SIGTERM, SIGHUP or
-/// `kiln-server stop`. Send it the server once it has started; a signal that arrives earlier waits
-/// for that.
+/// Exits on SIGINT, SIGTERM or SIGHUP, after stopping the server if that is to stop with the app.
+/// Send it the server once it has started; a signal that arrives earlier waits for that.
 fn stop_on_signal(
     runtime: &tokio::runtime::Runtime,
 ) -> tokio::sync::watch::Sender<Option<Option<Arc<ServerControl>>>> {
@@ -147,25 +140,12 @@ fn stop_on_signal(
     match StopSignals::listen() {
         Ok(mut stop) => {
             runtime.spawn(async move {
-                let server = || {
-                    let mut started = started.clone();
-                    async move {
-                        let started = started.wait_for(Option::is_some).await;
-                        started.ok().and_then(|server| server.clone().flatten())
-                    }
-                };
-                let asked = async {
-                    match server().await {
-                        Some(server) => server.stop_requested().await,
-                        None => std::future::pending().await,
-                    }
-                };
-                let code = tokio::select! {
-                    signal = stop.next() => 128 + signal,
-                    () = asked => 0,
-                };
+                let code = 128 + stop.next().await;
                 let stopped = async {
-                    if let Some(server) = server().await {
+                    let mut started = started;
+                    let server = started.wait_for(Option::is_some).await;
+                    let server = server.ok().and_then(|server| server.clone().flatten());
+                    if let Some(server) = server {
                         server.shutdown().await;
                     }
                 };
@@ -227,10 +207,11 @@ fn main() {
 
     // UI preferences (theme, default and last-used models) live next to the server data; the
     // demo world keeps none.
-    let preferences_path =
-        launch_options(&original_env).map(|options| options.home.join("ui-preferences.json"));
-    let (backend, launched): (Rc<dyn Backend>, Option<Launch>) = match launch_options(&original_env)
-    {
+    let options = launch_options(&original_env);
+    let preferences_path = options
+        .as_ref()
+        .map(|options| options.home.join("ui-preferences.json"));
+    let (backend, launched): (Rc<dyn Backend>, Option<Launch>) = match options {
         None => (Rc::new(DemoBackend::new(handle.clone())), None),
         Some(options) => match runtime.block_on(launch(handle.clone(), options)) {
             Ok(launched) => (
@@ -253,8 +234,8 @@ fn main() {
             #[cfg(target_os = "macos")]
             kiln_app::icon::set_dock_icon();
             kiln_app::init(cx);
-            // Quitting on macOS ends the process inside `run`, so the server, and with it every
-            // provider, stops here. Blocking: GPUI waits only a moment for a returned future.
+            // Quitting on macOS ends the process inside `run`, so a server that is to stop with the
+            // app is waited for here. Blocking: GPUI waits only a moment for a returned future.
             if let Some(server) = server {
                 let handle = handle.clone();
                 cx.on_app_quit(move |_| {

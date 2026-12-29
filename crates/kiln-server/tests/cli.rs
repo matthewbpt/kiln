@@ -64,6 +64,32 @@ fn version_names_the_build() {
     );
 }
 
+/// Which can take seconds; an app that starts asks its own server's version before it replaces an
+/// older one.
+#[test]
+fn the_version_is_told_without_starting_the_users_shell() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = tempfile::tempdir().unwrap();
+    let (shell, ran) = (home.path().join("sh"), home.path().join("ran"));
+    let script = format!(
+        "#!/bin/sh\ntouch '{}'\nexec /bin/sh \"$@\"\n",
+        ran.display()
+    );
+    std::fs::write(&shell, script).unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let kiln = |arg| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kiln-server"));
+        command.env("SHELL", &shell).env("KILN_HOME", home.path());
+        command.arg(arg).output().unwrap();
+        ran.exists()
+    };
+    assert!(!kiln("--version"));
+    assert!(
+        kiln("status"),
+        "the shell of this test is the one that is used"
+    );
+}
+
 #[tokio::test]
 async fn a_cli_minted_code_pairs_with_the_running_server_it_finds() {
     let home = tempfile::tempdir().unwrap();
