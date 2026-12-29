@@ -68,7 +68,18 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .px_2()
-            .pb_2();
+            .pb_2()
+            .children(self.render_server_problem(&tokens, cx))
+            .children(self.render_replacement_notice(&tokens, cx))
+            .children(self.render_build_notice(
+                super::server::BuildNoticeIds {
+                    text: "server-build-notice",
+                    restart: "server-build-restart",
+                    when_idle: "server-build-when-idle",
+                },
+                &tokens,
+                cx,
+            ));
 
         // The machine headers carry the connection state; the other layouts only say so when a
         // machine is not reachable.

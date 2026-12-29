@@ -80,6 +80,7 @@ impl Workspace {
         );
         theme::set_preference(prefs.theme, window, cx);
         self.usage.restore(prefs.usage_page);
+        self.quit_notice_dismissed = prefs.quit_notice_dismissed;
         cx.notify();
     }
 
@@ -112,6 +113,7 @@ impl Workspace {
             default_surfaces: self.state.default_surfaces().clone(),
             workspaces: self.state.workspace_preferences().clone(),
             usage_page: self.usage.preferences().clone(),
+            quit_notice_dismissed: self.quit_notice_dismissed,
         }
     }
 
@@ -438,6 +440,7 @@ impl Workspace {
             SettingsSection::ScheduledTasks => self.render_scheduled_section(cx).into_any_element(),
             SettingsSection::Environments => self.settings_environments(cx),
             SettingsSection::Access => self.settings_access(window, cx),
+            SettingsSection::Server => self.settings_server(cx),
             SettingsSection::Telegram => self.settings_telegram(window, cx),
             SettingsSection::Workspaces => self.settings_workspaces(cx),
             SettingsSection::Labs => self.settings_labs(cx),
@@ -1281,6 +1284,7 @@ fn section_icon(section: SettingsSection) -> Glyph {
         SettingsSection::ScheduledTasks => Glyph::CalendarClock,
         SettingsSection::Environments => Glyph::Server,
         SettingsSection::Access => Glyph::ShieldCheck,
+        SettingsSection::Server => Glyph::ServerCog,
         SettingsSection::Telegram => Glyph::MessageSquareText,
         SettingsSection::Workspaces => Glyph::Folder,
         SettingsSection::Labs => Glyph::FlaskConical,

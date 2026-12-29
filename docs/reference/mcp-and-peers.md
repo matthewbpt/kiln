@@ -1508,7 +1508,7 @@ id, retries once on `404`, and parses JSON or SSE `data:` lines.
   `maxRuntimeMode` check (we have no managed policy) and the client's own name (fixed "T3 Code client").
 - **App.** Settings → "Linked environments" (`crates/kiln-app/src/ui/settings.rs`): rows with status
   dot, access, last error and Unlink; a form (link URL or host, code, access level) → `peerLinks.link`.
-  View-model in `model/links.rs`; backend maps to `peerLinks.list/link/unlink` on the embedded server.
+  View-model in `model/links.rs`; backend maps to `peerLinks.list/link/unlink` on this computer's server.
   **Not built:** opening relayed linked threads (read-only) from the sidebar: there is no list of a
   peer's threads to show, and the natural entry (a remote task card) needs the transcript to render
   `remoteChild` tasks and a `peerLinks.subscribeThread` consumer in `kiln-client`.

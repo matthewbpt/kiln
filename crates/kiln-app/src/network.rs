@@ -1,114 +1,14 @@
 //! Network access for the app's own server, as T3's desktop app does it
-//! (`apps/desktop/src/backend/DesktopServerExposure.ts`): the saved exposure mode, which
+//! (`apps/desktop/src/backend/DesktopServerExposure.ts`): which
 //! addresses a phone or another machine can reach it on, and what already listens on its port.
 //! Nothing here starts a server; see [`crate::host`].
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
-/// Who may connect: this machine only, or anyone who can reach the port (and holds a
-/// credential). Off by default, as in T3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum Exposure {
-    #[default]
-    #[serde(rename = "local-only")]
-    LocalOnly,
-    #[serde(rename = "network-accessible")]
-    NetworkAccessible,
-}
-
-impl Exposure {
-    pub fn from_remote_access(enabled: bool) -> Self {
-        if enabled {
-            Exposure::NetworkAccessible
-        } else {
-            Exposure::LocalOnly
-        }
-    }
-
-    pub fn is_remote(self) -> bool {
-        self == Exposure::NetworkAccessible
-    }
-
-    /// The address the server binds: loopback, or every interface.
-    pub fn bind_host(self) -> &'static str {
-        match self {
-            Exposure::LocalOnly => "127.0.0.1",
-            Exposure::NetworkAccessible => "0.0.0.0",
-        }
-    }
-}
-
-/// `<home>/desktop-settings.json`, with T3's key (`serverExposureMode`) and Kiln's own.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DesktopSettings {
-    #[serde(default)]
-    pub server_exposure_mode: Exposure,
-    /// Kiln-only: built-in Tailscale (T3 has no such key).
-    #[serde(
-        default,
-        rename = "kilnBuiltInTailscale",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub built_in_tailscale: Option<TailscaleSetting>,
-}
-
-/// The server as its own tailnet device (Settings → Sharing & access → Built-in Tailscale).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TailscaleSetting {
-    pub enabled: bool,
-    /// The device name chosen in Settings; `None`: `kiln-<this machine's name>`, which follows
-    /// the machine if it is renamed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hostname: Option<String>,
-}
-
-impl TailscaleSetting {
-    /// The name the device asks for.
-    pub fn effective_hostname(&self) -> String {
-        self.hostname
-            .clone()
-            .unwrap_or_else(kiln_server::tailnet::default_hostname)
-    }
-}
-
-impl DesktopSettings {
-    /// Built-in Tailscale's setting, off when never set.
-    pub fn tailscale(&self) -> TailscaleSetting {
-        self.built_in_tailscale.clone().unwrap_or_default()
-    }
-
-    /// Loads the settings, changes them and saves them, keeping what `change` does not touch.
-    pub fn update(home: &Path, change: impl FnOnce(&mut DesktopSettings)) -> std::io::Result<()> {
-        let mut settings = DesktopSettings::load(home);
-        change(&mut settings);
-        settings.save(home)
-    }
-}
-
-pub const DESKTOP_SETTINGS_FILE: &str = "desktop-settings.json";
-
-impl DesktopSettings {
-    /// Missing or unreadable settings are the defaults.
-    pub fn load(home: &Path) -> Self {
-        std::fs::read(home.join(DESKTOP_SETTINGS_FILE))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn save(&self, home: &Path) -> std::io::Result<()> {
-        let path: PathBuf = home.join(DESKTOP_SETTINGS_FILE);
-        let temp = home.join(format!(".{DESKTOP_SETTINGS_FILE}.{}", std::process::id()));
-        std::fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(temp, path)
-    }
-}
+pub use kiln_server::network::{
+    DESKTOP_SETTINGS_FILE, DesktopSettings, Exposure, TailscaleSetting,
+};
 
 /// A network interface address, as the OS reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -215,7 +215,7 @@ impl Workspace {
             })
             .child(
                 control("window-close", IconName::WindowClose, tokens)
-                    .on_click(|_, window, _| window.remove_window()),
+                    .on_click(cx.listener(|this, _, window, cx| this.quit(window, cx))),
             );
         Some(self.title_strip(strip, cx))
     }

@@ -106,6 +106,51 @@ fn provider_effect(
     }
 }
 
+/// A second `kiln-server serve` on the home of a running server must not recover, as after a crash,
+/// what that server is still working on.
+#[tokio::test]
+async fn a_refused_start_leaves_the_running_turn_and_the_runtime_state_alone() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    rpc.ok("orchestration.dispatchCommand", create_thread("t-1", "c-1"))
+        .await;
+    fake.script(|ctx| hold_at(ctx, "go", "done"));
+    rpc.ok("orchestration.dispatchCommand", send("t-1", "c-2", "one"))
+        .await;
+    wait_for(&mut rpc, "t-1", |p| p["runs"][0]["status"] == "running").await;
+    let runtime = harness.home.path().join("server-runtime.json");
+    let before = (
+        std::fs::read(&runtime).unwrap(),
+        std::fs::metadata(&runtime).unwrap().modified().unwrap(),
+    );
+
+    let refused = tokio::process::Command::new(env!("CARGO_BIN_EXE_kiln-server"))
+        .env("KILN_HOME", harness.home.path())
+        .env("HOME", harness.home.path())
+        .env("SHELL", "/bin/sh")
+        .args(["serve", "--host", "127.0.0.1", "--port", "0"])
+        .kill_on_drop(true)
+        .output();
+    let refused = tokio::time::timeout(Duration::from_secs(20), refused)
+        .await
+        .expect("it was not refused")
+        .unwrap();
+    assert!(!refused.status.success());
+
+    let after = (
+        std::fs::read(&runtime).unwrap(),
+        std::fs::metadata(&runtime).unwrap().modified().unwrap(),
+    );
+    assert_eq!(after, before);
+    let still = wait_for(&mut rpc, "t-1", |_| true).await;
+    assert_eq!(still["runs"][0]["status"], "running");
+    fake.release("go");
+    wait_for(&mut rpc, "t-1", |p| p["runs"][0]["status"] == "completed").await;
+}
+
 #[tokio::test]
 async fn a_stale_interrupt_cannot_end_a_newer_run() {
     let fake = FakeProvider::new();

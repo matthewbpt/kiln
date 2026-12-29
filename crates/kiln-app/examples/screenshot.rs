@@ -1,4 +1,4 @@
-//! Renders the real app (embedded server + saved environments) to a PNG without needing screen
+//! Renders the real app (its server + saved environments) to a PNG without needing screen
 //! recording permission: `GPUI Window::render_to_image`.
 //!
 //!   cargo run -p kiln-app --example screenshot -- out.png [--pair LINK] [--select TITLE]
@@ -12,6 +12,8 @@
 //!       [--settings-section usage --usage cost|tokens|limits|day|24h|model:NAME]
 //!       [--import PATH [--import-steps N]] [--cite offer|comment|sent] [--hold SECS]
 //!       [--diff-comment written|added|sent] [--project PATH] [--terminal-thread choice|TEXT]
+//! The server is the built `kiln-server` (`cargo build -p kiln-server`); it stops when the example
+//! ends.
 //! `--import PATH` opens the import wizard on a T3 data folder; `--import-steps N` presses
 //! Continue N times (2 s apart) before the capture.
 //! `--settle SECS` waits that long after opening the thread before the shot (default 3; an
@@ -25,7 +27,7 @@
 //! `comment` also cites them, `sent` sends the quote and opens its chip.
 //! `--diff-comment written` (with `--diff --demo`) writes a comment on lines 4 to 6 of the demo's
 //! diff; `added` adds it to the message and opens its chip, `sent` sends it and opens that one.
-//! `--project PATH` adds that folder to the embedded server as a project.
+//! `--project PATH` adds that folder to the server as a project.
 //! `--terminal-thread choice` picks Terminal on a new thread's page; any other TEXT is its first
 //! message (`""` for none) and starts the thread, `--settle` seconds before the shot.
 //! `--compose TEXT` types TEXT in the composer (`@ma` and `/` open the suggestion popup); `--queue`
@@ -49,6 +51,7 @@ use std::time::Duration;
 use gpui_kit::*;
 use kiln_app::backend::Backend;
 use kiln_app::demo::DemoBackend;
+use kiln_app::host::SeparateServer;
 use kiln_app::launch::{LaunchOptions, launch};
 use kiln_app::theme;
 use kiln_app::ui::Workspace;
@@ -108,7 +111,15 @@ fn sample_attachments() -> Vec<(&'static str, &'static str, Vec<u8>)> {
 fn main() {
     let mut args = std::env::args().skip(1);
     let out = args.next().expect("output path");
-    let mut options = LaunchOptions::new(kiln_server::default_home());
+    let example = std::env::current_exe().expect("this program's path");
+    let server = SeparateServer {
+        // Examples are built into a folder of their own beside the programs.
+        program: example.with_file_name("../kiln-server"),
+        build: kiln_build::Build::this().clone(),
+        env: None,
+        stop_on_quit: true,
+    };
+    let mut options = LaunchOptions::new(kiln_server::default_home(), Some(server));
     // Never the app's real port: a screenshot must not collide with a running kiln-server.
     options.port = 0;
     let (mut select, mut dialog, mut wait, mut dark) = (None, false, 4u64, false);
@@ -205,7 +216,7 @@ fn main() {
             "--revert" => revert = args.next().and_then(|s| s.parse().ok()),
             "--turn-diff" => turn_diff = args.next().and_then(|s| s.parse().ok()),
             "--tab" => tab = args.next().and_then(|s| s.parse().ok()),
-            "--no-embedded-server" => options.embedded = false,
+            "--no-embedded-server" => options.separate = None,
             other => panic!("unknown argument {other}"),
         }
     }

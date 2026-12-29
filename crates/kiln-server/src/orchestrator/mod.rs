@@ -42,7 +42,7 @@ use kiln_store::{
     NewEvent, Store, StoreError, TerminalThread,
 };
 use serde_json::Value;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, mpsc};
 
 use crate::providers::ProviderRegistry;
 use crate::sessions::Sessions;
@@ -109,6 +109,9 @@ pub(crate) struct Inner {
     /// The server's terminals: worktrunk runs in a thread's (see [`Orchestrator::worktree_manager_for`]).
     pub terminals: crate::terminal::TerminalManager,
     pub launch_pauses: crate::telegram::pauses::Pauses,
+    pub work_gate: crate::work::Gate,
+    /// Told of every settlement, in order, with what keeps the server until its script has run.
+    pub settled: OnceLock<mpsc::UnboundedSender<crate::settle_scripts::Settled>>,
     pub sessions: Sessions,
     /// The Terminal threads' CLIs that run.
     pub recordings: crate::terminal_threads::Recordings,
@@ -186,6 +189,8 @@ impl Orchestrator {
                 session_env: parts.session_env,
                 terminals: parts.terminals,
                 launch_pauses: parts.launch_pauses,
+                work_gate: Default::default(),
+                settled: OnceLock::new(),
                 sessions: Sessions::default(),
                 recordings: Default::default(),
                 mcp_tokens: McpTokens::new(),
@@ -353,8 +358,10 @@ impl Orchestrator {
     ) -> Result<Committed, DispatchError> {
         let this = self.clone();
         let committed = tokio::task::spawn_blocking(move || {
-            // A panic elsewhere under the lane must not wedge every later commit.
-            let _lane = this.inner.lane.lock().unwrap_or_else(|e| e.into_inner());
+            let _lane = this.lock_lane();
+            if this.inner.work_gate.is_closed() && starts_work(&commit) {
+                return Err(DispatchError::Internal(crate::work::CLOSED.into()));
+            }
             let committed = {
                 let _permit = precondition
                     .map(|check| check(&this.inner.store))
@@ -362,6 +369,10 @@ impl Orchestrator {
                 this.inner.store.commit(commit)?
             };
             if !committed.replayed && !committed.events.is_empty() {
+                // Still in the lane, so that the server doesn't stop between the two.
+                if let Some(settled) = this.inner.settled.get() {
+                    crate::settle_scripts::tell(settled, &this.inner.work_gate, &committed.events);
+                }
                 // Nobody listening is fine.
                 let _ = this.inner.bus.send(Arc::new(committed.events.clone()));
             }
@@ -597,6 +608,23 @@ impl Orchestrator {
                 })
                 .unwrap_or_default(),
         }
+    }
+
+    /// Nothing is committed while this is held. Blocks.
+    pub(crate) fn lock_lane(&self) -> std::sync::MutexGuard<'_, ()> {
+        // A panic elsewhere under the lane must not wedge every later commit.
+        self.inner.lane.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`Self::blocking`] for work that needs more than the store.
+    pub(crate) async fn blocking_dispatch<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Orchestrator) -> Result<T, DispatchError> + Send + 'static,
+    ) -> Result<T, DispatchError> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || f(&this))
+            .await
+            .map_err(|e| DispatchError::Internal(e.to_string()))?
     }
 
     /// Decides and commits one public command.
@@ -963,7 +991,7 @@ impl Orchestrator {
         if let Some(check) = precondition {
             let this = self.clone();
             tokio::task::spawn_blocking(move || {
-                let _lane = this.inner.lane.lock().unwrap_or_else(|e| e.into_inner());
+                let _lane = this.lock_lane();
                 let _permit = check(&this.inner.store)?;
                 Ok::<_, DispatchError>(this.inner.store.record_rejected(&receipt, &error)?)
             })
@@ -1236,6 +1264,15 @@ impl TurnDiffError {
     fn new(name: &'static str, message: String) -> Self {
         Self { name, message }
     }
+}
+
+/// Whether a commit may ask for something to be done, rather than record what has been.
+fn starts_work(commit: &Commit) -> bool {
+    commit.command_receipt.is_some()
+        || commit
+            .effects
+            .iter()
+            .any(|effect| effect.effect_type.starts_with("provider-turn."))
 }
 
 fn new_effect(effect: &PendingEffect) -> NewEffect {

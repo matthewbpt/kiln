@@ -285,7 +285,7 @@ async fn run_inner(
                 .as_deref()
                 .and_then(|id| shared.registry.get(id))
         {
-            // The embedded server reads its provider instances again (as Check again does).
+            // This computer's server reads its provider instances again (as Check again does).
             if let Err(error) = local
                 .call("server.refreshProviders", serde_json::json!({}))
                 .await

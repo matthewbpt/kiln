@@ -15,11 +15,12 @@ use std::time::Duration;
 use kiln_protocol::ids::ThreadId;
 use kiln_protocol::orchestration::{EventBody, SettledOverride, ThreadChange, ThreadShell};
 use kiln_protocol::time::Timestamp;
-use kiln_store::NewEvent;
+use kiln_store::{LoggedEvent, NewEvent};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::orchestrator::Orchestrator;
 use crate::terminal::TerminalManager;
+use crate::work::{Gate, Held};
 
 /// How long one settle script holds the slot (T3's `SETTLE_SCRIPT_SLOT_TIMEOUT`).
 pub const SLOT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -34,10 +35,30 @@ struct Inner {
     terminals: TerminalManager,
     /// Settle scripts wait here, in settlement order, for the one runner: a script may clean up
     /// across the repository, so only one runs at a time (T3's `Semaphore(1)`).
-    queue: mpsc::UnboundedSender<(ThreadId, String)>,
+    queue: mpsc::UnboundedSender<(Settled, String)>,
     slot_timeout: Duration,
     /// The settlement each thread last ran its script for.
     ran_at: Mutex<HashMap<ThreadId, Timestamp>>,
+}
+
+/// A thread that was just settled. The server doesn't stop by itself while this is held.
+pub struct Settled {
+    thread_id: ThreadId,
+    held: Option<Held>,
+}
+
+/// Passes on the settlements among `events`.
+pub(crate) fn tell(settled: &mpsc::UnboundedSender<Settled>, gate: &Gate, events: &[LoggedEvent]) {
+    for logged in events {
+        if let NewEvent::Thread(event) = &logged.event
+            && let EventBody::ThreadChanged(ThreadChange::Settled, thread) = &event.body
+        {
+            let _ = settled.send(Settled {
+                thread_id: thread.id.clone(),
+                held: gate.script(),
+            });
+        }
+    }
 }
 
 /// Reacts to `thread.settled` until the server stops.
@@ -49,6 +70,8 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     let mut events = orchestrator.subscribe();
     let (queue, mut queued) = mpsc::unbounded_channel();
+    let (tell, mut settled) = mpsc::unbounded_channel();
+    let _ = orchestrator.inner.settled.set(tell);
     let scripts = SettleScripts {
         inner: Arc::new(Inner {
             orchestrator,
@@ -62,41 +85,41 @@ pub fn spawn(
     let mut stopping = shutdown.clone();
     tokio::spawn(async move {
         loop {
-            let (thread_id, worktree) = tokio::select! {
+            let (settled, worktree) = tokio::select! {
                 next = queued.recv() => match next {
                     Some(next) => next,
                     None => return,
                 },
                 _ = stopping.wait_for(|stop| *stop) => return,
             };
-            runner.run_settle_script(&thread_id, &worktree).await;
+            runner.run_settle_script(settled, &worktree).await;
         }
     });
     tokio::spawn(async move {
         loop {
-            let batch = tokio::select! {
-                received = events.recv() => match received {
-                    Ok(batch) => batch,
-                    Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        tracing::warn!(missed, "settle scripts missed events; some settlements may not run theirs");
-                        continue;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return,
-                },
+            let next = tokio::select! {
+                Some(settled) = settled.recv() => Ok(settled),
+                received = events.recv() => Err(received),
                 _ = shutdown.wait_for(|stop| *stop) => return,
+            };
+            let batch = match next {
+                Ok(settled) => {
+                    scripts.clean_up_settled_thread(settled).await;
+                    continue;
+                }
+                Err(Ok(batch)) => batch,
+                Err(Err(broadcast::error::RecvError::Lagged(missed))) => {
+                    tracing::debug!(missed, "settle scripts missed events");
+                    continue;
+                }
+                Err(Err(broadcast::error::RecvError::Closed)) => return,
             };
             for logged in batch.iter() {
                 let NewEvent::Thread(event) = &logged.event else {
                     continue;
                 };
-                match &event.body {
-                    EventBody::ThreadChanged(ThreadChange::Settled, thread) => {
-                        scripts.clean_up_settled_thread(&thread.id).await;
-                    }
-                    EventBody::ThreadChanged(ThreadChange::Deleted, thread) => {
-                        scripts.inner.ran_at.lock().unwrap().remove(&thread.id);
-                    }
-                    _ => {}
+                if let EventBody::ThreadChanged(ThreadChange::Deleted, thread) = &event.body {
+                    scripts.inner.ran_at.lock().unwrap().remove(&thread.id);
                 }
             }
         }
@@ -126,20 +149,23 @@ impl SettleScripts {
 
     /// `cleanUpSettledThread`: stops the thread's `stopOnSettle` terminals, then queues its
     /// settle script when it has a worktree.
-    async fn clean_up_settled_thread(&self, thread_id: &ThreadId) {
-        let Some(settled) = self.thread(thread_id).await.filter(is_settled) else {
+    async fn clean_up_settled_thread(&self, settled: Settled) {
+        let thread_id = &settled.thread_id;
+        let Some(thread) = self.thread(thread_id).await.filter(is_settled) else {
             return;
         };
         self.inner.terminals.close_on_settle(thread_id.as_str());
-        let Some(worktree) = settled.worktree_path else {
+        let Some(worktree) = thread.worktree_path else {
             return;
         };
-        let _ = self.inner.queue.send((thread_id.clone(), worktree));
+        let _ = self.inner.queue.send((settled, worktree));
     }
 
     /// `runSettleScript`, on the runner: the thread may have re-engaged, moved or gone
     /// while queued, so everything is read again.
-    async fn run_settle_script(&self, thread_id: &ThreadId, worktree: &str) {
+    async fn run_settle_script(&self, settled: Settled, worktree: &str) {
+        let Settled { thread_id, held } = settled;
+        let thread_id = &thread_id;
         let Some(thread) = self.thread(thread_id).await.filter(is_settled) else {
             return;
         };
@@ -221,7 +247,7 @@ impl SettleScripts {
         let run = {
             let (thread_id, run_label) = (thread_id.clone(), run_label.clone());
             tokio::spawn(async move {
-                match kiln_git::scripts::wait_project_script(child).await {
+                match kiln_git::scripts::wait_project_script(child, || drop(held)).await {
                     Ok(run) if run.exit_code == Some(0) => {}
                     Ok(run) => tracing::warn!(
                         thread = %thread_id, run_label, exit_code = ?run.exit_code,

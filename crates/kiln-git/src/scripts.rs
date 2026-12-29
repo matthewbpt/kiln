@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Command;
 
 use crate::error::Result;
@@ -107,15 +108,33 @@ pub fn start_project_script(
     Ok(cmd.spawn()?)
 }
 
-/// Wait for a script [`start_project_script`] started.
-pub async fn wait_project_script(child: tokio::process::Child) -> Result<ScriptRun> {
-    let out = child.wait_with_output().await?;
-    let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
-    output.push_str(&String::from_utf8_lossy(&out.stderr));
+/// Wait for a script [`start_project_script`] started, and for all its output. `ended` is called
+/// once the script itself is over: what it started, such as a server, can keep the output open.
+pub async fn wait_project_script(
+    mut child: tokio::process::Child,
+    ended: impl FnOnce(),
+) -> Result<ScriptRun> {
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let exit = async {
+        let status = child.wait().await;
+        ended();
+        status
+    };
+    let (status, stdout, stderr) = tokio::try_join!(exit, read_all(stdout), read_all(stderr))?;
+    let mut output = String::from_utf8_lossy(&stdout).into_owned();
+    output.push_str(&String::from_utf8_lossy(&stderr));
     Ok(ScriptRun {
-        exit_code: out.status.code(),
+        exit_code: status.code(),
         output,
     })
+}
+
+async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut bytes).await?;
+    }
+    Ok(bytes)
 }
 
 /// Run `script` to completion and collect its output.
@@ -123,5 +142,5 @@ pub async fn run_project_script(
     script: &ProjectScript,
     ctx: &ScriptContext<'_>,
 ) -> Result<ScriptRun> {
-    wait_project_script(start_project_script(script, ctx)?).await
+    wait_project_script(start_project_script(script, ctx)?, || {}).await
 }

@@ -17,6 +17,10 @@ use kiln_app::model::{Command, LimitRecoverySetting, LimitRecoverySettings, Thre
 use kiln_app::terminal::remote::{RemoteCommand, RemoteEvent, RemoteLink};
 use kiln_app::ui::Workspace;
 
+#[path = "ui/quit.rs"]
+mod quit;
+#[path = "ui/server.rs"]
+mod server;
 #[path = "ui/terminal_threads.rs"]
 mod terminal_threads;
 
@@ -1516,7 +1520,9 @@ fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut
             .unwrap();
     };
     let network = |remote_access: bool| NetworkAccess {
-        hosting: Hosting::Embedded,
+        hosting: Hosting::Attached,
+        started_by_app: true,
+        stops_on_quit: false,
         port: 3774,
         remote_access,
         switching: false,
@@ -1564,6 +1570,7 @@ fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut
         }],
         devices_error: None,
         tailscale: None,
+        server: Default::default(),
     };
     step(cx, &|window, cx| {
         window.click("open-settings", cx);
@@ -1644,6 +1651,118 @@ fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut
     );
 }
 
+/// Seen without opening Settings.
+#[gpui_kit::test]
+fn a_server_that_could_not_start_is_reported_with_its_reason(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    use kiln_app::model::network::{Hosting, NetworkAccess};
+    let (window, _workspace, _, _, pushed) = open_sized(cx, size(px(1200.), px(800.)));
+    let reason =
+        "The server could not start: binding 127.0.0.1:3774. Its log is /k/logs/server.log.";
+    let network = |hosting: Hosting| NetworkAccess {
+        hosting,
+        started_by_app: false,
+        stops_on_quit: false,
+        port: 3774,
+        remote_access: false,
+        switching: false,
+        notice: Some(reason.into()),
+        addresses: Vec::new(),
+        devices: Vec::new(),
+        pending: Vec::new(),
+        devices_error: None,
+        tailscale: None,
+        server: Default::default(),
+    };
+    let tx = pushed.borrow().clone().unwrap();
+    // A notice about a server that runs belongs in Settings.
+    for (hosting, reported) in [(Hosting::Attached, false), (Hosting::Stopped, true)] {
+        tx.try_send(Update::NetworkAccessChanged(Box::new(network(hosting))))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let shown = window.try_find_by_label(reason);
+            assert_eq!(shown.is_some(), reported);
+            if let Some(shown) = shown {
+                assert_eq!(shown.role(), Some(gpui::Role::Alert));
+            }
+        })
+        .unwrap();
+    }
+}
+
+/// The switches work for a server that an app started; for the user's own they are off and
+/// say why. They are named for screen readers, whose Click does what the pointer's does.
+#[gpui_kit::test]
+fn network_settings_of_a_server_are_switched_only_if_an_app_started_it(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    use kiln_app::model::network::{BuiltInTailscale, Hosting, NetworkAccess, TailnetState};
+    const ACCESS: &str = "Allow other devices to connect";
+    const TAILSCALE: &str = "Built-in Tailscale";
+    let (window, _workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(2600.)));
+    let tx = pushed.borrow().clone().unwrap();
+    let show = |cx: &mut TestAppContext, started_by_app: bool| {
+        let network = NetworkAccess {
+            hosting: Hosting::Attached,
+            started_by_app,
+            stops_on_quit: false,
+            server: Default::default(),
+            port: 3774,
+            remote_access: false,
+            switching: false,
+            notice: None,
+            addresses: Vec::new(),
+            devices: Vec::new(),
+            pending: Vec::new(),
+            devices_error: None,
+            tailscale: Some(BuiltInTailscale {
+                enabled: false,
+                hostname: "kiln".into(),
+                state: TailnetState::Off,
+                can_toggle: started_by_app,
+            }),
+        };
+        tx.try_send(Update::NetworkAccessChanged(Box::new(network)))
+            .unwrap();
+        cx.run_until_parked();
+    };
+    show(cx, true);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-nav-access", cx);
+        window.render_frame(cx);
+        commands.borrow_mut().clear();
+        for label in [ACCESS, TAILSCALE] {
+            let switch = window.find_by_label(label);
+            assert_eq!(switch.role(), Some(gpui::Role::Switch));
+            assert_eq!(switch.checked(), Some(false));
+        }
+        assert!(window.try_find("network-access-fixed").is_none());
+        assert!(window.try_find("tailscale-fixed").is_none());
+        window.click("network-access-switch", cx);
+        window.click("tailscale-switch", cx);
+    })
+    .unwrap();
+    let asked = [
+        Command::SetRemoteAccess { enabled: true },
+        Command::SetBuiltInTailscale { enabled: true },
+    ];
+    assert_eq!(*commands.borrow(), asked);
+
+    show(cx, false);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("network-access-fixed").is_some());
+        assert!(window.try_find("tailscale-fixed").is_some());
+        window.click("network-access-switch", cx);
+        window.click("tailscale-switch", cx);
+    })
+    .unwrap();
+    assert_eq!(*commands.borrow(), asked, "nothing more");
+}
+
 /// Built-in Tailscale (TSN1): its own switch in Sharing & access, a sign-in button while the
 /// device waits for a login, and its `ts.net` address listed first once it serves. The switch
 /// and the button are named for screen readers, and their accessible Click is `on_click`.
@@ -1659,7 +1778,9 @@ fn settings_show_built_in_tailscale_with_its_sign_in_link_and_address(cx: &mut T
             .unwrap();
     };
     let network = |state: TailnetState, enabled: bool| NetworkAccess {
-        hosting: Hosting::Embedded,
+        hosting: Hosting::Attached,
+        started_by_app: true,
+        stops_on_quit: false,
         port: 3774,
         remote_access: false,
         switching: false,
@@ -1679,6 +1800,7 @@ fn settings_show_built_in_tailscale_with_its_sign_in_link_and_address(cx: &mut T
             state,
             can_toggle: true,
         }),
+        server: Default::default(),
     };
     step(cx, &|window, cx| {
         window.click("open-settings", cx);

@@ -100,6 +100,7 @@ fn qr_element(text: &str, side: f32) -> Option<impl IntoElement + use<>> {
 /// for a login. Its address joins the address list once it serves.
 fn render_tailscale(
     tailscale: &BuiltInTailscale,
+    fixed: Option<&'static str>,
     device_name: Entity<InputState>,
     tokens: &Tokens,
     cx: &mut Context<Workspace>,
@@ -148,7 +149,13 @@ fn render_tailscale(
                                 .child(detail)
                         } else {
                             hint(detail)
-                        }),
+                        })
+                        .children(fixed.map(|reason| {
+                            div()
+                                .id("tailscale-fixed")
+                                .test_support()
+                                .child(hint(reason.to_owned()))
+                        })),
                 )
                 .child(
                     Switch::new("tailscale-switch")
@@ -270,8 +277,8 @@ impl Workspace {
         };
 
         let summary = match network.hosting {
-            Hosting::Embedded => format!(
-                "This app runs the server, on port {}. {}",
+            Hosting::Attached if network.started_by_app => format!(
+                "This computer's server runs on port {}. {}",
                 network.port,
                 if network.remote_access {
                     "Devices on your network can pair with it."
@@ -286,19 +293,18 @@ impl Workspace {
             Hosting::Stopped => "The server is not running.".to_owned(),
         };
 
-        let toggle_hint = if network.can_toggle() || network.switching {
-            "Lets the T3 mobile app and other machines pair with this computer over your network or \
-             Tailscale. Switching keeps running turns and connected devices."
-                .to_owned()
-        } else {
-            match network.hosting {
-                Hosting::Attached => {
-                    "Set by how kiln-server was started (`--host 0.0.0.0` or `--host 127.0.0.1`)."
-                        .to_owned()
-                }
-                _ => "Unavailable while the server is not running.".to_owned(),
-            }
+        let (hint_id, toggle_hint) = match network.access_is_fixed() {
+            Some(reason) => ("network-access-fixed", reason),
+            None => (
+                "network-access-hint",
+                "Lets the T3 mobile app and other machines pair with this computer over your \
+                 network or Tailscale. Switching keeps running turns and connected devices.",
+            ),
         };
+        let toggle_hint = div()
+            .id(hint_id)
+            .test_support()
+            .child(hint(toggle_hint.to_owned()));
         let toggle = div()
             .flex()
             .items_center()
@@ -314,10 +320,11 @@ impl Workspace {
                     } else {
                         "Allow other devices to connect"
                     }))
-                    .child(hint(toggle_hint)),
+                    .child(toggle_hint),
             )
             .child(
                 Switch::new("network-access-switch")
+                    .accessibility_label("Allow other devices to connect")
                     .checked(network.remote_access)
                     .disabled(!network.can_toggle())
                     .on_click(cx.listener(|this, enabled: &bool, _, cx| {
@@ -329,7 +336,8 @@ impl Workspace {
 
         let tailscale = network.tailscale.as_ref().map(|tailscale| {
             let device_name = self.device_name_input(&tailscale.hostname, window, cx);
-            render_tailscale(tailscale, device_name, &tokens, cx)
+            let fixed = network.tailscale_is_fixed();
+            render_tailscale(tailscale, fixed, device_name, &tokens, cx)
         });
         let mut section = div()
             .id("settings-network-access")
@@ -444,7 +452,7 @@ impl Workspace {
                 .child("Addresses (pick the one a pairing link uses)"),
         );
         block = block.child(list);
-        if !network.remote_access && network.hosting == Hosting::Embedded {
+        if !network.remote_access && network.access_is_fixed().is_none() {
             block = block.child(
                 div()
                     .text_xs()

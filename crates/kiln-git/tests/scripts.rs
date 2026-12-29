@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use kiln_git::project_file::ProjectScriptIcon;
 use kiln_git::scripts::{
     ProjectScript, ScriptContext, project_script_runtime_env, run_project_script,
-    setup_project_script,
+    setup_project_script, start_project_script, wait_project_script,
 };
 
 fn script(id: &str, command: &str, setup: bool) -> ProjectScript {
@@ -96,4 +96,25 @@ async fn runs_setup_script_in_the_worktree_with_t3code_env() {
             std::fs::canonicalize(&wt).unwrap().display()
         )
     );
+}
+
+/// Such as a server that a script leaves running.
+#[tokio::test]
+async fn a_script_is_over_before_the_output_of_what_it_started() {
+    let folder = tempfile::tempdir().unwrap();
+    let ctx = ScriptContext {
+        project_root: folder.path(),
+        worktree_path: None,
+        extra_env: BTreeMap::new(),
+    };
+    let command = "(until [ -e over ]; do sleep 0.02; done; echo later) & echo first; exit 3";
+    let child = start_project_script(&script("setup", command, true), &ctx).unwrap();
+
+    let over = || std::fs::write(folder.path().join("over"), "").unwrap();
+    let run = wait_project_script(child, over);
+    let run = tokio::time::timeout(std::time::Duration::from_secs(20), run).await;
+
+    let run = run.expect("it is told of the script's end").unwrap();
+    assert_eq!(run.exit_code, Some(3));
+    assert_eq!(run.output, "first\nlater\n");
 }

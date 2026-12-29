@@ -10,11 +10,13 @@ use kiln_protocol::auth::{
     AuthClientSession, AuthPairingLink, build_pairing_app_link, build_pairing_url,
 };
 
+use kiln_server::control::Work;
+
 use super::{ClientBackend, Shared};
-use crate::host::{self, HostStatus, ServerControl};
+use crate::host::{HostStatus, ServerControl, Unasked};
 use crate::model::network::{
-    Address, AddressKind, BuiltInTailscale, Hosting, NetworkAccess, PairedDevice, PendingPairing,
-    TailnetState,
+    Address, AddressKind, BuiltInTailscale, NetworkAccess, PairedDevice, PendingPairing,
+    ServerAction, TailnetState,
 };
 use crate::model::{Command, CreatedPairing, Update};
 use crate::network::EndpointKind;
@@ -65,11 +67,9 @@ fn pending(link: &AuthPairingLink) -> PendingPairing {
 pub fn view(status: &HostStatus, access: Option<&AccessState>) -> NetworkAccess {
     let snapshot = access.and_then(|access| access.snapshot.as_ref());
     NetworkAccess {
-        hosting: match status.hosting {
-            host::Hosting::Embedded => Hosting::Embedded,
-            host::Hosting::Attached => Hosting::Attached,
-            host::Hosting::Stopped => Hosting::Stopped,
-        },
+        hosting: status.hosting,
+        started_by_app: status.started_by_app,
+        stops_on_quit: status.stops_on_quit,
         port: status.port,
         remote_access: status.exposure.is_remote(),
         switching: status.switching,
@@ -91,6 +91,7 @@ pub fn view(status: &HostStatus, access: Option<&AccessState>) -> NetworkAccess 
             state: TailnetState::from_status(status.tailscale.status.as_ref()),
             can_toggle: status.controllable(),
         }),
+        server: status.server.clone(),
     }
 }
 
@@ -119,6 +120,46 @@ impl ClientBackend {
                     if let Err(message) = host.set_remote_access(enabled).await {
                         shared.broadcast(Update::ActionFailed { message });
                     }
+                }
+                Command::ControlServer { action, confirmed } => {
+                    if !confirmed && action != ServerAction::Start {
+                        let work = host.work().await;
+                        if !work.as_ref().is_ok_and(Work::is_empty) {
+                            let work = work.ok();
+                            shared.broadcast(Update::ConfirmServerAction { action, work });
+                            return;
+                        }
+                    }
+                    let result = match confirmed {
+                        true => host.perform(action).await.map(|()| Unasked::Done),
+                        false => host.perform_unasked(action).await,
+                    };
+                    match result {
+                        Ok(Unasked::Done) => {}
+                        Ok(Unasked::CutsOff(work)) => {
+                            shared.broadcast(Update::ConfirmServerAction { action, work });
+                        }
+                        Err(message) => shared.broadcast(Update::ActionFailed { message }),
+                    }
+                }
+                Command::RestartServerWhenIdle(wait) => {
+                    if let Err(message) = host.restart_when_idle(wait).await {
+                        shared.broadcast(Update::ActionFailed { message });
+                    }
+                }
+                Command::AskServerWork => {
+                    shared.broadcast(Update::ServerWork(host.work().await.ok()));
+                }
+                Command::StopServer { confirmed } => {
+                    let result = match confirmed {
+                        true => host.stop_server().await.map(|()| Unasked::Done),
+                        false => host.stop_server_unasked().await,
+                    };
+                    shared.broadcast(match result {
+                        Ok(Unasked::Done) => Update::ServerStopped(Ok(())),
+                        Ok(Unasked::CutsOff(work)) => Update::ServerStopCutsOff(work),
+                        Err(reason) => Update::ServerStopped(Err(reason)),
+                    });
                 }
                 Command::SetBuiltInTailscale { enabled } => {
                     if let Err(message) = host.set_tailscale(enabled).await {

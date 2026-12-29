@@ -21,19 +21,20 @@ fn launch(message: &str) -> Value {
 }
 
 async fn projection_when(rpc: &mut Rpc, thread: &str, ready: impl Fn(&Value) -> bool) -> Value {
+    let mut last = Value::Null;
     for _ in 0..300 {
-        let p = rpc
+        last = rpc
             .ok(
                 "orchestration.getThreadProjection",
                 json!({"threadId": thread}),
             )
             .await;
-        if ready(&p) {
-            return p;
+        if ready(&last) {
+            return last;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("the thread never reached the expected state");
+    panic!("the thread never reached the expected state: {last}");
 }
 
 async fn project(rpc: &mut Rpc, repo: &std::path::Path, scripts: Value) {
@@ -249,7 +250,9 @@ async fn worktrunk_runs_in_the_threads_terminal_so_hooks_get_the_shells_environm
     )
     .unwrap();
     let terminal_env: Vec<(String, String)> = std::env::vars()
-        .filter(|(key, _)| key != "KILN_RC_TOKEN")
+        .filter(|(key, _)| {
+            !["KILN_RC_TOKEN", "SHELL", "ZDOTDIR", "XDG_CONFIG_HOME"].contains(&key.as_str())
+        })
         .chain([
             ("SHELL".into(), "/bin/zsh".into()),
             ("ZDOTDIR".into(), rc.display().to_string()),

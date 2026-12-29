@@ -373,8 +373,9 @@ async fn interrupt_orphaned_runs(
 }
 
 /// Ends `cancelled` the provider-native subagents the old process left running: their provider
-/// died with it (`ProviderRuntimeRecoveryService.ts:905-930`).
-async fn cancel_orphaned_subagents(
+/// died with it (`ProviderRuntimeRecoveryService.ts:905-930`). Also those that a thread's last
+/// session left running, once another opens.
+pub(crate) async fn cancel_orphaned_subagents(
     orchestrator: &Orchestrator,
     threads: Vec<kiln_protocol::ids::ThreadId>,
 ) {

@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kiln_server::home_lock::{HomeLock, LockError};
 use serde_json::{Value, json};
 use support::claude_cli::{ClaudeCli, Launch, Machine};
 use support::{Rpc, notices, statuses};
@@ -337,7 +338,7 @@ async fn after_a_crash_a_cli_comes_back_once_the_one_left_behind_is_gone() {
     assert_eq!(cli.launches().len(), 3);
 }
 
-/// The app opened again while the one before is still closing: that has given up its port.
+/// A server started while the one before is still closing: that has given up its port.
 #[tokio::test]
 async fn a_cli_waits_for_a_server_that_still_runs_it() {
     let cli = ClaudeCli::start().await;
@@ -347,12 +348,18 @@ async fn a_cli_waits_for_a_server_that_still_runs_it() {
     for_the_binary(home.path());
     let server = Process::serve(home.path());
     let second = machine.launch(2).await;
-    let cli = ClaudeCli::again(home, machine, |_| {}).await;
-    tokio::time::sleep(QUIET).await;
-    assert_eq!(cli.launches().len(), 2);
-    assert!(second.alive());
+    // It takes its time to end.
+    second.finished(second.tell("trap '' TERM HUP")).await;
 
     server.signal(libc::SIGTERM);
-    cli.launch(3).await;
+    while HomeLock::acquire(home.path()).is_err_and(
+        |e| matches!(e, LockError::InUse(by) if by.holder.is_some_and(|h| h.port.is_some())),
+    ) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(second.alive(), "it is still stopping");
+    let next = Process::serve(home.path());
+    machine.launch(3).await;
     assert!(!second.alive(), "two CLIs in one conversation");
+    next.signal(libc::SIGTERM);
 }

@@ -14,6 +14,7 @@ pub mod import;
 pub mod mcp;
 pub mod oracle;
 pub mod peers;
+pub mod process;
 pub mod rpc;
 pub mod telegram;
 
@@ -34,6 +35,28 @@ pub struct Harness {
     pub server: RunningServer,
     pub base: String,
     pub http: reqwest::Client,
+}
+
+/// Creates the project `project-1` in the folder `root`.
+pub async fn project(rpc: &mut Rpc, root: &std::path::Path) {
+    rpc.ok(
+        "projects.mutate",
+        json!({"type": "project.create", "commandId": "cmd-project", "projectId": "project-1",
+               "title": "Demo", "workspaceRoot": root.display().to_string()}),
+    )
+    .await;
+}
+
+/// What `orchestration.launchThread` takes for a thread of `project-1` with the message `text`.
+pub fn launch(command_id: &str, text: &str) -> Value {
+    json!({
+        "commandId": command_id, "projectId": "project-1", "title": "New thread",
+        "generateTitle": false,
+        "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+        "runtimeMode": "full-access", "interactionMode": "default",
+        "workspaceStrategy": {"type": "root"},
+        "initialMessage": {"text": text, "attachments": []},
+    })
 }
 
 /// Makes a thread a Terminal thread behind its back, for what one cannot do yet by itself (a turn,

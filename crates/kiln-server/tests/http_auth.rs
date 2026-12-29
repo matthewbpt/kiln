@@ -289,10 +289,11 @@ async fn tokens_and_environment_id_survive_a_restart() {
         .await
         .unwrap();
 
-    let restarted = support::serve(harness.home.path(), |_| {}).await;
+    let http = harness.http.clone();
+    let home = harness.stop().await;
+    let restarted = support::serve(home.path(), |_| {}).await;
     let base = format!("http://{}", restarted.local_addr());
-    let after: Value = harness
-        .http
+    let after: Value = http
         .get(format!("{base}/.well-known/t3/environment"))
         .send()
         .await
@@ -301,8 +302,7 @@ async fn tokens_and_environment_id_survive_a_restart() {
         .await
         .unwrap();
     assert_eq!(after["environmentId"], before["environmentId"]);
-    let ticket = harness
-        .http
+    let ticket = http
         .post(format!("{base}/api/auth/websocket-ticket/rpc"))
         .bearer_auth(&token)
         .send()
@@ -329,6 +329,21 @@ async fn browser_preflights_get_upstreams_wildcard_cors() {
     assert_eq!(headers["access-control-max-age"], "600");
     let allowed = headers["access-control-allow-headers"].to_str().unwrap();
     assert!(allowed.contains("dpop") && allowed.contains("x-t3-orchestration-protocol"));
+}
+
+/// T3's clients parse it, and compare it with their own.
+#[tokio::test]
+async fn t3_clients_see_a_plain_version() {
+    let harness = Harness::start().await;
+    let url = harness.url("/.well-known/t3/environment");
+    let descriptor = harness.http.get(url).send().await.unwrap();
+    let descriptor: Value = descriptor.json().await.unwrap();
+    let version = descriptor["serverVersion"].as_str().unwrap();
+    let parsed = semver::Version::parse(version).unwrap();
+    assert!(
+        parsed.pre.is_empty() && parsed.build.is_empty(),
+        "{version}"
+    );
 }
 
 #[tokio::test]

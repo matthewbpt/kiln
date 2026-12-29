@@ -117,7 +117,7 @@ struct RemoveWorktreeInput {
     force: Option<bool>,
 }
 
-fn git_error(operation: &str, cwd: &str, error: impl std::fmt::Display) -> RpcError {
+pub(crate) fn git_error(operation: &str, cwd: &str, error: impl std::fmt::Display) -> RpcError {
     RpcError::Fail(json!({
         "_tag": "GitCommandError", "operation": operation, "command": "git", "cwd": cwd,
         "detail": error.to_string(),

@@ -249,7 +249,7 @@ impl AppState {
     }
 
     /// Also while the turn waits for the user or its subagents go on after it, unlike [`Self::is_working`].
-    fn in_a_turn(&self, id: &ThreadId) -> bool {
+    pub(super) fn in_a_turn(&self, id: &ThreadId) -> bool {
         self.threads.get(id).is_some_and(|thread| {
             thread.activity.run_active
                 || thread.activity.running_subagent_count.unwrap_or(0) > 0

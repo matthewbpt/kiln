@@ -109,6 +109,8 @@ impl Orchestrator {
             message,
         };
         let dispatch_failed = |e: DispatchError| fail(e.to_string());
+        let starting = self.inner.work_gate.starting();
+        let _starting = starting.ok_or_else(|| fail(crate::work::CLOSED.into()))?;
         let thread_id = ThreadId::new(match &input.thread_id {
             Some(id) => id.clone(),
             None => {
@@ -266,7 +268,9 @@ impl Orchestrator {
             && let (Some(branch), Some(path)) = (&branch, &worktree_path)
         {
             let root = Path::new(&project.workspace_root);
-            if let Err(message) = run_setup_script(root, Path::new(path), &project).await {
+            if let Err(message) =
+                run_setup_script(&self.inner.work_gate, root, Path::new(path), &project).await
+            {
                 self.remove_new_worktree(&thread_id, root, Path::new(path), branch)
                     .await;
                 return Err(fail(message));

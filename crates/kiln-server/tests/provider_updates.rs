@@ -6,6 +6,7 @@ use std::path::Path;
 
 use kiln_protocol::auth::AuthScope;
 use kiln_server::App;
+use kiln_server::control::{self, Reply, Request, Work};
 use kiln_server::providers::ProviderSetup;
 use serde_json::{Value, json};
 use support::{Harness, options, rpc::Rpc, ws_schema_validator};
@@ -78,6 +79,7 @@ esac
     )
     .unwrap();
     let mut options = options(home.path());
+    options.started_by_app = true;
     let fake = support::fake_provider::FakeProvider::new();
     let mut driver = fake.driver_spec("codex");
     driver.locate = true;
@@ -245,4 +247,56 @@ async fn a_scoped_update_finishes_on_its_own_host_after_disconnect() {
         .ok("server.updateProvider", json!({"provider": "codex"}))
         .await;
     assert_eq!(provider(&updated, "codex")["version"], "2.0.0");
+}
+
+async fn ask(host: &Harness, request: Request) -> Reply {
+    control::request(host.home.path(), &request).await.unwrap()
+}
+
+/// Cut off in the middle, npm leaves a CLI that doesn't start.
+#[tokio::test]
+async fn an_update_keeps_the_server_until_it_is_over_also_without_its_client() {
+    let host = host().await;
+    let prefix = host.home.path().join("global");
+    let mut request = host.rpc().await;
+    let mut watcher = host.rpc().await;
+    let stream = watcher.subscribe("subscribeServerConfig", json!({})).await;
+    request.ok("server.refreshProviders", json!({})).await;
+    let input = json!({"provider": "codex"});
+    request.start("server.updateProvider", input.clone()).await;
+    while !prefix.join("runs").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    drop(request);
+
+    let pid = std::process::id();
+    let updating = Work {
+        provider_updates: 1,
+        ..Work::default()
+    };
+    // Long enough for the server to see that the client is gone.
+    for _ in 0..5 {
+        let work = updating.clone();
+        assert_eq!(ask(&host, Request::Work).await, Reply::Work(work.clone()));
+        let reply = ask(&host, Request::StopIfIdle { pid }).await;
+        assert_eq!(reply, Reply::Busy { work });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    fs::write(prefix.join("proceed"), "").unwrap();
+    watcher
+        .next_matching(stream, |item| {
+            item["type"] == "providerStatuses"
+                && provider(&item["payload"], "codex")["updateState"]["status"] == "succeeded"
+        })
+        .await;
+    while ask(&host, Request::StopIfIdle { pid }).await != (Reply::Stopping { pid }) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let refused = watcher.call("server.updateProvider", input).await;
+    let refused = refused.unwrap_err();
+    let error = &refused["cause"][0]["error"];
+    assert_eq!(error["_tag"], "ServerProviderUpdateError", "{refused}");
+    let reason = error["reason"].as_str().unwrap();
+    assert!(reason.contains("restarting"), "{reason}");
 }

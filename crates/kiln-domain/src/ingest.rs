@@ -162,6 +162,11 @@ pub enum ProviderInput {
     BackgroundTasks {
         tasks: Vec<kiln_protocol::orchestration::PendingBackgroundTask>,
     },
+    /// A new session opened for the run: what the last one on its provider thread still ran in
+    /// the background ended with that one, which cannot say so any more.
+    BackgroundTasksGone {
+        run_id: RunId,
+    },
     /// A subagent the provider runs itself changed. It writes to its child thread as well, so it
     /// goes through [`crate::ingest_subagent`], which also takes that thread; [`ingest`]
     /// refuses it.
@@ -319,6 +324,16 @@ pub fn ingest(
             message,
         } => rollback_failed(&mut ctx, request_id, message)?,
         ProviderInput::BackgroundTasks { tasks } => background_tasks(&mut ctx, tasks),
+        ProviderInput::BackgroundTasksGone { run_id } => {
+            // Not always the active one yet: the thread may come back from another provider.
+            let id = find_run(&ctx, run_id)?.provider_thread_id;
+            let mut threads = ctx.projection.provider_threads.iter();
+            if let Some(provider_thread) = threads.find(|p| Some(&p.id) == id.as_ref()).cloned()
+                && provider_thread.pending_background_tasks.is_some()
+            {
+                set_background_tasks(&mut ctx, provider_thread, &[]);
+            }
+        }
         ProviderInput::FailureResetKnown { run_id, reset_at } => {
             failure_reset_known(&mut ctx, run_id, reset_at)?
         }
@@ -1311,16 +1326,23 @@ fn turn_cursor(ctx: &mut Ctx, run_id: &RunId, cursor: &ProviderRef) -> Result<()
 
 fn background_tasks(ctx: &mut Ctx, tasks: &[kiln_protocol::orchestration::PendingBackgroundTask]) {
     let thread = &ctx.projection.thread;
-    let Some(mut provider_thread) = ctx
+    let provider_thread = ctx
         .projection
         .provider_threads
         .iter()
         .find(|p| Some(&p.id) == thread.active_provider_thread_id.as_ref())
         .or_else(|| ctx.projection.provider_threads.last())
-        .cloned()
-    else {
-        return;
-    };
+        .cloned();
+    if let Some(provider_thread) = provider_thread {
+        set_background_tasks(ctx, provider_thread, tasks);
+    }
+}
+
+fn set_background_tasks(
+    ctx: &mut Ctx,
+    mut provider_thread: ProviderThread,
+    tasks: &[kiln_protocol::orchestration::PendingBackgroundTask],
+) {
     if provider_thread.pending_background_tasks.as_deref() == Some(tasks) {
         return;
     }

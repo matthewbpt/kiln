@@ -20,6 +20,8 @@ pub mod auth;
 mod branch_names;
 mod capability_models;
 pub mod cli;
+pub mod control;
+pub mod detached;
 pub mod editor;
 #[cfg(test)]
 mod effect_result_tests;
@@ -27,7 +29,9 @@ pub mod effects;
 pub mod environment;
 pub mod git_actions;
 pub mod home;
+pub mod home_lock;
 mod http;
+mod image_copy;
 pub mod import;
 pub mod issues;
 pub mod limit_recovery;
@@ -45,6 +49,7 @@ mod mcp_secrets;
 mod mcp_sign_in;
 mod mcp_transfer;
 mod methods;
+pub mod network;
 pub mod oauth;
 mod orchestration_rpc;
 pub mod orchestrator;
@@ -69,6 +74,7 @@ mod sessions;
 pub mod settings_store;
 pub mod settle_scripts;
 pub mod settlement;
+pub mod stop;
 pub mod tailnet;
 pub mod telegram;
 pub mod terminal;
@@ -82,6 +88,7 @@ mod thread_titles;
 pub mod usage;
 mod vcs_rpc;
 mod wire;
+mod work;
 mod workspace;
 mod workspace_assets;
 mod worktrunk_terminal;
@@ -154,6 +161,19 @@ where
     tracing_subscriber::registry().with(filter).with(output)
 }
 
+/// The orchestration store, in the home.
+const DATABASE: &str = "state.sqlite";
+
+/// Whether a newer build has upgraded the home's database, so that a server of this build can't
+/// open it. Works while a server runs. `false` when the database can't be read: starting a server
+/// reports that.
+pub fn database_is_too_new(home: &std::path::Path) -> bool {
+    kiln_store::is_too_new(&home.join(DATABASE)).unwrap_or_else(|error| {
+        tracing::warn!(%error, "reading the database's schema version");
+        false
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
     /// State directory: environment id, auth database, runtime state.
@@ -163,10 +183,14 @@ pub struct ServerOptions {
     pub host: String,
     /// `0` picks a free port.
     pub port: u16,
-    /// `serverVersion` in the environment descriptor.
+    /// `serverVersion` in the environment descriptor. T3's clients compare it with releases, so
+    /// it is the plain version, without the build.
     pub version: String,
     /// Environment label; defaults to the host name.
     pub label: Option<String>,
+    /// The desktop app started this server as a process of its own; said in
+    /// `server-runtime.json`.
+    pub started_by_app: bool,
     /// Interval of the unsolicited `Pong` heartbeat on RPC sockets.
     pub heartbeat_interval: Duration,
     /// Which provider instances the server offers.
@@ -227,6 +251,7 @@ impl ServerOptions {
             port: DEFAULT_PORT,
             version: env!("CARGO_PKG_VERSION").into(),
             label: None,
+            started_by_app: false,
             heartbeat_interval: Duration::from_secs(20),
             providers: ProviderSetup::Detect,
             effect_workers: 4,
@@ -323,11 +348,28 @@ impl ServerState {
     }
 }
 
+/// Locks `home` for a server, refusing real T3 Code's. Fails with a [`home_lock::HomeInUse`] in the
+/// error when a server runs on it.
+pub(crate) fn lock_home(home: &std::path::Path) -> anyhow::Result<home_lock::HomeLock> {
+    if let Some(user_home) = std::env::home_dir() {
+        home::refuse_t3_home(home, &user_home).map_err(anyhow::Error::msg)?;
+    }
+    match home_lock::HomeLock::acquire(home) {
+        Ok(lock) => Ok(lock),
+        Err(home_lock::LockError::InUse(in_use)) => Err(in_use.into()),
+        Err(error) => Err(error).with_context(|| format!("in {}", home.display())),
+    }
+}
+
 /// A server that has loaded its home directory but is not listening yet.
 pub struct App {
+    /// Shared with whoever ends the providers after the server is gone; see [`App::home_lock`].
+    home_lock: Arc<home_lock::HomeLock>,
     state: Arc<ServerState>,
     options: ServerOptions,
     shutdown: watch::Sender<bool>,
+    /// Set by the control socket.
+    stop_requested: watch::Sender<bool>,
     /// Routes of other crates (such as `/mcp`), served beside the built-in ones.
     extra_routes: Option<axum::Router>,
     peer: Arc<peer::PeerSupport>,
@@ -339,10 +381,20 @@ pub struct App {
 }
 
 impl App {
+    /// Fails with a [`home_lock::HomeInUse`] in the error, having changed nothing, when another
+    /// server runs on the home.
     pub fn open(options: ServerOptions) -> anyhow::Result<App> {
-        if let Some(user_home) = std::env::home_dir() {
-            home::refuse_t3_home(&options.home, &user_home).map_err(anyhow::Error::msg)?;
-        }
+        // Before anything else: all that follows belongs to the one server of this home.
+        let home_lock = lock_home(&options.home)?;
+        App::open_locked(options, home_lock)
+    }
+
+    /// [`App::open`], for a caller that has locked `options.home`.
+    pub(crate) fn open_locked(
+        options: ServerOptions,
+        home_lock: home_lock::HomeLock,
+    ) -> anyhow::Result<App> {
+        let home_lock = Arc::new(home_lock);
         let environment_id = environment::load_or_create_environment_id(&options.home)
             .with_context(|| format!("reading environment id in {}", options.home.display()))?;
         let label = options
@@ -351,7 +403,7 @@ impl App {
             .unwrap_or_else(environment::default_label);
         let (shutdown, shutdown_rx) = watch::channel(false);
         let store = kiln_store::Store::open_with_clock(
-            options.home.join("state.sqlite"),
+            options.home.join(DATABASE),
             std::sync::Arc::new(kiln_store::SystemClock),
         )
         .context("opening the orchestration store")?;
@@ -430,6 +482,10 @@ impl App {
                 host: options.host.clone(),
                 port: options.port,
                 pid: std::process::id(),
+                started_by_app: options.started_by_app,
+                server_version: Some(options.version.clone()),
+                build: Some(kiln_build::Build::this().clone()),
+                started_at: Some(Utc::now()),
                 tailscale: None,
             }),
             tailnet_status: watch::channel(None).0,
@@ -464,9 +520,11 @@ impl App {
         let telegram =
             telegram::Service::new(state.clone(), &options.home, options.telegram.clone());
         Ok(App {
+            home_lock,
             state,
             options,
             shutdown,
+            stop_requested: watch::channel(false).0,
             extra_routes: None,
             peer,
             pull_requests,
@@ -541,6 +599,7 @@ impl App {
             &self.state.attachments,
             &self.state.orchestrator,
         );
+        work::hold_for_git_actions(&mut registry, &self.state.orchestrator.inner.work_gate);
         registry
     }
 
@@ -558,6 +617,18 @@ impl App {
         &self.state.orchestrator
     }
 
+    /// The home stays locked while a copy of this is held, for a caller that still has the
+    /// server's processes to end once the server itself is dropped.
+    pub fn home_lock(&self) -> Arc<home_lock::HomeLock> {
+        self.home_lock.clone()
+    }
+
+    /// Asks over the control socket to stop this server. Whoever runs it acts on them, as on a
+    /// signal; the socket takes them from the start of [`App::serve`].
+    pub fn stop_requests(&self) -> control::StopRequests {
+        control::StopRequests(self.stop_requested.subscribe())
+    }
+
     /// Binds and starts serving in the background.
     pub async fn serve(self, registry: Registry) -> anyhow::Result<RunningServer> {
         let listener =
@@ -565,9 +636,36 @@ impl App {
                 .await
                 .with_context(|| format!("binding {}:{}", self.options.host, self.options.port))?;
         let addr = listener.local_addr()?;
+        // Before the port is published: whoever finds that can use the socket.
+        let stop_requests = self.stop_requests();
+        let (network_ready, network) = watch::channel(None);
+        let (current, closing) = (self.state.clone(), self.state.clone());
+        let work = control::AskWork {
+            current: Arc::new(move || {
+                let state = current.clone();
+                Box::pin(async move { work::current(&state).await })
+            }),
+            close_if_idle: Arc::new(move |asking| {
+                let state = closing.clone();
+                Box::pin(async move { work::close_if_idle(&state, asking).await })
+            }),
+        };
+        let control = control::ControlSocket::listen(
+            &self.state.home,
+            self.options.started_by_app,
+            self.stop_requested,
+            work,
+            network,
+        )
+        // It serves anyway: signals still stop it.
+        .inspect_err(|error| tracing::error!(%error, "the control socket did not open"))
+        .ok();
         self.state
             .update_runtime(|runtime| runtime.port = addr.port())
             .context("writing runtime state")?;
+        self.home_lock
+            .listening_on(addr.port())
+            .context("writing the home's lock")?;
         let orchestrator = self.state.orchestrator.clone();
         let _ = orchestrator
             .inner
@@ -625,18 +723,18 @@ impl App {
         )));
         let mcp = self.peer.attach(mcp);
         let registry = Arc::new(registry);
-        let mut router = http::router(self.state.clone(), registry.clone())
+        let mut router = http::router(self.state.clone(), registry)
             .merge(self.peer.routes())
             .merge(attachments::routes(self.state.attachments.clone()))
             .merge(mcp.router());
         if let Some(extra) = self.extra_routes {
             router = router.merge(extra);
         }
-        let tailnet = Arc::new(tailnet::Tailnet::new(
+        let tailnet = tailnet::Tailnet::new(
             self.options.tailnet_launcher.clone(),
             self.state.clone(),
             router.clone(),
-        ));
+        );
         if let Some(options) = self.options.tailscale.clone()
             && let Err(error) = tailnet.set(Some(options)).await
         {
@@ -644,6 +742,14 @@ impl App {
             tracing::error!(%error, "built-in Tailscale did not start");
         }
         let (listener, rebinder) = listener::switchable(listener);
+        let network = Arc::new(network::Network::new(
+            self.state.clone(),
+            rebinder,
+            addr,
+            tailnet,
+            self.options.tailscale.as_ref(),
+        ));
+        network_ready.send_replace(Some(network.clone()));
         let mut stopping = self.state.shutdown.clone();
         let task = tokio::spawn(async move {
             // Linking back reads the address a request came from.
@@ -732,10 +838,10 @@ impl App {
         let cwd = PathBuf::from(&self.state.cwd);
         tokio::spawn(async move { probe.inner.providers.probe_models(cwd).await });
         Ok(RunningServer {
-            addr: std::sync::Mutex::new(addr),
-            rebinder,
-            tailnet,
-            registry,
+            control,
+            stop_requests,
+            home_lock: self.home_lock,
+            network,
             state: self.state.clone(),
             shutdown: self.shutdown,
             task,
@@ -750,10 +856,11 @@ impl App {
 }
 
 pub struct RunningServer {
-    addr: std::sync::Mutex<SocketAddr>,
-    rebinder: listener::RebindHandle,
-    tailnet: Arc<tailnet::Tailnet>,
-    registry: Arc<Registry>,
+    /// Before the lock, as fields are dropped in order. `None`: it could not be opened.
+    control: Option<control::ControlSocket>,
+    stop_requests: control::StopRequests,
+    home_lock: Arc<home_lock::HomeLock>,
+    network: Arc<network::Network>,
     state: Arc<ServerState>,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -765,62 +872,9 @@ pub struct RunningServer {
     scheduled_tasks: scheduled_tasks::ScheduledTaskService,
 }
 
-/// An RPC endpoint available only to code holding a handle to the running server.
-#[derive(Clone)]
-pub struct EmbeddedRpc {
-    state: Arc<ServerState>,
-    registry: Arc<Registry>,
-}
-
-pub type EmbeddedChannels = (
-    tokio::sync::mpsc::Receiver<kiln_protocol::rpc::EmbeddedMessage>,
-    tokio::sync::mpsc::UnboundedSender<kiln_protocol::rpc::ClientMessage>,
-);
-
-#[derive(Debug, thiserror::Error)]
-pub enum EmbeddedOpenError {
-    #[error("server is shutting down")]
-    ServerStopped,
-    #[error(transparent)]
-    Auth(#[from] auth::AuthError),
-}
-
-impl EmbeddedRpc {
-    /// Reuses the desktop's HTTP session identity, without issuing a WebSocket ticket.
-    ///
-    /// The request channel is deliberately unbounded. Only the trusted desktop client in this
-    /// process may hold its sender. The reply channel is bounded to 64 messages, so a slow reader
-    /// still applies backpressure to the server. Never expose this endpoint to untrusted callers.
-    pub fn open(&self, token: &str) -> Result<EmbeddedChannels, EmbeddedOpenError> {
-        if self.state.shutdown.has_changed().is_err() || *self.state.shutdown.borrow() {
-            return Err(EmbeddedOpenError::ServerStopped);
-        }
-        let revoked = self.state.connections.subscribe_revocations();
-        let session = Arc::new(self.state.auth_store.authenticate_access_token(token)?);
-        self.state.auth_store.record_connection(&session.id);
-        let connected = self.state.connections.connect(&session.id);
-        let (outgoing, requests) = tokio::sync::mpsc::unbounded_channel();
-        let (replies, incoming) = tokio::sync::mpsc::channel(64);
-        let registry = self.registry.clone();
-        let shutdown = self.state.shutdown.clone();
-        tokio::spawn(async move {
-            session::run_embedded(requests, replies, registry, session, shutdown, revoked).await;
-            drop(connected);
-        });
-        Ok((incoming, outgoing))
-    }
-}
-
 impl RunningServer {
-    pub fn embedded_rpc(&self) -> EmbeddedRpc {
-        EmbeddedRpc {
-            state: self.state.clone(),
-            registry: self.registry.clone(),
-        }
-    }
-
     pub fn local_addr(&self) -> SocketAddr {
-        *self.addr.lock().unwrap()
+        self.network.local_addr()
     }
 
     /// Listens on `host` instead, on the same port, without stopping anything else: running
@@ -828,26 +882,14 @@ impl RunningServer {
     /// the host (remote clients need pairing either way). On failure the old address keeps
     /// serving.
     pub async fn rebind(&self, host: &str) -> anyhow::Result<SocketAddr> {
-        let addr = self
-            .rebinder
-            .rebind(host)
-            .await
-            .with_context(|| format!("listening on {host}:{}", self.local_addr().port()))?;
-        *self.addr.lock().unwrap() = addr;
-        self.state
-            .update_runtime(|runtime| {
-                runtime.host = host.to_owned();
-                runtime.port = addr.port();
-            })
-            .context("writing runtime state")?;
-        Ok(addr)
+        self.network.rebind(host).await
     }
 
     /// Puts the server's own device on the tailnet (built-in Tailscale) with `options`, or
     /// (`None`) takes it off, without stopping anything else. Its progress (a sign-in link, the
     /// `ts.net` address, a failure) is in [`Self::tailnet_status`] and `server-runtime.json`.
     pub async fn set_tailscale(&self, options: Option<TailscaleOptions>) -> anyhow::Result<()> {
-        self.tailnet.set(options).await
+        self.network.set_tailscale(options).await
     }
 
     /// The tailnet device's state, now and as it changes (`None`: off).
@@ -855,11 +897,20 @@ impl RunningServer {
         self.state.tailnet_status.subscribe()
     }
 
+    /// See [`App::stop_requests`].
+    pub fn stop_requests(&self) -> control::StopRequests {
+        self.stop_requests.clone()
+    }
+
     /// Closes every RPC socket, stops listening, and ends every provider process. Bounded: a
     /// request or an effect that does not finish cannot keep the providers running.
     pub async fn shutdown(self) {
+        let home_lock = self.home_lock;
+        if let Err(error) = home_lock.stopping() {
+            tracing::warn!(%error, "writing the home's lock");
+        }
         let processes = self.orchestrator.inner.providers.processes().clone();
-        if tokio::time::timeout(SHUTDOWN_WAIT, self.tailnet.set(None))
+        if tokio::time::timeout(SHUTDOWN_WAIT, self.network.close())
             .await
             .is_err()
         {
@@ -891,6 +942,9 @@ impl RunningServer {
         }
         // Whatever is left: probes and one-shot calls in flight, and stragglers of the above.
         processes.shutdown().await;
+        drop(self.control);
+        // Only now may the next server have the home.
+        drop(home_lock);
     }
 
     pub fn orchestrator(&self) -> &Orchestrator {
@@ -920,6 +974,13 @@ impl RunningServer {
     pub async fn wait(self) {
         let _ = self.task.await;
     }
+}
+
+/// Whether a process has this ID, whichever it is.
+pub fn process_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 fn is_loopback_host(host: &str) -> bool {

@@ -1,19 +1,25 @@
 //! `kiln`: the desktop app.
 //!
-//! Starts the server in-process on port 3774 (the same as `kiln-server`), pairs with it and shows
-//! it as the "Local" environment next to any saved remote environments. It listens on loopback
-//! only until network access is switched on in Settings, which lets the T3 mobile app and other
-//! machines pair with it. When a `kiln-server` of the same home already runs on the port, the app
-//! uses that one.
+//! Runs the server as a process of its own, the `kiln-server` beside this program, on port 3774; pairs
+//! with it and shows it as the "Local" environment next to any saved remote environments. The
+//! server goes on when the app quits, and the next start uses it, as it does a `kiln-server` that the
+//! user started. It listens on loopback only until network access is switched on in Settings, which
+//! lets the T3 mobile app and other machines pair with it. It logs to
+//! `$KILN_HOME/logs/server.log`.
 //!
 //! Before anything else it takes PATH and friends from the user's login shell (as T3 does; see
 //! `kiln_server::login_shell`), so a `Kiln.app` started from Finder finds the provider CLIs.
 //!
 //! Flags:
-//!   --no-embedded-server       don't start the in-process server (remote environments only)
-//!   --remote-access            allow network access for this run (not saved)
-//!   --local-only               loopback only for this run (not saved)
+//!   --no-embedded-server       don't start a server (remote environments only)
+//!   --stop-server-on-quit      stop the server when the app ends, however it ends, if this app
+//!                              started it
+//!   --remote-access            allow network access (not saved), until the server stops or the
+//!                              setting is changed; ignored, with a notice, for a kiln-server that
+//!                              no app started
+//!   --local-only               loopback only (not saved), likewise
 //!   --pair <link>              pair with a server on startup (pairing link)
+//!   --version                  print the version and build, then exit
 //!   --install-desktop-entry    (Linux) install `kiln.desktop`, launching this binary, and the
 //!                              icons under $XDG_DATA_HOME (default ~/.local/share), then exit
 //! Env (the old `T3R_*` names still work for HOME, PORT, DEMO, APPEARANCE and
@@ -22,10 +28,12 @@
 //!   KILN_PORT=N                server port (default 3774; 0: any free port)
 //!   KILN_DEMO=1                in-memory demo data instead of real servers
 //!   KILN_APPEARANCE=light|dark force an appearance instead of following the system
-//!   KILN_EXIT_AFTER=N          quit after N seconds (scripted screenshots)
+//!   KILN_EXIT_AFTER=N          quit after N seconds (scripted screenshots); implies
+//!                              --stop-server-on-quit
 //!   KILN_WINDOW_DECORATIONS=server  (Linux) ask the window manager for its title bar instead
 //!                              of drawing ours (the compositor may not offer one)
 
+use std::ffi::OsString;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,7 +41,7 @@ use std::time::Duration;
 use gpui_kit::*;
 use kiln_app::backend::Backend;
 use kiln_app::demo::DemoBackend;
-use kiln_app::host::ServerControl;
+use kiln_app::host::{SeparateServer, ServerControl};
 use kiln_app::launch::{Launch, LaunchOptions, launch};
 use kiln_app::network::Exposure;
 use kiln_app::theme;
@@ -41,25 +49,44 @@ use kiln_app::ui::Workspace;
 use kiln_server::cli::StopSignals;
 
 /// Flags and env → how to start. `None` means the demo backend.
-fn launch_options() -> Option<LaunchOptions> {
+/// `original_env`: this process's environment before it took the login shell's.
+fn launch_options(original_env: &[(OsString, OsString)]) -> Option<LaunchOptions> {
     if kiln_server::env_var("KILN_DEMO").is_some_and(|v| !v.is_empty() && v != "0") {
         return None;
     }
-    let mut options = LaunchOptions::new(kiln_server::default_home());
+    let mut separate = match SeparateServer::beside_this_program() {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("kiln: could not find this program's own folder: {error}");
+            std::process::exit(1);
+        }
+    };
+    separate.env = Some(original_env.to_vec());
+    separate.stop_on_quit = exit_after().is_some();
+    let mut options = LaunchOptions::new(kiln_server::default_home(), None);
     if let Some(port) = kiln_server::env_var("KILN_PORT").and_then(|p| p.parse().ok()) {
         options.port = port;
     }
+    let mut remote_only = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--no-embedded-server" => options.embedded = false,
+            "--no-embedded-server" => remote_only = true,
+            "--stop-server-on-quit" => separate.stop_on_quit = true,
             "--remote-access" => options.exposure = Some(Exposure::NetworkAccessible),
             "--local-only" => options.exposure = Some(Exposure::LocalOnly),
             "--pair" => options.pair = args.next(),
             other => eprintln!("kiln: ignoring unknown argument {other:?}"),
         }
     }
+    options.separate = (!remote_only).then_some(separate);
     Some(options)
+}
+
+/// `KILN_EXIT_AFTER`.
+fn exit_after() -> Option<Duration> {
+    let seconds = std::env::var("KILN_EXIT_AFTER").ok()?.parse().ok()?;
+    Some(Duration::from_secs(seconds))
 }
 
 /// `--install-desktop-entry`: puts Kiln in the desktop's launcher with its icon.
@@ -103,8 +130,9 @@ fn init_logging() {
     ));
 }
 
-/// Stops the server and exits on SIGINT, SIGTERM or SIGHUP. Send it the server once it has started; a
-/// signal that arrives earlier waits for that.
+/// Exits on SIGINT, SIGTERM or SIGHUP, after stopping the server if that is to stop with the app.
+/// Send it the server, if there is one, once the app has started; a signal that arrives earlier
+/// waits for that.
 fn stop_on_signal(
     runtime: &tokio::runtime::Runtime,
 ) -> tokio::sync::oneshot::Sender<Option<Arc<ServerControl>>> {
@@ -113,7 +141,7 @@ fn stop_on_signal(
     match StopSignals::listen() {
         Ok(mut stop) => {
             runtime.spawn(async move {
-                let signal = stop.next().await;
+                let code = 128 + stop.next().await;
                 let stopped = async {
                     if let Ok(Some(server)) = started.await {
                         server.shutdown().await;
@@ -125,7 +153,7 @@ fn stop_on_signal(
                     () = stopped => {}
                     _ = stop.next() => {}
                 }
-                std::process::exit(128 + signal);
+                std::process::exit(code);
             });
         }
         Err(error) => tracing::warn!(%error, "not watching for signals"),
@@ -136,6 +164,13 @@ fn stop_on_signal(
 fn main() {
     if std::env::args()
         .skip(1)
+        .any(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("kiln {}", kiln_build::Build::this());
+        return;
+    }
+    if std::env::args()
+        .skip(1)
         .any(|arg| arg == "--install-desktop-entry")
     {
         if let Err(error) = install_desktop_entry() {
@@ -144,6 +179,7 @@ fn main() {
         }
         return;
     }
+    let original_env: Vec<_> = std::env::vars_os().collect();
     // Launched from Finder, the Dock or a launcher, PATH is launchd's minimal one: take the
     // user's login-shell environment (as T3 does) so `claude`, `codex` and `agy` are found.
     // SAFETY: first thing in main; no other thread exists yet.
@@ -169,8 +205,11 @@ fn main() {
 
     // UI preferences (theme, default and last-used models) live next to the server data; the
     // demo world keeps none.
-    let preferences_path = launch_options().map(|options| options.home.join("ui-preferences.json"));
-    let (backend, launched): (Rc<dyn Backend>, Option<Launch>) = match launch_options() {
+    let options = launch_options(&original_env);
+    let preferences_path = options
+        .as_ref()
+        .map(|options| options.home.join("ui-preferences.json"));
+    let (backend, launched): (Rc<dyn Backend>, Option<Launch>) = match options {
         None => (Rc::new(DemoBackend::new(handle.clone())), None),
         Some(options) => match runtime.block_on(launch(handle.clone(), options)) {
             Ok(launched) => (
@@ -193,8 +232,8 @@ fn main() {
             #[cfg(target_os = "macos")]
             kiln_app::icon::set_dock_icon();
             kiln_app::init(cx);
-            // Quitting on macOS ends the process inside `run`, so the server, and with it every
-            // provider, stops here. Blocking: GPUI waits only a moment for a returned future.
+            // Quitting on macOS ends the process inside `run`, so a server that is to stop with the
+            // app is waited for here. Blocking: GPUI waits only a moment for a returned future.
             if let Some(server) = server {
                 let handle = handle.clone();
                 cx.on_app_quit(move |_| {
@@ -224,6 +263,7 @@ fn main() {
                     if let Some(appearance) = theme::forced_appearance() {
                         theme::apply(appearance, cx);
                     }
+                    kiln_app::ui::install_quit(&workspace, window.window_handle(), cx);
                     workspace
                 },
             )
@@ -232,14 +272,9 @@ fn main() {
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             cx.activate(true);
 
-            if let Some(secs) = std::env::var("KILN_EXIT_AFTER")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-            {
+            if let Some(wait) = exit_after() {
                 cx.spawn(async move |cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(secs))
-                        .await;
+                    cx.background_executor().timer(wait).await;
                     cx.update(|cx| cx.quit());
                 })
                 .detach();

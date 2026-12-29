@@ -553,6 +553,19 @@ impl Store {
         })
     }
 
+    /// The effects of this type that are waiting or running, on any thread.
+    pub fn unsettled_effects(&self, effect_type: &str) -> Result<Vec<EffectRecord>> {
+        self.read(|conn| {
+            conn.prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM effect_outbox
+                 WHERE status IN ('pending', 'running') AND effect_type = ?1"
+            ))?
+            .query_map(params![effect_type], |row| Ok(record(row)))?
+            .map(|row| row?)
+            .collect()
+        })
+    }
+
     pub fn effect(&self, effect_id: &str) -> Result<Option<EffectRecord>> {
         self.read(|conn| {
             conn.query_row(

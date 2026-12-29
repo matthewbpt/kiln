@@ -6,8 +6,8 @@
 #
 # Checks: control fields, the files shipped (binaries, kiln.desktop, every hicolor icon, metainfo),
 # that the desktop entry validates and ties to the window's app id, that the AppImage is an ELF
-# runtime followed by a squashfs holding the same tree plus AppRun, and that `ldd` resolves every
-# library the binaries link. Needs dpkg-deb, desktop-file-validate,
+# runtime followed by a squashfs holding the same tree plus AppRun, that `ldd` resolves every
+# library the binaries link, and that kiln-server works (check-server-program.sh). Needs dpkg-deb, desktop-file-validate,
 # appstreamcli (optional) and unsquashfs (AppImage).
 set -eu
 
@@ -37,6 +37,7 @@ check_tree() {
     ! ldd "$root/usr/bin/$bin" | grep -q ghostty || fail "$bin links libghostty dynamically"
   done
   ok "kiln and kiln-server present; every linked library resolves; libghostty-vt is static"
+  "$repo/scripts/check-server-program.sh" "$root/usr/bin/kiln" "$root/usr/bin/kiln-server" || exit 1
 
   desktop=$root/usr/share/applications/$app_id.desktop
   [ -f "$desktop" ] || fail "usr/share/applications/$app_id.desktop missing"

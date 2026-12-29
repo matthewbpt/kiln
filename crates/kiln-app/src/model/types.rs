@@ -42,7 +42,7 @@ string_id!(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnvironmentKind {
-    /// The server embedded in this app.
+    /// This computer's own server.
     Local,
     /// A remote T3 server reached over the network.
     Remote,

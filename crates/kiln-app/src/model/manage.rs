@@ -45,6 +45,8 @@ pub enum ConfirmedAction {
         environment_id: String,
         direction: super::LinkDirection,
     },
+    /// Stop or restart this computer's server.
+    ControlServer(super::network::ServerAction),
 }
 
 /// T3's delete prompt, for a live or an archived thread.
@@ -58,7 +60,7 @@ pub(super) fn thread_deletion_confirmation(title: &str, action: ConfirmedAction)
     }
 }
 
-fn plural(count: usize, one: &str, other: &str) -> String {
+pub(super) fn plural(count: usize, one: &str, other: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { other })
 }
 
@@ -216,7 +218,8 @@ impl AppState {
             ConfirmedAction::DeleteProject(_)
             | ConfirmedAction::DeleteWorkspace(_)
             | ConfirmedAction::RemoveEnvironment(_)
-            | ConfirmedAction::ForgetLink { .. } => true,
+            | ConfirmedAction::ForgetLink { .. }
+            | ConfirmedAction::ControlServer(_) => true,
         }
     }
 
@@ -247,6 +250,10 @@ impl AppState {
                 environment_id,
                 direction,
             } => self.forget_link(environment_id, *direction),
+            ConfirmedAction::ControlServer(action) => Some(Command::ControlServer {
+                action: *action,
+                confirmed: true,
+            }),
         };
         SelectionOutcome::sending(command)
     }
