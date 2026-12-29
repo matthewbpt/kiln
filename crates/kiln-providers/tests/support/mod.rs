@@ -115,7 +115,7 @@ pub async fn collect_turn(events: &mut EventStream) -> Vec<ProviderEvent> {
 /// One line per event, ignoring intermediate streaming snapshots.
 /// The context measurements the turn reported, in order (`tokenUsage` of each turn update).
 pub fn token_usages(events: &[ProviderEvent]) -> Vec<Value> {
-    events
+    let mut usages: Vec<Value> = events
         .iter()
         .filter_map(|event| match event {
             ProviderEvent::TurnUpdated { turn } if turn.token_usage.is_some() => {
@@ -123,7 +123,10 @@ pub fn token_usages(events: &[ProviderEvent]) -> Vec<Value> {
             }
             _ => None,
         })
-        .collect()
+        .collect();
+    // An update about something else repeats the last measurement.
+    usages.dedup();
+    usages
 }
 
 pub fn describe_all(events: &[ProviderEvent]) -> Vec<String> {

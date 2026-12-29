@@ -559,7 +559,6 @@ impl Actor {
             native_turn_id,
             &self.native_thread_id,
             self.runtime_policy.runtime_mode,
-            Some(self.model_selection.model.clone()).filter(|m| !m.is_empty()),
             &input.message,
             &mut out,
         ));
@@ -843,11 +842,20 @@ impl Actor {
                             crate::events::ItemStatus::Interrupted,
                         );
                     }
-                    self.turn = None;
+                    let mut model = None;
+                    if let Some(mut turn) = self.turn.take() {
+                        model = self.turn_usage.reported_model(&turn.native_turn_id, None);
+                        if model.is_some() {
+                            turn.ran_on(model.clone());
+                            out.push(ProviderEvent::TurnUpdated {
+                                turn: turn.provider_turn(terminal.status),
+                            });
+                        }
+                    }
                     self.server.set_active_turn(&self.native_thread_id, None);
                     out.push(ProviderEvent::TurnTokenUsageUpdated {
                         provider_turn_id: terminal.provider_turn_id.clone(),
-                        usage: self.turn_usage.complete(terminal.status),
+                        usage: self.turn_usage.complete(terminal.status, model.as_deref()),
                     });
                     out.push(ProviderEvent::TurnTerminal(terminal));
                 }

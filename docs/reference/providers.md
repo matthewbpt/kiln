@@ -127,6 +127,11 @@ thread is owned by another process, so the caller must not fall back).
 | `turn.terminal` (success) | `providerThreadId`, `providerTurnId`, `runOrdinal`, `status: completed/interrupted/cancelled`, `failure: null`, `reason?`, `threadDisposition: reusable/broken`, `promptDropped?`, `retainedRuntimeRequestIds?` |
 | `turn.terminal` (failed) | the same, plus `failureItemOrdinal`, `failureItemId?`, `status: "failed"`, `failure: ProviderFailure`, `retry?`, `retryStartedAt?`, `childTurnsContinue?` |
 
+A provider turn's `model` is what the provider reported running, never what was asked for, and
+absent until then: Claude's root assistant messages (not `<synthetic>`, dated ids mapped by
+`resolveClaudeReportedModelSlug`), Codex's settings or reroute as the turn completes. ACP agents
+report none. A run's `executedModel` is that of its active attempt's latest turn.
+
 A failed turn's `error` item is made from the terminal, not by the adapter (`ProviderEventIngestor` →
 `makeProviderFailureTurnItem`): one row per failed turn, `status: failed`, titled "Usage limit reached"
 for `usage_limit`, else "Provider error". Kiln's adapters publish no error item of their own at the end of
@@ -757,7 +762,7 @@ Notifications handled (`CodexAdapterV2.ts:5300-7900`):
 | `item/plan/delta`, `turn/plan/updated {plan[], explanation}` | `proposed_plan` streaming; `todo_list` + `plan.updated` |
 | `thread/tokenUsage/updated` | `provider_thread.updated.contextUsage`, turn token usage |
 | `account/rateLimits/updated` | usage-limit update |
-| `model/rerouted` | turn `model` |
+| `model/rerouted` | the named turn's `model` once it completes (`reportedTurnModel`); later turns have none until `thread/settings/updated` |
 | `mcpServer/startupStatus/updated {threadId, name, status: starting\|ready\|failed\|cancelled, error?, failureReason?: "reauthenticationRequired"}` | `startupPhase: "mcp"`; a `failed` one that needs a sign-in becomes a `system_notice` with `mcpSignIn` (§Codex MCP sign-in) |
 | `mcpServer/oauthLogin/completed {name, success, error?, loginId?, threadId?}` | Ends a sign-in. The app-server is shared by every thread, so sign-ins are matched by server `name` (as T3 does), not by thread |
 | `thread/goal/*`, `thread/settings/updated`, `thread/closed`, `hook/completed`, `error` | goal, selection, failure items |

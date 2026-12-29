@@ -71,7 +71,15 @@ async fn simple_turn_streams_the_reply_and_completes() {
         running["turn"]["nativeTurnId"],
         "01a0d5eb-f176-71d0-8e1c-a459700443de"
     );
-    assert_eq!(running["turn"]["model"], "gpt-6-luna");
+    // The model is only known once the turn completes.
+    assert!(running["turn"]["model"].is_null());
+    let reported = seen
+        .iter()
+        .map(json_of)
+        .find(|e| e["type"] == "provider_turn.updated" && !e["turn"]["model"].is_null())
+        .expect("the completed turn's model");
+    assert_eq!(reported["turn"]["status"], "completed");
+    assert_eq!(reported["turn"]["model"], "gpt-6-luna");
     let terminal = json_of(seen.last().unwrap());
     assert_eq!(terminal["usage"]["total"]["totalTokens"], 22737);
     assert_eq!(terminal["threadDisposition"], "reusable");
@@ -174,27 +182,39 @@ async fn second_turn_reuses_the_thread_and_the_process() {
 }
 
 #[tokio::test]
-async fn a_reroute_updates_the_turns_model() {
+async fn a_turn_reports_the_model_it_ran_on_once_it_completes() {
     let replay = codex::replay("codex_model_reroute");
     let (session, mut events) = codex::open(&replay, RuntimeMode::FullAccess).await;
     let prompts = replay.prompts();
-    session
-        .start_turn(turn("turn-1", "msg-1", &prompts[0]))
-        .await
-        .unwrap();
-    let first = collect_turn(&mut events).await;
-    let models: Vec<_> = first
-        .iter()
-        .map(json_of)
-        .filter(|e| e["type"] == "provider_turn.updated" && e["turn"]["tokenUsage"].is_null())
-        .map(|e| e["turn"]["model"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(models, ["gpt-6-luna", "gpt-6-astra"]);
-    session
-        .start_turn(turn("turn-2", "msg-2", &prompts[1]))
-        .await
-        .unwrap();
-    collect_turn(&mut events).await;
+    let mut reported = Vec::new();
+    for (turn_id, prompt) in ["turn-1", "turn-2"].into_iter().zip(&prompts) {
+        session
+            .start_turn(turn(turn_id, turn_id, prompt))
+            .await
+            .unwrap();
+        let events: Vec<_> = collect_turn(&mut events)
+            .await
+            .iter()
+            .map(json_of)
+            .collect();
+        // Nothing is claimed while the turn runs.
+        for event in events
+            .iter()
+            .filter(|e| e["type"] == "provider_turn.updated")
+        {
+            let running = event["turn"]["status"] == "running";
+            assert!(!running || event["turn"]["model"].is_null(), "{event}");
+        }
+        reported.push(
+            events
+                .iter()
+                .filter(|e| e["type"] == "provider_turn.updated")
+                .find_map(|e| e["turn"]["model"].as_str().map(str::to_owned)),
+        );
+    }
+    // The reroute names the first turn; the second gets no new settings, so nothing says what
+    // it ran on.
+    assert_eq!(reported, [Some("gpt-6-astra".to_owned()), None]);
     replay.script.finished().await.unwrap();
     session.close().await;
 }

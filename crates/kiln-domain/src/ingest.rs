@@ -92,6 +92,11 @@ pub enum ProviderInput {
         run_id: RunId,
         usage: serde_json::Value,
     },
+    /// The provider said which model the running turn is on. Never the one asked for.
+    TurnModel {
+        run_id: RunId,
+        model: String,
+    },
     /// The turn ended.
     TurnCompleted {
         run_id: RunId,
@@ -262,6 +267,7 @@ pub fn ingest(
                 ctx.emit(meta, EventBody::ProviderTurnUpdated(Box::new(turn)));
             }
         }
+        ProviderInput::TurnModel { run_id, model } => turn_model(&mut ctx, run_id, model)?,
         ProviderInput::TurnCompleted { run_id, outcome } => {
             turn_completed(&mut ctx, run_id, outcome)?
         }
@@ -495,7 +501,7 @@ fn turn_started(ctx: &mut Ctx, started: &TurnStarted) -> Result<(), Rejection> {
             completed_at: None,
             token_usage: None,
             turn_token_usage: None,
-            model: Some(run.model_selection.model.clone()),
+            model: None,
             prompt_dropped: None,
         })),
     );
@@ -1259,6 +1265,18 @@ fn token_usage(
     let meta = provider_meta(ctx, &run);
     if let Some(mut turn) = running_turn(&ctx.projection, &run).cloned() {
         turn.token_usage = Some(usage.clone());
+        ctx.emit(meta, EventBody::ProviderTurnUpdated(Box::new(turn)));
+    }
+    Ok(())
+}
+
+fn turn_model(ctx: &mut Ctx, run_id: &RunId, model: &str) -> Result<(), Rejection> {
+    let run = find_run(ctx, run_id)?;
+    let meta = provider_meta(ctx, &run);
+    if let Some(mut turn) = running_turn(&ctx.projection, &run).cloned()
+        && turn.model.as_deref() != Some(model)
+    {
+        turn.model = Some(model.to_owned());
         ctx.emit(meta, EventBody::ProviderTurnUpdated(Box::new(turn)));
     }
     Ok(())

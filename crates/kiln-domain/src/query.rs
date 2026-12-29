@@ -170,6 +170,19 @@ pub(crate) fn stop_reached(projection: &ThreadProjection, run: &Run) -> bool {
         })
 }
 
+/// The model the provider reported running for `run`: that of the latest provider turn of its
+/// active attempt (`runExecutedModel`). `None` when it said none; never the one asked for.
+pub fn executed_model<'a>(projection: &'a ThreadProjection, run: &Run) -> Option<&'a str> {
+    let attempt = run.active_attempt_id.as_ref()?;
+    projection
+        .provider_turns
+        .iter()
+        .filter(|turn| turn.run_attempt_id.as_ref() == Some(attempt))
+        .max_by_key(|turn| turn.ordinal)?
+        .model
+        .as_deref()
+}
+
 /// The provider turn of the run's active attempt that is running now.
 pub(crate) fn running_turn<'a>(
     projection: &'a ThreadProjection,

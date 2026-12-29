@@ -98,7 +98,6 @@ impl Child {
             native,
             &self.report.native_thread_id,
             self.runtime_mode,
-            self.report.model.clone(),
         );
         turn.mirror_user_messages(self.report.turn_ordinal > 1);
         self.report.turn = Some(turn.provider_turn(TurnStatus::Running));
@@ -160,8 +159,13 @@ impl Child {
             }
         }
         if let Some(terminal) = terminal {
+            let model = self
+                .usage
+                .reported_model(&turn.native_turn_id, self.report.model.as_deref());
+            turn.ran_on(model.clone());
             self.report.turn = Some(turn.provider_turn(terminal.status));
-            self.report.turn_token_usage = Some(self.usage.complete(terminal.status));
+            self.report.turn_token_usage =
+                Some(self.usage.complete(terminal.status, model.as_deref()));
             let native_turn_id = turn.native_turn_id.clone();
             self.active = None;
             let status = match terminal.status {
@@ -198,8 +202,12 @@ impl Child {
             } else {
                 TurnStatus::Cancelled
             };
+            let model = self
+                .usage
+                .reported_model(&turn.native_turn_id, self.report.model.as_deref());
+            turn.ran_on(model.clone());
             self.report.turn = Some(turn.provider_turn(turn_status));
-            self.report.turn_token_usage = Some(self.usage.complete(turn_status));
+            self.report.turn_token_usage = Some(self.usage.complete(turn_status, model.as_deref()));
         }
         if is_open(self.report.status) || was_active {
             if is_open(self.report.status) {

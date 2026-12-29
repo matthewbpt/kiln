@@ -47,7 +47,7 @@ use super::held::{self, Asked, Held};
 use super::launches::Launching;
 use super::notices;
 use super::reopen;
-use super::watch::Watch;
+use super::watch::{Watch, last_rows};
 use crate::effects;
 use crate::orchestrator::{EventMapper, Orchestrator};
 use crate::sessions::session_record;
@@ -505,6 +505,14 @@ async fn hook(State(hooks): State<Hooks>, headers: HeaderMap, body: Body) -> Res
         return StatusCode::BAD_REQUEST.into_response();
     };
     let waits = hooks.endpoint.waits;
+    // The turn's last rows may not have been looked at yet, and say which model it ran on. A
+    // subagent's hooks name the conversation's transcript too.
+    if payload["hook_event_name"] == "Stop"
+        && let Some(path) = payload["transcript_path"].as_str()
+    {
+        let lines = last_rows(path.into()).await;
+        launch.observe(|reader| reader.transcript(&lines));
+    }
     match launch.report(waits.start, |reader| reader.read(&payload)) {
         Some(WaitFor::Start(recorded)) => {
             if tokio::time::timeout(waits.start, recorded).await.is_err() {

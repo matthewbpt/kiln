@@ -188,6 +188,11 @@ struct Tail {
     offset: u64,
 }
 
+/// The end of a transcript, for one who cannot wait for the next look.
+pub(super) async fn last_rows(path: PathBuf) -> Vec<u8> {
+    read(Tail::default(), path).await.1
+}
+
 /// The whole lines added to `path`. One that cannot be read has none.
 async fn read(mut tail: Tail, path: PathBuf) -> (Tail, Vec<u8>) {
     if tail.path != path {
