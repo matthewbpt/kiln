@@ -55,7 +55,9 @@ impl NetworkAccess {
     /// Why the app can't restart or stop the server that runs.
     pub fn server_out_of_reach(&self) -> Option<&'static str> {
         match self.hosting {
-            Hosting::Attached if self.may_be_an_older_app() => Some(END_AN_OLDER_ONE),
+            Hosting::Attached if self.may_be_an_older_app() => {
+                Some("This app didn't start this server, so it doesn't restart or stop it.")
+            }
             Hosting::Attached if !self.started_by_app => Some(
                 "You started this server yourself, so the app doesn't restart or stop it. Do that \
                  where you started it, or stop it with `kiln-server stop`.",
@@ -357,8 +359,8 @@ mod tests {
             started_at: None,
         });
         let notice = network.build_notice().unwrap();
+        assert!(notice.text.contains("quit that app"), "{}", notice.text);
         for text in [&*notice.text, network.server_out_of_reach().unwrap()] {
-            assert!(text.contains("quit that app"), "{text}");
             assert!(!text.contains("`kiln-server stop`"), "{text}");
         }
         assert!(!notice.restart);

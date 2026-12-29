@@ -1,5 +1,6 @@
 //! One RPC session over WebSocket: request ids, unary calls, streams with `Ack` per consumed
-//! chunk, interrupts, keepalive and frame-part reassembly (`docs/reference/protocol.md` §2). Knows nothing about HTTP, auth or what the methods mean.
+//! chunk, interrupts, keepalive and frame-part reassembly (`docs/reference/protocol.md` §2).
+//! Knows nothing about HTTP, auth or what the methods mean.
 //!
 //! The socket is abstracted as a pair of channels of text frames ([`SocketIo`]) so the session is
 //! testable against a scripted peer; [`crate::ws`] adapts a real WebSocket to it.
