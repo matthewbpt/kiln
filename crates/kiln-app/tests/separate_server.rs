@@ -16,7 +16,7 @@ use kiln_server::control::{self, Request};
 use kiln_server::{App, RunningServer, ServerOptions, detached, home_lock};
 use kiln_tailnet::Status;
 use kiln_tailnet::fake::FakeLauncher;
-use separate::{StopsServer, status_where, within, without_providers};
+use separate::{StopsServer, pause, status_where, within, without_providers};
 
 /// No provider: this is about the server alone.
 fn options(home: &Path, stop_on_quit: bool) -> HostOptions {
@@ -541,12 +541,11 @@ async fn a_server_that_does_not_stop_is_reported() {
     let _ends = StopsServer(home.path());
     let host = start(options(home.path(), false)).await;
     let server = holder(home.path()).unwrap() as i32;
-    // SAFETY: plain syscall, on the process this test started.
-    unsafe { libc::kill(server, libc::SIGSTOP) };
+    pause(server).await;
 
     let stopped = within("the wait", host.stop_server_within(Duration::from_secs(1))).await;
 
-    // SAFETY: as above.
+    // SAFETY: a plain syscall, on the process this test started.
     unsafe { libc::kill(server, libc::SIGCONT) };
     let error = stopped.unwrap_err();
     assert!(error.contains("did not stop within 1 second"), "{error}");
@@ -579,9 +578,9 @@ async fn the_window_hears_what_runs_and_once_the_server_has_stopped() {
     };
     assert_eq!(work().await, Some(Default::default()));
     let server = holder(home.path()).unwrap() as i32;
-    // SAFETY: plain syscalls, on the process this test started.
-    unsafe { libc::kill(server, libc::SIGSTOP) };
+    pause(server).await;
     let unknown = work().await;
+    // SAFETY: a plain syscall, on the process this test started.
     unsafe { libc::kill(server, libc::SIGCONT) };
     assert_eq!(unknown, None);
 
