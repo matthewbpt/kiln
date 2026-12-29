@@ -395,6 +395,19 @@ async fn a_request_to_stop_if_idle_is_dropped_when_its_client_has_gone_before_th
     answers.read_line(&mut answer).unwrap();
     // SAFETY: plain syscalls, on a process this test started.
     unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+    // Until it has stopped it can still answer.
+    let since = Instant::now();
+    loop {
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        if ps.stdout.trim_ascii().starts_with(b"T") {
+            break;
+        }
+        assert!(since.elapsed() < DEADLINE, "the server does not stop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     writeln!(client, r#"{{"type":"stopIfIdle","pid":{pid}}}"#).unwrap();
     drop((client, answers));
