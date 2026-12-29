@@ -147,7 +147,7 @@ fn main_and_feature() -> RefList {
 /// A draft in project `rust` whose refs have arrived.
 fn drafting() -> AppState {
     let mut s = world();
-    let command = s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    let command = s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     let Some(Command::LoadRefs {
         environment_id,
         cwd,
@@ -252,9 +252,9 @@ fn a_project_with_an_identity_is_not_merged_with_a_checkout_that_only_shares_its
 #[test]
 fn the_repository_row_opens_on_the_open_project_when_it_is_in_the_group() {
     let mut s = world();
-    s.select(&ThreadId::new("r1"));
+    s.go_to(&ThreadId::new("r1"));
     s.apply(Update::ThreadUpserted(thread("y1", "rust-yoga", 50)));
-    s.select(&ThreadId::new("y1"));
+    s.go_to(&ThreadId::new("y1"));
     let choices = s.new_thread_choices();
     assert_eq!(
         choices[0].target,
@@ -279,7 +279,7 @@ fn the_repository_row_opens_on_the_open_project_when_it_is_in_the_group() {
 #[test]
 fn the_current_project_leads_the_chooser_and_no_project_follows_it() {
     let mut s = world();
-    s.select(&ThreadId::new("r1"));
+    s.go_to(&ThreadId::new("r1"));
     let choices = s.new_thread_choices();
     assert_eq!(choices[0].title, "kiln");
     assert!(choices[0].current);
@@ -334,7 +334,7 @@ fn a_machine_that_cannot_keep_no_project_threads_does_not_offer_them() {
             .all(|c| matches!(c.target, DraftTarget::Project(_)))
     );
     assert_eq!(
-        s.start_draft(DraftTarget::NoProject(EnvironmentId::new("local"))),
+        s.draft_for(DraftTarget::NoProject(EnvironmentId::new("local"))),
         None
     );
     assert!(!s.is_drafting());
@@ -363,7 +363,7 @@ fn only_connected_machines_projects_are_offered() {
 fn the_current_project_of_a_no_project_thread_is_no_project() {
     let mut s = world();
     s.apply(Update::ThreadUpserted(thread("s1", "scratch", 20)));
-    s.select(&ThreadId::new("s1"));
+    s.go_to(&ThreadId::new("s1"));
     assert_eq!(
         s.current_target(),
         Some(DraftTarget::NoProject(EnvironmentId::new("local")))
@@ -376,7 +376,7 @@ fn the_current_project_of_a_no_project_thread_is_no_project() {
 fn a_project_draft_asks_its_machine_for_the_projects_refs() {
     let mut s = world();
     assert_eq!(
-        s.start_draft(DraftTarget::Project(ProjectId::new("rust-yoga"))),
+        s.draft_for(DraftTarget::Project(ProjectId::new("rust-yoga"))),
         Some(Command::LoadRefs {
             environment_id: EnvironmentId::new("yoga"),
             cwd: "/home/m/kiln".into(),
@@ -385,20 +385,20 @@ fn a_project_draft_asks_its_machine_for_the_projects_refs() {
         })
     );
     assert_eq!(
-        s.start_draft(DraftTarget::NoProject(EnvironmentId::new("local"))),
+        s.draft_for(DraftTarget::NoProject(EnvironmentId::new("local"))),
         None,
         "the scratch folder is not a repository"
     );
     assert_eq!(s.new_thread_draft().unwrap().project_id, None);
     // The scratch project itself is the same thing as "No project".
-    s.start_draft(DraftTarget::Project(ProjectId::new("scratch")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("scratch")));
     assert_eq!(s.new_thread_draft().unwrap().project_id, None);
 }
 
 #[test]
 fn a_late_answer_for_another_project_is_ignored() {
     let mut s = world();
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     s.apply(Update::RefsLoaded {
         environment_id: EnvironmentId::new("local"),
         cwd: "/Users/m/notes".into(),
@@ -511,7 +511,7 @@ fn the_base_branch_and_start_from_origin_are_the_users_to_pick() {
 #[test]
 fn a_new_worktree_cannot_be_sent_before_its_base_branch_is_known() {
     let mut s = world();
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     s.set_draft_workspace(WorkspaceMode::NewWorktree);
     s.set_draft("go");
     assert_eq!(s.composer_action(), ComposerAction::Send { enabled: false });
@@ -528,7 +528,7 @@ fn a_tasks_worktree_is_not_the_previous_worktree() {
     task.lineage.subagent = true;
     task.lineage.parent = Some(ThreadId::new("w1"));
     s.apply(Update::ThreadUpserted(task));
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     assert_eq!(
         s.previous_worktree(),
         Some(("/wt/t3/mine".to_owned(), Some("t3/mine".to_owned())))
@@ -550,14 +550,14 @@ fn the_previous_worktree_is_the_projects_most_recently_used_one() {
         12,
         "t3/archived",
     )));
-    s.archive_thread(&ThreadId::new("w3"));
+    s.archive(&ThreadId::new("w3"));
     s.apply(Update::ThreadUpserted(worktree_thread(
         "w4",
         "notes",
         30,
         "t3/other-project",
     )));
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     assert_eq!(
         s.previous_worktree(),
         Some(("/wt/t3/newer".to_owned(), Some("t3/newer".to_owned())))
@@ -611,7 +611,7 @@ fn a_folder_that_is_not_a_repository_only_offers_its_own_checkout() {
         environment_id,
         cwd,
         ..
-    }) = s.start_draft(DraftTarget::Project(ProjectId::new("notes")))
+    }) = s.draft_for(DraftTarget::Project(ProjectId::new("notes")))
     else {
         panic!()
     };
@@ -637,7 +637,7 @@ fn a_folder_that_is_not_a_repository_only_offers_its_own_checkout() {
 #[test]
 fn a_refs_failure_is_treated_like_a_folder_without_a_repository() {
     let mut s = world();
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     s.apply(Update::RefsLoaded {
         environment_id: EnvironmentId::new("local"),
         cwd: "/Users/m/kiln".into(),
@@ -651,7 +651,7 @@ fn a_refs_failure_is_treated_like_a_folder_without_a_repository() {
 #[test]
 fn a_no_project_draft_has_no_workspace_to_pick_and_launches_without_a_project() {
     let mut s = world();
-    s.start_draft(DraftTarget::NoProject(EnvironmentId::new("yoga")));
+    s.draft_for(DraftTarget::NoProject(EnvironmentId::new("yoga")));
     assert_eq!(s.draft_workspace_options(), vec![]);
     assert_eq!(s.draft_branch_picker(), None);
     s.set_draft("what is rust");
@@ -727,7 +727,7 @@ fn the_machine_picker_lists_machines_with_the_same_project_and_switching_keeps_t
         "each machine with its own folder"
     );
 
-    let command = s.set_draft_machine(&EnvironmentId::new("yoga"));
+    let command = s.move_draft(&EnvironmentId::new("yoga"));
     assert_eq!(
         command,
         Some(Command::LoadRefs {
@@ -755,7 +755,7 @@ fn switching_machine_takes_the_attachments_along() {
     let mut s = drafting();
     s.add_composer_attachment("n.txt", "text/plain", std::sync::Arc::from(&b"hi"[..]))
         .unwrap();
-    s.set_draft_machine(&EnvironmentId::new("yoga"));
+    s.move_draft(&EnvironmentId::new("yoga"));
     let names: Vec<_> = s.composer_attachments().iter().map(|a| &a.name).collect();
     assert_eq!(names, ["n.txt"]);
 }
@@ -763,21 +763,21 @@ fn switching_machine_takes_the_attachments_along() {
 #[test]
 fn moving_a_draft_without_attachments_keeps_those_waiting_on_the_other_machine() {
     let mut s = world();
-    s.start_draft(DraftTarget::NoProject(EnvironmentId::new("yoga")));
+    s.draft_for(DraftTarget::NoProject(EnvironmentId::new("yoga")));
     s.add_composer_attachment("n.txt", "text/plain", std::sync::Arc::from(&b"hi"[..]))
         .unwrap();
-    s.start_draft(DraftTarget::NoProject(EnvironmentId::new("local")));
-    s.set_draft_machine(&EnvironmentId::new("yoga"));
+    s.draft_for(DraftTarget::NoProject(EnvironmentId::new("local")));
+    s.move_draft(&EnvironmentId::new("yoga"));
     assert_eq!(s.composer_attachments().len(), 1);
 }
 
 #[test]
 fn a_machine_without_the_project_is_not_offered() {
     let mut s = world();
-    s.start_draft(DraftTarget::Project(ProjectId::new("notes")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("notes")));
     let machines: Vec<_> = s.draft_machines().into_iter().map(|m| m.label).collect();
     assert_eq!(machines, ["Local"]);
-    assert_eq!(s.set_draft_machine(&EnvironmentId::new("yoga")), None);
+    assert_eq!(s.move_draft(&EnvironmentId::new("yoga")), None);
     assert_eq!(
         s.new_thread_draft().unwrap().environment_id,
         EnvironmentId::new("local")
@@ -787,10 +787,10 @@ fn a_machine_without_the_project_is_not_offered() {
 #[test]
 fn a_no_project_draft_can_move_to_any_machine_that_keeps_no_project_threads() {
     let mut s = world();
-    s.start_draft(DraftTarget::NoProject(EnvironmentId::new("local")));
+    s.draft_for(DraftTarget::NoProject(EnvironmentId::new("local")));
     let machines: Vec<_> = s.draft_machines().into_iter().map(|m| m.label).collect();
     assert_eq!(machines, ["Local", "office-yoga"]);
-    s.set_draft_machine(&EnvironmentId::new("yoga"));
+    s.move_draft(&EnvironmentId::new("yoga"));
     let draft = s.new_thread_draft().unwrap();
     assert_eq!(
         (draft.environment_id.clone(), draft.project_id.clone()),
@@ -804,7 +804,7 @@ fn switching_machine_keeps_a_workspace_the_user_picked_and_resets_a_default_one(
     s.set_draft_workspace(WorkspaceMode::NewWorktree);
     s.set_draft_base_branch("feature");
     s.set_draft_branch_name("team/keep me");
-    s.set_draft_machine(&EnvironmentId::new("yoga"));
+    s.move_draft(&EnvironmentId::new("yoga"));
     let draft = s.new_thread_draft().unwrap();
     assert_eq!(draft.workspace, WorkspaceMode::NewWorktree);
     assert!(draft.workspace_explicit);
@@ -824,12 +824,12 @@ fn switching_machine_keeps_a_workspace_the_user_picked_and_resets_a_default_one(
             true,
         )
     }));
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     assert_eq!(
         s.new_thread_draft().unwrap().workspace,
         WorkspaceMode::CurrentCheckout
     );
-    s.set_draft_machine(&EnvironmentId::new("yoga"));
+    s.move_draft(&EnvironmentId::new("yoga"));
     assert_eq!(
         s.new_thread_draft().unwrap().workspace,
         WorkspaceMode::NewWorktree,
@@ -848,8 +848,8 @@ fn a_new_draft_starts_in_the_workspace_the_user_last_picked_for_the_project() {
     );
     s.set_draft_workspace(WorkspaceMode::NewWorktree);
     s.set_draft_base_branch("feature");
-    s.select(&ThreadId::new("n1"));
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.go_to(&ThreadId::new("n1"));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     let draft = s.new_thread_draft().unwrap();
     assert_eq!(draft.workspace, WorkspaceMode::NewWorktree);
     assert!(
@@ -858,7 +858,7 @@ fn a_new_draft_starts_in_the_workspace_the_user_last_picked_for_the_project() {
     );
     assert_eq!(draft.base_branch.as_deref(), Some("feature"));
     // Another project is unaffected.
-    s.start_draft(DraftTarget::Project(ProjectId::new("notes")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("notes")));
     assert_eq!(
         s.new_thread_draft().unwrap().workspace,
         WorkspaceMode::CurrentCheckout
@@ -869,8 +869,8 @@ fn a_new_draft_starts_in_the_workspace_the_user_last_picked_for_the_project() {
 fn the_remembered_workspace_follows_the_repository_to_its_other_machine() {
     let mut s = drafting();
     s.set_draft_workspace(WorkspaceMode::NewWorktree);
-    s.select(&ThreadId::new("n1"));
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust-yoga")));
+    s.go_to(&ThreadId::new("n1"));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust-yoga")));
     assert_eq!(
         s.new_thread_draft().unwrap().workspace,
         WorkspaceMode::NewWorktree
@@ -883,11 +883,11 @@ fn a_remembered_previous_worktree_that_is_gone_falls_back_to_the_checkout() {
     s.apply(Update::ThreadUpserted(worktree_thread(
         "w1", "rust", 5, "t3/old",
     )));
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     s.set_draft_workspace(WorkspaceMode::PreviousWorktree);
     s.apply(Update::ThreadRemoved(ThreadId::new("w1")));
-    s.select(&ThreadId::new("n1"));
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.go_to(&ThreadId::new("n1"));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     assert_eq!(
         s.new_thread_draft().unwrap().workspace,
         WorkspaceMode::CurrentCheckout
@@ -899,12 +899,12 @@ fn a_remembered_base_branch_the_repository_does_not_have_is_forgotten() {
     let mut s = drafting();
     s.set_draft_workspace(WorkspaceMode::NewWorktree);
     s.set_draft_base_branch("gone-branch");
-    s.select(&ThreadId::new("n1"));
+    s.go_to(&ThreadId::new("n1"));
     let Some(Command::LoadRefs {
         environment_id,
         cwd,
         ..
-    }) = s.start_draft(DraftTarget::Project(ProjectId::new("rust")))
+    }) = s.draft_for(DraftTarget::Project(ProjectId::new("rust")))
     else {
         panic!()
     };
@@ -930,15 +930,15 @@ fn a_projects_default_thread_env_mode_picks_the_first_workspace() {
         default_workspace: Some(DefaultWorkspace::Worktree),
         ..project("notes", "notes", "local", "/Users/m/notes")
     }));
-    s.start_draft(DraftTarget::Project(ProjectId::new("notes")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("notes")));
     assert_eq!(
         s.new_thread_draft().unwrap().workspace,
         WorkspaceMode::NewWorktree
     );
     // A pick of the user's beats the project's default next time.
     s.set_draft_workspace(WorkspaceMode::CurrentCheckout);
-    s.select(&ThreadId::new("r1"));
-    s.start_draft(DraftTarget::Project(ProjectId::new("notes")));
+    s.go_to(&ThreadId::new("r1"));
+    s.draft_for(DraftTarget::Project(ProjectId::new("notes")));
     assert_eq!(
         s.new_thread_draft().unwrap().workspace,
         WorkspaceMode::CurrentCheckout
@@ -954,12 +954,12 @@ fn an_unsent_draft_comes_back_with_its_text_and_choices_after_visiting_a_thread(
     s.set_draft_workspace(WorkspaceMode::NewWorktree);
     s.set_draft_base_branch("feature");
     s.set_composer_runtime_mode(RuntimeMode::Auto);
-    s.select(&ThreadId::new("n1"));
+    s.go_to(&ThreadId::new("n1"));
     assert!(!s.is_drafting());
     assert_eq!(s.draft(), "", "the thread's own composer");
     assert_eq!(s.stashed_draft_count(), 1);
 
-    let command = s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    let command = s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     assert!(
         matches!(command, Some(Command::LoadRefs { .. })),
         "its refs are asked for again"
@@ -977,7 +977,7 @@ fn an_unsent_draft_comes_back_with_its_text_and_choices_after_visiting_a_thread(
 #[test]
 fn an_empty_draft_is_not_kept() {
     let mut s = drafting();
-    s.select(&ThreadId::new("n1"));
+    s.go_to(&ThreadId::new("n1"));
     assert_eq!(s.stashed_draft_count(), 0);
 }
 
@@ -986,17 +986,17 @@ fn a_draft_is_kept_per_repository_and_found_from_any_machine() {
     let mut s = drafting();
     s.set_draft("for the rust repo");
     // Starting another project sets it aside rather than losing it.
-    s.start_draft(DraftTarget::Project(ProjectId::new("notes")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("notes")));
     assert_eq!(s.new_thread_draft().unwrap().text, "");
     s.set_draft("notes thought");
     assert_eq!(s.stashed_draft_count(), 1);
     // The same repository's checkout on the other machine finds the draft (on its own machine).
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust-yoga")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust-yoga")));
     let draft = s.new_thread_draft().unwrap();
     assert_eq!(draft.text, "for the rust repo");
     assert_eq!(draft.environment_id, EnvironmentId::new("local"));
     // And the notes draft is still there.
-    s.start_draft(DraftTarget::Project(ProjectId::new("notes")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("notes")));
     assert_eq!(s.new_thread_draft().unwrap().text, "notes thought");
 }
 
@@ -1004,7 +1004,7 @@ fn a_draft_is_kept_per_repository_and_found_from_any_machine() {
 fn choosing_the_project_being_drafted_changes_nothing() {
     let mut s = drafting();
     s.set_draft("keep me");
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     assert_eq!(s.new_thread_draft().unwrap().text, "keep me");
     assert!(s.new_thread_draft().unwrap().refs.is_some());
 }
@@ -1013,7 +1013,7 @@ fn choosing_the_project_being_drafted_changes_nothing() {
 fn a_kept_draft_is_dropped_with_its_project_and_forgotten_once_its_thread_exists() {
     let mut s = drafting();
     s.set_draft("x");
-    s.select(&ThreadId::new("n1"));
+    s.go_to(&ThreadId::new("n1"));
     s.apply(Update::ProjectRemoved(ProjectId::new("rust")));
     assert_eq!(s.stashed_draft_count(), 0);
 
@@ -1023,7 +1023,7 @@ fn a_kept_draft_is_dropped_with_its_project_and_forgotten_once_its_thread_exists
     let Command::LaunchThread { thread_id, .. } = launch(s.submit_composer(t(1))) else {
         panic!()
     };
-    s.select(&ThreadId::new("n1"));
+    s.go_to(&ThreadId::new("n1"));
     assert_eq!(s.stashed_draft_count(), 1);
     let out = s.apply(Update::ThreadUpserted(thread(
         thread_id.as_str(),
@@ -1042,12 +1042,12 @@ fn a_kept_draft_whose_launch_was_refused_can_be_sent_again() {
     let Command::LaunchThread { thread_id, .. } = launch(s.submit_composer(t(1))) else {
         panic!()
     };
-    s.select(&ThreadId::new("n1"));
+    s.go_to(&ThreadId::new("n1"));
     s.apply(Update::LaunchFailed {
         thread_id,
         message: "nope".into(),
     });
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     let draft = s.new_thread_draft().unwrap();
     assert_eq!(
         (draft.launching.clone(), draft.error.as_deref()),
@@ -1078,7 +1078,7 @@ fn page(names: &[&str], next: Option<u64>, total: u64) -> RefList {
 
 fn worktree_drafting_with(first_page: RefList) -> AppState {
     let mut s = world();
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     s.apply(Update::RefsLoaded {
         environment_id: EnvironmentId::new("local"),
         cwd: "/Users/m/kiln".into(),
@@ -1204,8 +1204,8 @@ fn a_kept_draft_comes_back_with_nothing_awaited_and_its_search_cleared() {
     let mut s = worktree_drafting_with(page(&["main", "a"], Some(2), 6));
     s.set_draft("x");
     s.set_draft_branch_query("fea");
-    s.select(&ThreadId::new("n1"));
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.go_to(&ThreadId::new("n1"));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     let draft = s.new_thread_draft().unwrap();
     assert_eq!(
         (draft.refs_pending.clone(), draft.branch_search.clone()),
@@ -1359,9 +1359,9 @@ fn a_draft_with_only_an_attachment_is_kept_when_the_user_looks_elsewhere() {
     let mut s = drafting();
     s.add_composer_attachment("n.txt", "text/plain", std::sync::Arc::from(&b"hi"[..]))
         .unwrap();
-    s.select(&ThreadId::new("n1"));
+    s.go_to(&ThreadId::new("n1"));
     assert_eq!(s.stashed_draft_count(), 1);
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     assert_eq!(s.composer_attachments().len(), 1);
 }
 
@@ -1393,8 +1393,8 @@ fn the_branch_name_is_draft_local_and_only_names_new_worktrees() {
         })
     );
 
-    s.select(&ThreadId::new("n1"));
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.go_to(&ThreadId::new("n1"));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     assert_eq!(s.new_thread_draft().unwrap().branch_name, typed);
     s.set_draft_workspace(WorkspaceMode::NewWorktree);
     s.set_draft("fix login");
@@ -1437,7 +1437,7 @@ fn the_branch_name_is_draft_local_and_only_names_new_worktrees() {
 fn the_branch_name_field_requires_a_git_project() {
     let mut s = worktree_drafting_with(RefList::default());
     assert!(!s.draft_branch_name_applies());
-    s.start_draft(DraftTarget::NoProject(EnvironmentId::new("local")));
+    s.draft_for(DraftTarget::NoProject(EnvironmentId::new("local")));
     assert!(!s.draft_branch_name_applies());
 }
 
@@ -1495,14 +1495,14 @@ fn existing_worktree_launch_preserves_the_new_branch_name_and_rechecks_restored_
         thread_id,
         message: "temporarily unavailable".into(),
     });
-    s.select(&ThreadId::new("n1"));
+    s.go_to(&ThreadId::new("n1"));
     let restore = |s: &mut AppState, project_refs| {
         let Some(Command::LoadRefs {
             environment_id,
             cwd,
             query,
             cursor,
-        }) = s.start_draft(DraftTarget::Project(ProjectId::new("rust")))
+        }) = s.draft_for(DraftTarget::Project(ProjectId::new("rust")))
         else {
             panic!("restoring an existing-worktree draft should refresh the project's refs");
         };
@@ -1526,7 +1526,7 @@ fn existing_worktree_launch_preserves_the_new_branch_name_and_rechecks_restored_
     });
     assert_eq!(s.draft_branch_picker().unwrap().label, "manual");
 
-    s.select(&ThreadId::new("n1"));
+    s.go_to(&ThreadId::new("n1"));
     let fresh = refs(&[("new-checkout", false, true, true)]);
     let request_id = restore(&mut s, fresh.clone());
     s.apply(Update::DraftWorktreesRead {
@@ -1588,8 +1588,8 @@ fn a_failed_recheck_of_a_restored_worktree_says_how_to_retry() {
     confirmed.refs[0].name = pick.branch.clone();
     answer(&mut s, request_id, Ok(confirmed));
 
-    s.select(&ThreadId::new("n1"));
-    s.start_draft(DraftTarget::Project(ProjectId::new("rust")));
+    s.go_to(&ThreadId::new("n1"));
+    s.draft_for(DraftTarget::Project(ProjectId::new("rust")));
     let outcome = s.apply(Update::RefsLoaded {
         environment_id: EnvironmentId::new("local"),
         cwd: "/Users/m/kiln".into(),
@@ -1771,7 +1771,7 @@ fn the_worktree_picker_pages_searches_and_ignores_stale_confirmations() {
         environment_id,
         cwd,
         ..
-    }) = s.set_draft_machine(&EnvironmentId::new("yoga"))
+    }) = s.move_draft(&EnvironmentId::new("yoga"))
     else {
         panic!("expected to read the remote project's refs");
     };

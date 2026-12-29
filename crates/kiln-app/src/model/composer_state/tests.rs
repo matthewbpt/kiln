@@ -87,7 +87,7 @@ fn state() -> AppState {
         catalogs: vec![(local, claude_catalog())],
         ..Default::default()
     }));
-    s.select(&ThreadId::new("t1"));
+    s.go_to(&ThreadId::new("t1"));
     s
 }
 

@@ -47,6 +47,7 @@ pub mod question;
 pub mod queue;
 pub mod scheduled;
 pub mod search;
+mod selection;
 pub mod settings_nav;
 pub mod sidebar;
 pub mod snooze;
@@ -66,6 +67,7 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use selection::{Cause, Destination, OpenDraft};
 
 pub use kiln_protocol::terminal_thread::Surface;
 
@@ -115,6 +117,7 @@ pub use scheduled::{
     EnvironmentTasks, LastRun, ScheduleKind, ScheduledTask, ScheduledTasks, TaskAction, TaskDraft,
     TaskSchedule, TaskWorkspace, ThreadMode, WorkspaceKind,
 };
+pub use selection::SelectionOutcome;
 pub use sidebar::{GroupKey, RowTriage, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
 pub use tasks::{
     RemoteTask, Task, TaskCounts, TaskDetail, TaskStatus, TaskTreeInfo, compact_duration,
@@ -1060,6 +1063,9 @@ pub struct ApplyOutcome {
     pub scheduled_action: Option<(TaskAction, Result<(), String>)>,
     /// Commands the update calls for (reading again what it changed).
     pub follow_ups: Vec<Command>,
+    /// The update moved the selection. `#[must_use]` does not reach a field: the view must
+    /// pass this on itself.
+    pub selection: SelectionOutcome,
 }
 
 /// Where a terminal for a thread can run.
@@ -1092,8 +1098,6 @@ pub struct AppState {
     /// The quoted response being opened (see `citations`), and why the last could not be shown.
     citation_jump: Option<citations::CitationJump>,
     citation_notice: Option<citations::CitationNotice>,
-    /// The search a thread was just opened from: sent with its `thread.visit`.
-    pending_pick: Option<(ThreadId, String)>,
     environments: Vec<Environment>,
     projects: Vec<Project>,
     threads: HashMap<ThreadId, ThreadShell>,
@@ -1118,7 +1122,7 @@ pub struct AppState {
     background_details: Option<ThreadId>,
     /// The thread whose limits strip is open above the composer (`/usage-limits`).
     usage_strip: Option<ThreadId>,
-    selected: Option<ThreadId>,
+    selection: selection::Selection,
     /// Groups of the thread list the user closed.
     collapsed: HashSet<GroupKey>,
     show_archived: bool,
@@ -1264,6 +1268,15 @@ impl AppState {
     // ---- backend updates ----------------------------------------------------
 
     pub fn apply(&mut self, update: Update) -> ApplyOutcome {
+        let mut out = self.apply_changes(update);
+        let left = self.leave_removed_thread();
+        if left.composer_retargeted {
+            out.selection = left;
+        }
+        out
+    }
+
+    fn apply_changes(&mut self, update: Update) -> ApplyOutcome {
         let mut out = ApplyOutcome::default();
         match update {
             Update::Snapshot(snapshot) => {
@@ -1303,13 +1316,6 @@ impl AppState {
                 self.pending_send.clear();
                 self.drop_orphaned_draft();
                 out.added_project = self.take_pending_project_if_present();
-                if self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|id| !self.threads.contains_key(id))
-                {
-                    self.selected = None;
-                }
                 for id in self.threads.keys() {
                     out.transcript_changes
                         .push((id.clone(), TranscriptChange::Reset));
@@ -1435,10 +1441,14 @@ impl AppState {
             }
             Update::ThreadUpserted(shell) => {
                 self.pending_send.remove(&shell.id);
-                out.launched = self.finish_launch(&shell);
                 let id = shell.id.clone();
                 self.removed_task_threads.remove(&id);
-                self.threads.insert(id.clone(), shell);
+                self.threads.insert(id.clone(), shell.clone());
+                // After the insert: the move reads the thread's issues and reports its visit.
+                if let Some(moved) = self.finish_launch(&shell, Utc::now()) {
+                    out.launched = Some(id.clone());
+                    out.selection = moved;
+                }
                 self.want_issues(&id);
             }
             Update::ScheduledTasksChanged {
@@ -1449,8 +1459,7 @@ impl AppState {
                 out.scheduled_action = Some((action, result));
             }
             Update::IssueLoaded { id, result } => {
-                self.issue_states
-                    .finish(&id, result, std::time::Instant::now());
+                self.issue_states.finish(&id, result, Utc::now());
             }
             Update::DraftWorktreesRead { request_id, result } => {
                 out.follow_ups
@@ -1773,9 +1782,6 @@ impl AppState {
         self.queues.remove(id);
         self.editing_queued.remove(id);
         self.terminal_threads.forget(id);
-        if self.selected.as_ref() == Some(id) {
-            self.selected = None;
-        }
     }
 
     fn sync_pending_approval(&mut self, thread_id: &ThreadId) {
@@ -2006,14 +2012,6 @@ impl AppState {
         self.projects.iter().find(|p| &p.id == id)
     }
 
-    pub fn selected(&self) -> Option<&ThreadId> {
-        self.selected.as_ref()
-    }
-
-    pub fn selected_thread(&self) -> Option<&ThreadShell> {
-        self.selected.as_ref().and_then(|id| self.threads.get(id))
-    }
-
     pub fn transcript(&self, id: &ThreadId) -> &Transcript {
         self.transcripts.get(id).unwrap_or(&self.empty_transcript)
     }
@@ -2069,45 +2067,6 @@ impl AppState {
     }
 
     // ---- sidebar intents -----------------------------------------------------------
-
-    pub fn select(&mut self, id: &ThreadId) {
-        if self.threads.contains_key(id) {
-            self.selected = Some(id.clone());
-            self.menu = None;
-            self.terminal_threads.ask_again(id);
-            self.stash_draft();
-            // Opening a thread reads its issues again once the last read is stale.
-            self.want_issues(id);
-        }
-    }
-
-    pub fn select_next(&mut self) {
-        self.select_offset(1);
-    }
-
-    pub fn select_previous(&mut self) {
-        self.select_offset(-1);
-    }
-
-    fn select_offset(&mut self, delta: isize) {
-        let order = self.navigation_order();
-        if order.is_empty() {
-            return;
-        }
-        // Inside a task, the list's place is the thread that started it.
-        let current = self
-            .selected
-            .as_ref()
-            .map(|id| self.listed_ancestor(id))
-            .and_then(|id| order.iter().position(|o| *o == id));
-        let ix = match current {
-            Some(ix) => ix.saturating_add_signed(delta).min(order.len() - 1),
-            None if delta > 0 => 0,
-            None => order.len() - 1,
-        };
-        self.selected = Some(order[ix].clone());
-        self.stash_draft();
-    }
 
     pub fn toggle_show_archived(&mut self) {
         self.show_archived = !self.show_archived;
@@ -2166,7 +2125,7 @@ impl AppState {
         if let Some(draft) = &self.new_draft {
             return &draft.text;
         }
-        match &self.selected {
+        match self.selected() {
             Some(id) => self.drafts.get(id).map_or("", String::as_str),
             None => &self.orphan_draft,
         }
@@ -2178,7 +2137,7 @@ impl AppState {
             draft.text = text;
             return;
         }
-        match &self.selected {
+        match self.selected() {
             Some(id) => {
                 let id = id.clone();
                 self.drafts.insert(id.clone(), text);
@@ -2195,8 +2154,7 @@ impl AppState {
         if let Some(draft) = &self.new_draft {
             return draft.attachments.items();
         }
-        self.selected
-            .as_ref()
+        self.selected()
             .and_then(|id| self.composer_attachments.get(id))
             .map_or(&[], ComposerAttachments::items)
     }
@@ -2206,8 +2164,8 @@ impl AppState {
         if self.new_draft.is_some() {
             ComposerTarget::Draft
         } else {
-            self.selected
-                .clone()
+            self.selected()
+                .cloned()
                 .map_or(ComposerTarget::Nothing, ComposerTarget::Thread)
         }
     }
@@ -2313,29 +2271,32 @@ impl AppState {
         std::mem::take(&mut self.pending_loads)
     }
 
-    /// Asks for the state of each issue the thread links that has not been read lately (or ever).
+    /// Queues a read of each issue the thread links that has not been read lately (or ever).
     fn want_issues(&mut self, thread_id: &ThreadId) {
+        let reads = self.issue_reads(thread_id, Utc::now());
+        self.pending_loads.extend(reads);
+    }
+
+    /// The reads of the thread's linked issues that are due at `now`, marked as being made.
+    fn issue_reads(&mut self, thread_id: &ThreadId, now: DateTime<Utc>) -> Vec<Command> {
         let Some(thread) = self.threads.get(thread_id) else {
-            return;
+            return Vec::new();
         };
-        if thread.issues.is_empty() {
-            return;
-        }
         let Some(environment_id) = self
             .project(&thread.project_id)
             .map(|project| project.environment_id.clone())
         else {
-            return;
+            return Vec::new();
         };
-        let now = std::time::Instant::now();
-        for link in thread.issues.links.clone() {
-            if self.issue_states.want(&link, now) {
-                self.pending_loads.push(Command::LoadIssue {
-                    environment_id: environment_id.clone(),
-                    link,
-                });
-            }
-        }
+        let links = thread.issues.links.clone();
+        links
+            .into_iter()
+            .filter(|link| self.issue_states.want(link, now))
+            .map(|link| Command::LoadIssue {
+                environment_id: environment_id.clone(),
+                link,
+            })
+            .collect()
     }
 
     /// What the last read of a linked issue found.
@@ -2429,8 +2390,7 @@ impl AppState {
         if let Some(draft) = &self.new_draft {
             return Some(draft.model.clone());
         }
-        self.selected
-            .as_ref()
+        self.selected()
             .and_then(|id| self.composer_selection(id))
             .map(|(m, _)| m)
     }
@@ -2439,8 +2399,7 @@ impl AppState {
         if let Some(draft) = &self.new_draft {
             return Some(draft.runtime_mode);
         }
-        self.selected
-            .as_ref()
+        self.selected()
             .and_then(|id| self.composer_selection(id))
             .map(|(_, r)| r)
     }
@@ -2568,7 +2527,7 @@ impl AppState {
             edit(&mut draft.model, &mut draft.runtime_mode);
             return;
         }
-        let Some(id) = self.selected.clone() else {
+        let Some(id) = self.selected().cloned() else {
             return;
         };
         let Some((mut model, mut mode)) = self.composer_selection(&id) else {
@@ -2591,7 +2550,7 @@ impl AppState {
             ComposerAction::Stop
         } else {
             ComposerAction::Send {
-                enabled: self.selected.is_some() && has_content,
+                enabled: self.selected().is_some() && has_content,
             }
         }
     }
@@ -2612,7 +2571,7 @@ impl AppState {
         if self.composer_action() != (ComposerAction::Send { enabled: true }) {
             return None;
         }
-        let thread_id = self.selected.clone()?;
+        let thread_id = self.selected().cloned()?;
         self.menu = None;
         self.send_refusals.remove(&thread_id);
         if self.editing_queued.contains_key(&thread_id) {
@@ -2689,7 +2648,7 @@ impl AppState {
         if !self.composer_running() {
             return None;
         }
-        let thread_id = self.selected.clone()?;
+        let thread_id = self.selected().cloned()?;
         Some(Command::Stop { thread_id })
     }
 
@@ -2889,31 +2848,26 @@ impl AppState {
         items
     }
 
-    /// Archives a thread (optimistically) and moves the selection to a neighbour.
-    pub fn archive_thread(&mut self, id: &ThreadId) -> Option<Command> {
+    /// Archives a thread (optimistically) and moves the selection to a neighbour; an archived
+    /// task leaves you on the thread that started it.
+    pub fn archive_thread(&mut self, id: &ThreadId, now: DateTime<Utc>) -> SelectionOutcome {
         if self.threads.get(id).is_none_or(|t| t.archived) {
-            return None;
+            return SelectionOutcome::default();
         }
-        let order = self.navigation_order();
-        let at = order.iter().position(|o| o == id);
-        // An archived task leaves you on the thread that started it.
-        let ancestor = self.listed_ancestor(id);
+        let leaving = self.selected() == Some(id) && !self.show_archived;
+        // Read before the thread changes: it drops out of the order.
+        let next = leaving.then(|| self.neighbour_of(id, |_| true));
         if let Some(thread) = self.threads.get_mut(id) {
             thread.archived = true;
         }
-        if self.selected.as_ref() == Some(id) && !self.show_archived && at.is_none() {
-            self.selected = (&ancestor != id).then_some(ancestor);
-        } else if self.selected.as_ref() == Some(id) && !self.show_archived {
-            self.selected = at.and_then(|ix| {
-                order
-                    .get(ix + 1)
-                    .or_else(|| ix.checked_sub(1).and_then(|p| order.get(p)))
-                    .cloned()
-            });
-        }
-        Some(Command::ArchiveThread {
+        let mut outcome = next.map_or_else(SelectionOutcome::default, |next| {
+            let to = Destination::of(next, now);
+            self.move_selection(to, OpenDraft::SetAside, Cause::User)
+        });
+        outcome.commands.push(Command::ArchiveThread {
             thread_id: id.clone(),
-        })
+        });
+        outcome
     }
 
     // ---- diff panel ------------------------------------------------------------------
@@ -3014,7 +2968,7 @@ impl AppState {
     /// The first unanswered question in the selected thread.
     /// The selected thread's first secret card still waiting for the user.
     pub fn pending_secret(&self) -> Option<&SecretCard> {
-        let id = self.selected.as_ref()?;
+        let id = self.selected()?;
         self.transcripts
             .get(id)?
             .items()
@@ -3030,7 +2984,7 @@ impl AppState {
     /// Answers a pending secret card of the selected thread, closing it here at once (the
     /// server's update follows). `None` when it is not pending.
     pub fn answer_secret(&mut self, turn_item_id: &str, answer: SecretAnswer) -> Option<Command> {
-        let thread_id = self.selected.clone()?;
+        let thread_id = self.selected().cloned()?;
         let transcript = self.transcripts.get_mut(&thread_id)?;
         let item = transcript
             .items()
@@ -3059,8 +3013,7 @@ impl AppState {
 
     /// Where signing in to `server` stands in the selected thread.
     pub fn mcp_sign_in_phase(&self, server: &str) -> McpSignInPhase {
-        self.selected
-            .as_ref()
+        self.selected()
             .and_then(|id| self.mcp_sign_ins.get(&(id.clone(), server.to_owned())))
             .cloned()
             .unwrap_or_default()
@@ -3068,7 +3021,7 @@ impl AppState {
 
     /// The sign-in of the selected thread that waits for the address the browser ended on.
     pub fn pending_mcp_sign_in(&self) -> Option<McpSignInPrompt> {
-        let thread_id = self.selected.as_ref()?;
+        let thread_id = self.selected()?;
         self.transcripts
             .get(thread_id)?
             .items()
@@ -3104,7 +3057,7 @@ impl AppState {
     /// Starts signing in to `server` for the selected thread. `None` unless it is waiting for
     /// the user (or failed before, so "Try again" works).
     pub fn start_mcp_sign_in(&mut self, server: &str) -> Option<Command> {
-        let thread_id = self.selected.clone()?;
+        let thread_id = self.selected().cloned()?;
         if !matches!(
             self.mcp_sign_in_phase(server),
             McpSignInPhase::Needed | McpSignInPhase::Failed(_)
@@ -3124,7 +3077,7 @@ impl AppState {
     /// Finishes signing in with the pasted address. `None` when the address is blank or no
     /// sign-in waits for one.
     pub fn complete_mcp_sign_in(&mut self, server: &str, address: &str) -> Option<Command> {
-        let thread_id = self.selected.clone()?;
+        let thread_id = self.selected().cloned()?;
         let callback_url = address.trim();
         if callback_url.is_empty() {
             return None;
@@ -3148,7 +3101,7 @@ impl AppState {
 
     /// Closes the paste dialog; the card offers "Sign in" again.
     pub fn cancel_mcp_sign_in(&mut self, server: &str) {
-        let Some(thread_id) = self.selected.clone() else {
+        let Some(thread_id) = self.selected().cloned() else {
             return;
         };
         let key = (thread_id, server.to_owned());
@@ -3162,7 +3115,7 @@ impl AppState {
 
     /// The selected thread's first link card still waiting for the user.
     pub fn pending_link_request(&self) -> Option<&LinkCard> {
-        let id = self.selected.as_ref()?;
+        let id = self.selected()?;
         self.transcripts
             .get(id)?
             .items()
@@ -3180,7 +3133,7 @@ impl AppState {
         turn_item_id: &str,
         answer: LinkAnswer,
     ) -> Option<Command> {
-        let thread_id = self.selected.clone()?;
+        let thread_id = self.selected().cloned()?;
         let transcript = self.transcripts.get_mut(&thread_id)?;
         let item = transcript
             .items()
@@ -3209,7 +3162,7 @@ impl AppState {
     }
 
     pub fn pending_question(&self) -> Option<&TranscriptItem> {
-        let id = self.selected.as_ref()?;
+        let id = self.selected()?;
         self.transcripts
             .get(id)?
             .items()
@@ -3237,7 +3190,7 @@ impl AppState {
     }
 
     fn question_of(&self, request: &RequestId, question_id: &str) -> Option<Question> {
-        let transcript = self.transcripts.get(self.selected.as_ref()?)?;
+        let transcript = self.transcripts.get(self.selected()?)?;
         transcript.items().iter().find_map(|i| match &i.kind {
             ItemKind::Question {
                 request_id,
@@ -3304,7 +3257,7 @@ impl AppState {
     }
 
     fn pending_question_questions(&self, request: &RequestId) -> Option<Vec<Question>> {
-        let transcript = self.transcripts.get(self.selected.as_ref()?)?;
+        let transcript = self.transcripts.get(self.selected()?)?;
         transcript.items().iter().find_map(|i| match &i.kind {
             ItemKind::Question {
                 request_id,
@@ -3319,7 +3272,7 @@ impl AppState {
     /// Sends the answers (marking the question answered locally). `None` while a required
     /// question is unanswered.
     pub fn submit_question(&mut self, request: &RequestId) -> Option<Command> {
-        let thread_id = self.selected.clone()?;
+        let thread_id = self.selected().cloned()?;
         let questions = self.pending_question_questions(request)?;
         let answers = question::build_answers(&questions, &self.drafts_of(request))?;
         let summary: Vec<(String, String)> = answers
@@ -3345,7 +3298,7 @@ impl AppState {
     }
 
     pub fn dismiss_question(&mut self, request: &RequestId) -> Option<Command> {
-        let thread_id = self.selected.clone()?;
+        let thread_id = self.selected().cloned()?;
         self.pending_question_questions(request)?;
         self.resolve_question(&thread_id, request, QuestionState::Dismissed, Vec::new());
         Some(Command::DismissQuestion {
@@ -3385,7 +3338,7 @@ impl AppState {
 
     /// The first unresolved approval in the selected thread.
     pub fn pending_approval(&self) -> Option<&TranscriptItem> {
-        let id = self.selected.as_ref()?;
+        let id = self.selected()?;
         self.transcripts
             .get(id)?
             .items()
@@ -3409,7 +3362,7 @@ impl AppState {
         request: &RequestId,
         decision: ApprovalDecision,
     ) -> Option<Command> {
-        let thread_id = self.selected.clone()?;
+        let thread_id = self.selected().cloned()?;
         let transcript = self.transcripts.get_mut(&thread_id)?;
         let item_id = transcript
             .items()

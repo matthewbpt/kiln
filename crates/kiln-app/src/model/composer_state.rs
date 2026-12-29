@@ -89,8 +89,7 @@ impl AppState {
     /// The messages waiting in the selected thread.
     pub fn queue(&self) -> &ThreadQueue {
         static EMPTY: std::sync::OnceLock<ThreadQueue> = std::sync::OnceLock::new();
-        self.selected
-            .as_ref()
+        self.selected()
             .and_then(|id| self.queues.get(id))
             .unwrap_or_else(|| EMPTY.get_or_init(ThreadQueue::default))
     }
@@ -105,7 +104,7 @@ impl AppState {
             if self.drafts.get(&thread_id).map(String::as_str) == Some(editing.original.as_str()) {
                 self.drafts
                     .insert(thread_id.clone(), editing.stashed.clone());
-                if self.selected.as_ref() == Some(&thread_id) {
+                if self.selected() == Some(&thread_id) {
                     self.composer_reset = Some(editing.stashed);
                 }
                 self.prune_excerpts(&thread_id);
@@ -127,17 +126,13 @@ impl AppState {
     /// Why the open thread's last message was refused, until it is sent again or dismissed.
     pub fn send_refusal(&self) -> Option<&str> {
         self.send_refusals
-            .get(
-                self.selected
-                    .as_ref()
-                    .filter(|_| self.new_draft.is_none())?,
-            )
+            .get(self.selected().filter(|_| self.new_draft.is_none())?)
             .map(String::as_str)
     }
 
     pub fn dismiss_send_refusal(&mut self) {
-        if let Some(thread) = &self.selected {
-            self.send_refusals.remove(thread);
+        if let Some(thread) = self.selected().cloned() {
+            self.send_refusals.remove(&thread);
         }
     }
 
@@ -180,7 +175,7 @@ impl AppState {
         } else {
             format!("{text}\n\n{draft}")
         };
-        if self.selected.as_ref() == Some(thread_id)
+        if self.selected() == Some(thread_id)
             && self.new_draft.is_none()
             && !self.editing_queued.contains_key(thread_id)
         {
@@ -196,8 +191,7 @@ impl AppState {
 
     /// Whether the selected thread's run can take a steering message (the provider allows it).
     pub fn composer_can_steer(&self) -> bool {
-        self.selected
-            .as_ref()
+        self.selected()
             .and_then(|id| self.queues.get(id))
             .is_none_or(|q| q.can_steer)
     }
@@ -207,8 +201,7 @@ impl AppState {
         // A run waiting on an approval is as active as one working.
         self.new_draft.is_none()
             && self
-                .selected
-                .as_ref()
+                .selected()
                 .and_then(|id| self.thread_status(id))
                 .is_some_and(|s| {
                     matches!(
@@ -220,15 +213,13 @@ impl AppState {
 
     /// The queued message being edited in the selected thread's composer.
     pub fn editing_queued(&self) -> Option<&EditingQueued> {
-        self.selected
-            .as_ref()
-            .and_then(|id| self.editing_queued.get(id))
+        self.selected().and_then(|id| self.editing_queued.get(id))
     }
 
     /// Puts a queued message in the composer to be edited. Returns the text the composer shows
     /// (`None`: no such message).
     pub fn begin_edit_queued(&mut self, run_id: &str) -> Option<String> {
-        let thread_id = self.selected.clone()?;
+        let thread_id = self.selected().cloned()?;
         let queued = self.queues.get(&thread_id)?.message(run_id)?;
         let (text, original_context) = (queued.text.clone(), queued.context.clone());
         // Editing a second message keeps the first's stashed draft, not the first's text.
@@ -255,7 +246,7 @@ impl AppState {
     /// Stops editing: the composer gets the draft it had. Returns that text (`None`: nothing
     /// was being edited).
     pub fn cancel_edit_queued(&mut self) -> Option<String> {
-        let thread_id = self.selected.clone()?;
+        let thread_id = self.selected().cloned()?;
         let editing = self.editing_queued.remove(&thread_id)?;
         self.set_draft(editing.stashed.clone());
         self.menu = None;

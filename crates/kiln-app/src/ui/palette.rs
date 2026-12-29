@@ -520,8 +520,8 @@ impl Workspace {
             PaletteTarget::Workspace(id) => self.switch_workspace(id.as_deref(), cx),
             PaletteTarget::Thread(id) => self.select_thread(&id, window, cx),
             PaletteTarget::Message(row) => {
-                self.state.open_message_hit(&row);
-                self.selection_changed(window, cx);
+                let outcome = self.state.open_message_hit(&row, chrono::Utc::now());
+                self.follow_selection(outcome, window, cx);
             }
             PaletteTarget::NewThreadIn(project) => self.new_thread_in(&project, window, cx),
             PaletteTarget::NewThreadWithoutProject(environment) => {
@@ -550,11 +550,7 @@ impl Workspace {
                 PaletteAction::ImportFromT3 => self.open_import_wizard(window, cx),
                 PaletteAction::ArchiveThread => {
                     if let Some(id) = self.state.selected().cloned() {
-                        if self.state.cli_is_working(&id) {
-                            self.request_archive_thread(&id, window, cx);
-                        } else {
-                            self.archive_thread(&id, window, cx);
-                        }
+                        self.request_archive_thread(&id, window, cx);
                     }
                 }
                 PaletteAction::UnarchiveThread => {

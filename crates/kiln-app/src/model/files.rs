@@ -939,7 +939,7 @@ impl AppState {
 
     /// The selected thread's files' folder.
     pub fn selected_file_root(&self) -> Option<WorkspaceRoot> {
-        self.file_root_of(self.selected.as_ref()?)
+        self.file_root_of(self.selected()?)
     }
 
     pub fn files(&self) -> &FilesState {
@@ -993,7 +993,8 @@ impl AppState {
 
     /// Opens `path` (relative to the selected thread's folder) in a tab.
     pub fn open_file(&mut self, path: &str) -> Vec<Command> {
-        let (Some(thread), Some(root)) = (self.selected.clone(), self.selected_file_root()) else {
+        let (Some(thread), Some(root)) = (self.selected().cloned(), self.selected_file_root())
+        else {
             return Vec::new();
         };
         self.files.open_file(&thread, FileRef::new(&root, path))
@@ -1004,14 +1005,14 @@ impl AppState {
     }
 
     pub fn activate_tab(&mut self, tab: &TabId) -> Vec<Command> {
-        match self.selected.clone() {
+        match self.selected().cloned() {
             Some(thread) => self.files.activate(&thread, tab),
             None => Vec::new(),
         }
     }
 
     pub fn close_file_tab(&mut self, file: &FileRef) -> Vec<Command> {
-        let Some(thread) = self.selected.clone() else {
+        let Some(thread) = self.selected().cloned() else {
             return Vec::new();
         };
         let was_up = self.files.active_file(&thread) == Some(file);
@@ -1026,7 +1027,7 @@ impl AppState {
 
     /// ⌘W: closes the file tab that is up. `None` when the chat is up (nothing to close).
     pub fn close_active_file_tab(&mut self) -> Option<Vec<Command>> {
-        let thread = self.selected.clone()?;
+        let thread = self.selected().cloned()?;
         if !self.files.close_active(&thread) {
             return None;
         }
@@ -1035,21 +1036,20 @@ impl AppState {
 
     /// The tab bar of the selected thread (empty when it has no file open).
     pub fn file_tabs(&self) -> Vec<TabInfo> {
-        self.selected
-            .as_ref()
+        self.selected()
             .map(|t| self.files.tabs(t))
             .unwrap_or_default()
     }
 
     /// The file tab that is up in the selected thread.
     pub fn active_file(&self) -> Option<&FileRef> {
-        self.files.active_file(self.selected.as_ref()?)
+        self.files.active_file(self.selected()?)
     }
 
     /// Reads again what the agent may just have changed: the open folders and the file in view.
     pub fn refresh_files_after_turn(&mut self, thread: &ThreadId) -> Vec<Command> {
         let mut commands = self.files.reload_active(thread);
-        if self.selected.as_ref() == Some(thread)
+        if self.selected() == Some(thread)
             && self.files.panel().shows_files()
             && let Some(root) = self.file_root_of(thread)
         {

@@ -139,7 +139,7 @@ impl super::AppState {
 
     /// When the open thread's elapsed time next changes (it counts seconds).
     pub fn background_tick(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let thread = self.selected.as_ref()?;
+        let thread = self.selected()?;
         self.background_work(thread)?.started_at?;
         Some(now + chrono::Duration::seconds(1))
     }

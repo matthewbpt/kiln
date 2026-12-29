@@ -12,6 +12,7 @@
 
 use chrono::{DateTime, Utc};
 
+use super::selection::{Cause, Destination, OpenDraft, SelectionOutcome};
 use super::{
     AppState, Command, Confirmations, EnvironmentId, ProjectChange, ProjectId, PullRequestState,
     ThreadId,
@@ -77,17 +78,25 @@ impl AppState {
 
     /// Archives or unarchives a project; threads and files are kept. Archiving the project of
     /// the selected thread selects something else.
-    pub fn set_project_archived(&mut self, id: &ProjectId, archived: bool) -> Option<Command> {
-        if self.project(id)?.archived == archived {
-            return None;
+    pub fn set_project_archived(
+        &mut self,
+        id: &ProjectId,
+        archived: bool,
+        now: DateTime<Utc>,
+    ) -> SelectionOutcome {
+        if self.project(id).is_none_or(|p| p.archived == archived) {
+            return SelectionOutcome::default();
         }
-        if archived && !self.show_archived {
-            self.select_outside_project(id);
-        }
-        Some(Command::SetProjectArchived {
+        let mut outcome = if archived && !self.show_archived {
+            self.select_outside_project(id, now)
+        } else {
+            SelectionOutcome::default()
+        };
+        outcome.commands.push(Command::SetProjectArchived {
             project_id: id.clone(),
             archived,
-        })
+        });
+        outcome
     }
 
     /// What to ask before removing a project (T3's `planProjectRemoval`).
@@ -220,16 +229,16 @@ impl AppState {
     }
 
     /// Does what the user confirmed.
-    pub fn confirmed(&mut self, action: &ConfirmedAction) -> Option<Command> {
-        match action {
-            ConfirmedAction::DeleteProject(id) => self.delete_project(id),
+    pub fn confirmed(&mut self, action: &ConfirmedAction, now: DateTime<Utc>) -> SelectionOutcome {
+        let command = match action {
+            ConfirmedAction::DeleteProject(id) => return self.delete_project(id, now),
             ConfirmedAction::DeleteWorkspace(id) => {
                 self.delete_workspace(id);
                 None
             }
-            ConfirmedAction::DeleteThread(id) => self.delete_thread(id),
+            ConfirmedAction::DeleteThread(id) => return self.delete_thread(id, now),
             ConfirmedAction::DeleteArchivedThread(id) => self.delete_archived_thread(id),
-            ConfirmedAction::ArchiveThread(id) => self.archive_thread(id),
+            ConfirmedAction::ArchiveThread(id) => return self.archive_thread(id, now),
             ConfirmedAction::UnpinThread(id) => self.set_thread_pinned(id, false),
             ConfirmedAction::RemoveEnvironment(id) => Some(Command::RemoveEnvironment {
                 environment_id: id.clone(),
@@ -238,31 +247,41 @@ impl AppState {
                 environment_id,
                 direction,
             } => self.forget_link(environment_id, *direction),
-        }
+        };
+        SelectionOutcome::sending(command)
     }
 
-    fn delete_project(&mut self, id: &ProjectId) -> Option<Command> {
-        self.project(id)?;
-        self.select_outside_project(id);
-        Some(Command::DeleteProject {
+    fn delete_project(&mut self, id: &ProjectId, now: DateTime<Utc>) -> SelectionOutcome {
+        if self.project(id).is_none() {
+            return SelectionOutcome::default();
+        }
+        let mut outcome = self.select_outside_project(id, now);
+        outcome.commands.push(Command::DeleteProject {
             project_id: id.clone(),
-        })
+        });
+        outcome
     }
 
-    fn delete_thread(&mut self, id: &ThreadId) -> Option<Command> {
-        let archived = self.threads.get(id)?.archived;
-        if self.selected.as_ref() == Some(id) {
-            self.selected = self.neighbour_of(id, |_| true);
-        }
+    fn delete_thread(&mut self, id: &ThreadId, now: DateTime<Utc>) -> SelectionOutcome {
+        let Some(archived) = self.threads.get(id).map(|t| t.archived) else {
+            return SelectionOutcome::default();
+        };
+        let mut outcome = if self.selected() == Some(id) {
+            let to = Destination::of(self.neighbour_of(id, |_| true), now);
+            self.move_selection(to, OpenDraft::SetAside, Cause::User)
+        } else {
+            SelectionOutcome::default()
+        };
         if archived {
             // The live stream no longer lists it, so it will not report its removal.
             self.remove_thread(id);
         } else {
             self.deleting.insert(id.clone());
         }
-        Some(Command::DeleteThread {
+        outcome.commands.push(Command::DeleteThread {
             thread_id: id.clone(),
-        })
+        });
+        outcome
     }
 
     // ---- organizing threads -------------------------------------------------------------
@@ -485,22 +504,21 @@ impl AppState {
     }
 
     /// When the selected thread belongs to `project`, selects one outside it.
-    fn select_outside_project(&mut self, project: &ProjectId) {
-        let Some(selected) = self.selected.clone() else {
-            return;
+    fn select_outside_project(
+        &mut self,
+        project: &ProjectId,
+        now: DateTime<Utc>,
+    ) -> SelectionOutcome {
+        let Some(selected) = self.selected_thread().filter(|t| &t.project_id == project) else {
+            return SelectionOutcome::default();
         };
-        if self
-            .threads
-            .get(&selected)
-            .is_none_or(|t| &t.project_id != project)
-        {
-            return;
-        }
-        self.selected = self.neighbour_of(&selected, |candidate| {
+        let next = self.neighbour_of(&selected.id, |candidate| {
             self.threads
                 .get(candidate)
                 .is_some_and(|t| &t.project_id != project)
         });
+        let to = Destination::of(next, now);
+        self.move_selection(to, OpenDraft::SetAside, Cause::User)
     }
 }
 

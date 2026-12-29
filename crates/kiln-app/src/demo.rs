@@ -3008,7 +3008,7 @@ mod tests {
         };
         drain(&mut state);
         let tid = ThreadId::new("t-relay");
-        state.select(&tid);
+        let _ = state.select(&tid, Utc::now());
         state.set_draft("hello");
         let cmd = state.submit_composer(Utc::now()).unwrap();
         backend.execute(cmd);
@@ -3039,7 +3039,7 @@ mod tests {
         };
         drain(&mut state);
         let tid = ThreadId::new("t-relay");
-        state.select(&tid);
+        let _ = state.select(&tid, Utc::now());
         state.set_composer_runtime_mode(RuntimeMode::ApprovalRequired);
         state.set_draft("run the tests");
         backend.execute(state.submit_composer(Utc::now()).unwrap());
@@ -3074,7 +3074,7 @@ mod tests {
         };
         drain(&mut state);
         let tid = ThreadId::new("t-relay");
-        state.select(&tid);
+        let _ = state.select(&tid, Utc::now());
         state.set_draft("go");
         backend.execute(state.submit_composer(Utc::now()).unwrap());
         drain(&mut state);

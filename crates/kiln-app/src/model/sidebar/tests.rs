@@ -265,7 +265,7 @@ fn by_project_keeps_empty_projects_and_collapses_per_group() {
     assert!(s.sidebar_list().groups[0].collapsed);
     assert!(s.navigation_order().is_empty());
     // Starting a thread in a project opens its group.
-    s.start_draft(DraftTarget::Project(ProjectId::new("app-yoga")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("app-yoga")));
     assert!(!s.sidebar_list().groups[0].collapsed);
 }
 
@@ -378,7 +378,7 @@ fn a_child_approval_keeps_an_idle_parent_in_the_main_list() {
 #[test]
 fn a_collapsed_shelf_still_shows_the_open_thread() {
     let mut s = world(vec![working("w1", "app-mac", 5), working("w2", "notes", 8)]);
-    s.select(&ThreadId::new("w1"));
+    s.go_to(&ThreadId::new("w1"));
     let list = s.sidebar_list();
     assert_eq!(list.working.count, 2);
     assert_eq!(row_ids(&list.working.rows), ids(&["w1"]));
@@ -526,8 +526,7 @@ fn opening_a_thread_reads_it_and_the_tag_clears() {
     let mut s = world(vec![done]);
     assert!(s.sidebar_list().groups[0].rows[0].done);
 
-    s.select(&ThreadId::new("a"));
-    let visit = s.pending_visit(t(40));
+    let visit = s.visit_of(&ThreadId::new("a"), t(40));
     assert_eq!(
         visit,
         Some(Command::VisitThread {
@@ -544,8 +543,7 @@ fn opening_a_thread_reads_it_and_the_tag_clears() {
 #[test]
 fn a_run_that_finishes_on_the_open_thread_is_read_right_away() {
     let mut s = world(vec![working("a", "docs", 5)]);
-    s.select(&ThreadId::new("a"));
-    s.pending_visit(t(6));
+    s.visit_of(&ThreadId::new("a"), t(6));
 
     let mut finished = finished("a", "docs", 5, 20);
     finished.activity.last_visited_at = Some(t(6));
@@ -568,9 +566,8 @@ fn a_server_clock_ahead_of_ours_cannot_leave_the_thread_unread() {
     let mut ahead = finished("a", "docs", 1, 50);
     ahead.activity.last_visited_at = Some(t(5));
     let mut s = world(vec![ahead]);
-    s.select(&ThreadId::new("a"));
     assert_eq!(
-        s.pending_visit(t(10)),
+        s.visit_of(&ThreadId::new("a"), t(10)),
         Some(Command::VisitThread {
             thread_id: ThreadId::new("a"),
             visited_at: t(50),
@@ -585,13 +582,11 @@ fn a_server_clock_ahead_of_ours_cannot_leave_the_thread_unread() {
 fn the_draft_page_and_deselecting_report_nothing_and_reopening_reports_again() {
     let mut s = world(vec![finished("a", "docs", 1, 2)]);
     assert_eq!(s.pending_visit(t(3)), None, "nothing open");
-    s.select(&ThreadId::new("a"));
-    assert!(s.pending_visit(t(3)).is_some());
-    s.start_draft(DraftTarget::Project(ProjectId::new("docs")));
+    assert!(s.visit_of(&ThreadId::new("a"), t(3)).is_some());
+    s.draft_for(DraftTarget::Project(ProjectId::new("docs")));
     assert_eq!(s.pending_visit(t(4)), None);
-    s.select(&ThreadId::new("a"));
     assert!(matches!(
-        s.pending_visit(t(5)),
+        s.visit_of(&ThreadId::new("a"), t(5)),
         Some(Command::VisitThread { opened: true, .. })
     ));
 }
@@ -981,7 +976,7 @@ fn workspace_filters_all_sidebar_sections_and_navigation_across_machines() {
     s.toggle_snoozed_expanded();
     s.toggle_settled_expanded();
     let selected = ThreadId::new("docs-main");
-    s.select(&selected);
+    s.go_to(&selected);
     let work = s.create_workspace("Work").unwrap();
     s.assign_project_workspace("repo:github.com/acme/app", Some(&work));
 
@@ -1084,9 +1079,9 @@ fn keyboard_navigation_skips_delegated_children() {
         s.navigation_order(),
         vec![ThreadId::new("a"), ThreadId::new("b")]
     );
-    s.select(&ThreadId::new("child"));
+    s.go_to(&ThreadId::new("child"));
     // From inside a task, "next" moves on from the thread that started it.
-    s.select_next();
+    s.go_next();
     assert_eq!(s.selected(), Some(&ThreadId::new("b")));
 }
 
@@ -1235,14 +1230,14 @@ fn the_settle_key_toggles_the_open_thread() {
         working("running", "docs", 3),
     ]);
     assert_eq!(s.toggle_selected_settled(), None, "nothing open");
-    s.select(&ThreadId::new("running"));
+    s.go_to(&ThreadId::new("running"));
     assert!(!s.can_settle(&ThreadId::new("running")));
     assert_eq!(
         s.toggle_selected_settled(),
         None,
         "a running thread is not offered, as in the row and the menu"
     );
-    s.select(&ThreadId::new("calm"));
+    s.go_to(&ThreadId::new("calm"));
     assert_eq!(
         s.toggle_selected_settled(),
         Some(Command::SetThreadSettled {
@@ -1250,7 +1245,7 @@ fn the_settle_key_toggles_the_open_thread() {
             settled: true
         })
     );
-    s.select(&ThreadId::new("gone"));
+    s.go_to(&ThreadId::new("gone"));
     assert_eq!(
         s.toggle_selected_settled(),
         Some(Command::SetThreadSettled {

@@ -348,7 +348,12 @@ impl AppState {
             .keys()
             .filter(|id| !known.surfaces.contains_key(*id) && !known.asked.contains(*id))
             .filter(|id| self.in_a_turn(id) && self.may_run_in_terminal(id));
-        let wanted: Vec<ThreadId> = self.selected.iter().chain(working).cloned().collect();
+        let wanted: Vec<ThreadId> = self
+            .selected()
+            .into_iter()
+            .chain(working)
+            .cloned()
+            .collect();
         for id in wanted {
             let can_ask = !self.is_linked(&id)
                 && self.environment_of(&id).is_some_and(|e| {

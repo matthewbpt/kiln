@@ -69,8 +69,8 @@ use gpui_kit::*;
 
 use crate::backend::Backend;
 use crate::model::{
-    AppState, Command, Confirmation, DraftTarget, ProjectId, RequestId, ThreadId, TranscriptChange,
-    Update,
+    AppState, Command, Confirmation, DraftTarget, ProjectId, RequestId, SelectionOutcome, ThreadId,
+    TranscriptChange, Update,
 };
 use crate::notify::{Delivery, NullDelivery};
 use crate::theme::ActiveTokens as _;
@@ -290,6 +290,9 @@ pub struct Workspace {
     opened_projects: Vec<ProjectId>,
     /// A new-thread draft's thread has arrived: its composer takes over once the window is at hand.
     launched: bool,
+    /// The selection moved and the composer's field has yet to be refilled (see
+    /// [`Self::refill_composer`]).
+    composer_stale: bool,
     /// The selection the backend was last told about.
     backend_selection: Option<ThreadId>,
     /// How desktop notifications and alert sounds reach the user.
@@ -339,6 +342,7 @@ impl Workspace {
                     for update in batch {
                         this.apply_update(update, cx);
                     }
+                    this.refill_composer(window, cx);
                     for project in std::mem::take(&mut this.opened_projects) {
                         this.open_added_project(&project, window, cx);
                     }
@@ -514,6 +518,7 @@ impl Workspace {
             info: None,
             opened_projects: Vec::new(),
             launched: false,
+            composer_stale: false,
             backend_selection: None,
             delivery: Rc::new(NullDelivery),
             window_active: window.is_window_active(),
@@ -527,6 +532,7 @@ impl Workspace {
         for update in initial {
             this.apply_update(update, cx);
         }
+        this.refill_composer(window, cx);
         // Actions only reach the workspace when focus is inside it.
         this.focus.focus(window, cx);
         this
@@ -607,7 +613,7 @@ impl Workspace {
         self.composer.focus_handle(cx)
     }
 
-    fn apply_update(&mut self, update: Update, cx: &App) {
+    fn apply_update(&mut self, update: Update, cx: &mut Context<Self>) {
         if let Update::ThreadRemoved(thread) = &update {
             self.diff_comments.forget(thread);
         }
@@ -652,7 +658,7 @@ impl Workspace {
         self.jumped_to = Some(key);
     }
 
-    fn apply_update_inner(&mut self, update: Update, cx: &App) {
+    fn apply_update_inner(&mut self, update: Update, cx: &mut Context<Self>) {
         if let Update::PaletteFilesSearched { request_id, result } = update {
             self.apply_palette_files(request_id, result);
             return;
@@ -698,8 +704,9 @@ impl Workspace {
         for command in std::mem::take(&mut outcome.follow_ups) {
             self.backend.execute(command);
         }
-        if is_snapshot && self.state.selected().is_none() && !self.state.is_drafting() {
-            self.state.select_next();
+        let mut moved = std::mem::take(&mut outcome.selection);
+        if is_snapshot {
+            moved = moved.then(self.state.open_first_thread(chrono::Utc::now()));
         }
         if let Some(result) = outcome.add_environment {
             self.finish_add_environment(result);
@@ -747,6 +754,9 @@ impl Workspace {
         if let Some((thread, branch)) = outcome.git_branch_created {
             let command = self.state.follow_created_branch(&thread, &branch);
             self.execute(command);
+        }
+        if moved != SelectionOutcome::default() {
+            self.take_selection(moved, cx);
         }
         let selected = self.state.selected().cloned();
         self.sync_backend_selection();
@@ -899,26 +909,36 @@ impl Workspace {
         }
     }
 
-    /// Call after anything that may have changed the selection.
-    fn selection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_backend_selection();
-        self.refresh_file_palette(cx);
-        self.flush_visits(window, true);
-        // Opening a thread answers its toasts.
-        if let Some(thread) = self.state.selected().cloned() {
-            self.state.close_toasts_of(&thread);
+    /// Sends what a move of the selection asks for and brings the view to the open thread.
+    pub(super) fn follow_selection(
+        &mut self,
+        outcome: SelectionOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.take_selection(outcome, cx);
+        self.refill_composer(window, cx);
+    }
+
+    /// The only consumer of a [`SelectionOutcome`]. It needs no window, so updates use it too;
+    /// [`Self::refill_composer`] does the part that does.
+    fn take_selection(&mut self, outcome: SelectionOutcome, cx: &mut Context<Self>) {
+        for command in outcome.commands {
+            self.backend.execute(command);
         }
-        // And reads its linked issues again if the last read is stale.
+        self.sync_backend_selection();
+        for command in outcome.follow_ups {
+            self.backend.execute(command);
+        }
         for load in self.state.take_attachment_loads() {
             self.backend.execute(load);
         }
+        self.composer_stale |= outcome.composer_retargeted;
         if self.state.selected() != self.list_thread.as_ref() {
             self.queue_expanded = false;
-            self.state.dismiss_citation_notice();
             self.sync_transcript_list();
-            let draft = self.state.draft().to_string();
-            self.set_composer_text(&draft, window, cx);
         }
+        self.refresh_file_palette(cx);
         self.jump_to_find_target();
         self.step_citation();
         if self.state.right_panel().shows_changes()
@@ -935,9 +955,17 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Fills the composer's field again if it now belongs to another thread or draft.
+    fn refill_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.composer_stale) {
+            let draft = self.state.draft().to_string();
+            self.set_composer_text(&draft, window, cx);
+        }
+    }
+
     pub fn select_thread(&mut self, id: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.select(id);
-        self.selection_changed(window, cx);
+        let outcome = self.state.select(id, chrono::Utc::now());
+        self.follow_selection(outcome, window, cx);
     }
 
     /// New thread: pick a project first. With nowhere to put a thread, adding a project is the
@@ -998,31 +1026,25 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let command = self.state.start_draft(target);
-        self.show_new_thread(command, window, cx);
+        let outcome = self.state.start_draft(target);
+        self.show_new_thread(outcome, window, cx);
     }
 
     /// Shows whatever new-thread draft or thread the state is on now (after `start_draft`, or an
     /// "add project" that opened an existing project).
     pub(crate) fn show_new_thread(
         &mut self,
-        command: Option<Command>,
+        outcome: SelectionOutcome,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.execute(command);
         self.palette = None;
-        self.selection_changed(window, cx);
-        let draft = self.state.draft().to_string();
-        self.set_composer_text(&draft, window, cx);
+        self.follow_selection(outcome, window, cx);
         self.composer.focus_handle(cx).focus(window, cx);
     }
 
-    /// The thread a draft launched is open: its composer starts empty.
+    /// The thread a draft launched is open: typing goes on there.
     fn draft_launched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.selection_changed(window, cx);
-        self.composer
-            .update(cx, |c, cx| c.set_value("", window, cx));
         self.sync_agent_terminal(window, cx);
         self.focus_main(window, cx);
     }
@@ -1040,8 +1062,8 @@ impl Workspace {
     }
 
     fn select_next(&mut self, _: &SelectNextThread, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.select_next();
-        self.selection_changed(window, cx);
+        let outcome = self.state.select_next(chrono::Utc::now());
+        self.follow_selection(outcome, window, cx);
     }
 
     fn select_previous(
@@ -1050,8 +1072,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state.select_previous();
-        self.selection_changed(window, cx);
+        let outcome = self.state.select_previous(chrono::Utc::now());
+        self.follow_selection(outcome, window, cx);
     }
 
     fn has_dialog_open(&self) -> bool {

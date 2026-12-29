@@ -415,16 +415,16 @@ impl AppState {
 
     /// Opens or closes the limits strip above the composer (`/usage-limits`).
     pub fn toggle_usage_strip(&mut self) {
-        self.usage_strip = match (&self.usage_strip, &self.selected) {
+        self.usage_strip = match (&self.usage_strip, self.selected()) {
             (Some(open), Some(selected)) if open == selected => None,
-            (_, selected) => selected.clone(),
+            (_, selected) => selected.cloned(),
         };
     }
 
     /// `/usage-limits` typed alone in a thread whose provider has limits to show opens the
     /// strip instead of being sent (T3 intercepts it the same way). Whether it did.
     pub fn take_usage_command(&mut self) -> bool {
-        let Some(thread) = self.selected.clone() else {
+        let Some(thread) = self.selected().cloned() else {
             return false;
         };
         let asked = self.draft().trim().eq_ignore_ascii_case("/usage-limits");
@@ -437,7 +437,7 @@ impl AppState {
     }
 
     pub fn usage_strip_open(&self) -> bool {
-        self.usage_strip.is_some() && self.usage_strip == self.selected
+        self.usage_strip.is_some() && self.usage_strip.as_ref() == self.selected()
     }
 
     /// What to ask the server once the strip has opened: a fresh reading of the thread's
@@ -447,7 +447,7 @@ impl AppState {
         if !self.usage_strip_open() {
             return None;
         }
-        let thread = self.selected.clone()?;
+        let thread = self.selected().cloned()?;
         let checked_at = self.thread_limits(&thread)?.limits.checked_at;
         if checked_at.is_some_and(|at| now - at < STRIP_REFRESH_AFTER) {
             return None;
