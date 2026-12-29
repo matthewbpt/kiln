@@ -51,6 +51,7 @@ fn state() -> AppState {
             pull_request_watch: false,
             telegram: false,
             terminal_threads: None,
+            scheduled_tasks: Default::default(),
         }],
         projects: vec![Project {
             id: ProjectId::new("p"),

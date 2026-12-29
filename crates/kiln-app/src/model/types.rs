@@ -89,6 +89,17 @@ pub struct Environment {
     /// Which providers' own CLIs this server can run a thread in (Terminal threads). `None` on
     /// real T3 servers and older Kiln ones.
     pub terminal_threads: Option<kiln_protocol::terminal_thread::Support>,
+    /// What this server's scheduled tasks can do.
+    pub scheduled_tasks: TaskSupport,
+}
+
+/// The scheduled-task capabilities a server advertises. Older T3 servers have neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TaskSupport {
+    /// `oneTimeSchedules`: it accepts a schedule that runs once.
+    pub once: bool,
+    /// `scheduledTaskThreadModes`: its tasks can keep to one thread.
+    pub thread_modes: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

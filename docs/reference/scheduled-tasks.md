@@ -93,7 +93,10 @@ Things the oracle showed that the TypeScript alone does not:
   RPCs. Tests (`tests/scheduled_tasks.rs`) run with the scripted fake provider and a manual clock and
   call `RunningServer::scheduled_tasks().run_due()` themselves.
 - `kiln-client/src/scheduled.rs`: the subscription state. `kiln-app`: `model/scheduled.rs` (rows, labels,
-  the form draft and its validation), `ui/scheduled_tasks.rs`, demo data in `demo.rs`.
+  the form draft and its validation), `model/task_environments.rs` (which environment a task can be
+  created or changed on, and the project and model a draft comes to there), `ui/scheduled_tasks.rs`,
+  demo data in `demo.rs`. `tests/real_t3_scheduled_tasks.rs` (ignored) creates and manages a task on
+  a real T3 server through the app's backend.
 
 ## 5. The page (T3: Settings → Scheduled tasks)
 
@@ -107,6 +110,34 @@ first. Labels follow `scheduleLabel`: `Every N min`, `Daily at 09:00`, `Weekdays
 minute`, `in Nm`, `in Nh`, `in Nd`. Validation messages are T3's (`Add a title, prompt, project, and
 model.`, `Enter an interval of at least one minute.`, `Pick a time.`, `Enter the path of the checkout to
 run in.`).
+
+### Runs on
+
+*Runs on* is a menu of the connected environments. **New task** starts on the first of them (this
+computer when it is connected) whose session may create tasks. Editing shows the task's environment,
+disabled: a task belongs to one server.
+
+- **Switching** keeps the name, prompt, schedule, enabled state and kind of workspace. It resets the
+  project, model, base branch, checkout path and bound thread, and the destination goes back to a new
+  thread each run.
+- **Defaults.** Until one is picked, the project is the environment's first (pinned first) and the
+  model is the project's default, else the app's, else the first default model listed
+  (`scheduledTaskDefaultModel`), each only when an enabled, installed, signed-in provider there has
+  it. They are worked out as the form is shown and saved, so a catalogue that arrives late counts.
+  Unlike T3, an edited task keeps its stored model even when its provider cannot run now.
+- **Connection.** While the environment is disconnected the form says *Reconnect this environment
+  before saving.* and keeps everything typed.
+- **Permission.** Every change needs `orchestration:operate`. Where the app's session is known to lack
+  it (`GET /api/auth/session`), the environment is disabled in the menu and its tasks are read-only,
+  with the reason; until the scopes are read, the server decides.
+- **Capabilities** (`environment.capabilities`, absent = unsupported): *Once* is offered where
+  `oneTimeSchedules` is true, or for a task that already is one-time; the one-thread destinations where
+  `scheduledTaskThreadModes` is true (`threadMode` is left out of the save elsewhere). A *Once* chosen
+  before switching to an older server stays selected, and cannot be saved there. This server
+  advertises both.
+
+Not checked with `agent-desktop` (macOS Accessibility permission denied); `kiln-app/tests/ui.rs`
+drives the picker by accessible name and from the keyboard instead.
 
 ## 6. Deferred
 

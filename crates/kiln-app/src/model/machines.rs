@@ -103,6 +103,16 @@ impl EnvironmentAccess {
         })
     }
 
+    /// This app's session there may start work and change scheduled tasks
+    /// (`orchestration:operate`).
+    pub fn can_operate(&self) -> Option<bool> {
+        self.scopes.as_ref().map(|scopes| {
+            scopes
+                .iter()
+                .any(|s| s == kiln_protocol::auth::AuthScope::OrchestrationOperate.as_str())
+        })
+    }
+
     /// This app's session there may create pairing codes and links (`access:write`).
     pub fn can_manage_links(&self) -> Option<bool> {
         self.scopes

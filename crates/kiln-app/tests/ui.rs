@@ -19,6 +19,8 @@ use kiln_app::ui::Workspace;
 
 #[path = "ui/quit.rs"]
 mod quit;
+#[path = "ui/scheduled_tasks.rs"]
+mod scheduled_tasks;
 #[path = "ui/server.rs"]
 mod server;
 #[path = "ui/terminal_threads.rs"]
@@ -1847,6 +1849,7 @@ fn environment(id: &str, kind: kiln_app::model::EnvironmentKind) -> kiln_app::mo
         pull_request_watch: false,
         telegram: false,
         terminal_threads: None,
+        scheduled_tasks: Default::default(),
     }
 }
 
@@ -8789,6 +8792,7 @@ mod usage_page {
                 pull_request_watch: false,
                 telegram: false,
                 terminal_threads: None,
+                scheduled_tasks: Default::default(),
             })
         };
         page.push(cx, devbox(ConnectionState::Connecting));

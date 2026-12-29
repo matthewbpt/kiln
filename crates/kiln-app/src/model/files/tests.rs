@@ -449,6 +449,7 @@ fn world() -> AppState {
         pull_request_watch: false,
         telegram: false,
         terminal_threads: None,
+        scheduled_tasks: Default::default(),
     };
     let project = |id: &str, env: &str, root: &str| Project {
         id: ProjectId::new(id),

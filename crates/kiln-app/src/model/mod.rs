@@ -52,6 +52,7 @@ pub mod settings_nav;
 pub mod sidebar;
 pub mod snooze;
 pub mod subagent_bar;
+pub mod task_environments;
 mod tasks;
 pub mod terminal_threads;
 pub mod timeline;
@@ -117,6 +118,7 @@ pub use scheduled::{
     TaskSchedule, TaskWorkspace, ThreadMode, WorkspaceKind,
 };
 pub use sidebar::{GroupKey, RowTriage, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
+pub use task_environments::ONCE_NOT_SUPPORTED;
 pub use tasks::{
     RemoteTask, Task, TaskCounts, TaskDetail, TaskStatus, TaskTreeInfo, compact_duration,
     detail_preview, display_title, elapsed_label, summarize_tasks,
@@ -1857,7 +1859,7 @@ impl AppState {
         projects
     }
 
-    /// The catalog a task on `environment` picks its model from.
+    /// The models `environment` offers, or the built-in ones until it reports its own.
     pub fn catalog_for(&self, environment: &EnvironmentId) -> &Catalog {
         self.catalog_of_environment(environment)
     }

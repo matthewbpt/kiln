@@ -345,6 +345,8 @@ pub struct TaskDraft {
     pub kept: Option<KeptSettings>,
     /// A webhook task's own trigger, which the form cannot edit and so sends back as stored.
     pub webhook: bool,
+    /// The task being edited was saved as a one-time one, so its server takes them.
+    pub was_once: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -381,6 +383,7 @@ impl TaskDraft {
             model: None,
             kept: None,
             webhook: false,
+            was_once: false,
         }
     }
 
@@ -445,6 +448,7 @@ impl TaskDraft {
             }
             TaskSchedule::Once { run_at } => {
                 draft.kind = ScheduleKind::Once;
+                draft.was_once = true;
                 draft.once_at = run_at
                     .with_timezone(&Local)
                     .format("%Y-%m-%d %H:%M")
@@ -453,6 +457,21 @@ impl TaskDraft {
             TaskSchedule::Webhook => draft.webhook = true,
         }
         draft
+    }
+
+    /// Sets a new task to run on another environment. What was written and when it runs stay;
+    /// what belongs to the old environment goes back to the new one's defaults.
+    pub fn move_to(&mut self, environment: EnvironmentId) {
+        if self.editing.is_some() || self.environment_id == environment {
+            return;
+        }
+        self.environment_id = environment;
+        self.project_id = None;
+        self.model = None;
+        self.base_ref.clear();
+        self.checkout_path.clear();
+        self.thread_mode = ThreadMode::NewThread;
+        self.saved_thread_id = None;
     }
 
     /// Toggles a day, Sunday = 0.

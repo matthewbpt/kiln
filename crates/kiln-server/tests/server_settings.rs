@@ -19,6 +19,17 @@ async fn the_config_reports_whether_linked_environments_is_on() {
     assert_eq!(config["environment"]["capabilities"]["peerLinks"], true);
 }
 
+/// T3 clients offer *Once* and the one-thread destinations only where these are true.
+#[tokio::test]
+async fn the_config_advertises_one_time_schedules_and_thread_modes() {
+    let harness = Harness::start().await;
+    let mut rpc = harness.rpc().await;
+    let config = rpc.ok("server.getConfig", json!({})).await;
+    let capabilities = &config["environment"]["capabilities"];
+    assert_eq!(capabilities["oneTimeSchedules"], true);
+    assert_eq!(capabilities["scheduledTaskThreadModes"], true);
+}
+
 #[tokio::test]
 async fn updating_a_setting_reaches_subscribers_live_and_is_kept() {
     let harness = Harness::start().await;

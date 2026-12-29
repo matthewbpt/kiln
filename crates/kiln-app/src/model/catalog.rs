@@ -34,6 +34,17 @@ impl OptionDescriptor {
         }
     }
 
+    /// Whether `value` is one this option can be set to.
+    pub fn allows(&self, value: &OptionValue) -> bool {
+        match (self, value) {
+            (Self::Select { choices, .. }, OptionValue::Choice(id)) => {
+                choices.iter().any(|c| &c.id == id)
+            }
+            (Self::Flag { .. }, OptionValue::Flag(_)) => true,
+            _ => false,
+        }
+    }
+
     fn default_value(&self) -> Option<OptionValue> {
         match self {
             Self::Select { choices, .. } => choices
@@ -100,6 +111,8 @@ pub struct ProviderAccount {
     pub email: Option<String>,
     pub workspace_id: Option<String>,
     pub credential: Option<String>,
+    /// The server says nobody is signed in (`auth.status: "unauthenticated"`).
+    pub signed_out: bool,
 }
 
 /// `ServerProviderSlashCommand`.
@@ -318,6 +331,7 @@ fn instance(v: &Value) -> Option<ProviderInstance> {
                     && str_of(v, "availability") != Some("unavailable"),
                 email: auth("email"),
                 workspace_id: auth("workspaceId"),
+                signed_out: auth("status").as_deref() == Some("unauthenticated"),
                 credential: v
                     .get("usageLimits")
                     .and_then(|limits| str_of(limits, "credentialFingerprint"))
@@ -328,6 +342,13 @@ fn instance(v: &Value) -> Option<ProviderInstance> {
         kind,
         usable,
     })
+}
+
+impl ProviderInstance {
+    /// It can start new work unattended: usable, and not signed out.
+    pub fn can_run(&self) -> bool {
+        self.usable && !self.account.signed_out
+    }
 }
 
 impl Catalog {
