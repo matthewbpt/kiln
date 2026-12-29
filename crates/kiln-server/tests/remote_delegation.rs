@@ -21,6 +21,11 @@ fn fits(tool: &str, result: &serde_json::Value) {
     assert!(errors.is_empty(), "{tool}: {errors:?}\n{result}");
 }
 
+fn thread_model(projection: &serde_json::Value) -> String {
+    let model = &projection["runs"][0]["modelSelection"]["model"];
+    model.as_str().unwrap().to_owned()
+}
+
 fn running(projection: &serde_json::Value) -> bool {
     projection["runs"][0]["status"] == "running"
 }
@@ -38,7 +43,8 @@ async fn a_task_delegated_to_a_linked_environment_runs_there_and_wakes_the_paren
     let (mut agent, parent) = a.agent_thread("project-a", "full-access").await;
     a.until(&parent, running).await;
 
-    b.fake.script(|ctx| reply(ctx, "remote result"));
+    b.fake
+        .script(|ctx| reply_on(ctx, "other-model", "remote result"));
     let task = agent
         .tool(
             "delegate_task",
@@ -75,8 +81,13 @@ async fn a_task_delegated_to_a_linked_environment_runs_there_and_wakes_the_paren
         remote
     );
 
-    // The result lands on the task while the parent is still busy ...
-    a.until(&parent, |p| p["subagents"][0]["result"] == "remote result")
+    // The result lands on the task while the parent is still busy, saying it ran elsewhere
+    // than asked ...
+    let asked = thread_model(&b.projection(&remote).await);
+    let noted = format!(
+        "Requested model {asked}; the provider reported running other-model.\n\nremote result"
+    );
+    a.until(&parent, |p| p["subagents"][0]["result"] == noted.as_str())
         .await;
     // ... and wakes the parent when its own turn ends.
     a.fake.script(|ctx| reply(ctx, "noted"));
@@ -96,7 +107,8 @@ async fn a_task_delegated_to_a_linked_environment_runs_there_and_wakes_the_paren
         .unwrap();
     fits("task_status", &status);
     assert_eq!(status["status"], "completed");
-    assert_eq!(status["summary"], "remote result");
+    assert_eq!(status["summary"], noted.as_str());
+    assert_eq!(status["executedModel"], "other-model");
     assert_eq!(status["remoteChild"]["threadId"], remote);
 }
 

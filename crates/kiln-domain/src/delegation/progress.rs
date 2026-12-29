@@ -9,6 +9,7 @@ use kiln_protocol::orchestration::{
 use serde::Serialize;
 
 use super::app_owned_task;
+use crate::query::executed_model;
 
 /// `workState` of a task result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -206,6 +207,8 @@ pub struct TaskSnapshot {
     pub latest_terminal_status: Option<TaskStatus>,
     /// The task's result, once it has one.
     pub summary: Option<String>,
+    /// What the provider reported running for the run that answers, or will.
+    pub executed_model: Option<String>,
     pub has_pending_question: bool,
     pub pending_approval: Option<PendingApproval>,
 }
@@ -266,6 +269,15 @@ pub fn task_snapshot(
         latest_terminal_run_id: terminal.map(|run| run.id.clone()),
         latest_terminal_status: terminal.map(task_status),
         summary: task.result.clone(),
+        // A recorded result keeps the model recorded with it, as its note says.
+        executed_model: if task.result.is_some() {
+            task.executed_model.clone()
+        } else {
+            terminal
+                .or(first)
+                .and_then(|run| executed_model(child, run))
+                .map(str::to_owned)
+        },
         // Only a question the child waits on; one asked by message leaves it working.
         has_pending_question: pending.iter().any(|request| {
             request.kind == RuntimeRequestKind::UserInput

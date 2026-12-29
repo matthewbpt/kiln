@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kiln_domain::{RemoteTaskChild, RemoteTaskRequest};
+use kiln_domain::{RemoteTaskChild, RemoteTaskRequest, with_executed_model_note};
 use kiln_mcp::forward::{self, LINKED_ENVIRONMENTS_OFF};
 use kiln_mcp::input::{DelegateTaskRequest, Isolation};
 use kiln_mcp::{
@@ -686,22 +686,29 @@ impl RemoteDelegation {
             .or_else(|| waited["runId"].as_str())
             .map(RunId::from);
         let failed = status == ItemStatus::Failed;
-        let reply = match self
+        let LastReply { text, ran } = match self
             .last_reply(caller, remote, result_run.as_ref(), failed)
             .await
         {
             Ok(reply) => reply,
-            Err(failure) if is_final(&failure) => None,
+            Err(failure) if is_final(&failure) => LastReply::default(),
             Err(failure) => return Step::Retry(failure),
         };
-        let text = reply.unwrap_or_else(|| {
-            if failed {
-                "The run in the linked environment failed.".into()
-            } else {
-                NO_REPLY.into()
-            }
-        });
-        self.finish(parent_id, task, status, text, None).await
+        let executed_model = ran.as_ref().and_then(|ran| ran.executed_model.clone());
+        let text = match text {
+            Some(text) => match &ran {
+                Some(ran) => with_executed_model_note(
+                    text,
+                    &ran.requested_model,
+                    ran.executed_model.as_deref(),
+                ),
+                None => text,
+            },
+            None if failed => "The run in the linked environment failed.".into(),
+            None => NO_REPLY.into(),
+        };
+        self.finish(parent_id, task, status, text, executed_model)
+            .await
     }
 
     async fn finish(
@@ -731,9 +738,10 @@ impl RemoteDelegation {
         remote: &RemoteTaskChild,
         run: Option<&RunId>,
         failed: bool,
-    ) -> Result<Option<String>, McpFailure> {
+    ) -> Result<LastReply, McpFailure> {
         let environment = remote.environment_id.as_str();
         let mut before: Option<Value> = None;
+        let mut ran = None;
         for _ in 0..REPLY_PAGES {
             let mut arguments = Map::new();
             arguments.insert("threadId".into(), json!(remote.thread_id));
@@ -755,6 +763,7 @@ impl RemoteDelegation {
                     Value::Object(arguments),
                 )
                 .await?;
+            ran = ran.or_else(|| run_models(&read, run?));
             let items = read["items"].as_array().cloned().unwrap_or_default();
             let of_run =
                 |item: &&Value| run.is_none_or(|run| item["runId"].as_str() == Some(run.as_str()));
@@ -792,15 +801,42 @@ impl RemoteDelegation {
                     text.push_str(piece["text"].as_str().unwrap_or_default());
                     next = piece["nextTextOffset"].clone();
                 }
-                return Ok(Some(text));
+                return Ok(LastReply {
+                    text: Some(text),
+                    ran,
+                });
             }
             match read["earlierPosition"].clone() {
-                Value::Null => return Ok(None),
+                Value::Null => break,
                 position => before = Some(position),
             }
         }
-        Ok(None)
+        Ok(LastReply { text: None, ran })
     }
+}
+
+/// What a run on the thread there answered, and the models `t3_thread_read` says of it.
+#[derive(Default)]
+struct LastReply {
+    text: Option<String>,
+    ran: Option<RunModels>,
+}
+
+struct RunModels {
+    requested_model: String,
+    /// `None` also from a peer that does not say.
+    executed_model: Option<String>,
+}
+
+fn run_models(read: &Value, run: &RunId) -> Option<RunModels> {
+    let runs = read["recentRuns"].as_array()?;
+    let run = runs
+        .iter()
+        .find(|r| r["runId"].as_str() == Some(run.as_str()))?;
+    Some(RunModels {
+        requested_model: run["model"].as_str()?.to_owned(),
+        executed_model: run["executedModel"].as_str().map(str::to_owned),
+    })
 }
 
 enum Step {
@@ -842,15 +878,13 @@ pub(crate) fn task_json(task: &Subagent, remote: &RemoteTaskChild, link: &str) -
         "latestTerminalResultContextTransferId": null,
         "providerInstanceId": task.provider_instance_id,
         "model": task.model,
+        "executedModel": task.executed_model,
         "summary": task.result,
         "resultContextTransferId": null,
         "hasPendingQuestion": false,
         "pendingApproval": null,
         "waitTimedOut": false,
     });
-    if let Some(executed) = &task.executed_model {
-        result["executedModel"] = json!(executed);
-    }
     if !is_terminal {
         result["next"] = json!(
             "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left."

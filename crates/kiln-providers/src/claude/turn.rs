@@ -14,6 +14,7 @@ use crate::events::{
     RuntimeRequest, RuntimeRequestStatus, SteerStatus, ThreadDisposition, TokenUsage, TurnItem,
     TurnItemKind, TurnStatus, TurnTerminal, UserInputOption, UserInputQuestion,
 };
+use crate::models::claude_reported_model_slug;
 use crate::pending::PendingRequests;
 use crate::provider::{RuntimeRequestResponse, TurnMessage};
 
@@ -61,7 +62,10 @@ struct PendingSteer {
 pub(crate) struct ActiveTurn {
     pub turn_id: String,
     native_thread_id: String,
+    /// The model the session asked for.
     model: Option<String>,
+    /// The catalogue name of the model the conversation's latest reply came from.
+    executed_model: Option<String>,
     items: HashMap<String, TurnItem>,
     stream_message_id: Option<String>,
     stream_blocks: HashMap<u64, String>,
@@ -103,6 +107,7 @@ impl ActiveTurn {
             turn_id: turn_id.to_string(),
             native_thread_id: native_thread_id.to_string(),
             model,
+            executed_model: None,
             items: HashMap::new(),
             stream_message_id: None,
             stream_blocks: HashMap::new(),
@@ -136,7 +141,7 @@ impl ActiveTurn {
             native_thread_id: self.native_thread_id.clone(),
             native_turn_id: None,
             status,
-            model: self.model.clone(),
+            model: self.executed_model.clone(),
             token_usage: self.token_usage.clone(),
         }
     }
@@ -158,6 +163,23 @@ impl ActiveTurn {
         out.push(ProviderEvent::TurnUpdated {
             turn: self.provider_turn(TurnStatus::Running),
         });
+    }
+
+    /// CLI notices and API errors arrive as assistant messages from `<synthetic>`.
+    fn report_model(&mut self, model: &Value, out: &mut Events) {
+        let Some(model) = model
+            .as_str()
+            .filter(|model| !model.is_empty() && *model != "<synthetic>")
+        else {
+            return;
+        };
+        let model = Some(claude_reported_model_slug(model));
+        if self.executed_model != model {
+            self.executed_model = model;
+            out.push(ProviderEvent::TurnUpdated {
+                turn: self.provider_turn(TurnStatus::Running),
+            });
+        }
     }
 
     fn user_message(&mut self, message: &TurnMessage, intent: InputIntent, out: &mut Events) {
@@ -267,6 +289,9 @@ impl ActiveTurn {
                     self.cursor = Some(uuid.to_owned());
                 }
                 self.assistant_limit = assistant_rate_limit(frame);
+                if frame["isReplay"] != true {
+                    self.report_model(&frame["message"]["model"], out);
+                }
                 self.on_assistant(&frame["message"], out)
             }
             "user" => self.on_tool_results(frame, out),
@@ -1472,6 +1497,35 @@ mod tests {
         let terminal = turn.on_message(result, &mut Vec::new()).expect("terminal");
         assert_eq!(terminal.status, TurnStatus::Failed);
         terminal.failure.expect("failure")
+    }
+
+    #[test]
+    fn only_the_conversations_own_replies_say_which_model_ran() {
+        let mut turn = ActiveTurn::start(
+            "turn-1",
+            "native-1",
+            Some("opus".into()),
+            None,
+            None,
+            &mut Vec::new(),
+        );
+        let mut say = |model: &str, parent: Value, replayed: bool| {
+            let mut out = Vec::new();
+            turn.on_message(
+                &json!({"type": "assistant", "parent_tool_use_id": parent, "isReplay": replayed,
+                    "message": {"id": "m", "model": model, "content": []}}),
+                &mut out,
+            );
+            turn.provider_turn(TurnStatus::Running).model
+        };
+        // Asking for a model says nothing of what ran.
+        assert_eq!(say("<synthetic>", Value::Null, false), None);
+        assert_eq!(say("claude-sonnet-5-5", json!("toolu_1"), false), None);
+        assert_eq!(say("claude-sonnet-5-5", Value::Null, true), None);
+        let ran = Some("claude-opus-4-5".to_owned());
+        assert_eq!(say("claude-opus-4-5-20251101", Value::Null, false), ran);
+        assert_eq!(say("<synthetic>", Value::Null, false), ran);
+        assert_eq!(say("claude-haiku-5-5", json!("toolu_1"), false), ran);
     }
 
     /// Without an API status, only the rate-limit notice tells a usage limit from a full context.

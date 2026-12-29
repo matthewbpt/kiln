@@ -210,6 +210,7 @@ pub struct ProviderTurn {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_turn_id: Option<String>,
     pub status: TurnStatus,
+    /// The model the provider reported running, `None` until it does. Never the requested one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The context window as the provider last measured it (`tokenUsage` of

@@ -19,6 +19,8 @@ pub struct Row {
     pub written: Option<DateTime<Utc>>,
     /// Claude writes each block of one of its messages as a row; they share this.
     pub message_id: Option<String>,
+    /// The model a reply came from.
+    pub model: Option<String>,
     /// Claude's id for the prompt of the turn, as its hooks carry it.
     pub prompt_id: Option<String>,
     pub kind: Kind,
@@ -71,6 +73,7 @@ pub fn rows(bytes: &[u8]) -> Vec<Row> {
                 .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
                 .map(|at| at.with_timezone(&Utc)),
             message_id: text(&value["message"], "id"),
+            model: text(&value["message"], "model"),
             prompt_id: text(&value, "promptId"),
             kind,
         });

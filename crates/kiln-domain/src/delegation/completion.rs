@@ -16,7 +16,7 @@ use super::{app_owned_task, is_terminal, wake_text};
 use crate::ctx::{Ctx, Meta, Origin};
 use crate::decide::dispatch_message;
 use crate::projection::apply;
-use crate::query::is_active;
+use crate::query::{executed_model, is_active};
 use crate::{Caps, IdSource, Plan, Rejection};
 
 /// What follows the child's result for the parent's wake.
@@ -294,6 +294,17 @@ fn last_assistant_text(
         .map(|(_, text)| text.clone())
 }
 
+/// `result`, led by a note when the provider reported running another model than the one asked
+/// for (`withExecutedModelNote`).
+pub fn with_executed_model_note(result: String, requested: &str, executed: Option<&str>) -> String {
+    match executed {
+        Some(executed) if executed != requested => format!(
+            "Requested model {requested}; the provider reported running {executed}.\n\n{result}"
+        ),
+        _ => result,
+    }
+}
+
 /// The child's report: the last assistant text of the run, or why there is none
 /// (`resultOfRun`).
 fn result_text(child: &ThreadProjection, run: &Run) -> String {
@@ -439,7 +450,12 @@ fn task_settled(
     if stopped && status == ItemStatus::Completed {
         status = ItemStatus::Interrupted;
     }
-    let text = result_text(child, run);
+    let executed_model = executed_model(child, run);
+    let text = with_executed_model_note(
+        result_text(child, run),
+        &run.model_selection.model,
+        executed_model,
+    );
     let command_id = CommandId::new(format!(
         "command:system:delegated-task-completion:{}:{}",
         encode_part(task.id.as_str()),
@@ -452,7 +468,7 @@ fn task_settled(
             status,
             text,
             provider_thread_id: run.provider_thread_id.clone(),
-            executed_model: None,
+            executed_model: executed_model.map(str::to_owned),
         },
         command_id,
         caps,

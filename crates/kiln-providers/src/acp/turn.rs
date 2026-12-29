@@ -66,7 +66,6 @@ struct PendingRequest {
 pub(crate) struct ActiveTurn {
     pub turn_id: String,
     native_thread_id: String,
-    model: Option<String>,
     items: HashMap<String, TurnItem>,
     tools: HashMap<String, ToolState>,
     open_text: Option<OpenText>,
@@ -92,14 +91,12 @@ impl ActiveTurn {
     pub fn start(
         turn_id: &str,
         native_thread_id: &str,
-        model: Option<String>,
         message: &TurnMessage,
         out: &mut Events,
     ) -> Self {
         let mut turn = Self {
             turn_id: turn_id.to_string(),
             native_thread_id: native_thread_id.to_string(),
-            model,
             items: HashMap::new(),
             tools: HashMap::new(),
             open_text: None,
@@ -132,7 +129,8 @@ impl ActiveTurn {
             id: self.turn_id.clone(),
             native_thread_id: self.native_thread_id.clone(),
             status,
-            model: self.model.clone(),
+            // ACP agents do not say which model ran.
+            model: None,
             native_turn_id: None,
             token_usage: self.context.clone(),
         }
@@ -1060,7 +1058,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = Vec::new();
-        let mut turn = ActiveTurn::start("turn", "thread", None, &message, &mut out);
+        let mut turn = ActiveTurn::start("turn", "thread", &message, &mut out);
         turn.on_update(
             &json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "kind": "edit",
                 "title": "Edit a.rs", "locations": [{"path": "a.rs"}]}),

@@ -1049,3 +1049,86 @@ async fn project_writes_obey_the_receiving_environments_link_access() {
         .unwrap();
     assert_eq!(created["workspaceRoot"], folder.path().to_str().unwrap());
 }
+
+/// `task` once its result is recorded on the parent, which follows the child ending.
+async fn recorded(mcp: &mut Mcp, task: &Value) -> Value {
+    let mut status = task.clone();
+    until(async || {
+        status = mcp
+            .tool("task_status", json!({"taskId": task["taskId"]}))
+            .await
+            .expect("status");
+        !status["summary"].is_null()
+    })
+    .await;
+    status
+}
+
+#[tokio::test]
+async fn a_thread_read_and_a_local_task_say_which_model_the_provider_ran() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    rpc.ok(
+        "projects.mutate",
+        json!({"type": "project.create", "commandId": "p", "projectId": "project-1",
+               "title": "Demo", "workspaceRoot": repo.path().display().to_string()}),
+    )
+    .await;
+    fake.script(|ctx| hold_at(ctx, "parent", "parent done"));
+    rpc.ok(
+        "orchestration.launchThread",
+        json!({"commandId": "l", "projectId": "project-1", "title": "Parent",
+               "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
+               "runtimeMode": "full-access", "interactionMode": "default",
+               "workspaceStrategy": {"type": "root"},
+               "initialMessage": {"text": "parent task", "attachments": []}}),
+    )
+    .await;
+    until(async || !fake.opened().is_empty() && !fake.turns().is_empty()).await;
+    let config = fake.opened()[0].mcp.clone().expect("MCP server");
+    let mut mcp = Mcp::connect(&config.endpoint, &config.authorization_header).await;
+
+    // A provider that says nothing of the model: none is claimed, though one was asked for.
+    fake.script(|ctx| reply(ctx, "quiet"));
+    let quiet = mcp
+        .tool(
+            "delegate_task",
+            json!({"task": "say nothing", "mode": "wait"}),
+        )
+        .await
+        .expect("delegate");
+    let quiet = recorded(&mut mcp, &quiet).await;
+    assert_eq!(quiet["executedModel"], json!(null));
+    assert_eq!(quiet["summary"], "quiet");
+    let read = mcp
+        .tool(
+            "t3_thread_read",
+            json!({"threadId": quiet["childThreadId"]}),
+        )
+        .await
+        .expect("read");
+    assert_eq!(read["recentRuns"][0]["executedModel"], json!(null));
+
+    fake.script(|ctx| reply_on(ctx, "other-model", "done"));
+    let task = mcp
+        .tool(
+            "delegate_task",
+            json!({"task": "run elsewhere", "mode": "wait"}),
+        )
+        .await
+        .expect("delegate");
+    let task = recorded(&mut mcp, &task).await;
+    let asked = task["model"].as_str().unwrap();
+    let noted =
+        format!("Requested model {asked}; the provider reported running other-model.\n\ndone");
+    assert_eq!(task["executedModel"], "other-model");
+    assert_eq!(task["summary"], noted.as_str());
+    let read = mcp
+        .tool("t3_thread_read", json!({"threadId": task["childThreadId"]}))
+        .await
+        .expect("read");
+    assert_eq!(read["recentRuns"][0]["executedModel"], "other-model");
+    fake.release("parent");
+}
