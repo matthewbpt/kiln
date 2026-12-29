@@ -12,14 +12,14 @@ use futures::{SinkExt, StreamExt};
 use kiln_protocol::auth::EnvironmentAuthorizationError;
 use kiln_protocol::rpc::{
     ClientMessage, EmbeddedMessage, Exit, FRAME_PART_BYTES, Request, RequestId, ServerMessage,
-    StreamItem, decode_client_frame, encode_frame, split_frame, unknown_request_tag,
+    StreamItem, decode_client_frame, encode_chunk, encode_frame, split_frame, unknown_request_tag,
 };
 use serde_json::Value;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::AbortHandle;
 
 use crate::auth::Session;
-use crate::rpc::{Invocation, Registry, RpcContext, RpcResult, StreamEncoding, encode};
+use crate::rpc::{Invocation, Registry, RpcContext, RpcError, RpcResult};
 
 /// Un-acked chunks a stream may have in flight (T3's output window, `OutputProtocol.ts`).
 pub const STREAM_CREDIT: usize = 8;
@@ -38,6 +38,8 @@ pub(crate) struct SessionOptions {
 
 enum Outgoing {
     Message(ServerMessage),
+    /// An encoded message.
+    Frame(String),
     Close(u16, &'static str),
 }
 
@@ -67,17 +69,11 @@ impl Output {
 
     async fn chunk(&self, request_id: RequestId, values: Vec<StreamItem>) -> RpcResult<()> {
         match self {
-            Self::Socket(_) => {
-                let values = values
-                    .into_iter()
-                    .map(|item| match item {
-                        StreamItem::Value(value) => Ok(value),
-                        StreamItem::Shell(item) => encode(item.as_ref()),
-                        StreamItem::Thread(item) => encode(item.as_ref()),
-                    })
-                    .collect::<RpcResult<Vec<_>>>()?;
-                self.message(ServerMessage::Chunk { request_id, values })
-                    .await;
+            Self::Socket(out) => {
+                let frame = encode_chunk(&request_id, &values).map_err(RpcError::defect)?;
+                // Freed before a slow client is waited for.
+                drop(values);
+                let _ = out.send(Outgoing::Frame(frame)).await;
             }
             Self::Embedded(out) => {
                 let _ = out
@@ -358,16 +354,10 @@ async fn start_request(
         return;
     }
 
-    let invocation = prepared(
-        RpcContext {
-            session: session.clone(),
-            connection_id,
-        },
-        match out {
-            Output::Socket(_) => StreamEncoding::Json,
-            Output::Embedded(_) => StreamEncoding::Embedded,
-        },
-    );
+    let invocation = prepared(RpcContext {
+        session: session.clone(),
+        connection_id,
+    });
     let credit = matches!(invocation, Invocation::Stream(_))
         .then(|| Arc::new(Semaphore::new(STREAM_CREDIT)));
     let fiber_id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
@@ -492,20 +482,9 @@ async fn write_loop(
             },
             _ = heartbeat.tick() => Outgoing::Message(ServerMessage::Pong),
         };
-        match outgoing {
-            Outgoing::Message(message) => {
-                let frame = encode_frame(&message);
-                let parts = if options.frame_parts {
-                    split_frame(&frame, FRAME_PART_BYTES)
-                } else {
-                    vec![frame]
-                };
-                for part in parts {
-                    if sink.send(Message::text(part)).await.is_err() {
-                        return;
-                    }
-                }
-            }
+        let frame = match outgoing {
+            Outgoing::Message(message) => encode_frame(&message),
+            Outgoing::Frame(frame) => frame,
             Outgoing::Close(code, reason) => {
                 let _ = sink
                     .send(Message::Close(Some(CloseFrame {
@@ -514,6 +493,16 @@ async fn write_loop(
                     })))
                     .await;
                 break;
+            }
+        };
+        let parts = if options.frame_parts {
+            split_frame(&frame, FRAME_PART_BYTES)
+        } else {
+            vec![frame]
+        };
+        for part in parts {
+            if sink.send(Message::text(part)).await.is_err() {
+                return;
             }
         }
     }
@@ -524,7 +513,6 @@ async fn write_loop(
 mod tests {
     use super::*;
     use kiln_protocol::orchestration::ShellStreamItem;
-    use serde_json::json;
 
     #[tokio::test]
     async fn typed_shell_item_is_encoded_as_a_socket_chunk() {
@@ -541,12 +529,12 @@ mod tests {
         .await;
 
         assert_eq!(exit, Exit::success(Value::Null));
-        let Some(Outgoing::Message(message)) = receiver.try_recv().ok() else {
-            panic!("expected a socket message");
+        let Some(Outgoing::Frame(frame)) = receiver.try_recv().ok() else {
+            panic!("expected an encoded chunk");
         };
         assert_eq!(
-            serde_json::to_value(message).unwrap(),
-            json!({"_tag": "Chunk", "requestId": 1, "values": [{"kind": "synchronized"}]}),
+            frame,
+            r#"{"_tag":"Chunk","requestId":1,"values":[{"kind":"synchronized"}]}"#
         );
     }
 }

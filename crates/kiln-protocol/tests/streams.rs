@@ -3,6 +3,7 @@
 mod common;
 
 use kiln_protocol::orchestration::{EventBody, ShellStreamItem, ThreadStreamItem, TurnItem};
+use kiln_protocol::rpc::{RequestId, ServerMessage, StreamItem, encode_chunk, encode_frame};
 use serde_json::{Value, json};
 
 fn items(name: &str) -> Vec<Value> {
@@ -132,4 +133,62 @@ fn unreadable_thread_tags_read_as_empty() {
         panic!("expected thread.updated");
     };
     assert_eq!(thread.tags, Some(vec![]));
+}
+
+/// T3 clients read the same bytes as before, when each item went through a [`Value`].
+#[test]
+fn a_chunk_of_typed_items_is_written_like_one_of_json_values() {
+    let mut typed = Vec::new();
+    let thread_files = ["thread_snapshots.json", "thread_stream_unknown.json"];
+    for json in thread_files.into_iter().flat_map(items) {
+        let item: ThreadStreamItem = serde_json::from_value(json).unwrap();
+        typed.push(StreamItem::Thread(Box::new(item)));
+    }
+    for json in items("shell_stream.json") {
+        let item: ShellStreamItem = serde_json::from_value(json).unwrap();
+        typed.push(StreamItem::Shell(Box::new(item)));
+    }
+    typed.push(StreamItem::Value(json!({"b": 1, "a": 2})));
+
+    let values = typed
+        .iter()
+        .map(|item| match item {
+            StreamItem::Thread(item) => serde_json::to_value(item).unwrap(),
+            StreamItem::Shell(item) => serde_json::to_value(item).unwrap(),
+            StreamItem::Value(value) => value.clone(),
+        })
+        .collect();
+    let request_id = RequestId::from(7);
+    assert_eq!(
+        encode_chunk(&request_id, &typed).unwrap(),
+        encode_frame(&ServerMessage::Chunk { request_id, values })
+    );
+}
+
+/// The kind normally comes first and saves holding the item in between; JSON promises no order.
+#[test]
+fn thread_items_decode_from_text_wherever_their_kind_is() {
+    let thread_files = ["thread_snapshots.json", "thread_stream_unknown.json"];
+    let mut all: Vec<Value> = thread_files.into_iter().flat_map(items).collect();
+    all.push(json!({"kind": "synchronized", "fromANewerServer": {"a": [1]}}));
+    for json in all {
+        let expected: ThreadStreamItem = serde_json::from_value(json.clone()).unwrap();
+        let mut fields = json.as_object().unwrap().clone();
+        let kind = fields.shift_remove("kind").unwrap();
+        let mut kind_first = serde_json::Map::from_iter([("kind".to_owned(), kind.clone())]);
+        kind_first.extend(fields.clone());
+        fields.insert("kind".into(), kind);
+        for order in [kind_first, fields] {
+            let text = serde_json::to_string(&order).unwrap();
+            let item: ThreadStreamItem = serde_json::from_str(&text).unwrap();
+            assert_eq!(item, expected);
+        }
+    }
+    for broken in [
+        r#"{"kind":"later"}"#,
+        r#"{"sequence":1}"#,
+        r#"{"kind":"event"}"#,
+    ] {
+        assert!(serde_json::from_str::<ThreadStreamItem>(broken).is_err());
+    }
 }

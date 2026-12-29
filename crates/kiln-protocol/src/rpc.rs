@@ -117,7 +117,9 @@ pub enum EmbeddedMessage {
     },
 }
 
-/// Stream items shared by the embedded server and client.
+/// Stream items, typed where server and client share the type.
+#[derive(Serialize)]
+#[serde(untagged)]
 pub enum StreamItem {
     Value(Value),
     Shell(Box<crate::orchestration::ShellStreamItem>),
@@ -239,6 +241,17 @@ pub fn encode_frame<T: Serialize>(message: &T) -> String {
     serde_json::to_string(message).expect("RPC messages always serialize")
 }
 
+/// Encodes a [`ServerMessage::Chunk`] from typed items, without a [`Value`] of each in between.
+pub fn encode_chunk(request_id: &RequestId, values: &[StreamItem]) -> serde_json::Result<String> {
+    #[derive(Serialize)]
+    #[serde(tag = "_tag", rename_all = "camelCase")]
+    struct Chunk<'a> {
+        request_id: &'a RequestId,
+        values: &'a [StreamItem],
+    }
+    serde_json::to_string(&Chunk { request_id, values })
+}
+
 /// Query parameter with which a client asks for large frames to be split.
 pub const FRAME_PARTS_QUERY_PARAM: &str = "frameParts";
 /// Maximum UTF-8 size of one part, prefix included.
@@ -249,24 +262,21 @@ pub const FRAME_PART_PREFIX: char = '\u{1e}';
 /// Splits an outgoing frame into parts (`packages/shared/src/socketFrameParts.ts`). Frames that fit
 /// are returned whole.
 pub fn split_frame(frame: &str, part_bytes: usize) -> Vec<String> {
-    // Mirror the TS shortcut exactly: UTF-8 spends at most 3 bytes per UTF-16 code unit.
-    if frame.encode_utf16().count() * 3 <= part_bytes {
+    // T3 sends a frame whole when three bytes for each of its UTF-16 units would fit. There are
+    // never more units than bytes, so only a frame that would fit in one part needs the count.
+    if frame.len() <= part_bytes && frame.encode_utf16().count() * 3 <= part_bytes {
         return vec![frame.to_owned()];
     }
-    let prefix_len = FRAME_PART_PREFIX.len_utf8();
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut bytes = prefix_len;
-    for (index, ch) in frame.char_indices() {
-        let size = ch.len_utf8();
-        if bytes + size > part_bytes {
-            parts.push(format!("{FRAME_PART_PREFIX}{}", &frame[start..index]));
-            start = index;
-            bytes = prefix_len;
-        }
-        bytes += size;
+    // One character always goes in, however small the parts.
+    let room = (part_bytes - FRAME_PART_PREFIX.len_utf8()).max(char::MAX.len_utf8());
+    let mut parts = Vec::with_capacity(frame.len() / room + 1);
+    let mut rest = frame;
+    while rest.len() > room {
+        let (part, after) = rest.split_at(rest.floor_char_boundary(room));
+        parts.push(format!("{FRAME_PART_PREFIX}{part}"));
+        rest = after;
     }
-    parts.push(frame[start..].to_owned());
+    parts.push(rest.to_owned());
     parts
 }
 
