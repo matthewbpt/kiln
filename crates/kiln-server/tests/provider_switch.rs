@@ -348,6 +348,34 @@ async fn background_work_keeps_the_provider_until_it_ends() {
     assert!(prompt.contains("remember-alpha"));
 }
 
+/// It went with the server. The provider's next session, here after a turn on another one, does
+/// not run it.
+#[tokio::test]
+async fn background_work_from_before_a_restart_does_not_keep_the_provider() {
+    let mut scene = scene().await;
+    scene.fake.script(|ctx| {
+        let mut steps = vec![Step::Emit(ProviderEvent::BackgroundTasksUpdated {
+            tasks: vec![kiln_providers::background::BackgroundTask {
+                task_id: "shell-1".into(),
+                kind: kiln_providers::background::BackgroundKind::Command,
+                description: None,
+                tool_use_id: None,
+                awaited: false,
+            }],
+        })];
+        steps.extend(reply(ctx, "ok"));
+        steps
+    });
+    scene.run("codex", "remember-alpha", "completed").await;
+    let home = scene.harness.stop().await;
+    scene.harness = Harness::start_fakes_in(home, &scene.fake, &INSTANCES).await;
+    scene.rpc = scene.harness.rpc().await;
+
+    scene.run("claudeAgent", "Continue", "completed").await;
+    scene.run("codex", "Go on", "completed").await;
+    scene.run("claudeAgent", "Continue", "completed").await;
+}
+
 /// No key a client must not be sent, anywhere below `value`.
 fn assert_stripped(place: &str, value: &Value) {
     let mut found = 0;

@@ -150,4 +150,29 @@ mod frame_parts {
         assert_eq!(parts[0].len(), 1 + 12_287 * 4);
         assert_eq!(join(&parts), frame);
     }
+
+    /// Part sizes from running T3's `splitSocketFrame` (`socketFrameParts.ts`) on the same frames.
+    #[test]
+    fn parts_end_where_t3_ends_them() {
+        let cases: [(&str, usize, usize, &[usize]); 11] = [
+            ("aé€🦀", 6, 16, &[14, 14, 16, 16, 4]),
+            ("aé€🦀", 5000, 49152, &[49152, 849]),
+            ("🦀€", 4, 11, &[8, 8, 8, 7]),
+            ("a", 21, 21, &[21, 1]),
+            ("a", 20, 21, &[20]),
+            ("é", 10, 21, &[20]),
+            ("é", 11, 21, &[21, 2]),
+            ("€", 7, 21, &[21]),
+            ("€", 8, 21, &[19, 6]),
+            ("a", 49151, 49152, &[49151]),
+            ("a", 49152, 49152, &[49152, 1]),
+        ];
+        for (unit, times, part_bytes, expected) in cases {
+            let frame = unit.repeat(times);
+            let parts = split_frame(&frame, part_bytes);
+            let sizes: Vec<usize> = parts.iter().map(String::len).collect();
+            assert_eq!(sizes, expected, "{unit} x {times} in {part_bytes}");
+            assert_eq!(join(&parts), frame);
+        }
+    }
 }

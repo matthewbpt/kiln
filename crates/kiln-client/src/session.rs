@@ -1,6 +1,6 @@
-//! One RPC session over WebSocket or in-process channels: request ids, unary calls, streams with `Ack` per
-//! consumed chunk, interrupts, keepalive and frame-part reassembly (`docs/reference/protocol.md`
-//! §2). Knows nothing about HTTP, auth or what the methods mean.
+//! One RPC session over WebSocket: request ids, unary calls, streams with `Ack` per consumed
+//! chunk, interrupts, keepalive and frame-part reassembly (`docs/reference/protocol.md` §2).
+//! Knows nothing about HTTP, auth or what the methods mean.
 //!
 //! The socket is abstracted as a pair of channels of text frames ([`SocketIo`]) so the session is
 //! testable against a scripted peer; [`crate::ws`] adapts a real WebSocket to it.
@@ -11,9 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use kiln_protocol::rpc::{
-    Cause, ClientMessage, EmbeddedMessage, Exit, FramePartJoiner, Request, RequestId,
-    ServerMessage, StreamItem, encode_frame,
+    Cause, ClientMessage, Exit, FramePartJoiner, Request, RequestId, ServerMessage, StreamItem,
+    encode_frame,
 };
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -40,28 +42,6 @@ impl Default for SessionConfig {
 pub struct SocketIo {
     pub incoming: mpsc::Receiver<String>,
     pub outgoing: mpsc::Sender<String>,
-}
-
-enum Transport {
-    Socket(SocketIo),
-    Embedded {
-        incoming: mpsc::Receiver<EmbeddedMessage>,
-        outgoing: mpsc::UnboundedSender<ClientMessage>,
-    },
-}
-
-enum Sender {
-    Socket(mpsc::Sender<String>),
-    Embedded(mpsc::UnboundedSender<ClientMessage>),
-}
-
-impl Sender {
-    async fn send(&self, message: ClientMessage) -> Result<(), ()> {
-        match self {
-            Self::Socket(sender) => sender.send(encode_frame(&message)).await.map_err(|_| ()),
-            Self::Embedded(sender) => sender.send(message).map_err(|_| ()),
-        }
-    }
 }
 
 /// Why a session ended.
@@ -116,7 +96,16 @@ enum StreamEvent {
 
 enum Pending {
     Unary(oneshot::Sender<Result<Value, RpcError>>),
-    Stream(mpsc::UnboundedSender<StreamEvent>),
+    Stream(mpsc::UnboundedSender<StreamEvent>, ItemType),
+}
+
+/// What a stream's items are decoded as when they arrive. Decoding large ones as a [`Value`] first
+/// would take about twice as long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ItemType {
+    Value,
+    Shell,
+    Thread,
 }
 
 enum Command {
@@ -148,22 +137,6 @@ pub struct RpcSession {
 impl RpcSession {
     /// Starts the session task on `io`.
     pub fn start(io: SocketIo, config: SessionConfig) -> RpcSession {
-        Self::start_transport(Transport::Socket(io), config)
-    }
-
-    /// Starts a session on in-process channels. Requests are queued without waiting so the
-    /// session can keep draining the bounded reply channel while the server sends replies.
-    pub fn start_embedded(
-        incoming: mpsc::Receiver<EmbeddedMessage>,
-        outgoing: mpsc::UnboundedSender<ClientMessage>,
-    ) -> Self {
-        Self::start_transport(
-            Transport::Embedded { incoming, outgoing },
-            SessionConfig::default(),
-        )
-    }
-
-    fn start_transport(io: Transport, config: SessionConfig) -> Self {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (closed_tx, closed) = watch::channel(None);
         tokio::spawn(run(io, config, command_rx, closed_tx));
@@ -205,13 +178,17 @@ impl RpcSession {
 
     /// Starts a stream request. Items are acked as they are pulled with [`RpcStream::next`].
     pub fn stream(&self, tag: &str, payload: Value) -> RpcStream {
+        self.typed_stream(tag, payload, ItemType::Value)
+    }
+
+    pub(crate) fn typed_stream(&self, tag: &str, payload: Value, items_are: ItemType) -> RpcStream {
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let (items, events) = mpsc::unbounded_channel();
         let sent = self.shared.commands.send(Command::Start {
             id,
             tag: tag.to_owned(),
             payload,
-            pending: Pending::Stream(items),
+            pending: Pending::Stream(items, items_are),
         });
         RpcStream {
             id,
@@ -352,22 +329,12 @@ fn cause_to_error(cause: Vec<Cause>) -> RpcError {
     }
 }
 
-enum Received {
-    Frame(String),
-    Embedded(EmbeddedMessage),
-}
-
 async fn run(
-    mut io: Transport,
+    mut io: SocketIo,
     config: SessionConfig,
     mut commands: mpsc::UnboundedReceiver<Command>,
     closed: watch::Sender<Option<SessionClosed>>,
 ) {
-    let outgoing = match &io {
-        Transport::Socket(io) => Sender::Socket(io.outgoing.clone()),
-        Transport::Embedded { outgoing, .. } => Sender::Embedded(outgoing.clone()),
-    };
-    let socket = matches!(io, Transport::Socket(_));
     let mut pending: HashMap<u64, Pending> = HashMap::new();
     let mut joiner = FramePartJoiner::default();
     let mut last_frame = Instant::now();
@@ -378,30 +345,12 @@ async fn run(
     let reason = loop {
         let deadline = last_frame + config.ping_timeout;
         tokio::select! {
-            received = async {
-                match &mut io {
-                    Transport::Socket(io) => io.incoming.recv().await
-                        .map(Received::Frame),
-                    Transport::Embedded { incoming, .. } => incoming.recv().await
-                        .map(Received::Embedded),
-                }
-            } => {
-                let result = match received {
-                    None => break SessionClosed::Remote,
-                    Some(Received::Frame(frame)) => {
-                        // Every frame, split parts included, proves the server is alive.
-                        last_frame = Instant::now();
-                        let Some(whole) = joiner.push(&frame) else { continue };
-                        handle_frame(&whole, &mut pending)
-                    }
-                    Some(Received::Embedded(EmbeddedMessage::Message(message))) => {
-                        handle_message(message, &mut pending)
-                    }
-                    Some(Received::Embedded(EmbeddedMessage::Chunk { request_id, values })) => {
-                        handle_chunk(&pending, &request_id, values);
-                        Ok(())
-                    }
-                };
+            frame = io.incoming.recv() => {
+                let Some(frame) = frame else { break SessionClosed::Remote };
+                // Every frame, split parts included, proves the server is alive.
+                last_frame = Instant::now();
+                let Some(whole) = joiner.push(&frame) else { continue };
+                let result = handle_frame(&whole, &mut pending);
                 if let Err(reason) = result {
                     break reason;
                 }
@@ -410,18 +359,18 @@ async fn run(
                 match command {
                     None | Some(Command::Close) => break SessionClosed::Local,
                     Some(command) => {
-                        if let Err(reason) = handle_command(command, &mut pending, &outgoing).await {
+                        if let Err(reason) = handle_command(command, &mut pending, &io.outgoing).await {
                             break reason;
                         }
                     }
                 }
             }
-            _ = ping.tick(), if socket => {
-                if outgoing.send(ClientMessage::Ping).await.is_err() {
+            _ = ping.tick() => {
+                if io.outgoing.send(encode_frame(&ClientMessage::Ping)).await.is_err() {
                     break SessionClosed::Protocol("socket closed while pinging".into());
                 }
             }
-            _ = tokio::time::sleep_until(deadline), if socket => break SessionClosed::Timeout,
+            _ = tokio::time::sleep_until(deadline) => break SessionClosed::Timeout,
         }
     };
 
@@ -433,7 +382,7 @@ async fn run(
             Pending::Unary(reply) => {
                 let _ = reply.send(Err(error));
             }
-            Pending::Stream(items) => {
+            Pending::Stream(items, _) => {
                 let _ = items.send(StreamEvent::End(Err(error)));
             }
         }
@@ -443,7 +392,7 @@ async fn run(
 async fn handle_command(
     command: Command,
     pending: &mut HashMap<u64, Pending>,
-    outgoing: &Sender,
+    outgoing: &mpsc::Sender<String>,
 ) -> Result<(), SessionClosed> {
     let message = match command {
         Command::Start {
@@ -476,9 +425,9 @@ async fn handle_command(
         Command::Close => unreachable!("handled by the caller"),
     };
     outgoing
-        .send(message)
+        .send(encode_frame(&message))
         .await
-        .map_err(|()| SessionClosed::Protocol("connection closed while sending".into()))
+        .map_err(|_| SessionClosed::Protocol("connection closed while sending".into()))
 }
 
 fn numeric_id(id: &RequestId) -> Option<u64> {
@@ -488,7 +437,49 @@ fn numeric_id(id: &RequestId) -> Option<u64> {
     }
 }
 
+/// Reads a frame that is one chunk of a typed stream straight into its type. `None` for any other
+/// frame, and for one that does not decode: [`handle_frame`] then goes through a [`Value`].
+fn typed_chunk(
+    frame: &str,
+    pending: &HashMap<u64, Pending>,
+) -> Option<(RequestId, Vec<StreamItem>)> {
+    #[derive(Deserialize)]
+    enum Tag {
+        Chunk,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Chunk<T> {
+        #[serde(rename = "_tag")]
+        _tag: Tag,
+        request_id: RequestId,
+        #[serde(default = "Vec::new")]
+        values: Vec<T>,
+    }
+    fn decode<T: DeserializeOwned>(
+        frame: &str,
+        item: fn(T) -> StreamItem,
+    ) -> Option<(RequestId, Vec<StreamItem>)> {
+        let chunk: Chunk<T> = serde_json::from_str(frame).ok()?;
+        let values = chunk.values.into_iter().map(item).collect();
+        Some((chunk.request_id, values))
+    }
+
+    // The request, which says what the items are, comes before them.
+    let (head, _) = frame.split_once(r#","values":"#)?;
+    let head: Chunk<Value> = serde_json::from_str(&format!("{head}}}")).ok()?;
+    match pending.get(&numeric_id(&head.request_id)?)? {
+        Pending::Stream(_, ItemType::Shell) => decode(frame, StreamItem::Shell),
+        Pending::Stream(_, ItemType::Thread) => decode(frame, StreamItem::Thread),
+        Pending::Stream(_, ItemType::Value) | Pending::Unary(_) => None,
+    }
+}
+
 fn handle_frame(frame: &str, pending: &mut HashMap<u64, Pending>) -> Result<(), SessionClosed> {
+    if let Some((request_id, values)) = typed_chunk(frame, pending) {
+        handle_chunk(pending, &request_id, values);
+        return Ok(());
+    }
     let value: Value = serde_json::from_str(frame)
         .map_err(|error| SessionClosed::Protocol(format!("undecodable frame: {error}")))?;
     // A frame is one message or a batch of them.
@@ -505,12 +496,13 @@ fn handle_frame(frame: &str, pending: &mut HashMap<u64, Pending>) -> Result<(), 
 }
 
 fn handle_chunk(pending: &HashMap<u64, Pending>, request_id: &RequestId, values: Vec<StreamItem>) {
-    if let Some(Pending::Stream(items)) = numeric_id(request_id).and_then(|id| pending.get(&id)) {
+    if let Some(Pending::Stream(items, _)) = numeric_id(request_id).and_then(|id| pending.get(&id))
+    {
         let _ = items.send(StreamEvent::Chunk(values));
     }
 }
 
-pub(crate) fn decode_stream_item<T: serde::de::DeserializeOwned + 'static>(
+pub(crate) fn decode_stream_item<T: DeserializeOwned + 'static>(
     item: StreamItem,
 ) -> Result<T, String> {
     let typed: Box<dyn std::any::Any> = match item {
@@ -523,7 +515,7 @@ pub(crate) fn decode_stream_item<T: serde::de::DeserializeOwned + 'static>(
     typed
         .downcast::<T>()
         .map(|item| *item)
-        .map_err(|_| "unexpected embedded stream item type".into())
+        .map_err(|_| "unexpected stream item type".into())
 }
 
 fn handle_message(
@@ -550,7 +542,7 @@ fn handle_message(
                 Some(Pending::Unary(reply)) => {
                     let _ = reply.send(exit_to_result(exit));
                 }
-                Some(Pending::Stream(items)) => {
+                Some(Pending::Stream(items, _)) => {
                     let end = exit_to_result(exit).map(|_| ());
                     let _ = items.send(StreamEvent::End(end));
                 }
@@ -565,6 +557,7 @@ fn handle_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kiln_protocol::orchestration::ThreadStreamItem;
     use kiln_protocol::rpc::split_frame;
     use serde_json::json;
 
@@ -792,6 +785,46 @@ mod tests {
             peer.send_text(part).await;
         }
         assert_eq!(stream.next().await.unwrap().unwrap(), json!({"text":big}));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_typed_stream_gets_its_items_decoded_in_any_frame_the_server_may_send() {
+        let (session, mut peer) = start();
+        let mut stream = session.typed_stream("s", json!({}), ItemType::Thread);
+        peer.recv_non_ping().await;
+        let done = r#"{"kind":"synchronized"}"#;
+        // As servers write it, with its fields in another order, and in a batch.
+        for frame in [
+            format!(r#"{{"_tag":"Chunk","requestId":0,"values":[{done},{done}]}}"#),
+            format!(r#"{{"values":[{done}],"requestId":"0","_tag":"Chunk"}}"#),
+            format!(r#"[{{"_tag":"Chunk","requestId":0,"values":[{done}]}},{{"_tag":"Pong"}}]"#),
+        ] {
+            peer.send_text(frame).await;
+        }
+        for _ in 0..4 {
+            let item = stream.next_item().await.unwrap().unwrap();
+            assert_eq!(
+                decode_stream_item::<ThreadStreamItem>(item),
+                Ok(ThreadStreamItem::Synchronized)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_item_a_typed_stream_cannot_decode_leaves_the_session_open() {
+        let (session, mut peer) = start();
+        let mut stream = session.typed_stream("s", json!({}), ItemType::Thread);
+        peer.recv_non_ping().await;
+        peer.send(json!({"_tag":"Chunk","requestId":0,"values":[
+            {"kind":"synchronized"}, {"kind":"from-a-newer-server"}]}))
+            .await;
+        let mut next = async || {
+            let item = stream.next_item().await.unwrap().unwrap();
+            decode_stream_item::<ThreadStreamItem>(item)
+        };
+        assert_eq!(next().await, Ok(ThreadStreamItem::Synchronized));
+        assert!(next().await.is_err());
+        assert!(!session.is_closed());
     }
 
     #[tokio::test(start_paused = true)]

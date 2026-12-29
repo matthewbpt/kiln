@@ -1,5 +1,5 @@
-//! One RPC connection with per-stream ack credit and interrupts. WebSocket connections also handle
-//! Effect RPC framing, ping/pong, the heartbeat and `frameParts` splitting. See `docs/reference/protocol.md` §2.
+//! One RPC connection over WebSocket: Effect RPC framing, per-stream ack credit, interrupts, ping/pong,
+//! the heartbeat and `frameParts` splitting. See `docs/reference/protocol.md` §2.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -11,15 +11,15 @@ use futures::stream::BoxStream;
 use futures::{SinkExt, StreamExt};
 use kiln_protocol::auth::EnvironmentAuthorizationError;
 use kiln_protocol::rpc::{
-    ClientMessage, EmbeddedMessage, Exit, FRAME_PART_BYTES, Request, RequestId, ServerMessage,
-    StreamItem, decode_client_frame, encode_frame, split_frame, unknown_request_tag,
+    ClientMessage, Exit, FRAME_PART_BYTES, Request, RequestId, ServerMessage, StreamItem,
+    decode_client_frame, encode_chunk, encode_frame, split_frame, unknown_request_tag,
 };
 use serde_json::Value;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::AbortHandle;
 
 use crate::auth::Session;
-use crate::rpc::{Invocation, Registry, RpcContext, RpcResult, StreamEncoding, encode};
+use crate::rpc::{Invocation, Registry, RpcContext, RpcError, RpcResult};
 
 /// Un-acked chunks a stream may have in flight (T3's output window, `OutputProtocol.ts`).
 pub const STREAM_CREDIT: usize = 8;
@@ -38,53 +38,28 @@ pub(crate) struct SessionOptions {
 
 enum Outgoing {
     Message(ServerMessage),
+    /// An encoded message.
+    Frame(String),
     Close(u16, &'static str),
 }
 
 #[derive(Clone)]
-enum Output {
-    Socket(mpsc::Sender<Outgoing>),
-    Embedded(mpsc::Sender<EmbeddedMessage>),
-}
+struct Output(mpsc::Sender<Outgoing>);
 
 impl Output {
     async fn message(&self, message: ServerMessage) {
-        match self {
-            Self::Socket(out) => {
-                let _ = out.send(Outgoing::Message(message)).await;
-            }
-            Self::Embedded(out) => {
-                let _ = out.send(EmbeddedMessage::Message(message)).await;
-            }
-        }
+        let _ = self.0.send(Outgoing::Message(message)).await;
     }
 
     async fn close(&self, code: u16, reason: &'static str) {
-        if let Self::Socket(out) = self {
-            let _ = out.send(Outgoing::Close(code, reason)).await;
-        }
+        let _ = self.0.send(Outgoing::Close(code, reason)).await;
     }
 
     async fn chunk(&self, request_id: RequestId, values: Vec<StreamItem>) -> RpcResult<()> {
-        match self {
-            Self::Socket(_) => {
-                let values = values
-                    .into_iter()
-                    .map(|item| match item {
-                        StreamItem::Value(value) => Ok(value),
-                        StreamItem::Shell(item) => encode(item.as_ref()),
-                        StreamItem::Thread(item) => encode(item.as_ref()),
-                    })
-                    .collect::<RpcResult<Vec<_>>>()?;
-                self.message(ServerMessage::Chunk { request_id, values })
-                    .await;
-            }
-            Self::Embedded(out) => {
-                let _ = out
-                    .send(EmbeddedMessage::Chunk { request_id, values })
-                    .await;
-            }
-        }
+        let frame = encode_chunk(&request_id, &values).map_err(RpcError::defect)?;
+        // Freed before a slow client is waited for.
+        drop(values);
+        let _ = self.0.send(Outgoing::Frame(frame)).await;
         Ok(())
     }
 }
@@ -139,15 +114,7 @@ pub(crate) async fn run(
             }
         }
     });
-    run_session(
-        incoming,
-        registry,
-        session,
-        Output::Socket(out),
-        shutdown,
-        revoked,
-    )
-    .await;
+    run_session(incoming, registry, session, Output(out), shutdown, revoked).await;
     if tokio::time::timeout(Duration::from_secs(1), writer)
         .await
         .is_err()
@@ -158,30 +125,9 @@ pub(crate) async fn run(
 
 enum Input {
     Text(String),
-    Embedded(ClientMessage),
     Ignore,
     TooLarge,
     Close,
-}
-
-pub(crate) async fn run_embedded(
-    mut incoming: mpsc::UnboundedReceiver<ClientMessage>,
-    outgoing: mpsc::Sender<EmbeddedMessage>,
-    registry: Arc<Registry>,
-    session: Arc<Session>,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-    revoked: tokio::sync::broadcast::Receiver<String>,
-) {
-    let incoming = futures::stream::poll_fn(|cx| incoming.poll_recv(cx)).map(Input::Embedded);
-    run_session(
-        incoming,
-        registry,
-        session,
-        Output::Embedded(outgoing),
-        shutdown,
-        revoked,
-    )
-    .await;
 }
 
 async fn run_session(
@@ -244,7 +190,6 @@ async fn run_session(
                 out.close(1009, "message too large").await;
                 break;
             }
-            Some(Input::Embedded(message)) => vec![message],
             Some(Input::Text(text)) => match decode_client_frame(&text) {
                 Ok(messages) => messages,
                 Err(error) => {
@@ -358,16 +303,10 @@ async fn start_request(
         return;
     }
 
-    let invocation = prepared(
-        RpcContext {
-            session: session.clone(),
-            connection_id,
-        },
-        match out {
-            Output::Socket(_) => StreamEncoding::Json,
-            Output::Embedded(_) => StreamEncoding::Embedded,
-        },
-    );
+    let invocation = prepared(RpcContext {
+        session: session.clone(),
+        connection_id,
+    });
     let credit = matches!(invocation, Invocation::Stream(_))
         .then(|| Arc::new(Semaphore::new(STREAM_CREDIT)));
     let fiber_id = NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed);
@@ -492,20 +431,9 @@ async fn write_loop(
             },
             _ = heartbeat.tick() => Outgoing::Message(ServerMessage::Pong),
         };
-        match outgoing {
-            Outgoing::Message(message) => {
-                let frame = encode_frame(&message);
-                let parts = if options.frame_parts {
-                    split_frame(&frame, FRAME_PART_BYTES)
-                } else {
-                    vec![frame]
-                };
-                for part in parts {
-                    if sink.send(Message::text(part)).await.is_err() {
-                        return;
-                    }
-                }
-            }
+        let frame = match outgoing {
+            Outgoing::Message(message) => encode_frame(&message),
+            Outgoing::Frame(frame) => frame,
             Outgoing::Close(code, reason) => {
                 let _ = sink
                     .send(Message::Close(Some(CloseFrame {
@@ -514,6 +442,16 @@ async fn write_loop(
                     })))
                     .await;
                 break;
+            }
+        };
+        let parts = if options.frame_parts {
+            split_frame(&frame, FRAME_PART_BYTES)
+        } else {
+            vec![frame]
+        };
+        for part in parts {
+            if sink.send(Message::text(part)).await.is_err() {
+                return;
             }
         }
     }
@@ -524,7 +462,6 @@ async fn write_loop(
 mod tests {
     use super::*;
     use kiln_protocol::orchestration::ShellStreamItem;
-    use serde_json::json;
 
     #[tokio::test]
     async fn typed_shell_item_is_encoded_as_a_socket_chunk() {
@@ -535,18 +472,18 @@ mod tests {
             )))])
             .boxed(),
             Arc::new(Semaphore::new(STREAM_CREDIT)),
-            &Output::Socket(sender),
+            &Output(sender),
             &1_u64.into(),
         )
         .await;
 
         assert_eq!(exit, Exit::success(Value::Null));
-        let Some(Outgoing::Message(message)) = receiver.try_recv().ok() else {
-            panic!("expected a socket message");
+        let Some(Outgoing::Frame(frame)) = receiver.try_recv().ok() else {
+            panic!("expected an encoded chunk");
         };
         assert_eq!(
-            serde_json::to_value(message).unwrap(),
-            json!({"_tag": "Chunk", "requestId": 1, "values": [{"kind": "synchronized"}]}),
+            frame,
+            r#"{"_tag":"Chunk","requestId":1,"values":[{"kind":"synchronized"}]}"#
         );
     }
 }

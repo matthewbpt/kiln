@@ -14,7 +14,7 @@ use crate::access::AccessState;
 use crate::linked::{LinkedThreadState, ReadError};
 use crate::observable::Observable;
 use crate::scheduled::ScheduledTasksState;
-use crate::session::{RpcError, RpcSession, decode_stream_item};
+use crate::session::{ItemType, RpcError, RpcSession, decode_stream_item};
 use crate::shell::{Applied, ShellState};
 use crate::thread::ThreadState;
 use kiln_protocol::auth::AuthAccessStreamEvent;
@@ -24,6 +24,7 @@ use kiln_protocol::orchestration::{ShellStreamItem, ThreadStreamItem};
 pub(crate) trait Projection: Send + Sync + 'static {
     type Item: DeserializeOwned + 'static;
     const TAG: &'static str;
+    const ITEM_TYPE: ItemType = ItemType::Value;
     /// The payload that (re)opens the stream, resuming from the cursor when there is one.
     fn request(&self) -> Value;
     fn stream_opened(&mut self);
@@ -42,6 +43,7 @@ pub(crate) trait Projection: Send + Sync + 'static {
 impl Projection for ShellState {
     type Item = ShellStreamItem;
     const TAG: &'static str = "orchestration.subscribeShell";
+    const ITEM_TYPE: ItemType = ItemType::Shell;
 
     fn request(&self) -> Value {
         serde_json::to_value(self.subscribe_input()).expect("input serializes")
@@ -63,6 +65,7 @@ impl Projection for ShellState {
 impl Projection for ThreadState {
     type Item = ThreadStreamItem;
     const TAG: &'static str = "orchestration.subscribeThread";
+    const ITEM_TYPE: ItemType = ItemType::Thread;
 
     fn request(&self) -> Value {
         serde_json::to_value(self.subscribe_input()).expect("input serializes")
@@ -84,6 +87,7 @@ impl Projection for ThreadState {
 impl Projection for LinkedThreadState {
     type Item = ThreadStreamItem;
     const TAG: &'static str = "peerLinks.subscribeThread";
+    const ITEM_TYPE: ItemType = ItemType::Thread;
 
     fn request(&self) -> Value {
         self.subscribe_input()
@@ -186,7 +190,7 @@ pub(crate) fn spawn_with<P: Projection>(
                     s.stream_opened();
                     (true, s.request())
                 });
-                session.stream(P::TAG, request)
+                session.typed_stream(P::TAG, request, P::ITEM_TYPE)
             };
             let mut failure = None;
             // A dropped connection leaves the cursor valid; a stream we could not decode or the

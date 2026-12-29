@@ -416,6 +416,8 @@ pub(crate) async fn update(state: Arc<ServerState>, input: UpdateInput) -> RpcRe
     let (_, installation) = installation(registry, &driver, &id).ok_or_else(|| {
         update_error(&driver, "This provider does not support one-click updates.")
     })?;
+    let updating = state.orchestrator.inner.work_gate.provider_update();
+    let updating = updating.ok_or_else(|| update_error(&driver, crate::work::CLOSED))?;
     {
         let mut updates = registry.maintenance.updates.write().unwrap();
         if updates.get(&installation.id).is_some_and(active) {
@@ -433,6 +435,7 @@ pub(crate) async fn update(state: Arc<ServerState>, input: UpdateInput) -> RpcRe
 
     // The JoinHandle belongs to the RPC, but dropping it on disconnect leaves the task running.
     tokio::spawn(async move {
+        let _updating = updating;
         let registry = &state.orchestrator.inner.providers;
         let maintenance = &registry.maintenance;
         let _gate = maintenance.install_gate.lock().await;

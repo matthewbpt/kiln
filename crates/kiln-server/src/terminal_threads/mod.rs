@@ -112,6 +112,9 @@ pub(crate) async fn is_terminal(
 /// Creates a Terminal thread and starts its CLI. Only a person comes here: the tools agents have
 /// create threads through [`Orchestrator::launch`], without a terminal session.
 async fn launch(orchestrator: &Orchestrator, input: LaunchInput) -> Result<Launched, String> {
+    // Until its CLI runs.
+    let starting = orchestrator.inner.work_gate.starting();
+    let _starting = starting.ok_or(crate::work::CLOSED)?;
     let instance_id = input.model_selection.instance_id.as_str();
     let instance = orchestrator
         .inner
@@ -206,6 +209,8 @@ pub(crate) async fn resume(
     if surface(orchestrator, thread_id).await?.surface != Surface::Terminal {
         return Err(format!("Thread {thread_id} is a Chat thread."));
     }
+    let starting = orchestrator.inner.work_gate.starting();
+    let _starting = starting.ok_or(crate::work::CLOSED)?;
     loop {
         match cli::start(orchestrator, thread_id).await {
             Ok(()) => {

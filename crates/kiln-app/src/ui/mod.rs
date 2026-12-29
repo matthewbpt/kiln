@@ -38,10 +38,12 @@ mod project_settings;
 mod pull_requests;
 mod question_card;
 mod queue;
+mod quit;
 mod revert;
 mod right_panel;
 mod scheduled_tasks;
 mod secret_card;
+mod server;
 mod settings;
 mod settings_providers;
 mod settings_telegram;
@@ -78,6 +80,7 @@ use environment_dialog::AddEnvironmentDialog;
 use import_wizard::ImportWizardView;
 pub use keymap::Platform;
 use project_dialog::AddProjectDialog;
+pub use quit::install_quit;
 use terminal_dock::ThreadTerminals;
 pub use window_frame::{main_window_options, set_window_platform};
 
@@ -125,7 +128,8 @@ actions!(
         SettingsSectionFirst,
         SettingsSectionLast,
         ToggleUsage,
-        Quit
+        Quit,
+        QuitAndStopServer
     ]
 );
 
@@ -277,6 +281,13 @@ pub struct Workspace {
     custom_snooze: Option<manage::CustomSnoozeDialog>,
     project_settings: Option<project_settings::ProjectSettingsDialog>,
     confirm: Option<Confirmation>,
+    quit_dialog: Option<quit::QuitDialog>,
+    /// "Don't show again" was ticked on the notice that the server goes on.
+    quit_notice_dismissed: bool,
+    /// The server has stopped for Quit and Stop Server: quit once the window is at hand.
+    quit_now: bool,
+    /// The process of the replaced server whose notice the user has closed.
+    replacement_seen: Option<u32>,
     /// The commit dialog of the header's Git actions, and the default-branch question.
     git_commit: Option<git_actions::CommitDialog>,
     git_confirm: Option<git_actions::DefaultBranchConfirm>,
@@ -351,6 +362,9 @@ impl Workspace {
                     }
                     this.process_notifications(Utc::now());
                     this.flush_visits(window, false);
+                    if this.quit_now {
+                        window.remove_window();
+                    }
                     cx.notify();
                 });
                 if applied.is_err() {
@@ -371,6 +385,9 @@ impl Workspace {
                     if this.state.background_tick(Utc::now()).is_some()
                         || subagent_live
                         || this.state.right_panel().shows_tasks()
+                        // Its uptime.
+                        || (this.settings_open
+                            && this.settings_section() == crate::model::settings_nav::SettingsSection::Server)
                     {
                         cx.notify();
                     }
@@ -507,6 +524,10 @@ impl Workspace {
             custom_snooze: None,
             project_settings: None,
             confirm: None,
+            quit_dialog: None,
+            quit_notice_dismissed: false,
+            quit_now: false,
+            replacement_seen: None,
             git_commit: None,
             git_confirm: None,
             picking_project_folder: false,
@@ -527,6 +548,12 @@ impl Workspace {
         for update in initial {
             this.apply_update(update, cx);
         }
+        let workspace = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            workspace
+                .update(cx, |this, cx| this.may_close(window, cx))
+                .unwrap_or(true)
+        });
         // Actions only reach the workspace when focus is inside it.
         this.focus.focus(window, cx);
         this
@@ -662,6 +689,22 @@ impl Workspace {
             return;
         }
         let update = match update {
+            Update::ConfirmServerAction { action, work } => {
+                self.ask_server_action(action, work.as_ref());
+                return;
+            }
+            Update::ServerWork(work) => {
+                self.server_work(work);
+                return;
+            }
+            Update::ServerStopCutsOff(work) => {
+                self.server_stop_cuts_off(work);
+                return;
+            }
+            Update::ServerStopped(result) => {
+                self.quit_now |= self.server_stopped(result);
+                return;
+            }
             Update::UsageRead {
                 environment_id,
                 window,
@@ -1075,11 +1118,14 @@ impl Workspace {
             || self.git_commit.is_some()
             || self.git_confirm.is_some()
             || self.confirm.is_some()
+            || self.quit_dialog.is_some()
             || self.state.pending_revert().is_some()
     }
 
     fn close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.confirm.is_some() {
+        if self.quit_dialog.is_some() {
+            self.cancel_quit(window, cx);
+        } else if self.confirm.is_some() {
             self.close_confirm(cx);
         } else if self.state.pending_revert().is_some() {
             self.close_revert(cx);
@@ -1220,6 +1266,7 @@ impl Render for Workspace {
             .render_sidebar(window, cx)
             .rounded_tl(radii.top_left)
             .rounded_bl(radii.bottom_left);
+        let can_stop_server = self.server_can_stop();
         let window_controls = self.render_window_controls(&tokens, window, cx);
         let tasks = self
             .state
@@ -1267,7 +1314,13 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::next_file_tab))
             .on_action(cx.listener(Self::previous_file_tab))
             .on_action(cx.listener(Self::find_in_file))
-            .on_action(|_: &Quit, _, cx| cx.quit())
+            .on_action(cx.listener(|this, _: &Quit, window, cx| this.quit(window, cx)))
+            // Without the listener the menu item is dimmed.
+            .when(can_stop_server, |d| {
+                d.on_action(cx.listener(|this, _: &QuitAndStopServer, window, cx| {
+                    this.quit_and_stop_server(window, cx)
+                }))
+            })
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if this.resizing_sidebar {
                     this.sidebar_width = ev
@@ -1393,5 +1446,10 @@ impl Render for Workspace {
                 d.child(self.render_toasts(cx))
             })
             .children(self.render_access_request_prompt(cx))
+            .children(
+                self.quit_dialog
+                    .as_ref()
+                    .map(|dialog| self.render_quit_dialog(dialog, cx)),
+            )
     }
 }

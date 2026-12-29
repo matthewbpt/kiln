@@ -73,13 +73,7 @@ pub(crate) enum Invocation {
     Stream(BoxStream<'static, RpcResult<StreamItem>>),
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum StreamEncoding {
-    Json,
-    Embedded,
-}
-
-type Prepared = Box<dyn FnOnce(RpcContext, StreamEncoding) -> Invocation + Send>;
+type Prepared = Box<dyn FnOnce(RpcContext) -> Invocation + Send>;
 type Decoder = Arc<dyn Fn(Value) -> Result<Prepared, String> + Send + Sync>;
 
 pub(crate) struct Method {
@@ -107,7 +101,7 @@ impl Registry {
         self.insert(name, scope, move |payload| {
             let payload: P = decode(payload)?;
             let handler = handler.clone();
-            Ok(Box::new(move |ctx, _| {
+            Ok(Box::new(move |ctx| {
                 Invocation::Unary(
                     handler(ctx, payload)
                         .map(|result| result.and_then(|value| encode(&value)))
@@ -125,12 +119,12 @@ impl Registry {
         F: Fn(RpcContext, P) -> S + Send + Sync + 'static,
         S: Stream<Item = RpcResult<R>> + Send + 'static,
     {
-        self.register_stream_items(name, scope, handler, |item, _| {
+        self.register_stream_items(name, scope, handler, |item| {
             encode(&item).map(StreamItem::Value)
         });
     }
 
-    /// Preserves a projection stream's typed items on the embedded transport.
+    /// Registers a stream whose items stay typed until the connection sends them.
     pub(crate) fn register_projection_stream<P, R, F, S>(
         &mut self,
         name: &str,
@@ -139,17 +133,11 @@ impl Registry {
         typed: fn(Box<R>) -> StreamItem,
     ) where
         P: DeserializeOwned + Send + 'static,
-        R: Serialize + 'static,
+        R: 'static,
         F: Fn(RpcContext, P) -> S + Send + Sync + 'static,
         S: Stream<Item = RpcResult<R>> + Send + 'static,
     {
-        self.register_stream_items(name, scope, handler, move |item, encoding| {
-            if matches!(encoding, StreamEncoding::Embedded) {
-                Ok(typed(Box::new(item)))
-            } else {
-                encode(&item).map(StreamItem::Value)
-            }
-        });
+        self.register_stream_items(name, scope, handler, move |item| Ok(typed(Box::new(item))));
     }
 
     fn register_stream_items<P, R, F, S>(
@@ -157,7 +145,7 @@ impl Registry {
         name: &str,
         scope: AuthScope,
         handler: F,
-        map_item: impl Fn(R, StreamEncoding) -> RpcResult<StreamItem> + Copy + Send + Sync + 'static,
+        map_item: impl Fn(R) -> RpcResult<StreamItem> + Copy + Send + Sync + 'static,
     ) where
         P: DeserializeOwned + Send + 'static,
         F: Fn(RpcContext, P) -> S + Send + Sync + 'static,
@@ -167,10 +155,10 @@ impl Registry {
         self.insert(name, scope, move |payload| {
             let payload: P = decode(payload)?;
             let handler = handler.clone();
-            Ok(Box::new(move |ctx, encoding| {
+            Ok(Box::new(move |ctx| {
                 Invocation::Stream(
                     handler(ctx, payload)
-                        .map(move |item| item.and_then(|value| map_item(value, encoding)))
+                        .map(move |item| item.and_then(map_item))
                         .boxed(),
                 )
             }))
@@ -192,6 +180,54 @@ impl Registry {
         );
     }
 
+    /// Has the registered method `name` hold what `admit` gives it, from before its first step until
+    /// it has ended or was interrupted. `admit` sees the payload, and may refuse the request.
+    pub(crate) fn hold_during<G: Send + Sync + 'static>(
+        &mut self,
+        name: &str,
+        admit: impl Fn(&Value) -> RpcResult<G> + Send + Sync + 'static,
+    ) {
+        let method = self.get(name).expect("a registered method");
+        let admit = Arc::new(admit);
+        self.insert(name, method.scope, move |payload| {
+            let request = payload.clone();
+            let prepared = (method.prepare)(payload)?;
+            let admit = admit.clone();
+            Ok(Box::new(move |ctx| {
+                let held = match admit(&request) {
+                    Ok(held) => held,
+                    Err(refused) => return Invocation::Unary(async { Err(refused) }.boxed()),
+                };
+                match prepared(ctx) {
+                    Invocation::Unary(work) => Invocation::Unary(
+                        async move {
+                            // Dropped after the work, also when that is interrupted.
+                            let _held = held;
+                            work.await
+                        }
+                        .boxed(),
+                    ),
+                    Invocation::Stream(items) => Invocation::Stream(
+                        // The items are dropped before the closure that holds it.
+                        items
+                            .map(move |item| {
+                                let _held = &held;
+                                item
+                            })
+                            .boxed(),
+                    ),
+                }
+            }))
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn methods_with(&self, scope: AuthScope) -> Vec<&str> {
+        let methods = self.methods.iter();
+        let with = methods.filter(|(_, method)| method.scope == scope);
+        with.map(|(name, _)| name.as_str()).collect()
+    }
+
     pub(crate) fn get(&self, name: &str) -> Option<Arc<Method>> {
         self.methods.get(name).cloned()
     }
@@ -201,6 +237,6 @@ fn decode<P: DeserializeOwned>(payload: Value) -> Result<P, String> {
     serde_json::from_value(payload).map_err(|error| error.to_string())
 }
 
-pub(crate) fn encode<R: Serialize>(value: &R) -> RpcResult<Value> {
+fn encode<R: Serialize>(value: &R) -> RpcResult<Value> {
     serde_json::to_value(value).map_err(RpcError::defect)
 }

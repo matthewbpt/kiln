@@ -1,0 +1,16 @@
+[package]
+name = "kiln-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Which build of Kiln this is (version, git commit, build time), and which of two is newer."
+build = "build.rs"
+
+[dependencies]
+chrono.workspace = true
+semver.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

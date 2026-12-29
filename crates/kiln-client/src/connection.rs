@@ -126,7 +126,7 @@ impl Connector for WsConnector {
 
 impl WsConnector {
     /// Checks the HTTP descriptor before opening an RPC session.
-    pub async fn verify_environment(&self, record: &EnvironmentRecord) -> Result<(), ConnectError> {
+    async fn verify_environment(&self, record: &EnvironmentRecord) -> Result<(), ConnectError> {
         let descriptor = self.descriptor(&base_url(&record.base_url)).await?;
         check_descriptor(&descriptor).map_err(|e| ConnectError::Incompatible(e.to_string()))?;
         if descriptor.environment_id != record.environment_id {
@@ -207,20 +207,7 @@ pub async fn establish(
     expected_environment_id: &str,
     config: &Observable<Option<ServerConfig>>,
 ) -> Result<Connection, ConnectError> {
-    establish_session(
-        RpcSession::start(io, session_config),
-        expected_environment_id,
-        config,
-    )
-    .await
-}
-
-/// Waits for the initial config snapshot on either RPC transport.
-pub async fn establish_session(
-    session: RpcSession,
-    expected_environment_id: &str,
-    config: &Observable<Option<ServerConfig>>,
-) -> Result<Connection, ConnectError> {
+    let session = RpcSession::start(io, session_config);
     let mut stream = session.stream(
         "subscribeServerConfig",
         // `usageLimitsCommand` has the server list `/usage-limits` among a provider's commands

@@ -127,6 +127,43 @@ async fn an_approved_request_links_the_asking_machine_at_the_access_chosen_there
     );
 }
 
+/// The server that asked fetches the answer, and only it can.
+#[tokio::test]
+async fn a_request_is_work_for_the_server_that_asked_until_it_is_answered() {
+    use kiln_server::control::{self, Reply, Request, Work};
+    let work =
+        async |env: &Env| match control::request(env.harness.home.path(), &Request::Work).await {
+            Ok(Reply::Work(work)) => work,
+            other => panic!("{other:?}"),
+        };
+    let mut a = Env::start("project-a").await;
+    let mut b = Env::start("project-b").await;
+    allow(&mut b).await;
+    let stream = b
+        .rpc
+        .subscribe("kiln.accessRequests.subscribe", json!({}))
+        .await;
+    let ask = json!({"url": b.harness.base, "access": "auto"});
+    a.rpc.ok("kiln.accessRequests.request", ask).await;
+
+    let waits = Work {
+        access_requests: 1,
+        ..Work::default()
+    };
+    assert_eq!(work(&a).await, waits);
+
+    let request = waiting(&mut b, stream).await;
+    let deny = json!({"requestId": request["requestId"], "approve": false});
+    b.rpc.ok("kiln.accessRequests.answer", deny).await;
+    for _ in 0..400 {
+        if work(&a).await.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{:?}", work(&a).await);
+}
+
 #[tokio::test]
 async fn a_denied_request_links_nothing() {
     let mut a = Env::start("project-a").await;

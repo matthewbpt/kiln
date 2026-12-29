@@ -124,6 +124,59 @@ async fn two_turns() -> (Fixture, Value) {
     )
 }
 
+/// The files come back after the command was answered.
+#[tokio::test]
+async fn a_rollback_that_restores_files_is_work_until_they_are_back() {
+    use kiln_server::control::{self, Reply, Request, Work};
+    let (mut f, both) = two_turns().await;
+    let gate = tempfile::tempdir().unwrap();
+    // Git runs this for each file that it writes.
+    let slow = format!(
+        "touch '{0}/reached'; until [ -e '{0}/go' ]; do sleep 0.02; done; cat",
+        gate.path().display()
+    );
+    let configured = std::process::Command::new("git")
+        .args(["config", "filter.slow.smudge", &slow])
+        .current_dir(f.repo.path())
+        .status();
+    assert!(configured.unwrap().success());
+    let attributes = f.repo.path().join(".git/info/attributes");
+    std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+    std::fs::write(attributes, "* filter=slow\n").unwrap();
+    std::fs::write(f.worktree.join("one.txt"), "changed\n").unwrap();
+    let work = async || match control::request(f.harness.home.path(), &Request::Work).await {
+        Ok(Reply::Work(work)) => work,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(work().await, Work::default());
+
+    let command = rollback(&f.thread, "back", &checkpoint_of(&both, 1), None);
+    f.rpc.ok("orchestration.dispatchCommand", command).await;
+    let reached = async {
+        while !gate.path().join("reached").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let reached = tokio::time::timeout(Duration::from_secs(20), reached).await;
+    reached.expect("the files are being restored");
+    let restoring = Work {
+        git_actions: 1,
+        ..Work::default()
+    };
+    assert_eq!(work().await, restoring);
+
+    std::fs::write(gate.path().join("go"), "").unwrap();
+    let over = async {
+        while !work().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let over = tokio::time::timeout(Duration::from_secs(20), over).await;
+    over.expect("the rollback ends");
+    let one = std::fs::read_to_string(f.worktree.join("one.txt")).unwrap();
+    assert_eq!(one, "one.txt\n");
+}
+
 #[tokio::test]
 async fn each_run_records_a_baseline_and_a_checkpoint_chained_to_it() {
     let (f, p) = two_turns().await;

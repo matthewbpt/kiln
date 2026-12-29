@@ -187,7 +187,7 @@ impl TerminalManager {
         assert_valid_cwd(&cwd).map_err(|error| AgentStartError::Failed(error.to_string()))?;
         let key = key(&thread_id, AGENT_TERMINAL_ID);
         let mut state = self.lock();
-        if state.shut_down {
+        if state.shut_down || state.closed_idle {
             return Err(AgentStartError::Failed("Kiln is shutting down".into()));
         }
         let before = state.sessions.get(&key);
@@ -247,6 +247,15 @@ impl TerminalManager {
             let stopped = |agent: &Agent| agent.stopped.load(Ordering::SeqCst);
             session.process.is_some() && !session.agent.as_ref().is_some_and(stopped)
         })
+    }
+
+    /// How many threads' programs run.
+    pub fn running_agents(&self) -> usize {
+        let state = self.lock();
+        let sessions = state.sessions.values();
+        sessions
+            .filter(|session| session.agent.is_some() && session.running())
+            .count()
     }
 
     /// Starts to end the thread's program, if it runs, and returns. Its terminal stays, showing

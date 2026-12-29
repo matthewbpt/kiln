@@ -47,6 +47,7 @@ pub mod question;
 pub mod queue;
 pub mod scheduled;
 pub mod search;
+pub mod server;
 pub mod settings_nav;
 pub mod sidebar;
 pub mod snooze;
@@ -284,6 +285,19 @@ pub enum Update {
     TitleRegenerationNotice(String),
     /// The answer to a [`Command::CreatePairingLink`].
     PairingLinkCreated(Result<CreatedPairing, String>),
+    /// A [`Command::ControlServer`] would cut this work off (`None`: the server did not say), so
+    /// it waits for the user's word.
+    ConfirmServerAction {
+        action: network::ServerAction,
+        work: Option<kiln_server::control::Work>,
+    },
+    /// The answer to [`Command::AskServerWork`]. `None`: the server did not say, or not in time.
+    ServerWork(Option<kiln_server::control::Work>),
+    /// The server goes on: a [`Command::StopServer`] would cut this work off (`None`: the server did
+    /// not say), so the user has to confirm it first.
+    ServerStopCutsOff(Option<kiln_server::control::Work>),
+    /// The answer to [`Command::StopServer`]: it has stopped, or why it goes on.
+    ServerStopped(Result<(), String>),
     /// The machines a [`Command::DiscoverMachines`] found.
     MachinesDiscovered(Vec<AvailableMachine>),
     /// This computer's server's access requests changed.
@@ -884,6 +898,24 @@ pub enum Command {
     },
     RemoveEnvironment {
         environment_id: EnvironmentId,
+    },
+    /// Start, stop or restart this computer's server. Unless `confirmed`, one that would cut work
+    /// off is answered with [`Update::ConfirmServerAction`] instead.
+    ControlServer {
+        action: network::ServerAction,
+        confirmed: bool,
+    },
+    /// Restart this computer's server once that cuts nothing off, or (`false`) no longer wait for
+    /// that.
+    RestartServerWhenIdle(bool),
+    /// Find out what stopping this computer's server would cut off (answered by
+    /// [`Update::ServerWork`], within seconds).
+    AskServerWork,
+    /// Stop this computer's server, which runs as a process of its own that an app started
+    /// (answered by [`Update::ServerStopped`]). Without `confirmed`, a stop that would cut work off
+    /// is answered with [`Update::ServerStopCutsOff`] instead.
+    StopServer {
+        confirmed: bool,
     },
     /// Look at the network addresses again (answered by [`Update::NetworkAccessChanged`]).
     RefreshNetworkAccess,
@@ -1695,6 +1727,10 @@ impl AppState {
                 self.finish_provider_update(&target, error);
             }
             Update::PairingLinkCreated(result) => self.created_pairing = Some(result),
+            // The workspace asks.
+            Update::ConfirmServerAction { .. } => {}
+            // The window's quit dialog asked, and acts on it.
+            Update::ServerWork(_) | Update::ServerStopCutsOff(_) | Update::ServerStopped(_) => {}
             Update::MachinesDiscovered(machines) => {
                 self.available_machines = machines;
                 self.discovering = false;
@@ -2817,6 +2853,16 @@ impl AppState {
             "Open settings",
             &shortcut(","),
         ));
+        if self
+            .network_access()
+            .is_some_and(NetworkAccess::can_stop_on_quit)
+        {
+            items.push(PaletteItem::action(
+                A::QuitAndStopServer,
+                "Quit and Stop Server",
+                "",
+            ));
+        }
         items.push(PaletteItem::action(A::OpenUsage, "Usage", &shortcut("U")));
         items.push(PaletteItem::action(
             A::OpenScheduledTasks,

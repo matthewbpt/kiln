@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::de::value::{MapAccessDeserializer, MapDeserializer};
+use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use super::event::DomainEvent;
 use super::provider::{ProviderSession, ProviderThread, ProviderTurn};
@@ -63,7 +66,7 @@ pub enum TurnItemVisibility {
 
 // Stream items are encoded or decoded one at a time and dropped; their size does not matter.
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ThreadStreamItem {
     /// Sent once after the snapshot or replay, when `requestCompletionMarker` was set.
@@ -75,6 +78,61 @@ pub enum ThreadStreamItem {
         sequence: u64,
         event: DomainEvent,
     },
+}
+
+/// As derived, except that an item starting with its `kind`, as servers write it, is not held in
+/// memory to look for the kind. A snapshot can be tens of megabytes.
+impl<'de> Deserialize<'de> for ThreadStreamItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Event {
+            sequence: u64,
+            event: DomainEvent,
+        }
+        struct ItemVisitor;
+        impl<'de> Visitor<'de> for ItemVisitor {
+            type Value = ThreadStreamItem;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a thread stream item")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let first: Option<String> = map.next_key()?;
+                if first.as_deref() != Some("kind") {
+                    let mut rest = Vec::new();
+                    if let Some(key) = first {
+                        rest.push((key, map.next_value::<Value>()?));
+                    }
+                    while let Some(entry) = map.next_entry()? {
+                        rest.push(entry);
+                    }
+                    let kind = rest.iter().position(|(key, _)| key == "kind");
+                    rest.swap(0, kind.ok_or_else(|| A::Error::missing_field("kind"))?);
+                    return ThreadStreamItem::deserialize(
+                        MapDeserializer::<_, serde_json::Error>::new(rest.into_iter()),
+                    )
+                    .map_err(A::Error::custom);
+                }
+                let kind: String = map.next_value()?;
+                let fields = MapAccessDeserializer::new(map);
+                match kind.as_str() {
+                    "synchronized" => {
+                        IgnoredAny::deserialize(fields).map(|_| ThreadStreamItem::Synchronized)
+                    }
+                    "snapshot" => Box::deserialize(fields).map(ThreadStreamItem::Snapshot),
+                    "event" => Event::deserialize(fields).map(|Event { sequence, event }| {
+                        ThreadStreamItem::Event { sequence, event }
+                    }),
+                    other => Err(A::Error::unknown_variant(
+                        other,
+                        &["synchronized", "snapshot", "event"],
+                    )),
+                }
+            }
+        }
+        deserializer.deserialize_map(ItemVisitor)
+    }
 }
 
 /// A full projection, or with the bounded-snapshot opt-in a window of recent turns.

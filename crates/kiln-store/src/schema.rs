@@ -8,7 +8,9 @@
 //! `payload_json`, and a few columns to order and filter on. Reads decode `payload_json`; the
 //! other columns exist for queries only.
 
-use rusqlite::Connection;
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags};
 
 use crate::error::{Result, StoreError};
 
@@ -167,9 +169,8 @@ CREATE INDEX {table}_order_idx ON {table}(thread_id, ord);
         .collect()
 }
 
-/// Applies every migration this database has not seen. Safe to call on every open.
-pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
-    let migrations: Vec<String> = vec![
+fn migrations() -> Vec<String> {
+    vec![
         format!("{FOUNDATION}\n{}", entity_table_ddl()),
         crate::search::migration(),
         SCHEDULED_TASKS.to_owned(),
@@ -191,8 +192,29 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         crate::terminal_threads::MIGRATION.to_owned(),
         crate::terminal_threads::MEANT_TO_RUN_MIGRATION.to_owned(),
         crate::terminal_threads::FIRST_MESSAGE_MIGRATION.to_owned(),
-    ];
-    let applied = conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? as usize;
+    ]
+}
+
+/// How many migrations this database has seen.
+fn applied(conn: &Connection) -> Result<usize> {
+    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? as usize)
+}
+
+/// Whether a newer build has migrated the database at `path`, so that [`crate::Store::open`]
+/// refuses it. Changes nothing, also while another process has it open. `false` for a missing one.
+pub fn is_too_new(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(applied(&conn)? > migrations().len())
+}
+
+/// Applies every migration this database has not seen. Safe to call on every open.
+pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
+    let migrations = migrations();
+    let applied = applied(conn)?;
     if applied > migrations.len() {
         return Err(StoreError::Corrupt(format!(
             "database schema version {applied} is newer than this build ({})",

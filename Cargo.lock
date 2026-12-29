@@ -4446,6 +4446,7 @@ dependencies = [
  "if-addrs",
  "image",
  "jsonschema",
+ "kiln-build",
  "kiln-client",
  "kiln-domain",
  "kiln-html",
@@ -4454,6 +4455,7 @@ dependencies = [
  "kiln-server",
  "kiln-tailnet",
  "kiln-terminal",
+ "libc",
  "notify-rust",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -4461,6 +4463,7 @@ dependencies = [
  "qrcode",
  "regex",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -4469,6 +4472,17 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "kiln-build"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -4482,6 +4496,7 @@ dependencies = [
  "futures",
  "iana-time-zone",
  "kiln-protocol",
+ "kiln-providers",
  "kiln-server",
  "rand 0.9.5",
  "reqwest",
@@ -4652,6 +4667,7 @@ dependencies = [
  "hmac",
  "iana-time-zone",
  "jsonschema",
+ "kiln-build",
  "kiln-domain",
  "kiln-git",
  "kiln-html",

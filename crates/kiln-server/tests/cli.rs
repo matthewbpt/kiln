@@ -51,6 +51,45 @@ fn prints_pairing_url_app_link_and_token_for_an_explicit_base_url() {
     assert!(out.contains('█'));
 }
 
+#[test]
+fn version_names_the_build() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kiln-server"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("kiln-server {}\n", kiln_build::Build::this())
+    );
+}
+
+/// Which can take seconds; an app that starts asks its own server's version before it replaces an
+/// older one.
+#[test]
+fn the_version_is_told_without_starting_the_users_shell() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = tempfile::tempdir().unwrap();
+    let (shell, ran) = (home.path().join("sh"), home.path().join("ran"));
+    let script = format!(
+        "#!/bin/sh\ntouch '{}'\nexec /bin/sh \"$@\"\n",
+        ran.display()
+    );
+    std::fs::write(&shell, script).unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let kiln = |arg| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kiln-server"));
+        command.env("SHELL", &shell).env("KILN_HOME", home.path());
+        command.arg(arg).output().unwrap();
+        ran.exists()
+    };
+    assert!(!kiln("--version"));
+    assert!(
+        kiln("status"),
+        "the shell of this test is the one that is used"
+    );
+}
+
 #[tokio::test]
 async fn a_cli_minted_code_pairs_with_the_running_server_it_finds() {
     let home = tempfile::tempdir().unwrap();
@@ -206,6 +245,10 @@ fn write_runtime(home: &std::path::Path, tailscale: Option<kiln_tailnet::Status>
             host: "127.0.0.1".into(),
             port: 3774,
             pid: std::process::id(),
+            started_by_app: false,
+            server_version: None,
+            build: None,
+            started_at: None,
             tailscale,
         },
     )

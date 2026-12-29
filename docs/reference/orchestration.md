@@ -1548,6 +1548,9 @@ What runs today, and where it differs from upstream.
   replacement, and the provider ending by itself) is one routine: drop the session if it is still
   the thread's, record its end, stop the pump and then close the provider. A detached session's MCP
   token is revoked at once and its record removed, after the close.
+  Before a new session is the thread's, what the last one left is cleared as recovery does it: its
+  background roster is emptied and its unfinished native subagents end `cancelled`, as an ended
+  provider reports neither. The new session lists what it runs itself.
   A provider that ended by itself is not closed. With no open runs its record says `stopped`, as
   for the other endings; otherwise the record says `error` and those runs fail.
 - **Ingestion mapping** (`orchestrator/ingest_map.rs`): provider item ids become

@@ -3,7 +3,7 @@ name = "kiln-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "GPUI desktop app (bin `kiln`); embeds the server."
+description = "GPUI desktop app (bin `kiln`); starts `kiln-server` and uses it."
 
 [[bin]]
 name = "kiln"
@@ -13,6 +13,7 @@ path = "src/main.rs"
 iana-time-zone.workspace = true
 regex.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+kiln-build = { path = "../kiln-build" }
 kiln-protocol = { path = "../kiln-protocol" }
 kiln-domain = { path = "../kiln-domain" }
 kiln-search = { path = "../kiln-search" }
@@ -55,7 +56,9 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData"] }
 
 [dev-dependencies]
+libc.workspace = true
 tempfile.workspace = true
+rusqlite.workspace = true
 jsonschema.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }

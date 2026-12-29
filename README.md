@@ -18,8 +18,47 @@ Antigravity starts off until you switch it on. T3 clients connected to Kiln can 
 ## Running the app
 
 ```sh
-cargo run -p kiln-app --bin kiln
+cargo build -p kiln-app -p kiln-server && target/debug/kiln
 ```
+
+The app starts its server, the `kiln-server` beside it, as a process of its own. The server goes on
+working when the app quits or crashes, and the next start of the app finds it; so build both
+programs. Stop it with *Quit and Stop Server*, in Settings → Server, or with `kiln-server stop`; until
+then it lasts, at most until the computer restarts. Logging out may not stop it (untested on macOS),
+and `kiln-server stop` does. On Linux, logging out stops a server whose app was started from GNOME's
+launcher, as systemd ends that app's scope with the session. For one started from a terminal it
+depends on systemd's `KillUserProcesses` and on lingering (`loginctl enable-linger`).
+The first time you quit, the app says that the server goes on. `--stop-server-on-quit`, implied by `KILN_EXIT_AFTER`, has the app stop a server that it
+started, however the app ends. Use it for development, with a home and port of your own:
+
+```sh
+KILN_HOME=$(mktemp -d) KILN_PORT=0 target/debug/kiln --stop-server-on-quit
+```
+
+The server reads your login shell's environment each time it starts; a running one doesn't notice
+changes, so restart it after installing a CLI somewhere new. It logs to `~/.kiln/logs/server.log` (the
+previous one's in `server.previous.log`). Settings switches its network access and built-in
+Tailscale as it runs, for a server that an app started. `--remote-access` and `--local-only` reach a
+running one too: they aren't saved, and last until it stops or the setting is changed. For a
+`kiln-server` you started yourself the switches are off and the flags are ignored, with a notice in
+Settings. `--no-embedded-server` starts and uses no server here, only remote environments.
+
+Settings → Server shows that server's state, version, build, uptime and process ID, with Restart,
+Stop and Open log. A restart keeps the port and the paired devices. It asks first when it would cut work off:
+turns, what agents left running in the background, open CLIs of Terminal threads, commands in
+terminals, Git actions, setup and settle scripts, updates of the agents' CLIs and requests for access
+to other machines. Watched pull requests are saved and go on with the next server.
+If the server crashes while the app is open, the sidebar says so and offers to restart it. A server
+you started yourself is shown too, but the app doesn't stop or restart it.
+
+After an update the app can find a server of an older build still running. The sidebar and Settings →
+Server then say so, name what a restart would cut off and offer *Restart now*, which starts the app's
+own server instead. They also say when the app is the older one. `kiln --version` and
+`kiln-server --version` print the build: version, git commit and build time.
+
+Versions before this ran the server inside the app. Updating from one keeps threads, settings, the
+port and paired devices. If the old app is still open, the new one uses its server and says so; quit
+the old app and choose *Start server* to move to a server of its own.
 
 State lives in `~/.kiln` (or `$KILN_HOME`). A `~/.t3r` folder from before the rename is moved there
 on first start and a `~/.t3r` symlink left behind. The old `T3R_*` variables still work, with a
@@ -59,8 +98,16 @@ scripts/bundle-macos.sh --install  # …and copies it to /Applications
 
 Then launch Kiln from the Dock, Spotlight or Finder. To update, quit Kiln, pull, and run
 `scripts/bundle-macos.sh --install` again: it rebuilds and replaces `/Applications/Kiln.app`.
-`--install-dir DIR` installs somewhere else; `--skip-build` reuses `target/release/kiln`. The bundle
+`--install-dir DIR` installs somewhere else; `--skip-build` reuses the release binaries. The bundle
 is signed ad hoc, not notarised, so it is meant for the Mac it was built on.
+
+`Kiln.app` holds two programs: `kiln`, the app, and `kiln-server`, which the app starts as its server.
+From inside the bundle the server has the access to
+Documents, Desktop and other folders that you gave Kiln, also while the app is closed. Replacing the
+bundle doesn't disturb a server that runs from it; that one stays the old version until it is
+stopped. macOS takes each ad-hoc-signed build for a new app, so after an update it asks for those
+folders again, sometimes while only the server is running. `scripts/check-macos-bundle.sh` checks the
+bundle, the server in it included.
 
 An app started from Finder, the Dock or a Linux launcher gets a minimal `PATH`. Like T3 Code, Kiln
 (and `kiln-server`) asks your login shell at startup (`$SHELL -ilc`, 5 s, one 20 s retry, then
@@ -75,11 +122,11 @@ isn't a terminal it logs to `~/.kiln/logs/kiln.log` too (the previous run's in `
 ```sh
 scripts/package-linux.sh             # release build → target/release/packages/kiln_<v>_<arch>.deb
                                      #                 and Kiln-<v>-<arch>.AppImage
-scripts/check-linux-package.sh       # inspects them (control fields, desktop entry, icons, libraries)
+scripts/check-linux-package.sh       # inspects them (control fields, desktop entry, icons, libraries, the server)
 sudo apt install ./target/release/packages/kiln_*.deb
 ```
 
-Both packages hold `kiln` (the desktop app, with the server built in) and `kiln-server`, plus
+Both packages hold `kiln` (the desktop app) and `kiln-server`, which the app starts as its server, plus
 `kiln.desktop` (category Development, `StartupWMClass=kiln`, the app id the window carries), the
 hicolor icons (16–512 px and scalable) and AppStream metainfo (`dev.kiln.Kiln`). libghostty-vt is
 linked statically, so nothing else ships. The .deb installs under `/usr`; its `Depends` come from
@@ -89,6 +136,10 @@ the Wayland client library); Mesa's EGL and Vulkan drivers are recommended. The 
 is enough, and expects the same libraries on the host. Both need the glibc of the machine that
 built them or newer (`libc6 (>= …)` in the .deb): build on the oldest distribution you target. CI
 builds them on Ubuntu 22.04, so its packages run with glibc 2.35 or newer (Ubuntu 22.04, Debian 12).
+
+An AppImage's files are there only while the app runs, so its app starts the server from a copy in
+`~/.kiln/server-copies`. Starting a server deletes the copies of other versions, except one that a
+server still runs from. The .deb's app starts the installed `/usr/bin/kiln-server`.
 
 `--deb`, `--appimage` and `--skip-build` (reuse the release binaries) narrow it down;
 `CARGO_TARGET_DIR` is respected. Building needs `dpkg-dev`, `squashfs-tools`, and `curl` once to
@@ -107,7 +158,7 @@ shadows the package's entry and launches the build it was written from.
 | --- | --- | --- | --- |
 | Linux | `ubuntu-24.04` | `cargo test --workspace --no-fail-fast` | |
 | Linux packages | `ubuntu:22.04` container, x86_64 | `scripts/package-linux.sh`, `scripts/check-linux-package.sh`, and `kiln-git`'s tests against that release's git | the `.deb` and AppImage |
-| macOS | `macos-26`, arm64 | the same tests, then `scripts/bundle-macos.sh` | `Kiln.app`, signed ad hoc, zipped |
+| macOS | `macos-26`, arm64 | the same tests, then `scripts/bundle-macos.sh`, `scripts/check-macos-bundle.sh` | `Kiln.app`, signed ad hoc, zipped |
 
 Artifacts are on the run's page for 7 days. The container sets the oldest distribution the packages
 run on (glibc 2.35, git 2.34). The runners have no provider CLIs or logins: tests that need them are
@@ -124,7 +175,17 @@ cargo run -p kiln-server --bin kiln-server -- auth pairing create   # QR + pairi
 Scan the QR code with the T3 Code mobile app (or enter the host and token by hand). The default port
 is **3774**, so a real T3 Code install on 3773 is unaffected. `--base-url http://<host>:<port>`
 overrides the address put in the link (e.g. a Tailscale name). Home directory contents:
-`environment-id`, `auth.sqlite` (pairing codes, sessions, signing key), `server-runtime.json`.
+`environment-id`, `auth.sqlite` (pairing codes, sessions, signing key), `server-runtime.json`,
+`server.lock`, `control.sock`, and `server-copies` with an AppImage.
+
+A home has one server. While it runs it holds a lock on `server.lock`; a second `kiln-server serve`
+is refused with the first one's process ID and port, and the app uses the running server, whatever
+port it is on. The lock ends with the process, so there is nothing to clean up after a crash.
+
+`kiln-server stop` stops the home's server as SIGTERM does and waits until it has stopped (30 s, or
+`--timeout <seconds>`). The command uses
+`control.sock`, a Unix socket that only your account can open. Paired devices can't reach it, but
+whatever runs as you can, such as an agent without a sandbox.
 
 ### Built-in Tailscale
 
@@ -149,8 +210,8 @@ outside; pairing still gates every client. While the device serves, `auth pairin
 `https://…ts.net` address in the link. In the app: Settings → Sharing & access → *Built-in
 Tailscale*.
 
-It is a cargo feature because Tailscale's tsnet is Go: build with `--features tailscale`
-(`kiln-server`) or `--features kiln-app/tailscale` (the app), which needs Go 1.27.4 or newer on
+It is a cargo feature because Tailscale's tsnet is Go: build `kiln-server`, which the
+app starts too, with `--features kiln-server/tailscale`. That needs Go 1.27.4 or newer on
 `PATH` or `KILN_GO`. The packaging scripts turn it on when Go is found. The embedded node uploads
 no logs to Tailscale (`ts_omit_logtail`); `KILN_TAILSCALE_VERBOSE=1` prints its log to stderr.
 `cargo run -p kiln-tailnet --features tailscale --example hello -- <dir>` tries the node alone.

@@ -889,6 +889,8 @@ async fn request(
             "The other machine runs an older Kiln: it can only grant \"Agents here can use it\". Ask for that, or add it with a pairing code.".into(),
         )
     })?;
+    let waiting = state.orchestrator.inner.work_gate.access_request();
+    let waiting = waiting.ok_or_else(|| fail("refused", crate::work::CLOSED.into()))?;
     let response = http
         .post(format!("{url}{ACCESS_REQUEST_ROUTE}"))
         .timeout(Duration::from_secs(10))
@@ -952,6 +954,7 @@ async fn request(
     let id = request_id.clone();
     let follow = requests.clone();
     tokio::spawn(async move {
+        let _waiting = waiting;
         let deadline = Instant::now() + follow.ttl + Duration::from_secs(30);
         loop {
             tokio::time::sleep(POLL_EVERY.min(follow.ttl / 4)).await;

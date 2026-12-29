@@ -1177,7 +1177,11 @@ impl Backend for DemoBackend {
             | Command::ReconnectEnvironment { .. }
             | Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
+            | Command::AskServerWork
+            | Command::StopServer { .. }
             | Command::SetBuiltInTailscale { .. }
+            | Command::ControlServer { .. }
+            | Command::RestartServerWhenIdle(_)
             | Command::SetTailscaleHostname { .. }
             | Command::CreatePairingLink { .. }
             | Command::RevokeDevice { .. }

@@ -344,6 +344,8 @@ impl Orchestrator {
 
     /// A new project in its own folder under the new-projects root, scaffolded as a repository.
     pub async fn create_named_project(&self, name: &str) -> Result<NamedProject, String> {
+        let git_action = self.inner.work_gate.git_action();
+        let _git_action = git_action.ok_or(crate::work::CLOSED)?;
         let folder_failed = "Failed to create the project folder.".to_owned();
         let root = self.new_projects_root();
         tokio::fs::create_dir_all(&root)

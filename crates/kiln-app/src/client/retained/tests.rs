@@ -51,7 +51,9 @@ fn sample(kind: Kind, environment: &str, value: u16) -> Update {
     let on = value % 2 == 1;
     match kind {
         Kind::NetworkAccess => Update::NetworkAccessChanged(Box::new(NetworkAccess {
-            hosting: network::Hosting::Embedded,
+            hosting: network::Hosting::Attached,
+            started_by_app: false,
+            stops_on_quit: false,
             port: value,
             remote_access: false,
             switching: false,
@@ -61,6 +63,7 @@ fn sample(kind: Kind, environment: &str, value: u16) -> Update {
             pending: Vec::new(),
             devices_error: None,
             tailscale: None,
+            server: Default::default(),
         })),
         Kind::LinkedEnvironments => Update::LinkedEnvironmentsSetting(on),
         Kind::LimitRecovery => Update::LimitRecoverySettings(LimitRecoverySettings {

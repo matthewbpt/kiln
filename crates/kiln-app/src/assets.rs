@@ -66,6 +66,7 @@ icon_assets!(
         MessagesSquare,
         CalendarClock,
         Server,
+        ServerCog,
         ShieldCheck,
         FlaskConical,
         Archive,
