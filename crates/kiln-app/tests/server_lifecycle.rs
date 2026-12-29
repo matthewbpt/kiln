@@ -24,7 +24,7 @@ use kiln_client::terminal::{LaunchOptions as Shell, TerminalRef};
 use kiln_server::auth::{PairingOptions, issue_pairing_credential};
 use kiln_server::control::{CONTROL_SOCKET, Reply, Work};
 use kiln_server::{App, ServerOptions, detached, home_lock, runtime_state};
-use separate::{StopsServer, status_where, within, without_providers};
+use separate::{StopsServer, pause, status_where, within, without_providers};
 
 /// No provider: this is about the server alone. Its login shell is a plain `/bin/sh` with the
 /// home's own profile.
@@ -843,21 +843,12 @@ async fn a_restart_when_idle_is_not_carried_over_to_another_server() {
     assert!(!host.status().server.waits_for_idle);
 }
 
-/// Pauses the server, and lets it go on when dropped.
+/// Lets a paused server go on when dropped.
 struct Paused(i32);
-
-impl Paused {
-    fn new(status: &HostStatus) -> Paused {
-        let server = pid(status) as i32;
-        // SAFETY: a plain syscall, on a server this test started.
-        unsafe { libc::kill(server, libc::SIGSTOP) };
-        Paused(server)
-    }
-}
 
 impl Drop for Paused {
     fn drop(&mut self) {
-        // SAFETY: as above.
+        // SAFETY: a plain syscall, on a server this test started.
         unsafe { libc::kill(self.0, libc::SIGCONT) };
     }
 }
@@ -876,10 +867,18 @@ async fn a_cancelled_restart_either_does_not_happen_or_is_said_to_have_begun() {
             false => None,
         };
         let old = pid(&host.status());
-        let paused = Paused::new(&host.status());
+        // Paused only then, so that the app doesn't wait for the answer to something else.
+        let (asked, mut question) = tokio::sync::mpsc::unbounded_channel();
+        let between = Between::new(home.path(), move |request| {
+            if request == "stopIfIdle" && !asked.is_closed() {
+                pause(old as i32);
+                let _ = asked.send(Paused(old as i32));
+            }
+            None
+        });
         host.restart_when_idle(true).await.unwrap();
-        // Long enough for the app to have asked.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let paused = within("the question", question.recv()).await.unwrap();
+        question.close();
 
         let (cancelled, ()) = tokio::join!(host.restart_when_idle(false), async {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -898,8 +897,11 @@ async fn a_cancelled_restart_either_does_not_happen_or_is_said_to_have_begun() {
                 let error = cancelled.unwrap_err();
                 assert!(error.contains("already begun"), "{error}");
                 status_where(&host, "the restart", replaced(old)).await;
+                // The new server has a socket of its own in its place.
+                std::fs::remove_file(home.path().join("s")).unwrap();
             }
         }
+        drop(between);
     }
 }
 
