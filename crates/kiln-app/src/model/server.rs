@@ -174,12 +174,10 @@ impl NetworkAccess {
 
     /// That devices other than this computer can reach the server, also once this app has quit.
     pub fn stays_reachable(&self) -> Option<&'static str> {
-        let tailscale = self.tailscale.as_ref().is_some_and(|tailscale| {
-            !matches!(
-                tailscale.state,
-                TailnetState::Off | TailnetState::Failed { .. }
-            )
-        });
+        let tailscale = self
+            .tailscale
+            .as_ref()
+            .is_some_and(|tailscale| matches!(tailscale.state, TailnetState::Serving { .. }));
         match (self.remote_access, tailscale) {
             (false, false) => None,
             (true, false) => {
@@ -253,6 +251,34 @@ pub fn describe_work(work: &Work) -> String {
     }
     if work.git_actions > 0 {
         parts.push(plural(work.git_actions, "Git action", "Git actions"));
+    }
+    if work.background_tasks > 0 {
+        parts.push(plural(
+            work.background_tasks,
+            "background command or monitor of an agent",
+            "background commands or monitors of agents",
+        ));
+    }
+    if work.scripts > 0 {
+        parts.push(plural(
+            work.scripts,
+            "script of a project",
+            "scripts of projects",
+        ));
+    }
+    if work.provider_updates > 0 {
+        parts.push(plural(
+            work.provider_updates,
+            "update of an agent's CLI",
+            "updates of agents' CLIs",
+        ));
+    }
+    if work.access_requests > 0 {
+        parts.push(plural(
+            work.access_requests,
+            "request for access to another machine",
+            "requests for access to other machines",
+        ));
     }
     if work.starting {
         parts.push("a thread that is still starting".to_owned());
@@ -382,6 +408,26 @@ mod tests {
                     ..Work::default()
                 },
                 "A restart cuts off 1 turn and 1 Git action.",
+            ),
+            (
+                Work {
+                    background_tasks: 1,
+                    scripts: 1,
+                    ..Work::default()
+                },
+                "A restart cuts off 1 background command or monitor of an agent and 1 script of a \
+                 project.",
+            ),
+            (
+                Work {
+                    background_tasks: 2,
+                    scripts: 2,
+                    provider_updates: 1,
+                    access_requests: 1,
+                    ..Work::default()
+                },
+                "A restart cuts off 2 background commands or monitors of agents, 2 scripts of \
+                 projects, 1 update of an agent's CLI and 1 request for access to another machine.",
             ),
         ] {
             let text = cutting_off(CutsOff::Work(work));

@@ -149,17 +149,27 @@ impl Workspace {
             return;
         }
         if work.as_ref().is_some_and(Work::is_empty) {
-            self.stop_server_and_quit();
+            self.stop_server_and_quit(false);
         } else {
             dialog.step = Step::CutsOff(work);
         }
     }
 
-    /// The dialog is open: it says how that goes.
-    fn stop_server_and_quit(&mut self) {
+    /// Work has started since the server said that nothing runs, so it goes on.
+    pub(super) fn server_stop_cuts_off(&mut self, work: Option<Work>) {
+        if let Some(dialog) = &mut self.quit_dialog
+            && matches!(dialog.step, Step::Stopping)
+        {
+            dialog.step = Step::CutsOff(work);
+        }
+    }
+
+    /// The dialog is open: it says how that goes. `confirmed`: the user has agreed to what that
+    /// cuts off.
+    fn stop_server_and_quit(&mut self, confirmed: bool) {
         if let Some(dialog) = &mut self.quit_dialog {
             dialog.step = Step::Stopping;
-            self.backend.execute(Command::StopServer);
+            self.backend.execute(Command::StopServer { confirmed });
         }
     }
 
@@ -241,7 +251,7 @@ impl Workspace {
                         step: Step::CutsOff(_),
                         ..
                     }) => {
-                        this.stop_server_and_quit();
+                        this.stop_server_and_quit(true);
                         cx.notify();
                     }
                     _ => {

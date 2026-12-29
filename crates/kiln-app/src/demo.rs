@@ -1178,7 +1178,7 @@ impl Backend for DemoBackend {
             | Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
             | Command::AskServerWork
-            | Command::StopServer
+            | Command::StopServer { .. }
             | Command::SetBuiltInTailscale { .. }
             | Command::ControlServer { .. }
             | Command::RestartServerWhenIdle(_)

@@ -697,6 +697,10 @@ impl Workspace {
                 self.server_work(work);
                 return;
             }
+            Update::ServerStopCutsOff(work) => {
+                self.server_stop_cuts_off(work);
+                return;
+            }
             Update::ServerStopped(result) => {
                 self.quit_now |= self.server_stopped(result);
                 return;

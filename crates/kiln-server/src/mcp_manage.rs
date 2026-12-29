@@ -325,7 +325,9 @@ impl OrchestratorApi {
     /// Settles `thread_id` once its turn is over, unless that turn failed or work is queued.
     fn settle_after_turn(&self, thread_id: ThreadId) {
         let orchestrator = self.orchestrator.clone();
+        let settling = orchestrator.inner.work_gate.follow_up();
         tokio::spawn(async move {
+            let _settling = settling;
             for _ in 0..1200 {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 let Ok(Some(projection)) = orchestrator.projection(&thread_id).await else {

@@ -13,7 +13,7 @@ use kiln_protocol::auth::{
 use kiln_server::control::Work;
 
 use super::{ClientBackend, Shared};
-use crate::host::{HostStatus, ServerControl};
+use crate::host::{HostStatus, ServerControl, Unasked};
 use crate::model::network::{
     Address, AddressKind, BuiltInTailscale, NetworkAccess, PairedDevice, PendingPairing,
     ServerAction, TailnetState,
@@ -130,8 +130,16 @@ impl ClientBackend {
                             return;
                         }
                     }
-                    if let Err(message) = host.perform(action).await {
-                        shared.broadcast(Update::ActionFailed { message });
+                    let result = match confirmed {
+                        true => host.perform(action).await.map(|()| Unasked::Done),
+                        false => host.perform_unasked(action).await,
+                    };
+                    match result {
+                        Ok(Unasked::Done) => {}
+                        Ok(Unasked::CutsOff(work)) => {
+                            shared.broadcast(Update::ConfirmServerAction { action, work });
+                        }
+                        Err(message) => shared.broadcast(Update::ActionFailed { message }),
                     }
                 }
                 Command::RestartServerWhenIdle(wait) => {
@@ -142,9 +150,16 @@ impl ClientBackend {
                 Command::AskServerWork => {
                     shared.broadcast(Update::ServerWork(host.work().await.ok()));
                 }
-                Command::StopServer => {
-                    let result = host.stop_server().await;
-                    shared.broadcast(Update::ServerStopped(result));
+                Command::StopServer { confirmed } => {
+                    let result = match confirmed {
+                        true => host.stop_server().await.map(|()| Unasked::Done),
+                        false => host.stop_server_unasked().await,
+                    };
+                    shared.broadcast(match result {
+                        Ok(Unasked::Done) => Update::ServerStopped(Ok(())),
+                        Ok(Unasked::CutsOff(work)) => Update::ServerStopCutsOff(work),
+                        Err(reason) => Update::ServerStopped(Err(reason)),
+                    });
                 }
                 Command::SetBuiltInTailscale { enabled } => {
                     if let Err(message) = host.set_tailscale(enabled).await {

@@ -5,6 +5,8 @@ mod support;
 
 use std::time::Duration;
 
+use kiln_providers::background::{BackgroundKind, BackgroundTask};
+use kiln_providers::events::{ProviderEvent, TurnStatus};
 use kiln_server::control::{self, Reply, Request, Work};
 use serde_json::{Value, json};
 use support::fake_provider::*;
@@ -120,6 +122,56 @@ async fn a_command_that_was_only_just_entered_prevents_the_stop() {
     tokio::time::timeout(Duration::from_secs(20), shown)
         .await
         .expect("the command");
+}
+
+/// Claude says that its background work has ended, and then starts a turn for it.
+#[tokio::test]
+async fn an_agent_whose_background_work_has_just_ended_has_time_to_wake() {
+    let fake = FakeProvider::new();
+    let harness = server(&fake, true).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    fake.script(|ctx| {
+        let roster = |tasks| Step::Emit(ProviderEvent::BackgroundTasksUpdated { tasks });
+        let command = BackgroundTask {
+            task_id: "shell-1".into(),
+            kind: BackgroundKind::Command,
+            description: None,
+            tool_use_id: None,
+            awaited: false,
+        };
+        vec![
+            turn_running(ctx),
+            roster(vec![command]),
+            support::fake_provider::terminal(ctx, TurnStatus::Completed),
+            Step::Gate("command".into()),
+            roster(Vec::new()),
+        ]
+    });
+    rpc.ok("orchestration.launchThread", launch("c-1", "go"))
+        .await;
+    let ended = async {
+        while !matches!(ask(&harness).await, Reply::Busy { work } if work.background_tasks == 1 && work.turns == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), ended)
+        .await
+        .expect("the turn ends");
+
+    let since = std::time::Instant::now();
+    fake.release("command");
+    let stops = async {
+        while ask(&harness).await != stopping() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), stops)
+        .await
+        .expect("it stops, as no turn came");
+    assert!(since.elapsed() > Duration::from_secs(1), "{since:?}");
 }
 
 #[tokio::test]

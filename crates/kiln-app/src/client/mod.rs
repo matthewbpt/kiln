@@ -2543,7 +2543,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::RefreshNetworkAccess
         | Command::SetRemoteAccess { .. }
         | Command::AskServerWork
-        | Command::StopServer
+        | Command::StopServer { .. }
         | Command::SetBuiltInTailscale { .. }
         | Command::ControlServer { .. }
         | Command::RestartServerWhenIdle(_)
@@ -2891,7 +2891,7 @@ impl Backend for ClientBackend {
             command @ (Command::RefreshNetworkAccess
             | Command::SetRemoteAccess { .. }
             | Command::AskServerWork
-            | Command::StopServer
+            | Command::StopServer { .. }
             | Command::SetBuiltInTailscale { .. }
             | Command::ControlServer { .. }
             | Command::RestartServerWhenIdle(_)

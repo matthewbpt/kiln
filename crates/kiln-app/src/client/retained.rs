@@ -392,6 +392,7 @@ fn classify(update: &Update) -> Class<'_> {
         | Update::PairingLinkCreated(_)
         | Update::ConfirmServerAction { .. }
         | Update::ServerWork(_)
+        | Update::ServerStopCutsOff(_)
         | Update::ServerStopped(_)
         | Update::MachinesDiscovered(_)
         | Update::LinkEnvironmentFinished { .. }

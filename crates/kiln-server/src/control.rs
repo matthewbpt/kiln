@@ -6,6 +6,7 @@
 //! One JSON [`Request`] per line, answered with one JSON [`Reply`] per line, in order. Only
 //! [`Request::WatchNetwork`] has more answers, until the connection closes.
 
+use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -41,7 +42,9 @@ pub enum Request {
     /// What stopping now would cut off.
     Work,
     /// Stop if that cuts nothing off, and otherwise go on: answered with [`Reply::Busy`]. No work
-    /// starts between the look and the stop. `pid` is as for an app's [`Request::Stop`].
+    /// starts between the look and the stop. `pid` is as for an app's [`Request::Stop`]. Dropped if
+    /// the client has closed the connection by the time of the look: whoever gave up on a server
+    /// that hung was told that it goes on.
     StopIfIdle { pid: u32 },
 }
 
@@ -82,6 +85,15 @@ pub struct Work {
     /// Git actions that run: whatever a client or an agent has asked to change a repository or its
     /// worktrees.
     pub git_actions: usize,
+    /// Commands, monitors and the like that agents have left running in the background.
+    pub background_tasks: usize,
+    /// Setup scripts that run beside their agent, and settle scripts, also those that wait for
+    /// their turn.
+    pub scripts: usize,
+    /// Updates of the agents' CLIs.
+    pub provider_updates: usize,
+    /// Requests for access to other machines that wait for an answer there.
+    pub access_requests: usize,
     /// A thread is on its way that the rest doesn't show yet, such as one whose worktree is being
     /// set up.
     pub starting: bool,
@@ -102,6 +114,8 @@ impl Work {
     }
 }
 
+/// Whether the client still waits for its answer.
+type Asking = Box<dyn Fn() -> bool + Send>;
 type Ask<T> = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<T>> + Send + Sync>;
 
 /// How the socket finds out about work.
@@ -110,7 +124,8 @@ pub(crate) struct AskWork {
     /// For [`Request::Work`].
     pub current: Ask<Work>,
     /// For [`Request::StopIfIdle`]: keeps work from starting and says `None`, or says what runs.
-    pub close_if_idle: Ask<Option<Work>>,
+    pub close_if_idle:
+        Arc<dyn Fn(Asking) -> BoxFuture<'static, anyhow::Result<Option<Work>>> + Send + Sync>,
 }
 
 /// Tells whoever runs the server that it was asked to stop over the socket.
@@ -305,12 +320,15 @@ async fn answer(
                 Err(error) => cannot_tell(&error),
             },
             Ok(Request::StopIfIdle { .. }) => match ready(&mut network).await {
-                Ok(_) => match (work.close_if_idle)().await {
-                    Ok(None) => Reply::Stopping {
-                        pid: std::process::id(),
+                Ok(_) => match asking(lines.get_ref().get_ref().as_ref()) {
+                    Ok(asking) => match (work.close_if_idle)(asking).await {
+                        Ok(None) => Reply::Stopping {
+                            pid: std::process::id(),
+                        },
+                        Ok(Some(work)) => Reply::Busy { work },
+                        Err(error) => cannot_tell(&error),
                     },
-                    Ok(Some(work)) => Reply::Busy { work },
-                    Err(error) => cannot_tell(&error),
+                    Err(error) => cannot_tell(&error.into()),
                 },
                 Err(refused) => refused,
             },
@@ -328,6 +346,26 @@ async fn answer(
             return;
         }
     }
+}
+
+/// Asks the socket itself, as the runtime may not have heard of the end yet.
+fn asking(client: &UnixStream) -> std::io::Result<Asking> {
+    let client = client.as_fd().try_clone_to_owned()?;
+    Ok(Box::new(move || {
+        let mut next = 0u8;
+        // SAFETY: reads at most one byte into `next`, from a socket that `client` keeps open.
+        let read = unsafe {
+            libc::recv(
+                client.as_raw_fd(),
+                (&raw mut next).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        // Zero is the end of what the client sends.
+        read > 0
+            || read < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+    }))
 }
 
 fn not_the_apps() -> Reply {
@@ -421,7 +459,7 @@ mod tests {
         let (stop, asked) = watch::channel(false);
         let work = AskWork {
             current: Arc::new(|| Box::pin(async { Ok(Work::default()) })),
-            close_if_idle: Arc::new(|| Box::pin(async { Ok(None) })),
+            close_if_idle: Arc::new(|_| Box::pin(async { Ok(None) })),
         };
         let network = watch::channel(None).1;
         tokio::spawn(answer(server, owner, true, stop, work, network));

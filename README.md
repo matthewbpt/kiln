@@ -42,7 +42,10 @@ running one too: they aren't saved, and last until it stops or the setting is ch
 Settings. `--no-embedded-server` starts and uses no server here, only remote environments.
 
 Settings → Server shows that server's state, version, build, uptime and process ID, with Restart,
-Stop and Open log. A restart keeps the port and the paired devices. It asks first when it would cut work off.
+Stop and Open log. A restart keeps the port and the paired devices. It asks first when it would cut work off:
+turns, what agents left running in the background, open CLIs of Terminal threads, commands in
+terminals, Git actions, setup and settle scripts, updates of the agents' CLIs and requests for access
+to other machines. Watched pull requests are saved and go on with the next server.
 If the server crashes while the app is open, the sidebar says so and offers to restart it. A server
 you started yourself is shown too, but the app doesn't stop or restart it.
 

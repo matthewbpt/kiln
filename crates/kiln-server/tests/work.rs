@@ -4,6 +4,7 @@ mod support;
 
 use std::time::Duration;
 
+use kiln_providers::background::{BackgroundKind, BackgroundTask};
 use kiln_providers::events::{ItemStatus, NativeSubagent, ProviderEvent, TurnStatus};
 use kiln_server::control::{self, Reply, Request, Work};
 use serde_json::json;
@@ -124,6 +125,131 @@ async fn a_subagent_that_goes_on_after_its_parents_turn_is_work() {
     assert_eq!(work(&harness).await, going_on);
 
     fake.release("subagent");
+    becomes(&harness, Work::default()).await;
+}
+
+fn background_task(kind: BackgroundKind, id: &str) -> BackgroundTask {
+    BackgroundTask {
+        task_id: id.into(),
+        kind,
+        description: None,
+        tool_use_id: None,
+        awaited: false,
+    }
+}
+
+/// A turn that ends while its session goes on with `tasks`, until the gate "tasks" is released.
+fn leaves_running(ctx: &TurnCtx, tasks: &[BackgroundTask]) -> Vec<Step> {
+    let roster =
+        |tasks: Vec<BackgroundTask>| Step::Emit(ProviderEvent::BackgroundTasksUpdated { tasks });
+    vec![
+        turn_running(ctx),
+        roster(tasks.to_vec()),
+        terminal(ctx, TurnStatus::Completed),
+        Step::Gate("tasks".into()),
+        roster(Vec::new()),
+    ]
+}
+
+/// A build and a monitor, say: they end with the server, and nobody wakes the agent then.
+#[tokio::test]
+async fn what_an_agent_left_running_in_the_background_is_work_until_it_ends() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    fake.script(|ctx| {
+        let command = background_task(BackgroundKind::Command, "shell-1");
+        let monitor = background_task(BackgroundKind::Monitor, "monitor-1");
+        leaves_running(ctx, &[command, monitor])
+    });
+    rpc.ok("orchestration.launchThread", launch("c-1", "go"))
+        .await;
+
+    let left_running = Work {
+        background_tasks: 2,
+        ..Work::default()
+    };
+    becomes(&harness, left_running).await;
+
+    fake.release("tasks");
+    becomes(&harness, Work::default()).await;
+}
+
+/// It is saved, and goes on with the next server.
+#[tokio::test]
+async fn a_watched_pull_request_is_no_work() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    fake.script(|ctx| {
+        let command = background_task(BackgroundKind::Command, "shell-1");
+        leaves_running(ctx, &[command])
+    });
+    let launched = rpc
+        .ok("orchestration.launchThread", launch("c-1", "go"))
+        .await;
+    let thread = launched["threadId"].as_str().unwrap();
+    let left_running = Work {
+        background_tasks: 1,
+        ..Work::default()
+    };
+    becomes(&harness, left_running.clone()).await;
+
+    let watch = json!({
+        "type": "thread.pull-request.watch", "commandId": "watch", "threadId": thread,
+        "host": "github.com", "repository": "acme/app", "number": 7, "watching": true,
+        "link": {"url": "https://github.com/acme/app/pull/7", "source": "agent"},
+    });
+    rpc.ok("orchestration.dispatchCommand", watch).await;
+    let shells = harness.server.orchestrator().store().shell_snapshot();
+    let shells = shells.unwrap().threads;
+    let shell = shells.iter().find(|shell| shell.id.as_str() == thread);
+    let listed = shell.unwrap().pending_background_tasks.clone();
+    assert_eq!(listed.map(|tasks| tasks.len()), Some(2));
+    assert_eq!(work(&harness).await, left_running);
+}
+
+/// The store still lists it then.
+#[tokio::test]
+async fn background_work_of_a_session_that_is_gone_is_no_work() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    project(&mut rpc, repo.path()).await;
+    fake.script(|ctx| {
+        let subagent = NativeSubagent {
+            task_id: "agent-1".into(),
+            provider_turn_id: ctx.provider_turn_id.clone(),
+            owner_task_id: None,
+            title: Some("Long look".into()),
+            prompt: "Look for a long time".into(),
+            model: None,
+            status: ItemStatus::Running,
+            progress: None,
+            result: None,
+            ordinal: 1,
+        };
+        let command = background_task(BackgroundKind::Command, "shell-1");
+        let agent = background_task(BackgroundKind::Subagent, "agent-1");
+        let mut steps = leaves_running(ctx, &[command, agent]);
+        steps.insert(1, Step::Emit(ProviderEvent::SubagentUpdated { subagent }));
+        steps
+    });
+    rpc.ok("orchestration.launchThread", launch("c-1", "go"))
+        .await;
+    let left_running = Work {
+        turns: 1,
+        background_tasks: 1,
+        ..Work::default()
+    };
+    becomes(&harness, left_running).await;
+
+    fake.end_session(0);
     becomes(&harness, Work::default()).await;
 }
 
@@ -273,6 +399,103 @@ async fn a_launch_whose_worktree_is_being_set_up_is_work() {
         },
     )
     .await;
+}
+
+/// A script that says when it runs, and ends when it is let go on.
+struct Held {
+    dir: tempfile::TempDir,
+}
+
+impl Held {
+    fn new() -> Held {
+        Held {
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn command(&self) -> String {
+        format!(
+            "touch '{0}/reached'; until [ -e '{0}/go' ]; do sleep 0.02; done",
+            self.dir.path().display()
+        )
+    }
+
+    async fn reached(&self) {
+        let reached = async {
+            while !self.dir.path().join("reached").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), reached)
+            .await
+            .expect("the script runs");
+    }
+
+    fn go(&self) {
+        std::fs::write(self.dir.path().join("go"), "").unwrap();
+    }
+}
+
+async fn project_with_setup(rpc: &mut Rpc, repo: &std::path::Path, script: &Held, beside: bool) {
+    project(rpc, repo).await;
+    let update = json!({"type": "project.update", "commandId": "s", "projectId": "project-1",
+        "scripts": [{"id": "setup", "name": "Setup", "command": script.command(), "icon": "play",
+                     "runOnWorktreeCreate": true, "async": beside}]});
+    rpc.ok("projects.mutate", update).await;
+}
+
+fn launch_in_a_worktree() -> serde_json::Value {
+    let mut input = launch("c-1", "go");
+    input["workspaceStrategy"] = json!({"type": "worktree", "baseRef": "main"});
+    input
+}
+
+/// Interrupting the turn doesn't end the setup: Git and the project's script go on.
+#[tokio::test]
+async fn an_interrupted_threads_worktree_setup_is_work_until_it_is_over() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    let script = Held::new();
+    project_with_setup(&mut rpc, repo.path(), &script, false).await;
+    let launched = rpc
+        .ok("orchestration.launchThread", launch_in_a_worktree())
+        .await;
+    script.reached().await;
+
+    let interrupt = json!({"type": "run.interrupt", "commandId": "stop",
+        "threadId": launched["threadId"], "runId": launched["projection"]["runs"][0]["id"]});
+    rpc.ok("orchestration.dispatchCommand", interrupt).await;
+
+    let setup = Work {
+        starting: true,
+        ..Work::default()
+    };
+    assert_eq!(work(&harness).await, setup);
+    script.go();
+    becomes(&harness, Work::default()).await;
+}
+
+#[tokio::test]
+async fn a_setup_script_that_runs_beside_the_agent_is_work_until_it_ends() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake(&fake).await;
+    let repo = init_repo();
+    let mut rpc = harness.rpc().await;
+    let script = Held::new();
+    project_with_setup(&mut rpc, repo.path(), &script, true).await;
+    rpc.ok("orchestration.launchThread", launch_in_a_worktree())
+        .await;
+    script.reached().await;
+
+    let beside = Work {
+        scripts: 1,
+        ..Work::default()
+    };
+    becomes(&harness, beside).await;
+    script.go();
+    becomes(&harness, Work::default()).await;
 }
 
 /// Even at its prompt: text that was not sent would be lost.

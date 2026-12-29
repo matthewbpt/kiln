@@ -39,6 +39,10 @@ use crate::orchestrator::{EventMapper, Orchestrator, failure};
 use crate::terminal_turns::Outside;
 use crate::{terminal_threads, terminal_turns};
 
+/// How long a provider takes, at most, to start a turn for background work that has ended. The
+/// server doesn't stop by itself meanwhile.
+const WAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// What the runs of a provider that ended by itself fail with.
 const ENDED_MID_TURN: &str = "The provider session ended before the turn finished.";
 
@@ -1228,6 +1232,15 @@ async fn session_for(
                         windows,
                         &now.to_string(),
                     );
+                }
+                if let ProviderEvent::BackgroundTasksUpdated { tasks } = &event
+                    && tasks.is_empty()
+                {
+                    let waking = orchestrator.inner.work_gate.follow_up();
+                    tokio::spawn(async move {
+                        let _waking = waking;
+                        tokio::time::sleep(WAKE_WAIT).await;
+                    });
                 }
                 if is_dismissed_sign_in_notice(&event, &orchestrator.inner.home) {
                     continue;

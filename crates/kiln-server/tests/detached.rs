@@ -8,6 +8,7 @@ use std::os::fd::FromRawFd as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use kiln_server::control::{self, CONTROL_SOCKET, Reply, Request, Work};
 use kiln_server::detached::{self, DetachedServer, StartOptions};
 use kiln_server::home_lock;
 use kiln_server::runtime_state::{self, RuntimeState};
@@ -375,4 +376,36 @@ fn it_keeps_nothing_open_that_the_app_was_started_with() {
     std::thread::spawn(move || closed.send(read.read(&mut [0]).unwrap()));
     assert_eq!(seen.recv_timeout(DEADLINE), Ok(0));
     assert_eq!(server.exited(), None);
+}
+
+/// The app has given up on a server that hung, and told the user that it goes on.
+#[tokio::test]
+async fn a_request_to_stop_if_idle_is_dropped_when_its_client_has_gone_before_the_answer() {
+    use std::io::{BufRead as _, Write as _};
+    let home = tempfile::tempdir().unwrap();
+    let server = DetachedServer::start(&options(home.path())).unwrap();
+    listening(&server, home.path());
+    let pid = server.pid();
+    let mut client =
+        std::os::unix::net::UnixStream::connect(home.path().join(CONTROL_SOCKET)).unwrap();
+    // The server has the connection before it hangs.
+    writeln!(client, r#"{{"type":"work"}}"#).unwrap();
+    let mut answer = String::new();
+    let mut answers = std::io::BufReader::new(client.try_clone().unwrap());
+    answers.read_line(&mut answer).unwrap();
+    // SAFETY: plain syscalls, on a process this test started.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+
+    writeln!(client, r#"{{"type":"stopIfIdle","pid":{pid}}}"#).unwrap();
+    drop((client, answers));
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+
+    // It had the request before this one, and still takes work.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let work = control::request(home.path(), &Request::Work).await;
+    assert_eq!(work.unwrap(), Reply::Work(Work::default()));
+    assert_eq!(server.exited(), None);
+    // One that waits for its answer gets it.
+    let stopped = control::request(home.path(), &Request::StopIfIdle { pid }).await;
+    assert_eq!(stopped.unwrap(), Reply::Stopping { pid });
 }

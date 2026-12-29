@@ -45,6 +45,15 @@ enum Replacement {
     Gone,
 }
 
+/// What came of an action that the user was not asked about.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unasked {
+    Done,
+    /// The server goes on: a stop would cut this off. `None`: it did not say what, or can't
+    /// promise that it is nothing.
+    CutsOff(Option<Work>),
+}
+
 /// Why a server isn't restarted that the user chose that for.
 const REPLACED_MEANWHILE: &str = "The server has stopped or another server has taken its place, so \
      it won't be restarted.";
@@ -119,28 +128,9 @@ impl ServerControl {
     /// Does `action` to the server, and returns once it is done.
     /// Refused for the user's own server and while another is under way.
     pub async fn perform(&self, action: ServerAction) -> Result<(), String> {
-        let _one = match self.changing.try_lock() {
-            Ok(one) => one,
-            Err(_) if self.status().server.action.is_some() => {
-                return Err("The server is already being started or stopped.".to_owned());
-            }
-            // It is only being asked whether it is idle.
-            Err(_) => {
-                let pid = |status: HostStatus| status.server.process.map(|process| process.pid);
-                let before = pid(self.status());
-                let one = self.changing.lock().await;
-                if action == ServerAction::Restart && pid(self.status()) != before {
-                    return Ok(());
-                }
-                one
-            }
+        let Some(_one) = self.turn_for(action).await? else {
+            return Ok(());
         };
-        // Before the stop: afterwards there would be no server at all.
-        if action == ServerAction::Restart
-            && let Some(reason) = cant_restart(&self.home)
-        {
-            return Err(reason);
-        }
         let work = async {
             if action != ServerAction::Start {
                 self.stop_now(stop::PATIENCE).await?;
@@ -153,12 +143,98 @@ impl ServerControl {
         self.show_action(action, work).await
     }
 
-    /// Does `work`, with `action` in the status meanwhile. The caller holds [`Self::changing`].
-    pub(super) async fn show_action(
+    /// [`Self::perform`] without having asked the user, so only if that cuts nothing off.
+    pub async fn perform_unasked(&self, action: ServerAction) -> Result<Unasked, String> {
+        match self.turn_for(action).await? {
+            Some(_one) => self.do_unasked(action).await,
+            None => Ok(Unasked::Done),
+        }
+    }
+
+    /// The caller holds [`Self::changing`].
+    pub(super) async fn do_unasked(&self, action: ServerAction) -> Result<Unasked, String> {
+        let since = Instant::now();
+        let stops = loop {
+            if action == ServerAction::Start {
+                break None;
+            }
+            let Some(pid) = self.apps_server(stop::PATIENCE).await? else {
+                break None;
+            };
+            let request = Request::StopIfIdle { pid };
+            let asked = control::request(&self.home, &request);
+            // A server drops the request of an app that has given up on it.
+            match tokio::time::timeout(WORK_WAIT, asked).await {
+                Ok(Ok(Reply::Stopping { .. })) => break Some(pid),
+                Ok(Ok(Reply::Busy { work })) if !work.is_empty() => {
+                    return Ok(Unasked::CutsOff(Some(work)));
+                }
+                // A shell may be about to start a command, or another server has the home by now.
+                Ok(Ok(Reply::Busy { .. } | Reply::AnotherServer))
+                    if since.elapsed() < SETTLE_WAIT => {}
+                Ok(Err(_)) if self.is_gone(pid) && since.elapsed() < SETTLE_WAIT => {}
+                // One from before the request refuses it, and stops once the user agrees.
+                answer => {
+                    tracing::info!(?answer, "the server did not stop unasked");
+                    return Ok(Unasked::CutsOff(None));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        let work = async {
+            if let Some(pid) = stops {
+                stop::wait(&self.home, pid, stop::PATIENCE)
+                    .await
+                    .map_err(|error| format!("{error:#}"))?;
+            }
+            if action != ServerAction::Start {
+                self.has_stopped();
+            }
+            if action != ServerAction::Stop {
+                self.start_again(None).await?;
+            }
+            Ok(Unasked::Done)
+        };
+        self.show_action(action, work).await
+    }
+
+    /// Waits until nobody else changes the server, for as long as the guard lives. `None`: that has
+    /// done `action` already.
+    async fn turn_for(
         &self,
         action: ServerAction,
-        work: impl Future<Output = Result<(), String>>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, String> {
+        let one = match self.changing.try_lock() {
+            Ok(one) => one,
+            Err(_) if self.status().server.action.is_some() => {
+                return Err("The server is already being started or stopped.".to_owned());
+            }
+            // It is only being asked whether it is idle.
+            Err(_) => {
+                let pid = |status: HostStatus| status.server.process.map(|process| process.pid);
+                let before = pid(self.status());
+                let one = self.changing.lock().await;
+                if action == ServerAction::Restart && pid(self.status()) != before {
+                    return Ok(None);
+                }
+                one
+            }
+        };
+        // Before the stop: afterwards there would be no server at all.
+        if action == ServerAction::Restart
+            && let Some(reason) = cant_restart(&self.home)
+        {
+            return Err(reason);
+        }
+        Ok(Some(one))
+    }
+
+    /// Does `work`, with `action` in the status meanwhile. The caller holds [`Self::changing`].
+    pub(super) async fn show_action<T>(
+        &self,
+        action: ServerAction,
+        work: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
         self.status.send_modify(|status| {
             status.server.action = Some(action);
             status.server.waits_for_idle = false;

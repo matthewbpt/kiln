@@ -293,6 +293,9 @@ pub enum Update {
     },
     /// The answer to [`Command::AskServerWork`]. `None`: the server did not say, or not in time.
     ServerWork(Option<kiln_server::control::Work>),
+    /// The server goes on: a [`Command::StopServer`] would cut this work off (`None`: the server did
+    /// not say), so the user has to confirm it first.
+    ServerStopCutsOff(Option<kiln_server::control::Work>),
     /// The answer to [`Command::StopServer`]: it has stopped, or why it goes on.
     ServerStopped(Result<(), String>),
     /// The machines a [`Command::DiscoverMachines`] found.
@@ -909,8 +912,11 @@ pub enum Command {
     /// [`Update::ServerWork`], within seconds).
     AskServerWork,
     /// Stop this computer's server, which runs as a process of its own that an app started
-    /// (answered by [`Update::ServerStopped`]).
-    StopServer,
+    /// (answered by [`Update::ServerStopped`]). Without `confirmed`, a stop that would cut work off
+    /// is answered with [`Update::ServerStopCutsOff`] instead.
+    StopServer {
+        confirmed: bool,
+    },
     /// Look at the network addresses again (answered by [`Update::NetworkAccessChanged`]).
     RefreshNetworkAccess,
     /// Let devices on the network connect to this computer's server (or only this computer).
@@ -1724,7 +1730,7 @@ impl AppState {
             // The workspace asks.
             Update::ConfirmServerAction { .. } => {}
             // The window's quit dialog asked, and acts on it.
-            Update::ServerWork(_) | Update::ServerStopped(_) => {}
+            Update::ServerWork(_) | Update::ServerStopCutsOff(_) | Update::ServerStopped(_) => {}
             Update::MachinesDiscovered(machines) => {
                 self.available_machines = machines;
                 self.discovering = false;

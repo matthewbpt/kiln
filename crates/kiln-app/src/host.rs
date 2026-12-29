@@ -10,6 +10,7 @@
 //! socket ([`kiln_server::control`]), and the server saves the choices itself.
 
 mod lifecycle;
+pub use lifecycle::Unasked;
 
 use std::ffi::OsString;
 use std::net::SocketAddr;
@@ -380,20 +381,35 @@ impl ServerControl {
             .await
     }
 
+    /// [`Self::stop_server`] without having asked the user, so only if that cuts nothing off.
+    pub async fn stop_server_unasked(&self) -> Result<Unasked, String> {
+        let _one = self.changing.lock().await;
+        self.do_unasked(ServerAction::Stop).await
+    }
+
     /// The caller holds [`Self::changing`].
     async fn stop_now(&self, patience: Duration) -> Result<(), String> {
+        if let Some(pid) = self.apps_server(patience).await? {
+            stop::stop_the_apps(&self.home, pid, patience)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        }
+        self.has_stopped();
+        Ok(())
+    }
+
+    /// The process ID of the server that has the home now, once it says where it listens: not
+    /// always the one this app found at its start. `None`: none has it, as when one is stopping.
+    /// An error for one that no app started.
+    async fn apps_server(&self, patience: Duration) -> Result<Option<u32>, String> {
         let deadline = Instant::now() + patience;
-        // Whose server has the home now, once it says where it listens: not always the one this
-        // app found at its start. One that is stopping leaves the home free.
-        let mut checked = None;
         while let Some(in_use) = home_lock::in_use(&self.home).map_err(|error| error.to_string())? {
             match in_use.holder {
                 Some(Holder {
                     pid,
                     port: Some(port),
                 }) if attached_to_an_apps(&self.home, port) => {
-                    checked = Some(pid);
-                    break;
+                    return Ok(Some(pid));
                 }
                 Some(Holder { port: Some(_), .. }) => {
                     return Err(
@@ -408,11 +424,10 @@ impl ServerControl {
                 _ => tokio::time::sleep(Duration::from_millis(50)).await,
             }
         }
-        if let Some(pid) = checked {
-            stop::stop_the_apps(&self.home, pid, patience)
-                .await
-                .map_err(|error| format!("{error:#}"))?;
-        }
+        Ok(None)
+    }
+
+    fn has_stopped(&self) {
         self.status.send_modify(|status| {
             status.hosting = Hosting::Stopped;
             status.notice = None;
@@ -421,7 +436,6 @@ impl ServerControl {
             status.tailscale.status = None;
             status.endpoints = Vec::new();
         });
-        Ok(())
     }
 
     /// Stops the server if this app started it and is to stop it. Any other goes on.

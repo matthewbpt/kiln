@@ -645,9 +645,9 @@ impl App {
                 let state = current.clone();
                 Box::pin(async move { work::current(&state).await })
             }),
-            close_if_idle: Arc::new(move || {
+            close_if_idle: Arc::new(move |asking| {
                 let state = closing.clone();
-                Box::pin(async move { work::close_if_idle(&state).await })
+                Box::pin(async move { work::close_if_idle(&state, asking).await })
             }),
         };
         let control = control::ControlSocket::listen(

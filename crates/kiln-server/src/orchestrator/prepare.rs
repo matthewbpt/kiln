@@ -33,8 +33,16 @@ impl Orchestrator {
     /// Starts the preparation of every run that was just created `preparing`.
     pub(crate) fn schedule_preparations(&self, runs: Vec<(ThreadId, RunId)>) {
         for (thread_id, run_id) in runs {
+            // Closed: the next server ends the run.
+            let Some(starting) = self.inner.work_gate.starting() else {
+                return;
+            };
             let this = self.clone();
-            tokio::spawn(async move { this.prepare_run(thread_id, run_id).await });
+            tokio::spawn(async move {
+                // To the end: it goes on for a while when the run is interrupted.
+                let _starting = starting;
+                this.prepare_run(thread_id, run_id).await
+            });
         }
     }
 
@@ -264,7 +272,7 @@ impl Orchestrator {
                 "threadId": thread_id, "runId": run_id, "phase": "setup",
             }))
             .await?;
-            run_setup_script(&root, cwd, &project).await?;
+            run_setup_script(&self.inner.work_gate, &root, cwd, &project).await?;
         }
 
         self.command(json!({
@@ -328,6 +336,7 @@ pub(crate) async fn settle_script(
 }
 
 pub(super) async fn run_setup_script(
+    gate: &crate::work::Gate,
     root: &Path,
     worktree: &Path,
     project: &kiln_protocol::orchestration::ProjectShell,
@@ -342,9 +351,11 @@ pub(super) async fn run_setup_script(
     };
     if script.r#async == Some(true) {
         // Not waited for: it runs beside the agent.
+        let running = gate.script();
         let script = script.clone();
         let (root, worktree) = (root.to_path_buf(), worktree.to_path_buf());
         tokio::spawn(async move {
+            let _running = running;
             let context = ScriptContext {
                 project_root: &root,
                 worktree_path: Some(&worktree),

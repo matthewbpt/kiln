@@ -42,7 +42,7 @@ use kiln_store::{
     NewEvent, Store, StoreError, TerminalThread,
 };
 use serde_json::Value;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, mpsc};
 
 use crate::providers::ProviderRegistry;
 use crate::sessions::Sessions;
@@ -110,6 +110,8 @@ pub(crate) struct Inner {
     pub terminals: crate::terminal::TerminalManager,
     pub launch_pauses: crate::telegram::pauses::Pauses,
     pub work_gate: crate::work::Gate,
+    /// Told of every settlement, in order, with what keeps the server until its script has run.
+    pub settled: OnceLock<mpsc::UnboundedSender<crate::settle_scripts::Settled>>,
     pub sessions: Sessions,
     /// The Terminal threads' CLIs that run.
     pub recordings: crate::terminal_threads::Recordings,
@@ -188,6 +190,7 @@ impl Orchestrator {
                 terminals: parts.terminals,
                 launch_pauses: parts.launch_pauses,
                 work_gate: Default::default(),
+                settled: OnceLock::new(),
                 sessions: Sessions::default(),
                 recordings: Default::default(),
                 mcp_tokens: McpTokens::new(),
@@ -366,6 +369,10 @@ impl Orchestrator {
                 this.inner.store.commit(commit)?
             };
             if !committed.replayed && !committed.events.is_empty() {
+                // Still in the lane, so that the server doesn't stop between the two.
+                if let Some(settled) = this.inner.settled.get() {
+                    crate::settle_scripts::tell(settled, &this.inner.work_gate, &committed.events);
+                }
                 // Nobody listening is fine.
                 let _ = this.inner.bus.send(Arc::new(committed.events.clone()));
             }

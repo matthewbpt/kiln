@@ -2403,7 +2403,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::RefreshNetworkAccess
         | Command::SetRemoteAccess { .. }
         | Command::AskServerWork
-        | Command::StopServer
+        | Command::StopServer { .. }
         | Command::SetBuiltInTailscale { .. }
         | Command::ControlServer { .. }
         | Command::RestartServerWhenIdle(_)

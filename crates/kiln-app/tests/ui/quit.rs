@@ -113,7 +113,8 @@ impl Opened {
     }
 
     fn stops_asked(&self) -> usize {
-        self.asked(&Command::StopServer)
+        self.asked(&Command::StopServer { confirmed: true })
+            + self.asked(&Command::StopServer { confirmed: false })
     }
 
     /// How often `wanted` was asked of the backend.
@@ -296,6 +297,39 @@ fn quit_and_stop_server_asks_before_it_cuts_any_work_off(cx: &mut TestAppContext
     assert_eq!(app.stops_asked(), 1);
 }
 
+/// Work that starts after the server said that nothing runs.
+#[gpui_kit::test]
+fn quit_and_stop_server_asks_when_work_has_started_meanwhile(cx: &mut TestAppContext) {
+    let unasked = Command::StopServer { confirmed: false };
+    let app = opened(cx, Some(server(true)));
+    app.quit_and_stop(cx);
+    app.says_nothing_runs(cx);
+    assert_eq!(app.asked(&unasked), 1);
+
+    let turn = Work {
+        turns: 1,
+        ..Work::default()
+    };
+    app.push(cx, Update::ServerStopCutsOff(Some(turn)));
+
+    let said = app.dialog(cx).expect("the question");
+    assert!(said.contains("This cuts off 1 turn."), "{said}");
+    assert!(app.is_open(cx));
+    app.click(cx, "Cancel");
+    assert!(app.dialog(cx).is_none() && app.is_open(cx));
+    assert_eq!(app.stops_asked(), 1);
+
+    // Asked, it is the user's choice.
+    app.quit_and_stop(cx);
+    app.says_nothing_runs(cx);
+    app.push(cx, Update::ServerStopCutsOff(None));
+    app.click(cx, "Quit and Stop Server");
+    assert_eq!(app.asked(&Command::StopServer { confirmed: true }), 1);
+    assert_eq!(app.asked(&unasked), 2);
+    app.push(cx, Update::ServerStopped(Ok(())));
+    assert!(!app.is_open(cx));
+}
+
 #[gpui_kit::test]
 fn quit_and_stop_server_asks_when_the_server_does_not_say_what_runs(cx: &mut TestAppContext) {
     let app = opened(cx, Some(server(true)));
@@ -337,12 +371,27 @@ fn the_notice_says_when_other_devices_can_still_reach_the_server(cx: &mut TestAp
     let serving = TailnetState::Serving {
         url: "https://kiln.tail1234.ts.net".into(),
     };
-    for (remote_access, state, reached_by) in [
+    let waiting = [
+        TailnetState::Starting,
+        TailnetState::SignIn { url: None },
+        TailnetState::Approval,
+        TailnetState::Failed {
+            reason: "No network.".into(),
+        },
+    ];
+    let waiting = waiting.into_iter().flat_map(|state| {
+        [
+            (false, state.clone(), None),
+            (true, state, Some("Network access stays on")),
+        ]
+    });
+    let connected = [
         (false, TailnetState::Off, None),
         (true, TailnetState::Off, Some("Network access stays on")),
         (false, serving.clone(), Some("Tailscale stays on")),
         (true, serving, Some("Network access and Tailscale stay on")),
-    ] {
+    ];
+    for (remote_access, state, reached_by) in connected.into_iter().chain(waiting) {
         let network = NetworkAccess {
             remote_access,
             tailscale: Some(tailscale(state)),

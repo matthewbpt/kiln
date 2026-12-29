@@ -22,6 +22,7 @@ use kiln_client::registry::EnvironmentRegistry;
 use kiln_client::supervisor::{self, BackoffPolicy};
 use kiln_client::terminal::{LaunchOptions as Shell, TerminalRef};
 use kiln_server::auth::{PairingOptions, issue_pairing_credential};
+use kiln_server::control::{CONTROL_SOCKET, Reply, Work};
 use kiln_server::{App, ServerOptions, detached, home_lock, runtime_state};
 use separate::{StopsServer, status_where, within, without_providers};
 
@@ -373,6 +374,167 @@ async fn a_restart_asks_first_when_a_command_runs_and_not_when_nothing_does() {
 
     restart(true);
     status_where(&host, "the restart", replaced(pid(&idle))).await;
+}
+
+/// Stands between the app and the server's control socket.
+struct Between {
+    home: std::path::PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Between {
+    fn drop(&mut self) {
+        self.task.abort();
+        // For the server's end after the test.
+        let _ = std::fs::rename(self.home.join("s"), self.home.join(CONTROL_SOCKET));
+    }
+}
+
+impl Between {
+    /// `answer`: instead of the server, to a request of this type.
+    fn new(home: &Path, answer: impl Fn(&str) -> Option<Reply> + Send + 'static) -> Between {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::{UnixListener, UnixStream};
+        let (socket, server) = (home.join(CONTROL_SOCKET), home.join("s"));
+        std::fs::rename(&socket, &server).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let (app, _) = listener.accept().await.unwrap();
+                let (from_app, mut to_app) = app.into_split();
+                let Ok(Some(request)) = BufReader::new(from_app).lines().next_line().await else {
+                    continue;
+                };
+                let kind: serde_json::Value = serde_json::from_str(&request).unwrap();
+                let reply = match answer(kind["type"].as_str().unwrap()) {
+                    Some(reply) => serde_json::to_string(&reply).unwrap(),
+                    None => {
+                        let server = UnixStream::connect(&server).await.unwrap();
+                        let (from_server, mut to_server) = server.into_split();
+                        let request = format!("{request}\n");
+                        to_server.write_all(request.as_bytes()).await.unwrap();
+                        let mut replies = BufReader::new(from_server).lines();
+                        replies.next_line().await.unwrap().unwrap()
+                    }
+                };
+                let _ = to_app.write_all(format!("{reply}\n").as_bytes()).await;
+            }
+        });
+        Between {
+            home: home.to_owned(),
+            task,
+        }
+    }
+}
+
+/// Between the server's answer that nothing runs and the stop.
+#[tokio::test]
+async fn work_that_starts_after_the_look_is_asked_about_and_not_cut_off() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let (app, host) = open(home.path()).await;
+    let _sleeping = Sleeping::start(home.path(), &host).await;
+    let before = pid(&host.status());
+    let _between = Between::new(home.path(), |request| {
+        (request == "work").then(|| Reply::Work(Work::default()))
+    });
+
+    let updates = app.backend.subscribe();
+    for action in [ServerAction::Restart, ServerAction::Stop] {
+        app.backend.execute(Command::ControlServer {
+            action,
+            confirmed: false,
+        });
+        let work = within("the question", async {
+            loop {
+                if let Update::ConfirmServerAction { action: of, work } =
+                    updates.recv().await.unwrap()
+                {
+                    assert_eq!(of, action);
+                    return work;
+                }
+            }
+        })
+        .await;
+        assert_eq!(work.unwrap().commands.len(), 1);
+    }
+    app.backend
+        .execute(Command::StopServer { confirmed: false });
+    let work = within("the question", async {
+        loop {
+            match updates.recv().await.unwrap() {
+                Update::ServerStopCutsOff(work) => return work,
+                Update::ServerStopped(result) => panic!("{result:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(work.unwrap().commands.len(), 1);
+    assert_eq!(pid(&host.status()), before);
+    assert_eq!(host.status().server.action, None);
+}
+
+#[tokio::test]
+async fn settings_restarts_and_stops_an_idle_server_without_asking() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let (app, host) = open(home.path()).await;
+    let before = pid(&host.status());
+    let unasked = |action| {
+        app.backend.execute(Command::ControlServer {
+            action,
+            confirmed: false,
+        })
+    };
+
+    unasked(ServerAction::Restart);
+    let restarted = status_where(&host, "the restart", |status| {
+        status.hosting == Hosting::Attached
+            && status.server.action.is_none()
+            && pid(status) != before
+    })
+    .await;
+    assert!(restarted.server.process.is_some());
+
+    unasked(ServerAction::Stop);
+    status_where(&host, "the stop", |status| {
+        status.hosting == Hosting::Stopped && status.server.action.is_none()
+    })
+    .await;
+    assert_eq!(home_lock::in_use(home.path()).unwrap(), None);
+}
+
+/// It can't promise that nothing starts, so the user decides.
+#[tokio::test]
+async fn a_server_from_before_the_careful_stop_is_asked_about_and_can_be_stopped() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let (app, host) = open(home.path()).await;
+    let _between = Between::new(home.path(), |request| {
+        (request == "stopIfIdle").then(|| Reply::Refused {
+            reason: "this server doesn't know the request: unknown variant".to_owned(),
+        })
+    });
+    let updates = app.backend.subscribe();
+    let stop = |confirmed| {
+        app.backend.execute(Command::StopServer { confirmed });
+        let updates = updates.clone();
+        within("the answer", async move {
+            loop {
+                match updates.recv().await.unwrap() {
+                    Update::ServerStopCutsOff(work) => return Err(work),
+                    Update::ServerStopped(result) => return Ok(result),
+                    _ => {}
+                }
+            }
+        })
+    };
+
+    assert_eq!(stop(false).await, Err(None));
+    assert_eq!(host.status().hosting, Hosting::Attached);
+    assert_eq!(stop(true).await, Ok(Ok(())));
+    assert_eq!(home_lock::in_use(home.path()).unwrap(), None);
 }
 
 /// An app that is to stop its server on quitting leaves an earlier app's alone, until it has

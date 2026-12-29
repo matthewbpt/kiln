@@ -585,7 +585,8 @@ async fn the_window_hears_what_runs_and_once_the_server_has_stopped() {
     unsafe { libc::kill(server, libc::SIGCONT) };
     assert_eq!(unknown, None);
 
-    app.backend.execute(Command::StopServer);
+    app.backend
+        .execute(Command::StopServer { confirmed: false });
 
     let answer = within("the answer", async {
         loop {
