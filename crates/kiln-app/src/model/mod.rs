@@ -2852,7 +2852,10 @@ impl AppState {
             "Open settings",
             &shortcut(","),
         ));
-        if self.network_access().is_some_and(NetworkAccess::can_stop) {
+        if self
+            .network_access()
+            .is_some_and(NetworkAccess::can_stop_on_quit)
+        {
             items.push(PaletteItem::action(
                 A::QuitAndStopServer,
                 "Quit and Stop Server",

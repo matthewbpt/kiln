@@ -230,6 +230,9 @@ pub fn describe_work(work: &Work) -> String {
         };
         parts.push(format!("{} in {place}", names.join(", ")));
     }
+    if work.starting {
+        parts.push("a thread that is still starting".to_owned());
+    }
     match parts.pop() {
         Some(last) if !parts.is_empty() => format!("{} and {last}", parts.join(", ")),
         Some(only) => only,
@@ -342,6 +345,13 @@ mod tests {
                 },
                 "A restart cuts off 2 turns and `npm` in a terminal.",
             ),
+            (
+                Work {
+                    starting: true,
+                    ..Work::default()
+                },
+                "A restart cuts off a thread that is still starting.",
+            ),
         ] {
             let text = cutting_off(CutsOff::Work(work));
             assert!(text.ends_with(named), "{text}");
@@ -414,6 +424,7 @@ mod tests {
             waiting: 1,
             agents: 1,
             commands: vec!["cargo".into(), "npm".into()],
+            starting: false,
         };
         let asked = confirmation(ServerAction::Restart, Some(&work));
         assert_eq!(asked.title, "Restart the server?");

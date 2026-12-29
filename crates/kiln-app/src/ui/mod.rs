@@ -1258,10 +1258,7 @@ impl Render for Workspace {
             .render_sidebar(window, cx)
             .rounded_tl(radii.top_left)
             .rounded_bl(radii.bottom_left);
-        let can_stop_server = self
-            .state
-            .network_access()
-            .is_some_and(crate::model::NetworkAccess::can_stop);
+        let can_stop_server = self.server_can_stop();
         let window_controls = self.render_window_controls(&tokens, window, cx);
         let tasks = self
             .state

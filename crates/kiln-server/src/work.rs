@@ -54,7 +54,8 @@ impl Drop for Starting {
 }
 
 /// A turn that waits for an approval or an answer counts as that alone. A Terminal thread's counts
-/// as its CLI, which reports its turns itself.
+/// as its CLI, which reports its turns itself. The app's `AppState::threads_in_a_turn_here` counts
+/// the same threads.
 fn of_threads(store: &Store) -> Result<Work, DispatchError> {
     let shells = store.shell_snapshot()?;
     let terminal = store.terminal_ids()?;
@@ -65,7 +66,16 @@ fn of_threads(store: &Store) -> Result<Work, DispatchError> {
         }
         if thread.pending_runtime_request.is_some() {
             work.waiting += 1;
-        } else if thread.active_run_id.is_some() || thread.status == ShellThreadStatus::Queued {
+        } else if thread.active_run_id.is_some()
+            || thread.running_subagent_count.unwrap_or(0) > 0
+            // A subagent that its provider runs has no run of its own.
+            || matches!(
+                thread.status,
+                ShellThreadStatus::Queued
+                    | ShellThreadStatus::Running
+                    | ShellThreadStatus::Waiting
+            )
+        {
             work.turns += 1;
         }
     }
@@ -75,7 +85,15 @@ fn of_threads(store: &Store) -> Result<Work, DispatchError> {
 pub(crate) async fn current(state: &ServerState) -> anyhow::Result<Work> {
     let threads = state
         .orchestrator
-        .blocking_dispatch(|orchestrator| of_threads(orchestrator.store()))
+        .blocking_dispatch(|orchestrator| {
+            // Before the store: what has started by then shows there.
+            let starting = orchestrator.inner.work_gate.lock().starting > 0;
+            let threads = of_threads(orchestrator.store())?;
+            Ok(Work {
+                starting,
+                ..threads
+            })
+        })
         .await?;
     Ok(Work {
         agents: state.terminals.running_agents(),
@@ -85,7 +103,7 @@ pub(crate) async fn current(state: &ServerState) -> anyhow::Result<Work> {
 }
 
 /// Closes the gate if nothing runs, and says so with `None`; the caller then stops the server.
-/// Otherwise what runs, which is empty while something is only just starting.
+/// Otherwise what runs, which is empty while a shell may be about to start a command.
 pub(crate) async fn close_if_idle(state: &ServerState) -> anyhow::Result<Option<Work>> {
     let terminals = state.terminals.clone();
     let busy = state
@@ -100,8 +118,9 @@ pub(crate) async fn close_if_idle(state: &ServerState) -> anyhow::Result<Option<
             let mut work = of_threads(orchestrator.store())?;
             work.agents = terminals.running_agents();
             work.commands = terminals.running_commands();
+            work.starting = gate.starting > 0;
             // The terminals last: they close by themselves.
-            if !work.is_empty() || gate.starting > 0 || !terminals.close_if_idle() {
+            if !work.is_empty() || !terminals.close_if_idle() {
                 return Ok(Some(work));
             }
             gate.closed = true;

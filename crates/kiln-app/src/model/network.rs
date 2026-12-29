@@ -295,6 +295,12 @@ impl NetworkAccess {
         self.hosting == Hosting::Attached && self.started_by_app
     }
 
+    /// Quitting can stop the server too: also one that is only just being started or restarted,
+    /// which would otherwise go on without the app.
+    pub fn can_stop_on_quit(&self) -> bool {
+        self.can_stop() || self.server.action.is_some()
+    }
+
     /// The address a pairing link is made for when none is picked: the first beyond this
     /// computer, else loopback.
     pub fn default_address(&self) -> Option<&Address> {

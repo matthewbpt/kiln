@@ -199,6 +199,39 @@ async fn a_stopped_server_starts_again_from_the_app_and_with_the_next_launch() {
     assert_eq!(host.status().hosting, Hosting::Attached);
 }
 
+/// Quit and Stop Server while the server restarts, whoever asked for that.
+#[tokio::test]
+async fn a_server_that_is_stopped_during_a_restart_does_not_come_back() {
+    for when_idle in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let _ends = StopsServer(home.path());
+        let (_app, host) = open(home.path()).await;
+        let restarting = tokio::spawn({
+            let host = host.clone();
+            async move {
+                match when_idle {
+                    true => host.restart_when_idle(true).await,
+                    false => host.perform(ServerAction::Restart).await,
+                }
+            }
+        });
+        status_where(&host, "the old server's end", |s| {
+            s.hosting == Hosting::Stopped && s.server.action == Some(ServerAction::Restart)
+        })
+        .await;
+
+        within("the stop", host.stop_server()).await.unwrap();
+
+        within("the restart", restarting).await.unwrap().unwrap();
+        // Long enough for a start that was under way.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(home_lock::in_use(home.path()).unwrap(), None);
+        let status = host.status();
+        assert_eq!(status.hosting, Hosting::Stopped);
+        assert_eq!((status.server.action, status.notice), (None, None));
+    }
+}
+
 /// `kiln-server stop`, then `kiln-server serve`, in a terminal.
 #[tokio::test]
 async fn a_stop_and_a_start_elsewhere_show_in_the_app() {

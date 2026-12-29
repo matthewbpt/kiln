@@ -19,6 +19,7 @@ use kiln_providers::models::ProviderModel;
 use kiln_providers::provider::{ProviderAdapter, ProviderInstance};
 use kiln_providers::replay::{ReplayScript, ReplayStep};
 use kiln_providers::transport::Launcher;
+use kiln_server::control::{self, Reply, Request, Work};
 use serde_json::{Value, json};
 use support::fake_provider::{FakeProvider, Step, turn_running};
 use support::rpc::Rpc;
@@ -947,6 +948,31 @@ async fn open_codex_tree(rpc: &mut Rpc, root: &str) -> (Value, Value, Value) {
     })
     .await;
     (parent, child, grandchild)
+}
+
+/// Neither the child nor the grandchild has a run, and the grandchild has no subagents either.
+#[tokio::test]
+async fn each_thread_of_a_running_codex_tree_is_work_that_a_stop_cuts_off() {
+    let repo = init_repo();
+    let replay = kiln_providers::codex::replay::CodexReplay::parse(
+        &codex_frames(&codex_nested_running()),
+        repo.path().to_str().unwrap(),
+    )
+    .unwrap();
+    let harness = start_codex(&replay.script).await;
+    let mut rpc = harness.rpc().await;
+    let root = launch_codex(&mut rpc, repo.path(), &replay, "full-access").await;
+    open_codex_tree(&mut rpc, &root).await;
+
+    let reply = control::request(harness.home.path(), &Request::Work)
+        .await
+        .unwrap();
+    let work = Work {
+        turns: 3,
+        ..Work::default()
+    };
+    assert_eq!(reply, Reply::Work(work));
+    harness.stop().await;
 }
 
 #[tokio::test]

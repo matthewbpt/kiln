@@ -48,7 +48,7 @@ pub enum Reply {
     },
     Network(NetworkState),
     Work(Work),
-    /// Not stopping, because of this work. Empty: something is only just starting.
+    /// Not stopping, because of this work. Empty: a shell may be about to start a command.
     Busy {
         work: Work,
     },
@@ -62,19 +62,31 @@ pub enum Reply {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Work {
-    /// Threads with a turn that runs or is queued.
+    /// Threads with a turn that runs or is queued, or with subagents that still work.
     pub turns: usize,
     /// Threads that wait for an approval or an answer.
     pub waiting: usize,
     /// Terminal threads whose CLI is open, also at its prompt.
     pub agents: usize,
-    /// The commands that run in ordinary terminals, by name.
+    /// The commands that run in ordinary terminals, by name, also in the background or stopped.
     pub commands: Vec<String>,
+    /// A thread is on its way that the rest doesn't show yet, such as one whose worktree is being
+    /// set up.
+    pub starting: bool,
 }
 
 impl Work {
     pub fn is_empty(&self) -> bool {
         *self == Work::default()
+    }
+
+    /// Nothing runs, but something may be about to.
+    pub fn is_only_starting(&self) -> bool {
+        let running = Work {
+            starting: false,
+            ..self.clone()
+        };
+        running.is_empty()
     }
 }
 

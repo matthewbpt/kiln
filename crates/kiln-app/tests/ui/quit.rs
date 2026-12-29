@@ -3,7 +3,7 @@
 use gpui_kit::VisualTestContext;
 use gpui_kit::test::TestQueryExt as _;
 use kiln_app::model::SessionStatus;
-use kiln_app::model::network::{Hosting, NetworkAccess};
+use kiln_app::model::network::{Hosting, NetworkAccess, ServerAction};
 use kiln_app::ui::{Quit, QuitAndStopServer};
 
 use super::*;
@@ -227,6 +227,23 @@ fn quit_and_stop_server_waits_until_the_server_has_stopped(cx: &mut TestAppConte
     app.quit(cx);
     assert!(!app.close(cx) && app.is_open(cx));
     assert_eq!(app.stops_asked(), 1);
+
+    app.push(cx, Update::ServerStopped(Ok(())));
+    assert!(!app.is_open(cx));
+}
+
+/// For a moment none runs then, but the next one is on its way.
+#[gpui_kit::test]
+fn quit_and_stop_server_during_a_restart_stops_the_server_that_comes(cx: &mut TestAppContext) {
+    let mut restarting = server(true);
+    restarting.hosting = Hosting::Stopped;
+    restarting.server.action = Some(ServerAction::Restart);
+    let app = opened(cx, Some(restarting));
+    app.quit_and_stop(cx);
+    assert_eq!(app.stops_asked(), 1);
+    let dialog = app.dialog(cx).unwrap();
+    assert!(dialog.contains("Stopping the server"), "{dialog}");
+    assert!(app.is_open(cx));
 
     app.push(cx, Update::ServerStopped(Ok(())));
     assert!(!app.is_open(cx));

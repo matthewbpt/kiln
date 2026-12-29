@@ -39,7 +39,7 @@ fn cant_restart(home: &std::path::Path) -> Option<String> {
 /// What came of replacing the server if it is idle.
 enum Replacement {
     Done,
-    /// It goes on, because of this work. Empty: something is only just starting.
+    /// It goes on, because of this work. Empty: a shell may be about to start a command.
     Busy(Work),
 }
 
@@ -128,20 +128,29 @@ impl ServerControl {
         {
             return Err(reason);
         }
-        self.status.send_modify(|status| {
-            status.server.action = Some(action);
-            status.server.waits_for_idle = false;
-        });
-        let result = async {
+        let work = async {
             if action != ServerAction::Start {
-                self.stop_server().await?;
+                self.stop_now(stop::PATIENCE).await?;
             }
             if action != ServerAction::Stop {
                 self.start_again(None).await?;
             }
             Ok(())
-        }
-        .await;
+        };
+        self.show_action(action, work).await
+    }
+
+    /// Does `work`, with `action` in the status meanwhile. The caller holds [`Self::changing`].
+    pub(super) async fn show_action(
+        &self,
+        action: ServerAction,
+        work: impl Future<Output = Result<(), String>>,
+    ) -> Result<(), String> {
+        self.status.send_modify(|status| {
+            status.server.action = Some(action);
+            status.server.waits_for_idle = false;
+        });
+        let result = work.await;
         self.status
             .send_modify(|status| status.server.action = None);
         result
@@ -166,7 +175,9 @@ impl ServerControl {
             let since = Instant::now();
             loop {
                 match self.replace_if_idle(self.options.exposure).await? {
-                    Replacement::Busy(work) if work.is_empty() && since.elapsed() < SETTLE_WAIT => {
+                    Replacement::Busy(work)
+                        if work.is_only_starting() && since.elapsed() < SETTLE_WAIT =>
+                    {
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                     Replacement::Busy(_) | Replacement::Done => return Ok(()),

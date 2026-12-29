@@ -8,7 +8,7 @@ use std::time::Duration;
 use kiln_server::control::{self, Reply, Request, Work};
 use serde_json::{Value, json};
 use support::fake_provider::*;
-use support::{Harness, Rpc, init_repo};
+use support::{Harness, init_repo, launch, project};
 
 async fn server(fake: &FakeProvider, started_by_app: bool) -> Harness {
     let home = tempfile::tempdir().unwrap();
@@ -37,26 +37,6 @@ fn stopping() -> Reply {
     Reply::Stopping { pid }
 }
 
-async fn project(rpc: &mut Rpc, root: &std::path::Path) {
-    rpc.ok(
-        "projects.mutate",
-        json!({"type": "project.create", "commandId": "cmd-project", "projectId": "project-1",
-               "title": "Demo", "workspaceRoot": root.display().to_string()}),
-    )
-    .await;
-}
-
-fn launch() -> Value {
-    json!({
-        "commandId": "c-1", "projectId": "project-1", "title": "New thread",
-        "generateTitle": false,
-        "modelSelection": {"instanceId": "claudeAgent", "model": "fake-model"},
-        "runtimeMode": "full-access", "interactionMode": "default",
-        "workspaceStrategy": {"type": "root"},
-        "initialMessage": {"text": "go", "attachments": []},
-    })
-}
-
 fn terminal(more: Value) -> Value {
     let mut input = json!({"threadId": "thread-1", "terminalId": "term-1"});
     let more = more.as_object().unwrap().clone();
@@ -76,7 +56,9 @@ async fn an_idle_server_stops_and_starts_no_more_work() {
     assert_eq!(ask(&harness).await, stopping());
 
     assert!(is_stopping(&harness).await);
-    let refused = rpc.call("orchestration.launchThread", launch()).await;
+    let refused = rpc
+        .call("orchestration.launchThread", launch("c-1", "go"))
+        .await;
     let refused = format!("{:?}", refused.unwrap_err());
     assert!(refused.contains("restarting"), "{refused}");
     let open = terminal(json!({"cwd": repo.path()}));
@@ -93,7 +75,8 @@ async fn a_server_with_a_running_turn_says_so_and_goes_on() {
     let mut rpc = harness.rpc().await;
     project(&mut rpc, repo.path()).await;
     fake.script(|ctx| hold_at(ctx, "go", "done"));
-    rpc.ok("orchestration.launchThread", launch()).await;
+    rpc.ok("orchestration.launchThread", launch("c-1", "go"))
+        .await;
 
     let turn = Work {
         turns: 1,
@@ -178,11 +161,13 @@ async fn a_turn_that_starts_at_the_same_moment_is_never_cut_off() {
         project(&mut rpc, repo.path()).await;
 
         let later = Duration::from_millis(round);
-        let (launched, reply) =
-            tokio::join!(rpc.call("orchestration.launchThread", launch()), async {
+        let (launched, reply) = tokio::join!(
+            rpc.call("orchestration.launchThread", launch("c-1", "go")),
+            async {
                 tokio::time::sleep(later).await;
                 ask(&harness).await
-            });
+            }
+        );
 
         match reply {
             Reply::Busy { .. } => {

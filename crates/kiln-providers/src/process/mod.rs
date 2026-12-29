@@ -5,6 +5,7 @@
 //! A [`Supervisor`] only ever signals processes it started or recorded itself; a recorded one
 //! only while its start time and command still match.
 
+mod jobs;
 mod os;
 mod tree;
 
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
+pub use jobs::Processes;
 use tree::Tree;
 
 /// How long a launcher script is given to become the program it launches.

@@ -7,6 +7,7 @@
 
 pub mod agent;
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -22,7 +23,7 @@ use kiln_protocol::terminal::{
     TerminalSessionStatus, TerminalSummary, TerminalWriteInput, WritePhase,
 };
 use kiln_protocol::time::Timestamp;
-use kiln_providers::process::Supervisor;
+use kiln_providers::process::{Processes, Supervisor};
 use tokio::sync::broadcast;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -278,10 +279,17 @@ impl Session {
         self.process.is_some() && self.status == TerminalSessionStatus::Running
     }
 
-    /// Something other than the shell itself is in the foreground.
-    fn runs_command(&self) -> bool {
+    /// What the shell runs: the command in the foreground, and its background and stopped jobs.
+    fn commands(&self, processes: &Processes) -> Vec<String> {
+        let Some(shell) = self.pid else {
+            return Vec::new();
+        };
         let foreground = self.process.as_ref().and_then(Pty::foreground_group);
-        foreground.is_some_and(|group| Some(group) != self.pid)
+        let mut commands = processes.jobs_of(shell, foreground);
+        if foreground.is_some_and(|group| group != shell) {
+            commands.push(self.label());
+        }
+        commands
     }
 }
 
@@ -430,16 +438,15 @@ impl TerminalManager {
         })
     }
 
-    /// The commands that run in shells, by name.
+    /// The commands that run in shells, by name, also in the background or stopped.
     pub fn running_commands(&self) -> Vec<String> {
         let state = self.lock();
+        let processes = LazyCell::new(Processes::now);
         let mut commands: Vec<String> = state
             .sessions
             .values()
-            .filter(|session| {
-                session.running() && session.agent.is_none() && session.runs_command()
-            })
-            .map(Session::label)
+            .filter(|session| session.running() && session.agent.is_none())
+            .flat_map(|session| session.commands(&processes))
             .collect();
         commands.sort();
         commands
@@ -449,11 +456,12 @@ impl TerminalManager {
     /// while one runs, or a shell may be about to start one.
     pub(crate) fn close_if_idle(&self) -> bool {
         let mut state = self.lock();
+        let processes = LazyCell::new(Processes::now);
         let busy = state.sessions.values().any(|session| {
             session.running()
                 && (session.agent.is_some()
-                    || session.runs_command()
-                    || session.touched.elapsed() < JUST_TOUCHED)
+                    || session.touched.elapsed() < JUST_TOUCHED
+                    || !session.commands(&processes).is_empty())
         });
         state.closed_idle |= !busy;
         !busy

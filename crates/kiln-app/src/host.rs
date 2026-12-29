@@ -26,7 +26,7 @@ use kiln_server::network::{NetworkChange, NetworkState};
 use kiln_server::{environment, runtime_state, stop};
 use tokio::sync::watch;
 
-use crate::model::network::LocalServer;
+use crate::model::network::{LocalServer, ServerAction};
 use crate::network::{self, DesktopSettings, Endpoint, Exposure, PortProbe};
 
 /// Built-in Tailscale as the app shows it.
@@ -379,12 +379,21 @@ impl ServerControl {
     }
 
     /// Stops the server that an app started, and returns once it has
-    /// stopped. An error says why it goes on. The user's own `kiln-server` is never stopped.
+    /// stopped. An error says why it goes on. The user's own `kiln-server` is never stopped. One
+    /// that is being started or restarted is stopped once that is done, so it doesn't come back.
     pub async fn stop_server(&self) -> Result<(), String> {
         self.stop_server_within(stop::PATIENCE).await
     }
 
+    /// `patience`: for the stop itself.
     pub async fn stop_server_within(&self, patience: Duration) -> Result<(), String> {
+        let _one = self.changing.lock().await;
+        self.show_action(ServerAction::Stop, self.stop_now(patience))
+            .await
+    }
+
+    /// The caller holds [`Self::changing`].
+    async fn stop_now(&self, patience: Duration) -> Result<(), String> {
         let deadline = Instant::now() + patience;
         // Whose server has the home now, once it says where it listens: not always the one this
         // app found at its start. One that is stopping leaves the home free.

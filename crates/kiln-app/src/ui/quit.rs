@@ -88,10 +88,10 @@ pub fn install_quit(workspace: &Entity<Workspace>, window: AnyWindowHandle, cx: 
 }
 
 impl Workspace {
-    fn server_can_stop(&self) -> bool {
+    pub(super) fn server_can_stop(&self) -> bool {
         self.state
             .network_access()
-            .is_some_and(NetworkAccess::can_stop)
+            .is_some_and(NetworkAccess::can_stop_on_quit)
     }
 
     /// Quits, unless there is something to say first. The app ends when its window closes.
