@@ -94,7 +94,12 @@ async fn reopen(
     pause: Duration,
     stopping: &Stopping,
 ) {
-    // The user may have come first, and exited it again.
+    // The user may have come first, and exited it again. In this order: a CLI that has ended is
+    // unfinished until it is no longer meant to run.
+    let recordings = &orchestrator.inner.recordings;
+    if recordings.unfinished(&thread_id).is_some() {
+        return;
+    }
     if *stopping.borrow() || !is_meant_to_run(orchestrator, &thread_id).await {
         return;
     }
@@ -200,5 +205,37 @@ pub(crate) async fn cut_short(orchestrator: &Orchestrator, thread_id: &ThreadId,
     };
     if let Err(error) = orchestrator.ingest(thread_id, notice).await {
         tracing::warn!(%thread_id, %error, "an interrupted turn has no notice");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_harness::SessionHarness;
+
+    /// The user started it before its turn came. Once it ends, that is for good.
+    #[tokio::test]
+    async fn a_cli_that_this_server_started_already_is_left_alone() {
+        let harness = SessionHarness::new().await;
+        harness.create_thread("t-1").await;
+        let thread = ThreadId::new("t-1");
+        let commit = kiln_store::Commit {
+            terminal_thread: Some(kiln_store::TerminalThread {
+                thread_id: thread.clone(),
+                native_session_id: Some("session-1".into()),
+                first_message: None,
+            }),
+            ..Default::default()
+        };
+        harness.orchestrator.store().commit(commit).unwrap();
+        assert!(is_meant_to_run(&harness.orchestrator, &thread).await);
+        // It has exited, but what it did is still being recorded.
+        let _launch = harness.orchestrator.inner.recordings.reserve(&thread);
+        let (_stop, stopping) = watch::channel(false);
+
+        let left = reopen(&harness.orchestrator, thread, PAUSE, &stopping);
+
+        let left = tokio::time::timeout(Duration::from_secs(1), left).await;
+        assert!(left.is_ok(), "it waits for the end, to start it again");
     }
 }
