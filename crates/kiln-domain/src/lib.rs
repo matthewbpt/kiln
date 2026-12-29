@@ -37,7 +37,8 @@ pub use decide::{
 pub use delegation::{
     RemoteTaskChild, RemoteTaskRequest, TaskSnapshot, TaskStatus, WAKE_INLINE_BYTES, WorkState,
     child_settled, completion_notification, final_answer, follow_up_owner_run, remote_complete,
-    remote_request, subagent_follow_up, task_snapshot, wake_settled, wake_text, work_state,
+    remote_request, subagent_follow_up, task_snapshot, wake_settled, wake_text,
+    with_executed_model_note, work_state,
 };
 pub use effect::{Effect, PendingEffect, TitleKind};
 pub use ids::{IdSource, SequentialIds};
@@ -55,7 +56,8 @@ pub use projection::{
     apply, empty_projection, fork_timeline, forked_run, refresh_visible_turn_items,
 };
 pub use query::{
-    blocking_run, is_provider_wake, promote_steers, queued_in_delivery_order, run_message,
+    blocking_run, executed_model, is_provider_wake, promote_steers, queued_in_delivery_order,
+    run_message,
 };
 pub use rejection::Rejection;
 pub use settlement::{

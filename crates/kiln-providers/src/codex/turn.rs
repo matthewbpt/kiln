@@ -66,7 +66,8 @@ pub(crate) struct ActiveTurn {
     /// A question that doesn't hold up the turn is shown as what Codex says: it is answered by
     /// the next message, which only the CLI takes.
     asks_in_words: bool,
-    model: Option<String>,
+    /// The model Codex reported for the turn, known once it completes.
+    executed_model: Option<String>,
     items: HashMap<String, TurnItem>,
     /// Items in the order they first appeared, so settling is deterministic.
     order: Vec<String>,
@@ -90,17 +91,10 @@ impl ActiveTurn {
         native_turn_id: &str,
         native_thread_id: &str,
         runtime_mode: RuntimeMode,
-        model: Option<String>,
         message: &TurnMessage,
         out: &mut Events,
     ) -> Self {
-        let mut turn = Self::new(
-            turn_id,
-            native_turn_id,
-            native_thread_id,
-            runtime_mode,
-            model,
-        );
+        let mut turn = Self::new(turn_id, native_turn_id, native_thread_id, runtime_mode);
         out.push(ProviderEvent::TurnUpdated {
             turn: turn.provider_turn(TurnStatus::Running),
         });
@@ -113,7 +107,6 @@ impl ActiveTurn {
         native_turn_id: &str,
         native_thread_id: &str,
         runtime_mode: RuntimeMode,
-        model: Option<String>,
     ) -> Self {
         Self {
             turn_id: turn_id.to_string(),
@@ -122,7 +115,7 @@ impl ActiveTurn {
             mirror_user_messages: false,
             asks_in_words: false,
             runtime_mode,
-            model,
+            executed_model: None,
             items: HashMap::new(),
             order: Vec::new(),
             pending: PendingRequests::default(),
@@ -148,13 +141,17 @@ impl ActiveTurn {
         self.pending.contains(id)
     }
 
+    pub(super) fn ran_on(&mut self, model: Option<String>) {
+        self.executed_model = model;
+    }
+
     pub(super) fn provider_turn(&self, status: TurnStatus) -> ProviderTurn {
         ProviderTurn {
             id: self.turn_id.clone(),
             native_thread_id: self.native_thread_id.clone(),
             native_turn_id: Some(self.native_turn_id.clone()),
             status,
-            model: self.model.clone(),
+            model: self.executed_model.clone(),
             token_usage: self.token_usage.clone(),
         }
     }
@@ -312,14 +309,6 @@ impl ActiveTurn {
                     && self.token_usage.as_ref() != Some(&measured)
                 {
                     self.token_usage = Some(measured);
-                    out.push(ProviderEvent::TurnUpdated {
-                        turn: self.provider_turn(TurnStatus::Running),
-                    });
-                }
-            }
-            "model/rerouted" => {
-                if let Some(model) = params["toModel"].as_str() {
-                    self.model = Some(model.to_string());
                     out.push(ProviderEvent::TurnUpdated {
                         turn: self.provider_turn(TurnStatus::Running),
                     });
@@ -1589,7 +1578,6 @@ mod tests {
             "native-turn",
             "thread",
             RuntimeMode::ApprovalRequired,
-            None,
             &TurnMessage {
                 message_id: "m".into(),
                 text: "hi".into(),
@@ -1687,7 +1675,6 @@ mod tests {
             "native-turn-1",
             "native-1",
             RuntimeMode::FullAccess,
-            None,
         )
     }
 

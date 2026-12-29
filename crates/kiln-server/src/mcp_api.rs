@@ -290,6 +290,7 @@ impl OrchestratorApi {
             "latestTerminalResultContextTransferId": null,
             "providerInstanceId": child.thread.provider_instance_id,
             "model": child.thread.model_selection.model,
+            "executedModel": snapshot.executed_model,
             "summary": snapshot.summary,
             "resultContextTransferId": null,
             "hasPendingQuestion": snapshot.has_pending_question,
@@ -745,7 +746,8 @@ impl T3Api for OrchestratorApi {
                 json!({
                     "runId": r.id, "ordinal": r.ordinal, "status": r.status,
                     "providerInstanceId": r.provider_instance_id, "model": r.model_selection.model,
-                    "executedModel": null, "requestedAt": r.requested_at,
+                    "executedModel": kiln_domain::executed_model(&projection, r),
+                    "requestedAt": r.requested_at,
                     "startedAt": r.started_at, "completedAt": r.completed_at,
                 })
             })

@@ -692,10 +692,31 @@ pub fn turn_running(ctx: &TurnCtx) -> Step {
             native_thread_id: ctx.native_thread_id.clone(),
             native_turn_id: None,
             status: TurnStatus::Running,
-            model: Some("fake-model".into()),
+            model: None,
             token_usage: None,
         },
     })
+}
+
+/// The turn says which model it is running.
+pub fn reports_model(ctx: &TurnCtx, model: &str) -> Step {
+    Step::Emit(ProviderEvent::TurnUpdated {
+        turn: ProviderTurn {
+            id: ctx.provider_turn_id.clone(),
+            native_thread_id: ctx.native_thread_id.clone(),
+            native_turn_id: None,
+            status: TurnStatus::Running,
+            model: Some(model.to_owned()),
+            token_usage: None,
+        },
+    })
+}
+
+/// A reply from a provider that says it ran on `model`.
+pub fn reply_on(ctx: &TurnCtx, model: &str, text: &str) -> Vec<Step> {
+    let mut steps = reply(ctx, text);
+    steps.insert(1, reports_model(ctx, model));
+    steps
 }
 
 /// The turn reports how full its context window is.
@@ -706,7 +727,7 @@ pub fn context_usage(ctx: &TurnCtx, used: u64, max: u64) -> Step {
             native_thread_id: ctx.native_thread_id.clone(),
             native_turn_id: None,
             status: TurnStatus::Running,
-            model: Some("fake-model".into()),
+            model: None,
             token_usage: Some(kiln_providers::events::TokenUsage {
                 used_tokens: used,
                 max_tokens: Some(max),

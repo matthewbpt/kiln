@@ -37,6 +37,41 @@ pub fn is_legacy_model(driver: &str, slug: &str) -> Option<bool> {
         .then_some(true)
 }
 
+/// The catalogue name of the model Claude says it ran (`resolveClaudeReportedModelSlug`), from
+/// T3's bundled model manifest (afdba59e). Claude reports dated ids the catalogue may not list;
+/// one it does not know is kept as reported.
+pub fn claude_reported_model_slug(reported: &str) -> String {
+    #[derive(Deserialize)]
+    struct Entry {
+        slug: String,
+        aliases: Vec<String>,
+    }
+    static CATALOG: std::sync::LazyLock<Vec<Entry>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("claude_model_names.json"))
+            .expect("bundled Claude model names")
+    });
+    let resolve = |name: &str| {
+        let name = name.trim();
+        CATALOG
+            .iter()
+            .find(|entry| entry.slug == name)
+            .or_else(|| {
+                CATALOG.iter().find(|entry| {
+                    let mut aliases = entry.aliases.iter();
+                    aliases.any(|alias| alias.eq_ignore_ascii_case(name))
+                })
+            })
+            .map(|entry| entry.slug.clone())
+    };
+    let undated = || {
+        let (name, date) = reported.rsplit_once('-')?;
+        (date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit())).then(|| resolve(name))?
+    };
+    resolve(reported)
+        .or_else(undated)
+        .unwrap_or_else(|| reported.to_owned())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCapabilities {
@@ -199,4 +234,26 @@ pub enum UsageProbe {
 pub enum UsageUnavailableReason {
     Unsupported,
     ProbeFailed,
+}
+
+#[cfg(test)]
+mod reported_tests {
+    use super::claude_reported_model_slug as slug;
+
+    #[test]
+    fn a_reported_claude_model_reads_as_its_catalogue_name() {
+        assert_eq!(slug("claude-opus-5-5"), "claude-opus-5-5");
+        assert_eq!(slug("claude-opus-4-5-20251101"), "claude-opus-4-5");
+        assert_eq!(slug("claude-haiku-4-5-20251001"), "claude-haiku-4-5");
+        assert_eq!(slug("Claude-Opus-5.5"), "claude-opus-5-5");
+        // An unknown id is kept whole, date and all.
+        assert_eq!(
+            slug("my-gateway-model-20260101"),
+            "my-gateway-model-20260101"
+        );
+        assert_eq!(
+            slug("us.anthropic.claude-opus-4-6-v1"),
+            "us.anthropic.claude-opus-4-6-v1"
+        );
+    }
 }

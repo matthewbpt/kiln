@@ -1,5 +1,7 @@
 //! Codex rate limits → usage windows (`codexUsageLimits.ts`: `codexRateLimitsToWindows`).
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
 use crate::events::{UsageWindow, UsageWindowKind};
@@ -81,6 +83,11 @@ fn label_for(kind: UsageWindowKind) -> &'static str {
     }
 }
 
+fn named(model: &Value) -> Option<String> {
+    let model = model.as_str()?.trim();
+    (!model.is_empty()).then(|| model.to_owned())
+}
+
 /// The app-server reports cumulative usage per thread. Keep the baseline across turns
 /// and add only the increments attributed to the active native turn.
 #[derive(Default)]
@@ -88,7 +95,12 @@ pub(super) struct TurnUsage {
     baseline: Option<Tokens>,
     turn: Tokens,
     pub has_subagents: bool,
-    model: Option<String>,
+    /// The thread's model as `thread/settings/updated` last gave it.
+    settings_model: Option<String>,
+    /// A `model/rerouted` names one turn; until new settings arrive, the thread's model is
+    /// unknown.
+    rerouted: bool,
+    rerouted_turns: HashMap<String, String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -147,8 +159,20 @@ impl TurnUsage {
 
     pub fn notify(&mut self, method: &str, params: &Value, active_turn: Option<&str>) {
         match method {
-            "thread/settings/updated" => self.report_model(&params["threadSettings"]["model"]),
-            "model/rerouted" => self.report_model(&params["toModel"]),
+            "thread/settings/updated" => {
+                self.rerouted = false;
+                if let Some(model) = named(&params["threadSettings"]["model"]) {
+                    self.settings_model = Some(model);
+                }
+            }
+            "model/rerouted" => {
+                self.rerouted = true;
+                if let (Some(turn), Some(model)) =
+                    (params["turnId"].as_str(), named(&params["toModel"]))
+                {
+                    self.rerouted_turns.insert(turn.to_owned(), model);
+                }
+            }
             "thread/tokenUsage/updated" => {
                 let report = &params["tokenUsage"];
                 let current = Tokens::read(&report["total"]);
@@ -164,13 +188,18 @@ impl TurnUsage {
         }
     }
 
-    fn report_model(&mut self, model: &Value) {
-        if let Some(model) = model.as_str().filter(|model| !model.trim().is_empty()) {
-            self.model = Some(model.to_owned());
+    /// The model Codex says `turn` ran, asked once as it ends (`reportedTurnModel`).
+    /// `selection` is what a child thread is known to be set to, if not by settings.
+    pub fn reported_model(&mut self, turn: &str, selection: Option<&str>) -> Option<String> {
+        if let Some(model) = self.rerouted_turns.remove(turn) {
+            return Some(model);
         }
+        (!self.rerouted)
+            .then(|| selection.map(str::to_owned).or(self.settings_model.clone()))
+            .flatten()
     }
 
-    pub fn complete(&self, status: crate::events::TurnStatus) -> Value {
+    pub fn complete(&self, status: crate::events::TurnStatus, model: Option<&str>) -> Value {
         let turn = self.turn;
         let mut usage = serde_json::json!({
             "usageStatus": "unavailable",
@@ -188,7 +217,7 @@ impl TurnUsage {
             usage["outputTokens"] = serde_json::json!(turn.output);
             usage["reasoningTokens"] = serde_json::json!(turn.reasoning.min(turn.output));
         }
-        if let Some(model) = &self.model {
+        if let Some(model) = model {
             usage["models"] = serde_json::json!([model]);
         }
         usage

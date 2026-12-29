@@ -2477,3 +2477,31 @@ async fn a_conversation_picked_with_resume_is_followed_without_a_prompt_in_it() 
     assert!(said[0].contains("/resume"), "{said:?}");
     assert_eq!(thread["runs"], json!([]));
 }
+
+#[tokio::test]
+async fn a_turn_takes_the_model_its_transcript_names() {
+    let mut scene = Scene::start().await;
+    let hooks = scene.here(&[typed("p1", "go"), stop("p1", "done")]);
+    scene.play(&hooks[..1]).await;
+    assert_eq!(scene.now().await["providerTurns"][0]["model"], Value::Null);
+    let reply = |uuid: &str, model: &str, sidechain: bool| {
+        json!({"uuid": uuid, "parentUuid": null, "isSidechain": sidechain, "type": "assistant",
+               "timestamp": "now", "message": {"id": uuid, "role": "assistant", "model": model,
+                                              "content": []}})
+    };
+    scene.write_rows(&[
+        reply("a1", "claude-opus-4-5-20251101", false),
+        reply("a2", "claude-haiku-5-5", true),
+        reply("a3", "<synthetic>", false),
+    ]);
+    // Stop follows at once, before the watch need have looked.
+    scene.play(&hooks[1..]).await;
+    let thread = scene.after(1).await;
+    assert_eq!(thread["providerTurns"][0]["model"], "claude-opus-4-5");
+
+    // An earlier turn's rows say nothing of the next one.
+    let hooks = scene.here(&[typed("p2", "again"), stop("p2", "done")]);
+    scene.play(&hooks).await;
+    let thread = scene.after(2).await;
+    assert_eq!(thread["providerTurns"][1]["model"], Value::Null);
+}

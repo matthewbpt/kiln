@@ -277,7 +277,6 @@ impl Actor {
             native_turn_id,
             &self.native_thread_id,
             self.runtime_policy.runtime_mode,
-            Some(self.model_selection.model.clone()).filter(|m| !m.is_empty()),
         );
         turn.ask_in_words();
         self.turn = Some(turn);

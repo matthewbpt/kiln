@@ -31,6 +31,8 @@ async fn simple_turn_streams_the_reply_and_completes() {
             "session ready",
             "turn turn-1 running",
             &format!("item user_message user:msg-1 completed: {prompt}"),
+            // The reply names the model that ran.
+            "turn turn-1 running",
             "item assistant_message msg_01CM449j71BXKjsRZZpW2z64:text:0 completed: fixture simple ok",
             "terminal turn-1 completed",
         ]
@@ -158,6 +160,8 @@ async fn second_turn_reuses_the_same_process() {
         [
             "turn turn-1 running".to_string(),
             format!("item user_message user:msg-1 completed: {}", prompts[0]),
+            // The reply names the model that ran.
+            "turn turn-1 running".into(),
             "item assistant_message msg_018QDgm81Jgo5XonK3Bm8dEc:text:0 completed: first fixture turn complete".into(),
             "terminal turn-1 completed".into(),
         ]
@@ -167,6 +171,8 @@ async fn second_turn_reuses_the_same_process() {
         [
             "turn turn-2 running".to_string(),
             format!("item user_message user:msg-2 completed: {}", prompts[1]),
+            // The reply names the model that ran.
+            "turn turn-2 running".into(),
             "item assistant_message msg_01PifXzuLoccLsnMjRC9hXJ8:text:0 completed: second fixture turn complete".into(),
             "terminal turn-2 completed".into(),
         ]
@@ -215,6 +221,8 @@ async fn a_restarted_session_resumes_the_native_thread() {
             "session ready".into(),
             "turn turn-2 running".into(),
             format!("item user_message user:msg-2 completed: {}", prompts[1]),
+            // The reply names the model that ran.
+            "turn turn-2 running".into(),
             "item assistant_message msg_01CiTVsN2HCfqr6Ge166z8hv:text:0 completed: second fixture turn complete".into(),
             "terminal turn-2 completed".into(),
         ]
@@ -496,6 +504,8 @@ async fn steering_joins_the_running_turn() {
             format!("item user_message user:msg-2 completed: {}", prompts[1]),
             // The steer aborts the first reply's stream; Claude carries on in the same turn.
             // This 0.2.111 recording echoes no prompt uuids, so the steer completes with it.
+            // The reply names the model that ran.
+            "turn turn-1 running".into(),
             "item assistant_message msg_01Cjp5MnmN6F7wwrzNss9zVW:text:0 completed: steering fixture observed".into(),
             "steer msg-2 completed".into(),
             "terminal turn-1 completed".into(),

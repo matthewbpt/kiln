@@ -28,9 +28,10 @@ use crate::background::WakeNotice;
 pub use crate::cli::{SessionChange, Step};
 use crate::events::{
     ChildRequestEvent, FailureClass, ItemStatus, PrivateDetails, ProviderEvent, ProviderFailure,
-    RequestKind, RuntimeRequest, RuntimeRequestStatus, ThreadDisposition, TurnItem, TurnItemKind,
-    TurnStatus, TurnTerminal,
+    ProviderTurn, RequestKind, RuntimeRequest, RuntimeRequestStatus, ThreadDisposition, TurnItem,
+    TurnItemKind, TurnStatus, TurnTerminal,
 };
+use crate::models::claude_reported_model_slug;
 use crate::provider::HookEndpoint;
 
 /// The hooks that can begin a turn, so Kiln may hold their answer ([`HookEndpoint::hold`]).
@@ -132,6 +133,9 @@ struct Turn {
     used_tool: bool,
     /// The terminal's title showed Claude at work on it.
     seen_working: bool,
+    began: DateTime<Utc>,
+    /// The catalogue name of the model its latest reply came from.
+    model: Option<String>,
 }
 
 /// Follows one launch of the CLI through its hooks.
@@ -265,10 +269,38 @@ impl HookReader {
                         out.push(Step::NotReporting);
                     }
                 }
+                Kind::Reply => self.ran_on(&row, &mut out),
                 _ => {}
             }
         }
         out
+    }
+
+    /// The model a reply of the running turn came from. Rows of subagents and `<synthetic>`
+    /// notices are no replies of the conversation, and older ones are of an earlier turn.
+    fn ran_on(&mut self, row: &transcript::Row, out: &mut Vec<Step>) {
+        let (Some(turn), Some(written), Some(model)) = (&mut self.turn, row.written, &row.model)
+        else {
+            return;
+        };
+        // The transcript keeps milliseconds only.
+        if written.timestamp_millis() < turn.began.timestamp_millis() {
+            return;
+        }
+        let model = Some(claude_reported_model_slug(model));
+        if turn.model != model {
+            turn.model = model;
+            out.push(Step::Event(Box::new(ProviderEvent::TurnUpdated {
+                turn: ProviderTurn {
+                    id: turn.id.clone(),
+                    native_thread_id: turn.native_thread_id.clone(),
+                    native_turn_id: None,
+                    status: TurnStatus::Running,
+                    model: turn.model.clone(),
+                    token_usage: None,
+                },
+            })));
+        }
     }
 
     /// The terminal's title changed. Also returns whether the turn may be over, to be decided by
@@ -551,6 +583,8 @@ impl HookReader {
             only_compacts: false,
             used_tool: false,
             seen_working: self.working,
+            began: Utc::now(),
+            model: None,
         };
         out.push(Step::StartTurn {
             provider_turn_id: turn.id.clone(),

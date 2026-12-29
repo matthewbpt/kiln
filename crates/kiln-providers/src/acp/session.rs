@@ -737,7 +737,6 @@ impl Actor {
         self.turn = Some(ActiveTurn::start(
             &input.provider_turn_id,
             &self.session_id,
-            self.model.clone(),
             &input.message,
             &mut out,
         ));

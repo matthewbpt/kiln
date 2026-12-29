@@ -1626,3 +1626,73 @@ fn completion_notification_items_match_t3_fixture() {
         );
     }
 }
+
+// --- the model that ran -------------------------------------------------------------------------
+
+fn child_reports(world: &mut World, model: &str) {
+    let run_id = ids::run(&child_id(), 1);
+    world.ingest_child(ProviderInput::TurnModel {
+        run_id,
+        model: model.to_owned(),
+    });
+}
+
+fn child_ran(model: Option<&str>) -> World {
+    let mut world = World::with_running_parent();
+    world.dispatch(delegate_command(Some("always"))).unwrap();
+    child_started(&mut world);
+    if let Some(model) = model {
+        child_reports(&mut world, model);
+    }
+    child_says(&mut world, "done");
+    child_finishes(&mut world, TurnOutcome::Completed);
+    world.settle_child().unwrap();
+    world
+}
+
+fn requested_model(world: &World) -> String {
+    world.child().runs[0].model_selection.model.clone()
+}
+
+#[test]
+fn a_provider_that_reports_no_model_leaves_it_unsaid() {
+    let world = child_ran(None);
+    let run = &world.child().runs[0];
+    // The requested model is not stored in its place.
+    assert_eq!(world.child().provider_turns[0].model, None);
+    assert_eq!(kiln_domain::executed_model(world.child(), run), None);
+    let task = &world.parent().subagents[0];
+    assert_eq!(task.executed_model, None);
+    assert_eq!(task.result.as_deref(), Some("done"));
+}
+
+#[test]
+fn a_task_that_ran_on_another_model_says_so_above_its_result() {
+    let world = child_ran(Some("gpt-5.4-mini"));
+    let requested = requested_model(&world);
+    let task = &world.parent().subagents[0];
+    assert_eq!(task.executed_model.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!(
+        task.result,
+        Some(format!(
+            "Requested model {requested}; the provider reported running gpt-5.4-mini.\n\ndone"
+        ))
+    );
+    let snapshot = kiln_domain::task_snapshot(world.parent(), world.child(), &task_id()).unwrap();
+    assert_eq!(snapshot.executed_model.as_deref(), Some("gpt-5.4-mini"));
+}
+
+#[test]
+fn a_task_that_ran_on_the_requested_model_has_no_note() {
+    let mut world = World::with_running_parent();
+    world.dispatch(delegate_command(Some("always"))).unwrap();
+    child_started(&mut world);
+    let requested = requested_model(&world);
+    child_reports(&mut world, &requested);
+    child_says(&mut world, "done");
+    child_finishes(&mut world, TurnOutcome::Completed);
+    world.settle_child().unwrap();
+    let task = &world.parent().subagents[0];
+    assert_eq!(task.executed_model.as_ref(), Some(&requested));
+    assert_eq!(task.result.as_deref(), Some("done"));
+}

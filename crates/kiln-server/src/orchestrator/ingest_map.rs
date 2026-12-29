@@ -236,15 +236,18 @@ impl EventMapper {
             // Already known when the turn was started, owned by the domain, or not stored.
             ProviderEvent::SessionUpdated { session } => self.session_update(session, now),
             ProviderEvent::TurnUpdated { turn } => {
-                let (Some(usage), Some(run_id)) =
-                    (turn.token_usage, self.runs.get(&turn.id).cloned())
-                else {
+                let Some(run_id) = self.runs.get(&turn.id).cloned() else {
                     return vec![];
                 };
-                vec![ProviderInput::TokenUsage {
+                let model = turn.model.map(|model| ProviderInput::TurnModel {
+                    run_id: run_id.clone(),
+                    model,
+                });
+                let usage = turn.token_usage.map(|usage| ProviderInput::TokenUsage {
                     run_id,
                     usage: wire_token_usage(&usage, now),
-                }]
+                });
+                model.into_iter().chain(usage).collect()
             }
             ProviderEvent::BackgroundTasksUpdated { tasks } => {
                 let tasks = tasks
@@ -366,7 +369,7 @@ impl EventMapper {
                             .as_ref()
                             .map(|usage| wire_token_usage(usage, now)),
                         turn_token_usage: subagent.turn_token_usage.clone(),
-                        model: turn.model.clone().or_else(|| subagent.model.clone()),
+                        model: turn.model.clone(),
                         prompt_dropped: None,
                     }
                 });
