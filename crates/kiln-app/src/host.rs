@@ -8,20 +8,23 @@
 //! own device on the tailnet, again without a restart.
 //!
 //! With [`HostOptions::separate`] the server is a process of its own instead
-//! ([`kiln_server::detached`]), which goes on when the app quits.
+//! ([`kiln_server::detached`]), which goes on when the app quits. It is switched over its control
+//! socket ([`kiln_server::control`]) and saves the choices itself, as one in this process does.
 
 mod lifecycle;
 
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use kiln_build::Build;
+use kiln_server::control::{self, NetworkWatch, Reply, Request};
 use kiln_server::detached::{self, DetachedServer, StartOptions};
 use kiln_server::home_lock::{self, Holder, HomeInUse, HomeLock, LockError};
+use kiln_server::network::{NetworkChange, NetworkChanges, NetworkState};
 use kiln_server::{App, RunningServer, ServerOptions, environment, runtime_state, stop};
 use tokio::sync::watch;
 
@@ -75,9 +78,14 @@ pub struct HostStatus {
 }
 
 impl HostStatus {
-    /// Network access can be switched here only when this process runs the server.
+    /// Network access and Tailscale can be switched here: the server is in this process, or is one
+    /// that an app started.
     pub fn controllable(&self) -> bool {
-        self.hosting == Hosting::Embedded
+        match self.hosting {
+            Hosting::Embedded => true,
+            Hosting::Attached => self.started_by_app,
+            Hosting::Stopped => false,
+        }
     }
 }
 
@@ -87,7 +95,8 @@ pub struct HostOptions {
     /// The port to serve on. `0` picks a free one. When something else holds it the server uses a
     /// free port and says so in [`HostStatus::notice`].
     pub port: u16,
-    /// Overrides the saved exposure for this run (not saved).
+    /// Overrides the saved exposure (not saved) until the server stops or it is switched. Ignored,
+    /// with a notice, by a server that no app started.
     pub exposure: Option<Exposure>,
     /// Where the session import looks for Claude Code and Codex transcripts (tests); `None`:
     /// this computer's own.
@@ -145,6 +154,12 @@ pub struct ServerControl {
     /// Held while the server is started or stopped as a process of its own.
     changing: tokio::sync::Mutex<()>,
     tailscale: std::sync::Mutex<Vec<std::net::Ipv4Addr>>,
+    /// The newest [`NetworkState::revision`] shown.
+    revision: std::sync::Mutex<u64>,
+    /// The status was set for another server, whose network state is wanted now.
+    attached: Arc<tokio::sync::Notify>,
+    /// Follows the server's network state; ends with this.
+    follower: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl ServerControl {
@@ -221,6 +236,8 @@ impl ServerControl {
             },
         };
         let mut server = None;
+        // One that this app starts gets the flag at its start.
+        let found = matches!(settled, Settled::Attached(_));
         match settled {
             Settled::Embedded { running, notice } => {
                 status.hosting = Hosting::Embedded;
@@ -236,10 +253,30 @@ impl ServerControl {
             }
             settled => settled.show(&mut status, &options),
         }
-        Ok(Self::finish(options, status, server, started, tailscale))
+        let flag = options.exposure.filter(|_| found);
+        if let (Some(exposure), false, Some(notice)) =
+            (flag, status.started_by_app, &mut status.notice)
+        {
+            notice.push_str(&format!(" `{}` was ignored.", flag_name(exposure)));
+        }
+        let to_apply = flag.filter(|_| status.started_by_app);
+        let control = Self::finish(options, status, server, started, tailscale).await;
+        if let Some(exposure) = to_apply {
+            let change = NetworkChange::Access {
+                exposure,
+                save: false,
+            };
+            if let Err(error) = control.change_network(change).await {
+                let notice = format!("`{}` was not applied. {error}", flag_name(exposure));
+                control
+                    .status
+                    .send_modify(|status| status.notice = Some(notice));
+            }
+        }
+        Ok(control)
     }
 
-    fn finish(
+    async fn finish(
         options: HostOptions,
         mut status: HostStatus,
         server: Option<RunningServer>,
@@ -247,7 +284,8 @@ impl ServerControl {
         tailscale: Vec<std::net::Ipv4Addr>,
     ) -> Arc<ServerControl> {
         status.endpoints = endpoints(&status, &tailscale);
-        let tailnet = server.as_ref().map(RunningServer::tailnet_status);
+        let attached = status.hosting == Hosting::Attached;
+        let changes = server.as_ref().map(|server| server.network().watch());
         let (status, _) = watch::channel(status);
         let separate = server.is_none();
         let control = Arc::new(ServerControl {
@@ -258,9 +296,21 @@ impl ServerControl {
             started: std::sync::Mutex::new(started.map(Arc::new)),
             changing: tokio::sync::Mutex::new(()),
             tailscale: std::sync::Mutex::new(tailscale),
+            revision: std::sync::Mutex::new(0),
+            attached: Default::default(),
+            follower: Default::default(),
         });
-        if let Some(tailnet) = tailnet {
-            tokio::spawn(follow_tailnet(Arc::downgrade(&control), tailnet));
+        let weak = Arc::downgrade(&control);
+        if let Some(changes) = changes {
+            let follow = follow_embedded(weak, changes);
+            control.follower.lock().unwrap().spawn(follow);
+        } else {
+            let watch = match attached {
+                true => control.watch_attached().await,
+                false => None,
+            };
+            let follow = follow_attached(weak, control.attached.clone(), watch);
+            control.follower.lock().unwrap().spawn(follow);
         }
         if separate {
             tokio::spawn(lifecycle::follow(Arc::downgrade(&control)));
@@ -293,148 +343,130 @@ impl ServerControl {
             .then(|| SocketAddr::from(([127, 0, 0, 1], status.port)))
     }
 
-    /// Looks at the network interfaces again (a phone joined Wi-Fi, Tailscale came up), and at
-    /// an attached server's tailnet device.
+    /// Looks at the network interfaces again (a phone joined Wi-Fi, Tailscale came up).
     pub async fn refresh_addresses(&self) {
         let tailscale = tokio::task::spawn_blocking(network::tailscale_addresses)
             .await
             .unwrap_or_default();
         *self.tailscale.lock().unwrap() = tailscale.clone();
         self.status.send_modify(|status| {
-            if status.hosting == Hosting::Attached {
-                status.tailscale = attached_tailnet(&self.home, status.port);
-            }
             status.endpoints = endpoints(status, &tailscale);
         });
     }
 
-    /// Saves the choice and moves the in-process server's listener to loopback only or every
-    /// interface, on the same port. Nothing else restarts: running turns, provider sessions and
-    /// connected clients carry on. Refused when another process runs the server.
+    /// Saves the choice and moves the server's listener to loopback only or every interface, on the
+    /// same port. Nothing else restarts: running turns, provider sessions and connected clients
+    /// carry on. Refused unless [`HostStatus::controllable`].
     pub async fn set_remote_access(&self, enabled: bool) -> Result<(), String> {
-        let exposure = Exposure::from_remote_access(enabled);
-        let running = self.running.lock().await;
-        let before = self.status();
-        let server = match (&before.hosting, running.as_ref()) {
-            (Hosting::Embedded, Some(server)) => server,
-            (Hosting::Attached, _) if before.started_by_app => {
-                return Err(SEPARATE_IS_FIXED.to_owned());
-            }
-            (Hosting::Attached, _) => {
-                return Err(
-                    "This server is run by kiln-server, not by the app: restart it with `--host 0.0.0.0` \
-                     (or `--host 127.0.0.1`) to change who can connect."
-                        .to_owned(),
-                );
-            }
-            _ => return Err("The server is not running.".to_owned()),
-        };
-        if before.exposure == exposure {
-            return Ok(());
-        }
         self.status.send_modify(|status| status.switching = true);
-        let result = match server.rebind(exposure.bind_host()).await {
-            Ok(_) => DesktopSettings::update(&self.home, |settings| {
-                settings.server_exposure_mode = exposure;
-            })
-            .map_err(|error| format!("Could not save the setting: {error}")),
-            Err(error) => Err(format!("Could not change who can connect: {error:#}")),
-        };
-        // The listener moved even if saving failed; show what the server does now.
-        let applied = Exposure::from_remote_access(!server.local_addr().ip().is_loopback());
-        let tailscale = self.tailscale.lock().unwrap().clone();
-        self.status.send_modify(|status| {
-            status.switching = false;
-            status.exposure = applied;
-            status.endpoints = endpoints(status, &tailscale);
-        });
+        let exposure = Exposure::from_remote_access(enabled);
+        let save = true;
+        let result = self
+            .change_network(NetworkChange::Access { exposure, save })
+            .await;
+        self.status.send_modify(|status| status.switching = false);
         result
     }
 
-    /// Saves the choice and puts the in-process server on the tailnet as its own device, or takes
-    /// it off, without a restart. Its progress (sign-in link, address) follows in the status.
-    /// Refused when another process runs the server.
+    /// Saves the choice and puts the server on the tailnet as its own device, or takes it off,
+    /// without a restart. Its progress (sign-in link, address) follows in the status. Refused unless
+    /// [`HostStatus::controllable`].
     pub async fn set_tailscale(&self, enabled: bool) -> Result<(), String> {
-        let running = self.running.lock().await;
-        let server = self.tailnet_server(running.as_ref())?;
-        let setting = DesktopSettings::load(&self.home).tailscale();
-        self.apply_tailnet(server, enabled, setting.effective_hostname())
-            .await?;
-        self.save_tailscale(network::TailscaleSetting { enabled, ..setting })
+        self.change_network(NetworkChange::Tailscale { enabled })
+            .await
     }
 
     /// Saves the device name (`None`: `kiln-<this machine>`), made a valid one (`Work Mac` →
     /// `work-mac`). A device that is on rejoins the tailnet under it, without a restart.
-    pub async fn set_tailscale_hostname(&self, name: Option<String>) -> Result<(), String> {
-        let name = match name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-            Some(name) => Some(kiln_tailnet::device_name(name).ok_or_else(|| {
-                format!("{name:?} is not a device name: use letters, digits and dashes.")
-            })?),
-            None => None,
-        };
-        let running = self.running.lock().await;
-        let server = self.tailnet_server(running.as_ref())?;
-        let setting = network::TailscaleSetting {
-            hostname: name.filter(|name| *name != kiln_server::tailnet::default_hostname()),
-            ..DesktopSettings::load(&self.home).tailscale()
-        };
-        let hostname = setting.effective_hostname();
-        if hostname != self.status().tailscale.hostname && setting.enabled {
-            self.apply_tailnet(server, true, hostname.clone()).await?;
-        }
-        self.status
-            .send_modify(|status| status.tailscale.hostname = hostname);
-        self.save_tailscale(setting)
-    }
-
-    /// The in-process server, whose tailnet device this app may change.
-    fn tailnet_server<'a>(
-        &self,
-        running: Option<&'a RunningServer>,
-    ) -> Result<&'a RunningServer, String> {
-        let status = self.status();
-        match (status.hosting, running) {
-            (Hosting::Embedded, Some(server)) => Ok(server),
-            (Hosting::Attached, _) if status.started_by_app => Err(SEPARATE_IS_FIXED.to_owned()),
-            (Hosting::Attached, _) => Err(
-                "This server is run by kiln-server, not by the app: start it with `--tailscale` \
-                 (and `--tailscale-hostname`) to put it on your tailnet."
-                    .to_owned(),
-            ),
-            _ => Err("The server is not running.".to_owned()),
-        }
-    }
-
-    /// Puts the device on the tailnet as `hostname` (again, when it was on), or takes it off,
-    /// and shows what the server has now.
-    async fn apply_tailnet(
-        &self,
-        server: &RunningServer,
-        enabled: bool,
-        hostname: String,
-    ) -> Result<(), String> {
-        let options = enabled.then(|| kiln_server::TailscaleOptions::named(hostname.clone()));
-        server
-            .set_tailscale(options)
+    pub async fn set_tailscale_hostname(&self, hostname: Option<String>) -> Result<(), String> {
+        self.change_network(NetworkChange::TailscaleHostname { hostname })
             .await
-            .map_err(|error| format!("Built-in Tailscale did not start: {error:#}"))?;
-        // As the server has it now, not when the follower next wakes.
-        let now = server.tailnet_status().borrow().clone();
-        let addresses = self.tailscale.lock().unwrap().clone();
-        self.status.send_modify(|status| {
-            status.tailscale.enabled = enabled;
-            status.tailscale.hostname = hostname;
-            status.tailscale.status = now;
-            status.endpoints = endpoints(status, &addresses);
-        });
+    }
+
+    /// Has the server make the change, and shows what it has then.
+    async fn change_network(&self, change: NetworkChange) -> Result<(), String> {
+        let status = self.status();
+        let state = match status.hosting {
+            Hosting::Embedded => {
+                let server = self.running.lock().await;
+                let network = server.as_ref().map(RunningServer::network);
+                drop(server);
+                let network = network.ok_or("The server is not running.")?;
+                network.change(change).await?
+            }
+            Hosting::Attached if status.started_by_app => {
+                match control::request(&self.home, &Request::ChangeNetwork { change }).await {
+                    Ok(Reply::Network(state)) => state,
+                    Ok(Reply::Refused { reason }) => return Err(reason),
+                    Ok(other) => return Err(format!("The server answered {other:?}.")),
+                    Err(error) => return Err(format!("The server did not answer: {error}.")),
+                }
+            }
+            Hosting::Attached => {
+                return Err(match change {
+                    NetworkChange::Access { .. } => {
+                        "This server is run by kiln-server, not by the app: restart it with \
+                         `--host 0.0.0.0` (or `--host 127.0.0.1`) to change who can connect."
+                    }
+                    _ => {
+                        "This server is run by kiln-server, not by the app: start it with \
+                         `--tailscale` (and `--tailscale-hostname`) to put it on your tailnet."
+                    }
+                }
+                .to_owned());
+            }
+            Hosting::Stopped => return Err("The server is not running.".to_owned()),
+        };
+        self.show(state, false);
         Ok(())
     }
 
-    fn save_tailscale(&self, setting: network::TailscaleSetting) -> Result<(), String> {
-        DesktopSettings::update(&self.home, |settings| {
-            settings.built_in_tailscale = Some(setting);
-        })
-        .map_err(|error| format!("Could not save the setting: {error}"))
+    /// Shows the server's network state, unless a newer one is shown already. `first`: of a server
+    /// just connected to, which counts afresh.
+    fn show(&self, state: NetworkState, first: bool) {
+        let mut shown = self.revision.lock().unwrap();
+        if !first && state.revision < *shown {
+            return;
+        }
+        *shown = state.revision;
+        let addresses = self.tailscale.lock().unwrap().clone();
+        self.status.send_if_modified(|status| {
+            // Said before it stopped, or by a server that this app doesn't use.
+            if status.hosting == Hosting::Stopped {
+                return false;
+            }
+            let before = status.clone();
+            status.port = state.port;
+            status.exposure = state.exposure;
+            status.tailscale = TailnetDevice {
+                available: state.tailscale.available,
+                enabled: state.tailscale.enabled,
+                hostname: state.tailscale.hostname,
+                status: state.tailscale.status,
+            };
+            status.endpoints = endpoints(status, &addresses);
+            *status != before
+        });
+    }
+
+    /// Follows the attached server, and shows what it has now. `None`: it doesn't answer.
+    async fn watch_attached(&self) -> Option<NetworkWatch> {
+        let connect = async {
+            let mut watch = control::watch_network(&self.home).await?;
+            let state = watch.next().await?;
+            Ok::<_, std::io::Error>((watch, state))
+        };
+        match tokio::time::timeout(CONTROL_WAIT, connect).await {
+            Ok(Ok((watch, state))) => {
+                self.show(state, true);
+                Some(watch)
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "following the server's network state");
+                None
+            }
+            Err(_) => None,
+        }
     }
 
     /// Resolves when `kiln-server stop` asks the in-process server to stop; never for any other
@@ -511,15 +543,25 @@ impl ServerControl {
     }
 }
 
-const SEPARATE_IS_FIXED: &str = "The server runs as a process of its own (`--separate-server`), \
-     where this can't be switched yet. The saved setting applies when it starts.";
+/// How long a server has to say what its network state is.
+const CONTROL_WAIT: Duration = Duration::from_secs(5);
+/// How often to look for a server that stopped answering.
+const RECONNECT_PAUSE: Duration = Duration::from_secs(1);
+
+/// The app's flag for `exposure`.
+fn flag_name(exposure: Exposure) -> &'static str {
+    match exposure {
+        Exposure::NetworkAccessible => "--remote-access",
+        Exposure::LocalOnly => "--local-only",
+    }
+}
 
 /// Whether the server on `port` is one that an app started.
 fn attached_to_an_apps(home: &std::path::Path, port: u16) -> bool {
     runtime_state::read(home).is_some_and(|state| state.port == port && state.started_by_app)
 }
 
-/// An attached `kiln-server`'s tailnet device, from its runtime file: shown, not switchable here.
+/// An attached server's tailnet device, from its runtime file, until it says more itself.
 fn attached_tailnet(home: &std::path::Path, port: u16) -> TailnetDevice {
     let status = runtime_state::read(home)
         .filter(|state| state.port == port)
@@ -578,29 +620,44 @@ fn endpoints(status: &HostStatus, tailscale: &[std::net::Ipv4Addr]) -> Vec<Endpo
         .collect()
 }
 
-/// Mirrors the server's tailnet device into the status as it changes.
-async fn follow_tailnet(
-    control: std::sync::Weak<ServerControl>,
-    mut tailnet: watch::Receiver<Option<kiln_tailnet::Status>>,
-) {
-    loop {
-        let now = tailnet.borrow_and_update().clone();
+async fn follow_embedded(control: Weak<ServerControl>, mut changes: NetworkChanges) {
+    while let Some(state) = changes.next().await {
         let Some(control) = control.upgrade() else {
             return;
         };
-        let addresses = control.tailscale.lock().unwrap().clone();
-        control.status.send_if_modified(|status| {
-            if status.tailscale.status == now {
-                return false;
+        control.show(state, false);
+    }
+}
+
+/// Goes on with the next server of the home when this one is gone, unless the app has stopped it.
+async fn follow_attached(
+    control: Weak<ServerControl>,
+    attached: Arc<tokio::sync::Notify>,
+    mut watch: Option<NetworkWatch>,
+) {
+    loop {
+        let changes = async {
+            if let Some(watch) = &mut watch {
+                while let Ok(state) = watch.next().await {
+                    let Some(control) = control.upgrade() else {
+                        return;
+                    };
+                    control.show(state, false);
+                }
             }
-            status.tailscale.status = now;
-            status.endpoints = endpoints(status, &addresses);
-            true
-        });
-        drop(control);
-        if tailnet.changed().await.is_err() {
-            return;
+            tokio::time::sleep(RECONNECT_PAUSE).await;
+        };
+        tokio::select! {
+            () = changes => {}
+            () = attached.notified() => {}
         }
+        let Some(control) = control.upgrade() else {
+            return;
+        };
+        watch = match control.status().hosting {
+            Hosting::Stopped => None,
+            _ => control.watch_attached().await,
+        };
     }
 }
 

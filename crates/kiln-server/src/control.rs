@@ -2,7 +2,8 @@
 //! home's server for what no RPC client may, such as stopping it. It is no part of the RPC
 //! protocol, so paired devices, remote apps and agents can't reach it.
 //!
-//! One JSON [`Request`] per line, answered with one JSON [`Reply`] per line, in order.
+//! One JSON [`Request`] per line, answered with one JSON [`Reply`] per line, in order. Only
+//! [`Request::WatchNetwork`] has more answers, until the connection closes.
 
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::os::unix::net::SocketAddr;
@@ -16,6 +17,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::network::{Network, NetworkChange, NetworkState};
+
 pub const CONTROL_SOCKET: &str = "control.sock";
 /// Where the socket is made before it is moved into place.
 const STAGING: &str = ".control-new";
@@ -25,17 +28,22 @@ const STAGING: &str = ".control-new";
 pub enum Request {
     /// Stop as on SIGTERM. Asking again doesn't hurry it, unlike a second signal.
     Stop,
+    /// Answered with [`Reply::Network`] at once and at each change. Takes over the connection.
+    WatchNetwork,
+    /// Answered with [`Reply::Network`] once made. Refused by a server that no app started.
+    ChangeNetwork { change: NetworkChange },
     /// What stopping now would cut off.
     Work,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Reply {
     /// The server with this process ID is stopping; its home's lock is free once it has.
     Stopping {
         pid: u32,
     },
+    Network(NetworkState),
     Work(Work),
     /// Not done, and why.
     Refused {
@@ -87,12 +95,16 @@ pub(crate) struct ControlSocket {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// Set once the server is ready to serve; requests about it wait for that.
+type NetworkSlot = watch::Receiver<Option<Arc<Network>>>;
+
 impl ControlSocket {
     /// Replaces whatever a crashed server left. The caller holds the home's lock.
     pub fn listen(
         home: &Path,
         stop: watch::Sender<bool>,
         work: AskWork,
+        network: NetworkSlot,
     ) -> std::io::Result<ControlSocket> {
         let path = home.join(CONTROL_SOCKET);
         let listener = bind(home, &path)?;
@@ -102,7 +114,8 @@ impl ControlSocket {
                 tokio::select! {
                     accepted = listener.accept() => match accepted {
                         Ok((stream, _)) => {
-                            connections.spawn(answer(stream, own_uid(), stop.clone(), work.clone()));
+                            let (stop, work, network) = (stop.clone(), work.clone(), network.clone());
+                            connections.spawn(answer(stream, own_uid(), stop, work, network));
                         }
                         Err(error) => {
                             tracing::warn!(%error, "accepting on the control socket");
@@ -189,7 +202,13 @@ fn own_uid() -> libc::uid_t {
 
 /// Answers one connection until it closes. Only `owner` is served: the file's permissions keep
 /// others out already, but they can be changed.
-async fn answer(stream: UnixStream, owner: libc::uid_t, stop: watch::Sender<bool>, work: AskWork) {
+async fn answer(
+    stream: UnixStream,
+    owner: libc::uid_t,
+    stop: watch::Sender<bool>,
+    work: AskWork,
+    mut network: NetworkSlot,
+) {
     let allowed = stream.peer_cred().is_ok_and(|peer| peer.uid() == owner);
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -201,6 +220,36 @@ async fn answer(stream: UnixStream, owner: libc::uid_t, stop: watch::Sender<bool
             },
             Ok(Request::Stop) => Reply::Stopping {
                 pid: std::process::id(),
+            },
+            Ok(Request::WatchNetwork) => match ready(&mut network).await {
+                Ok(network) => {
+                    let mut changes = network.watch();
+                    drop(network);
+                    loop {
+                        tokio::select! {
+                            state = changes.next() => {
+                                let Some(state) = state else { return };
+                                let reply = Reply::Network(state);
+                                if write_line(&mut writer, &reply).await.is_err() {
+                                    return;
+                                }
+                            }
+                            // The client left; it has nothing more to say.
+                            _ = lines.next_line() => return,
+                        }
+                    }
+                }
+                Err(refused) => refused,
+            },
+            Ok(Request::ChangeNetwork { change }) => match ready(&mut network).await {
+                Ok(network) if !network.started_by_app() => Reply::Refused {
+                    reason: "This server was not started by the app.".to_owned(),
+                },
+                Ok(network) => match network.change(change.clone()).await {
+                    Ok(state) => Reply::Network(state),
+                    Err(reason) => Reply::Refused { reason },
+                },
+                Err(refused) => refused,
             },
             Ok(Request::Work) => match work().await {
                 Ok(work) => Reply::Work(work),
@@ -224,6 +273,14 @@ async fn answer(stream: UnixStream, owner: libc::uid_t, stop: watch::Sender<bool
     }
 }
 
+async fn ready(network: &mut NetworkSlot) -> Result<Arc<Network>, Reply> {
+    let ready = network.wait_for(Option::is_some).await;
+    let ready = ready.ok().and_then(|network| network.clone());
+    ready.ok_or_else(|| Reply::Refused {
+        reason: "The server is stopping.".to_owned(),
+    })
+}
+
 async fn write_line(
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     message: &impl Serialize,
@@ -236,15 +293,53 @@ async fn write_line(
 /// Asks the server of `home`. An error means that none answered: not running, starting, or gone
 /// before it replied.
 pub async fn request(home: &Path, request: &Request) -> std::io::Result<Reply> {
-    let stream = {
-        let near = Near::new(home)?;
-        UnixStream::connect(near.socket()).await?
-    };
-    let (reader, mut writer) = stream.into_split();
-    write_line(&mut writer, request).await?;
-    let line = BufReader::new(reader).lines().next_line().await?;
-    let line = line.ok_or(std::io::ErrorKind::UnexpectedEof)?;
-    Ok(serde_json::from_str(&line)?)
+    Connection::open(home, request).await?.reply().await
+}
+
+/// Follows who can reach the server of `home`. Fails like [`request`].
+pub async fn watch_network(home: &Path) -> std::io::Result<NetworkWatch> {
+    let connection = Connection::open(home, &Request::WatchNetwork).await?;
+    Ok(NetworkWatch(connection))
+}
+
+pub struct NetworkWatch(Connection);
+
+impl NetworkWatch {
+    /// The state at once, then each newer one. An error means that the server is gone, or does not
+    /// know the request.
+    pub async fn next(&mut self) -> std::io::Result<NetworkState> {
+        match self.0.reply().await? {
+            Reply::Network(state) => Ok(state),
+            other => Err(std::io::Error::other(format!("answered {other:?}"))),
+        }
+    }
+}
+
+struct Connection {
+    replies: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+    /// Closing it would end the connection.
+    _writer: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl Connection {
+    async fn open(home: &Path, request: &Request) -> std::io::Result<Connection> {
+        let stream = {
+            let near = Near::new(home)?;
+            UnixStream::connect(near.socket()).await?
+        };
+        let (reader, mut writer) = stream.into_split();
+        write_line(&mut writer, request).await?;
+        Ok(Connection {
+            replies: BufReader::new(reader).lines(),
+            _writer: writer,
+        })
+    }
+
+    async fn reply(&mut self) -> std::io::Result<Reply> {
+        let line = self.replies.next_line().await?;
+        let line = line.ok_or(std::io::ErrorKind::UnexpectedEof)?;
+        Ok(serde_json::from_str(&line)?)
+    }
 }
 
 #[cfg(test)]
@@ -256,7 +351,7 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let (stop, asked) = watch::channel(false);
         let work: AskWork = Arc::new(|| Box::pin(async { Ok(Work::default()) }));
-        tokio::spawn(answer(server, owner, stop, work));
+        tokio::spawn(answer(server, owner, stop, work, watch::channel(None).1));
         let (reader, mut writer) = client.into_split();
         writer
             .write_all(format!("{line}\n").as_bytes())

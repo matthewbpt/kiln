@@ -16,8 +16,10 @@
 //!                              will be the only way). It logs to $KILN_HOME/logs/server.log
 //!   --stop-server-on-quit      stop that server when the app ends, however it ends, if this app
 //!                              started it
-//!   --remote-access            allow network access for this run (not saved)
-//!   --local-only               loopback only for this run (not saved)
+//!   --remote-access            allow network access (not saved), until the server stops or the
+//!                              setting is changed; ignored, with a notice, for a kiln-server that
+//!                              no app started
+//!   --local-only               loopback only (not saved), likewise
 //!   --pair <link>              pair with a server on startup (pairing link)
 //!   --version                  print the version and build, then exit
 //!   --install-desktop-entry    (Linux) install `kiln.desktop`, launching this binary, and the

@@ -189,7 +189,7 @@ pub struct BuiltInTailscale {
     /// The device name (`kiln` → `kiln.<tailnet>.ts.net`).
     pub hostname: String,
     pub state: TailnetState,
-    /// Only when this app runs the server.
+    /// Only when this app, or an earlier one, started the server.
     pub can_toggle: bool,
 }
 
@@ -250,9 +250,36 @@ impl TailnetState {
 }
 
 impl NetworkAccess {
-    /// Network access can be switched here only when this app runs the server.
+    /// Network access can be switched here only when this app, or an earlier one, started the
+    /// server.
     pub fn can_toggle(&self) -> bool {
-        self.hosting == Hosting::Embedded && !self.switching
+        self.controllable() && !self.switching
+    }
+
+    fn controllable(&self) -> bool {
+        match self.hosting {
+            Hosting::Embedded => true,
+            Hosting::Attached => self.started_by_app,
+            Hosting::Stopped => false,
+        }
+    }
+
+    /// Why network access can't be switched here, when it can't.
+    pub fn access_is_fixed(&self) -> Option<&'static str> {
+        self.fixed("Set by how kiln-server was started (`--host 0.0.0.0` or `--host 127.0.0.1`).")
+    }
+
+    /// Why built-in Tailscale can't be switched here, when it can't.
+    pub fn tailscale_is_fixed(&self) -> Option<&'static str> {
+        self.fixed("Set by how kiln-server was started (`--tailscale` and `--tailscale-hostname`).")
+    }
+
+    fn fixed(&self, by_the_user: &'static str) -> Option<&'static str> {
+        match self.hosting {
+            Hosting::Stopped => Some("Unavailable while the server is not running."),
+            _ if self.controllable() => None,
+            _ => Some(by_the_user),
+        }
     }
 
     /// The server goes on when this app quits.

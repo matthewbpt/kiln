@@ -96,6 +96,10 @@ pub trait Node: Send + Sync {
 #[async_trait::async_trait]
 pub trait Launcher: Send + Sync + std::fmt::Debug {
     async fn start(&self, config: Config) -> Result<Arc<dyn Node>, String>;
+    /// `false`: every start fails, as this build lacks Tailscale.
+    fn available(&self) -> bool {
+        true
+    }
 }
 
 /// Tailscale built into this binary, or (without the `tailscale` feature) a launcher that says
@@ -118,6 +122,10 @@ struct Unavailable;
 #[cfg(not(feature = "tailscale"))]
 #[async_trait::async_trait]
 impl Launcher for Unavailable {
+    fn available(&self) -> bool {
+        false
+    }
+
     async fn start(&self, _: Config) -> Result<Arc<dyn Node>, String> {
         Err(
             "this build of Kiln has no built-in Tailscale (built without the `tailscale` feature)"

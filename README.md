@@ -27,7 +27,10 @@ working when the app quits or crashes; the next start of the app finds it. Build
 `cargo build -p kiln-server`. `kiln-server stop` stops it. Add `--stop-server-on-quit`, implied by
 `KILN_EXIT_AFTER`, to have the app stop a server that it started. That server reads your login
 shell's environment each time it starts and logs to `~/.kiln/logs/server.log` (the previous one's in
-`server.previous.log`).
+`server.previous.log`). Settings switches its network access and built-in Tailscale as it runs, for a
+server that an app started. `--remote-access` and `--local-only` reach a running one too: they aren't
+saved, and last until it stops or the setting is changed. For a `kiln-server` you started yourself the
+switches are off and the flags are ignored, with a notice in Settings.
 
 Settings → Server shows that server's state, version, build, uptime and process ID, with Restart,
 Stop and Open log. A restart keeps the port and the paired devices. It asks first when it would cut work off.

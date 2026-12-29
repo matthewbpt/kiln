@@ -156,6 +156,7 @@ impl ServerControl {
             status.stops_on_quit = ends_with_app;
             status.endpoints = super::endpoints(status, &addresses);
         });
+        self.attached.notify_one();
         failed.map_or(Ok(()), Err)
     }
 
@@ -195,6 +196,7 @@ impl ServerControl {
                 status.stops_on_quit = false;
                 status.endpoints = super::endpoints(status, &addresses);
             });
+            self.attached.notify_one();
         }
     }
 

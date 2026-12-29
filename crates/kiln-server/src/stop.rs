@@ -46,7 +46,7 @@ pub async fn stop(home: &Path, patience: Duration) -> anyhow::Result<Stopped> {
                 match reply {
                     Reply::Stopping { pid: answered } => pid = Some(answered),
                     Reply::Refused { reason } => anyhow::bail!("The server refused: {reason}."),
-                    Reply::Work(_) => anyhow::bail!("The server gave an unexpected answer."),
+                    other => anyhow::bail!("The server answered {other:?}."),
                 }
                 asked = true;
             }
