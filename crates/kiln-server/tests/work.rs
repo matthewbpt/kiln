@@ -2,7 +2,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
 use kiln_providers::events::{ItemStatus, NativeSubagent, ProviderEvent, TurnStatus};
@@ -184,11 +183,11 @@ async fn a_background_job_of_a_shell_is_work_until_it_ends() {
 #[tokio::test]
 async fn a_background_job_with_a_long_name_that_is_not_ascii_is_work() {
     let mut shell = Shell::open().await;
-    let script = shell.folder.path().join("überprüfungeé");
-    std::fs::write(&script, "#!/bin/sh\nsleep 60\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    shell.enter("./über* &\n").await;
-    becomes(&shell.harness, commands(&["sh"])).await;
+    // A link: a program written here can be busy, held open by what another test is starting.
+    let name = "überprüfungeé";
+    std::os::unix::fs::symlink("/bin/sleep", shell.folder.path().join(name)).unwrap();
+    shell.enter("./über* 60 &\n").await;
+    becomes(&shell.harness, commands(&[name])).await;
     shell.enter("kill %1\n").await;
     becomes(&shell.harness, Work::default()).await;
 }
@@ -197,11 +196,8 @@ async fn a_background_job_with_a_long_name_that_is_not_ascii_is_work() {
 #[tokio::test]
 async fn a_stopped_job_of_a_shell_is_work() {
     let mut shell = Shell::open().await;
-    let started = shell.folder.path().join("started");
-    shell.enter("sh -c 'touch started; exec sleep 60'\n").await;
-    while !started.exists() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    shell.enter("sleep 60\n").await;
+    becomes(&shell.harness, commands(&["sleep"])).await;
     shell.enter("\u{1a}").await;
     // The shell has the terminal again.
     let prompt = shell.folder.path().join("prompt");
