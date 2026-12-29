@@ -1422,8 +1422,8 @@ fn settings_show_network_access_make_a_pairing_link_and_revoke_a_device(cx: &mut
             .unwrap();
     };
     let network = |remote_access: bool| NetworkAccess {
-        hosting: Hosting::Embedded,
-        started_by_app: false,
+        hosting: Hosting::Attached,
+        started_by_app: true,
         stops_on_quit: false,
         port: 3774,
         remote_access,
@@ -1594,12 +1594,10 @@ fn a_server_that_could_not_start_is_reported_with_its_reason(cx: &mut TestAppCon
     }
 }
 
-/// The switches work for a separate server that an app started; for the user's own they are off and
+/// The switches work for a server that an app started; for the user's own they are off and
 /// say why. They are named for screen readers, whose Click does what the pointer's does.
 #[gpui_kit::test]
-fn network_settings_of_a_separate_server_are_switched_only_if_an_app_started_it(
-    cx: &mut TestAppContext,
-) {
+fn network_settings_of_a_server_are_switched_only_if_an_app_started_it(cx: &mut TestAppContext) {
     use gpui_kit::test::TestQueryExt as _;
     use kiln_app::model::network::{BuiltInTailscale, Hosting, NetworkAccess, TailnetState};
     const ACCESS: &str = "Allow other devices to connect";
@@ -1682,8 +1680,8 @@ fn settings_show_built_in_tailscale_with_its_sign_in_link_and_address(cx: &mut T
             .unwrap();
     };
     let network = |state: TailnetState, enabled: bool| NetworkAccess {
-        hosting: Hosting::Embedded,
-        started_by_app: false,
+        hosting: Hosting::Attached,
+        started_by_app: true,
         stops_on_quit: false,
         port: 3774,
         remote_access: false,

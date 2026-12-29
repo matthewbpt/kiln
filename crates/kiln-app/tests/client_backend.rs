@@ -1,4 +1,4 @@
-//! `ClientBackend` against in-process t3-servers: the embedded "Local" one, then a second
+//! `ClientBackend` against real servers: this computer's own, "Local", then a second
 //! server added through the dialog's command and removed again.
 
 #[path = "support/separate.rs"]
@@ -20,9 +20,9 @@ use kiln_protocol::auth::AuthScope;
 use kiln_server::auth::{PairingOptions, issue_pairing_credential};
 use kiln_server::{App, RunningServer, ServerOptions};
 
-/// Tests never take the app's real port: each server listens on a free one.
+/// Tests never take the app's real port: each server listens on a free one. It stops with the app.
 fn local_options(home: &std::path::Path) -> LaunchOptions {
-    let mut options = LaunchOptions::new(home.to_path_buf());
+    let mut options = LaunchOptions::new(home.to_path_buf(), Some(separate::server(true)));
     options.port = 0;
     options
 }
@@ -83,7 +83,7 @@ fn observed_project<'a>(update: &'a Update, id: &ProjectId) -> Option<&'a Projec
 }
 
 #[tokio::test]
-async fn the_embedded_server_pairs_automatically_and_appears_as_local_then_remotes_come_and_go() {
+async fn the_apps_server_pairs_automatically_and_appears_as_local_then_remotes_come_and_go() {
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
@@ -437,7 +437,7 @@ async fn a_provider_refreshs_checked_time_does_not_go_back_when_the_watcher_wake
 /// The backend the app actually runs is a wrapper around `ClientBackend`: Settings must get a
 /// session through it, with the scope the Telegram methods need.
 #[tokio::test]
-async fn telegram_settings_can_reach_the_embedded_server() {
+async fn telegram_settings_can_reach_the_apps_server() {
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
@@ -467,7 +467,7 @@ async fn telegram_settings_can_reach_the_embedded_server() {
 async fn a_bad_code_reports_an_error_and_adds_nothing() {
     let home = tempfile::tempdir().unwrap();
     let mut options = local_options(home.path());
-    options.embedded = false;
+    options.separate = None;
     let launched = launch(tokio::runtime::Handle::current(), options)
         .await
         .unwrap();
@@ -820,7 +820,7 @@ fn repository() -> tempfile::TempDir {
     dir
 }
 
-/// The embedded server offers Claude when its CLI is found: see `stub_providers`.
+/// The app's server offers Claude when its CLI is found: see `stub_providers`.
 fn claude() -> ModelSelection {
     ModelSelection::new(ProviderKind::ClaudeAgent, "claude-sonnet-5-5")
 }
@@ -837,7 +837,7 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
     .unwrap();
     let rx = launched.backend.subscribe();
     assert!(matches!(rx.recv().await.unwrap(), Update::Snapshot(_)));
-    // The embedded server says where it keeps "No project" threads.
+    // The app's server says where it keeps "No project" threads.
     let local = next(&rx, |u| match u {
         Update::EnvironmentUpserted(e)
             if e.label == "Local"
@@ -1083,11 +1083,11 @@ async fn a_drafts_first_send_launches_a_thread_in_a_new_worktree_and_in_no_proje
 }
 
 #[tokio::test]
-async fn a_projects_repository_and_a_large_repositorys_refs_come_through_the_embedded_server() {
+async fn a_projects_repository_and_a_large_repositorys_refs_come_through_the_apps_server() {
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
-        LaunchOptions::new(home.path().to_path_buf()),
+        local_options(home.path()),
     )
     .await
     .unwrap();
@@ -1349,7 +1349,7 @@ fn repository_with_origin() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[tokio::test]
-async fn a_git_action_runs_on_the_embedded_server_and_reports_each_step() {
+async fn a_git_action_runs_on_the_apps_server_and_reports_each_step() {
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
@@ -1613,7 +1613,7 @@ async fn a_message_whose_upload_fails_is_not_sent_and_says_why() {
 }
 
 #[tokio::test]
-async fn a_thread_of_a_linked_machine_is_read_through_the_embedded_server() {
+async fn a_thread_of_a_linked_machine_is_read_through_the_apps_server() {
     let home = tempfile::tempdir().unwrap();
     let launched = launch(
         tokio::runtime::Handle::current(),
@@ -1624,7 +1624,7 @@ async fn a_thread_of_a_linked_machine_is_read_through_the_embedded_server() {
     let rx = launched.backend.subscribe();
     let local = next(&rx, |u| connected(u, "Local")).await;
 
-    // The embedded server links to a second one of ours.
+    // The app's server links to a second one of ours.
     let remote_home = tempfile::tempdir().unwrap();
     let mut options = ServerOptions::new(remote_home.path().to_path_buf());
     options.host = "127.0.0.1".into();
@@ -1760,8 +1760,11 @@ async fn cli_sessions_are_listed_imported_and_shown_as_a_thread() {
     std::fs::write(&transcript, text.join("\n") + "\n").unwrap();
 
     let home = tempfile::tempdir().unwrap();
-    let mut options = local_options(home.path());
-    options.session_env = Some(kiln_server::import::sessions::SessionEnv {
+    let mut server = ServerOptions::new(home.path().to_path_buf());
+    server.host = "127.0.0.1".into();
+    server.port = 0;
+    server.started_by_app = true;
+    server.session_env = Some(kiln_server::import::sessions::SessionEnv {
         home: agents.path().join("home"),
         vars: vec![(
             "CLAUDE_CONFIG_DIR".into(),
@@ -1769,6 +1772,10 @@ async fn cli_sessions_are_listed_imported_and_shown_as_a_thread() {
         )],
         temp_folders: Vec::new(),
     });
+    let server = App::open(server).unwrap();
+    let registry = server.default_registry();
+    let server = server.serve(registry).await.unwrap();
+    let options = local_options(home.path());
     let launched = launch(tokio::runtime::Handle::current(), options)
         .await
         .unwrap();
@@ -1831,6 +1838,7 @@ async fn cli_sessions_are_listed_imported_and_shown_as_a_thread() {
     .await;
     assert_eq!(shown.id.as_str(), "import:claudeAgent:sess-1");
     launched.shutdown().await;
+    server.shutdown().await;
 }
 
 /// Settings whose Claude is the server tests' stand-in CLI, which records each launch in a
@@ -1969,7 +1977,7 @@ async fn next_exit(link: &kiln_app::terminal::remote::RemoteLink) {
     }
 }
 
-/// The server is inside the app, as by default: its CLIs end with it, and come back with it.
+/// Its server stopped with the app: the CLIs end with that server, and come back with the next.
 #[tokio::test]
 async fn a_terminal_threads_cli_comes_back_when_the_app_is_opened_again() {
     let home = tempfile::tempdir().unwrap();
@@ -2060,7 +2068,7 @@ async fn a_terminal_threads_cli_comes_back_when_the_app_is_opened_again() {
     within("quitting the app", app.shutdown()).await;
 }
 
-/// `kiln --separate-server`: the server is a process of its own, and a turn that runs in it goes on
+/// The server is a process of its own, and a turn that runs in it goes on
 /// while no app is open.
 #[tokio::test]
 async fn a_turn_goes_on_in_a_separate_server_while_the_app_is_closed() {
@@ -2268,8 +2276,7 @@ async fn an_app_that_stops_its_separate_server_leaves_no_cli_behind() {
     let launches = tempfile::tempdir().unwrap();
     stand_in_claude(home.path(), launches.path());
     let _ends = separate::StopsServer(home.path());
-    let mut options = local_options(home.path());
-    options.separate = Some(separate::server(true));
+    let options = local_options(home.path());
     let opening = launch(tokio::runtime::Handle::current(), options);
     let app = within("opening the app", opening).await.unwrap();
     let rx = app.backend.subscribe();
@@ -2371,8 +2378,7 @@ async fn claude_hook(launches: &std::path::Path, event: &str, extra: serde_json:
     assert_eq!(answer.status(), 204);
 }
 
-/// The app beside a `kiln-server` of its own home, and a second machine. (A server inside the app
-/// stops with it, and its CLIs too.)
+/// The app beside a `kiln-server` that the user started, and a second machine.
 #[tokio::test]
 async fn a_terminal_threads_cli_is_still_there_when_the_app_is_opened_again() {
     let (local_home, remote_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

@@ -108,15 +108,6 @@ pub enum ServerMessage {
     Pong,
 }
 
-/// Server replies carried by in-process channels. This type has no wire encoding.
-pub enum EmbeddedMessage {
-    Message(ServerMessage),
-    Chunk {
-        request_id: RequestId,
-        values: Vec<StreamItem>,
-    },
-}
-
 /// Stream items, typed where server and client share the type.
 #[derive(Serialize)]
 #[serde(untagged)]

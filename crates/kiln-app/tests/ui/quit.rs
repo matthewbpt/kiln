@@ -288,14 +288,9 @@ fn a_server_the_user_started_is_not_offered_to_be_stopped(cx: &mut TestAppContex
     assert!(!app.shows(cx, "Quit and Stop Server"));
 }
 
-/// Remote environments only, a server in this process, one that stops with the app, and one that
-/// does not run.
+/// Remote environments only, a server that stops with the app, and one that does not run.
 #[gpui_kit::test]
 fn nothing_is_said_when_no_server_goes_on(cx: &mut TestAppContext) {
-    let embedded = NetworkAccess {
-        hosting: Hosting::Embedded,
-        ..server(false)
-    };
     let tied = NetworkAccess {
         stops_on_quit: true,
         ..server(true)
@@ -304,7 +299,7 @@ fn nothing_is_said_when_no_server_goes_on(cx: &mut TestAppContext) {
         hosting: Hosting::Stopped,
         ..server(true)
     };
-    for network in [None, Some(embedded), Some(tied), Some(stopped)] {
+    for network in [None, Some(tied), Some(stopped)] {
         let app = opened(cx, network);
         assert!(app.close(cx));
         app.quit(cx);

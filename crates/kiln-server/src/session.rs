@@ -1,5 +1,5 @@
-//! One RPC connection with per-stream ack credit and interrupts. WebSocket connections also handle
-//! Effect RPC framing, ping/pong, the heartbeat and `frameParts` splitting. See `docs/reference/protocol.md` §2.
+//! One RPC connection over WebSocket: Effect RPC framing, per-stream ack credit, interrupts, ping/pong,
+//! the heartbeat and `frameParts` splitting. See `docs/reference/protocol.md` §2.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -11,8 +11,8 @@ use futures::stream::BoxStream;
 use futures::{SinkExt, StreamExt};
 use kiln_protocol::auth::EnvironmentAuthorizationError;
 use kiln_protocol::rpc::{
-    ClientMessage, EmbeddedMessage, Exit, FRAME_PART_BYTES, Request, RequestId, ServerMessage,
-    StreamItem, decode_client_frame, encode_chunk, encode_frame, split_frame, unknown_request_tag,
+    ClientMessage, Exit, FRAME_PART_BYTES, Request, RequestId, ServerMessage, StreamItem,
+    decode_client_frame, encode_chunk, encode_frame, split_frame, unknown_request_tag,
 };
 use serde_json::Value;
 use tokio::sync::{Notify, Semaphore, mpsc};
@@ -44,43 +44,22 @@ enum Outgoing {
 }
 
 #[derive(Clone)]
-enum Output {
-    Socket(mpsc::Sender<Outgoing>),
-    Embedded(mpsc::Sender<EmbeddedMessage>),
-}
+struct Output(mpsc::Sender<Outgoing>);
 
 impl Output {
     async fn message(&self, message: ServerMessage) {
-        match self {
-            Self::Socket(out) => {
-                let _ = out.send(Outgoing::Message(message)).await;
-            }
-            Self::Embedded(out) => {
-                let _ = out.send(EmbeddedMessage::Message(message)).await;
-            }
-        }
+        let _ = self.0.send(Outgoing::Message(message)).await;
     }
 
     async fn close(&self, code: u16, reason: &'static str) {
-        if let Self::Socket(out) = self {
-            let _ = out.send(Outgoing::Close(code, reason)).await;
-        }
+        let _ = self.0.send(Outgoing::Close(code, reason)).await;
     }
 
     async fn chunk(&self, request_id: RequestId, values: Vec<StreamItem>) -> RpcResult<()> {
-        match self {
-            Self::Socket(out) => {
-                let frame = encode_chunk(&request_id, &values).map_err(RpcError::defect)?;
-                // Freed before a slow client is waited for.
-                drop(values);
-                let _ = out.send(Outgoing::Frame(frame)).await;
-            }
-            Self::Embedded(out) => {
-                let _ = out
-                    .send(EmbeddedMessage::Chunk { request_id, values })
-                    .await;
-            }
-        }
+        let frame = encode_chunk(&request_id, &values).map_err(RpcError::defect)?;
+        // Freed before a slow client is waited for.
+        drop(values);
+        let _ = self.0.send(Outgoing::Frame(frame)).await;
         Ok(())
     }
 }
@@ -135,15 +114,7 @@ pub(crate) async fn run(
             }
         }
     });
-    run_session(
-        incoming,
-        registry,
-        session,
-        Output::Socket(out),
-        shutdown,
-        revoked,
-    )
-    .await;
+    run_session(incoming, registry, session, Output(out), shutdown, revoked).await;
     if tokio::time::timeout(Duration::from_secs(1), writer)
         .await
         .is_err()
@@ -154,30 +125,9 @@ pub(crate) async fn run(
 
 enum Input {
     Text(String),
-    Embedded(ClientMessage),
     Ignore,
     TooLarge,
     Close,
-}
-
-pub(crate) async fn run_embedded(
-    mut incoming: mpsc::UnboundedReceiver<ClientMessage>,
-    outgoing: mpsc::Sender<EmbeddedMessage>,
-    registry: Arc<Registry>,
-    session: Arc<Session>,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-    revoked: tokio::sync::broadcast::Receiver<String>,
-) {
-    let incoming = futures::stream::poll_fn(|cx| incoming.poll_recv(cx)).map(Input::Embedded);
-    run_session(
-        incoming,
-        registry,
-        session,
-        Output::Embedded(outgoing),
-        shutdown,
-        revoked,
-    )
-    .await;
 }
 
 async fn run_session(
@@ -240,7 +190,6 @@ async fn run_session(
                 out.close(1009, "message too large").await;
                 break;
             }
-            Some(Input::Embedded(message)) => vec![message],
             Some(Input::Text(text)) => match decode_client_frame(&text) {
                 Ok(messages) => messages,
                 Err(error) => {
@@ -523,7 +472,7 @@ mod tests {
             )))])
             .boxed(),
             Arc::new(Semaphore::new(STREAM_CREDIT)),
-            &Output::Socket(sender),
+            &Output(sender),
             &1_u64.into(),
         )
         .await;

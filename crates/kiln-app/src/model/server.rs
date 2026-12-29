@@ -21,6 +21,11 @@ impl ServerAction {
     }
 }
 
+/// How to end a server of [`NetworkAccess::may_be_an_older_app`].
+const END_AN_OLDER_ONE: &str = "An older version of Kiln runs this computer's server. If its app is \
+     still open, quit that app; that also ends what is running in it. If you started a \
+     `kiln-server`, stop it where you started it. Then choose Start server.";
+
 /// The app and the server come from different builds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildNotice {
@@ -34,19 +39,23 @@ impl NetworkAccess {
     pub fn server_state(&self) -> &'static str {
         match (self.server.action, self.hosting) {
             (Some(action), _) => action.under_way(),
-            (None, Hosting::Embedded | Hosting::Attached) => "Running",
+            (None, Hosting::Attached) => "Running",
             (None, Hosting::Stopped) if self.server.crashed => "Crashed",
             (None, Hosting::Stopped) if self.notice.is_some() => "Could not start",
             (None, Hosting::Stopped) => "Stopped",
         }
     }
 
+    /// The server is from before servers said their build. Then an app ran one in its own process.
+    fn may_be_an_older_app(&self) -> bool {
+        let process = self.server.process.as_ref();
+        !self.started_by_app && process.is_some_and(|process| process.build.is_none())
+    }
+
     /// Why the app can't restart or stop the server that runs.
     pub fn server_out_of_reach(&self) -> Option<&'static str> {
         match self.hosting {
-            Hosting::Embedded => {
-                Some("The server runs inside the app: quit Kiln to stop it, and open it again.")
-            }
+            Hosting::Attached if self.may_be_an_older_app() => Some(END_AN_OLDER_ONE),
             Hosting::Attached if !self.started_by_app => Some(
                 "You started this server yourself, so the app doesn't restart or stop it. Do that \
                  where you started it, or stop it with `kiln-server stop`.",
@@ -71,6 +80,12 @@ impl NetworkAccess {
     /// What to say when the server that runs is not of this app's build.
     pub fn build_notice(&self) -> Option<BuildNotice> {
         let other = self.server.other_build.as_ref()?;
+        if self.may_be_an_older_app() {
+            return Some(BuildNotice {
+                text: END_AN_OLDER_ONE.to_owned(),
+                restart: false,
+            });
+        }
         let mut text = match (other.age, self.started_by_app) {
             (Age::Older, true) => {
                 "This computer's server is from an older build of Kiln than this app."
@@ -203,7 +218,7 @@ pub fn confirmation(action: ServerAction, work: Option<&Work>) -> Confirmation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::network::{LocalServer, OtherBuild};
+    use crate::model::network::{LocalServer, OtherBuild, ServerProcess};
     use chrono::Duration;
 
     #[test]
@@ -327,6 +342,26 @@ mod tests {
         let mut same = other(Age::Older);
         same.server.other_build = None;
         assert!(same.build_notice().is_none());
+    }
+
+    /// It may be the one inside an app from before the server was a process of its own, which
+    /// `kiln-server stop` doesn't reach.
+    #[test]
+    fn a_server_from_before_builds_were_told_apart_may_be_an_older_app() {
+        let mut network = other(Age::Older);
+        network.started_by_app = false;
+        network.server.process = Some(ServerProcess {
+            pid: 1,
+            version: None,
+            build: None,
+            started_at: None,
+        });
+        let notice = network.build_notice().unwrap();
+        for text in [&*notice.text, network.server_out_of_reach().unwrap()] {
+            assert!(text.contains("quit that app"), "{text}");
+            assert!(!text.contains("`kiln-server stop`"), "{text}");
+        }
+        assert!(!notice.restart);
     }
 
     #[test]

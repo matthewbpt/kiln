@@ -26,7 +26,7 @@ fn running() -> NetworkAccess {
             process: Some(ServerProcess {
                 pid: 4242,
                 version: Some("0.1.0".into()),
-                build: None,
+                build: Some(kiln_build::Build::this().clone()),
                 started_at: Some(Utc::now() - chrono::Duration::minutes(125)),
             }),
             can_start: true,
@@ -247,6 +247,29 @@ fn the_users_own_server_cannot_be_restarted_or_stopped_here(cx: &mut TestAppCont
     assert_eq!(page.asked(), []);
 }
 
+/// From before servers said their build: it may be the one inside an app that is still open.
+#[gpui_kit::test]
+fn an_older_apps_server_is_explained_and_out_of_reach(cx: &mut TestAppContext) {
+    let mut older = running();
+    older.started_by_app = false;
+    older.server.log = None;
+    older.server.process.as_mut().unwrap().build = None;
+    older.server.other_build = Some(OtherBuild {
+        age: Age::Older,
+        cuts_off: CutsOff::Unknown,
+    });
+    let page = Page::open(cx, older);
+    page.see(cx, |window, _| {
+        let explained = window.find("server-out-of-reach");
+        let why = explained.label().unwrap();
+        assert!(why.contains("quit that app"), "{why}");
+        assert!(window.try_find_by_label("Restart the server now").is_none());
+    });
+    page.click(cx, "server-restart");
+    page.click(cx, "server-stop");
+    assert_eq!(page.asked(), []);
+}
+
 fn from_another_build(age: Age) -> NetworkAccess {
     let mut network = running();
     network.server.process.as_mut().unwrap().build = Some(kiln_build::Build {
@@ -322,7 +345,9 @@ fn a_server_whose_database_is_too_new_offers_no_restart(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn a_server_from_before_builds_were_told_apart_says_so(cx: &mut TestAppContext) {
-    let page = Page::open(cx, running());
+    let mut network = running();
+    network.server.process.as_mut().unwrap().build = None;
+    let page = Page::open(cx, network);
     page.see(cx, |window, _| {
         assert!(window.try_find_by_label("Build: Unknown").is_some());
         assert!(window.try_find("server-build-notice").is_none());

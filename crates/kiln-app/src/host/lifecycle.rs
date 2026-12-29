@@ -1,4 +1,4 @@
-//! Stopping, starting and restarting the server that runs as a process of its own, and noticing
+//! Stopping, starting and restarting the server, and noticing
 //! when it ends or another one takes the home.
 
 use std::os::unix::process::ExitStatusExt as _;
@@ -22,8 +22,6 @@ const WORK_WAIT: Duration = Duration::from_secs(5);
 /// How long a process whose lock is free takes to be reaped, so that its exit status is known.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
 
-const NOT_SEPARATE: &str = "This app doesn't run the server as a process of its own.";
-
 /// Why this app's own server could not take over the home.
 fn cant_restart(home: &std::path::Path) -> Option<String> {
     kiln_server::database_is_too_new(home).then(|| {
@@ -43,15 +41,20 @@ impl HostStatus {
         self.port = port;
         self.exposure = super::attached_exposure(home, port);
         self.tailscale = super::attached_tailnet(home, port);
-        self.notice = (!self.started_by_app).then(|| {
-            format!(
+        let build = state.as_ref().and_then(|state| state.build.as_ref());
+        self.notice = match build {
+            _ if self.started_by_app => None,
+            None => Some(format!(
+                "Using the server of an older version of Kiln, already running on port {port}. \
+                 Network access is set there."
+            )),
+            Some(_) => Some(format!(
                 "Using the kiln-server already running on port {port}. Network access is \
                  set by how that server was started (`--host`)."
-            )
-        });
-        let build = state.as_ref().and_then(|state| state.build.as_ref());
+            )),
+        };
         self.server = LocalServer {
-            other_build: OtherBuild::of(build, options.build()),
+            other_build: OtherBuild::of(build, &options.separate.build),
             cant_restart: cant_restart(home),
             process: state.map(|state| ServerProcess {
                 pid: state.pid,
@@ -88,20 +91,17 @@ impl ServerControl {
         }
     }
 
-    /// Does `action` to a server that is a process of its own, and returns once it is done.
+    /// Does `action` to the server, and returns once it is done.
     /// Refused for the user's own server and while another is under way.
     pub async fn perform(&self, action: ServerAction) -> Result<(), String> {
         let Ok(_one) = self.changing.try_lock() else {
             return Err("The server is already being started or stopped.".to_owned());
         };
         // Before the stop: afterwards there would be no server at all.
-        if action == ServerAction::Restart {
-            if self.options.separate.is_none() {
-                return Err(NOT_SEPARATE.to_owned());
-            }
-            if let Some(reason) = cant_restart(&self.home) {
-                return Err(reason);
-            }
+        if action == ServerAction::Restart
+            && let Some(reason) = cant_restart(&self.home)
+        {
+            return Err(reason);
         }
         self.status
             .send_modify(|status| status.server.action = Some(action));
@@ -123,9 +123,6 @@ impl ServerControl {
     /// Starts the server where it was, with what is saved now, or uses one that runs by now.
     async fn start_again(&self) -> Result<(), String> {
         let mut options = self.options.clone();
-        let Some(separate) = options.separate.clone() else {
-            return Err(NOT_SEPARATE.to_owned());
-        };
         let before = self.status();
         // Paired devices know that port.
         options.port = before.port;
@@ -133,7 +130,6 @@ impl ServerControl {
         let tailscale = settings.tailscale();
         let start = SeparateStart {
             options: &options,
-            separate: &separate,
             exposure: settings.server_exposure_mode,
             environment_id: &before.environment_id,
             tailscale_hostname: tailscale.enabled.then(|| tailscale.effective_hostname()),
@@ -169,18 +165,24 @@ impl ServerControl {
         let Ok(found) = home_lock::in_use(&self.home) else {
             return;
         };
-        let Some(in_use) = found else {
-            if before.hosting == Hosting::Attached {
-                let crash = self.crash(&before).await;
-                self.change(&before, |status| status.ended(crash));
-            }
-            return;
+        let holder = match found {
+            Some(in_use) => in_use.holder,
+            None => match self.look_for_an_older(&before).await {
+                Some(older) => Some(older),
+                None => {
+                    if before.hosting == Hosting::Attached {
+                        let crash = self.crash(&before).await;
+                        self.change(&before, |status| status.ended(crash));
+                    }
+                    return;
+                }
+            },
         };
         // Without a port it is starting or stopping: the next look tells.
         let Some(Holder {
             pid,
             port: Some(port),
-        }) = in_use.holder
+        }) = holder
         else {
             return;
         };
@@ -197,6 +199,19 @@ impl ServerControl {
                 status.endpoints = super::endpoints(status, &addresses);
             });
             self.attached.notify_one();
+        }
+    }
+
+    /// The server from before homes had a lock, if one runs. One that this app uses may be too busy
+    /// to answer.
+    async fn look_for_an_older(&self, before: &HostStatus) -> Option<Holder> {
+        let older = super::without_a_lock(&self.home)?;
+        let used = before.hosting == Hosting::Attached
+            && before.server.process.as_ref().map(|process| process.pid) == Some(older.pid);
+        match network::probe_port(older.port?, &before.environment_id).await {
+            PortProbe::OurServer => Some(older),
+            PortProbe::Occupied { .. } if used => Some(older),
+            _ => None,
         }
     }
 

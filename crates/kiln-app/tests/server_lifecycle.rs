@@ -45,9 +45,8 @@ fn options(home: &Path) -> LaunchOptions {
     ];
     let mut separate = separate::server(false);
     separate.env = Some(env.map(|(name, value)| (name.into(), value.into())).into());
-    let mut options = LaunchOptions::new(home.to_path_buf());
+    let mut options = LaunchOptions::new(home.to_path_buf(), Some(separate));
     options.port = 0;
-    options.separate = Some(separate);
     options
 }
 

@@ -1,4 +1,4 @@
-//! All environments this client talks to (the embedded local server and remote ones), keyed by
+//! All environments this client talks to (this computer's own and remote ones), keyed by
 //! environment id.
 
 use std::collections::BTreeMap;

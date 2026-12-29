@@ -277,18 +277,14 @@ impl Workspace {
         };
 
         let summary = match network.hosting {
-            Hosting::Embedded => format!(
-                "This app runs the server, on port {}. {}",
+            Hosting::Attached if network.started_by_app => format!(
+                "This computer's server runs on port {}. {}",
                 network.port,
                 if network.remote_access {
                     "Devices on your network can pair with it."
                 } else {
                     "Only this computer can connect."
                 }
-            ),
-            Hosting::Attached if network.started_by_app => format!(
-                "This computer's server runs on port {}, apart from the app.",
-                network.port
             ),
             Hosting::Attached => format!(
                 "A kiln-server on port {} is running this computer's server.",

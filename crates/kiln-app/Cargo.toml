@@ -3,7 +3,7 @@ name = "kiln-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "GPUI desktop app (bin `kiln`); embeds the server."
+description = "GPUI desktop app (bin `kiln`); starts `kiln-server` and uses it."
 
 [[bin]]
 name = "kiln"

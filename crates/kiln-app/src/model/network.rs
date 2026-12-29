@@ -8,9 +8,7 @@ use kiln_server::control::Work;
 /// How this computer's server runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hosting {
-    /// In this app.
-    Embedded,
-    /// A `kiln-server` of the same home that was already running; the app uses it.
+    /// By a process of its own, which the app uses.
     Attached,
     Stopped,
 }
@@ -257,11 +255,7 @@ impl NetworkAccess {
     }
 
     fn controllable(&self) -> bool {
-        match self.hosting {
-            Hosting::Embedded => true,
-            Hosting::Attached => self.started_by_app,
-            Hosting::Stopped => false,
-        }
+        self.can_stop()
     }
 
     /// Why network access can't be switched here, when it can't.

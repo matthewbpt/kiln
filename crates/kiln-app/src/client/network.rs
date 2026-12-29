@@ -68,7 +68,6 @@ pub fn view(status: &HostStatus, access: Option<&AccessState>) -> NetworkAccess 
     let snapshot = access.and_then(|access| access.snapshot.as_ref());
     NetworkAccess {
         hosting: match status.hosting {
-            host::Hosting::Embedded => Hosting::Embedded,
             host::Hosting::Attached => Hosting::Attached,
             host::Hosting::Stopped => Hosting::Stopped,
         },
