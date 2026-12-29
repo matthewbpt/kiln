@@ -161,6 +161,19 @@ where
     tracing_subscriber::registry().with(filter).with(output)
 }
 
+/// The orchestration store, in the home.
+const DATABASE: &str = "state.sqlite";
+
+/// Whether a newer build has upgraded the home's database, so that a server of this build can't
+/// open it. Works while a server runs. `false` when the database can't be read: starting a server
+/// reports that.
+pub fn database_is_too_new(home: &std::path::Path) -> bool {
+    kiln_store::is_too_new(&home.join(DATABASE)).unwrap_or_else(|error| {
+        tracing::warn!(%error, "reading the database's schema version");
+        false
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
     /// State directory: environment id, auth database, runtime state.
@@ -170,7 +183,8 @@ pub struct ServerOptions {
     pub host: String,
     /// `0` picks a free port.
     pub port: u16,
-    /// `serverVersion` in the environment descriptor.
+    /// `serverVersion` in the environment descriptor. T3's clients compare it with releases, so
+    /// it is the plain version, without the build.
     pub version: String,
     /// Environment label; defaults to the host name.
     pub label: Option<String>,
@@ -389,7 +403,7 @@ impl App {
             .unwrap_or_else(environment::default_label);
         let (shutdown, shutdown_rx) = watch::channel(false);
         let store = kiln_store::Store::open_with_clock(
-            options.home.join("state.sqlite"),
+            options.home.join(DATABASE),
             std::sync::Arc::new(kiln_store::SystemClock),
         )
         .context("opening the orchestration store")?;
@@ -470,6 +484,7 @@ impl App {
                 pid: std::process::id(),
                 started_by_app: options.started_by_app,
                 server_version: Some(options.version.clone()),
+                build: Some(kiln_build::Build::this().clone()),
                 started_at: Some(Utc::now()),
                 tailscale: None,
             }),

@@ -47,6 +47,9 @@ if [ -n "$build" ]; then
   else
     echo "note: Go not found, so this build has no built-in Tailscale (https://go.dev/dl/)" >&2
   fi
+  # Every package is a build of its own, also from the same commit (crates/kiln-build).
+  KILN_BUILD_TIME=$(date +%s)
+  export KILN_BUILD_TIME
   # shellcheck disable=SC2086
   cargo build --release -p kiln-app --bin kiln -p kiln-server --bin kiln-server $features
 fi

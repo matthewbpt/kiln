@@ -20,6 +20,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use kiln_build::Build;
 use kiln_server::control::{self, NetworkWatch, Reply, Request};
 use kiln_server::detached::{self, DetachedServer, StartOptions};
 use kiln_server::home_lock::{self, Holder, HomeInUse, HomeLock, LockError};
@@ -106,11 +107,22 @@ pub struct HostOptions {
     pub separate: Option<SeparateServer>,
 }
 
+impl HostOptions {
+    /// The build of the server this app would start.
+    fn build(&self) -> &Build {
+        self.separate
+            .as_ref()
+            .map_or(Build::this(), |separate| &separate.build)
+    }
+}
+
 /// How to start a server that outlives the app.
 #[derive(Debug, Clone)]
 pub struct SeparateServer {
     /// `kiln-server`.
     pub program: PathBuf,
+    /// Its build, which is this app's: a running server of another one is told apart by it.
+    pub build: Build,
     /// This app's environment as it was before it took the login shell's: the server reads that
     /// itself, afresh at each start. `None`: this process's.
     pub env: Option<Vec<(OsString, OsString)>>,
@@ -123,6 +135,7 @@ impl SeparateServer {
     pub fn beside_this_program() -> std::io::Result<SeparateServer> {
         Ok(SeparateServer {
             program: std::env::current_exe()?.with_file_name("kiln-server"),
+            build: Build::this().clone(),
             env: None,
             stop_on_quit: false,
         })
@@ -232,12 +245,13 @@ impl ServerControl {
                 status.notice = notice;
                 status.server.process = Some(ServerProcess {
                     pid: std::process::id(),
-                    version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                    version: Some(Build::this().version.clone()),
+                    build: Some(Build::this().clone()),
                     started_at: Some(chrono::Utc::now()),
                 });
                 server = Some(*running);
             }
-            settled => settled.show(&mut status, &options.home),
+            settled => settled.show(&mut status, &options),
         }
         let flag = options.exposure.filter(|_| found);
         if let (Some(exposure), false, Some(notice)) =
@@ -504,7 +518,7 @@ impl ServerControl {
         self.status.send_modify(|status| {
             status.hosting = Hosting::Stopped;
             status.notice = None;
-            status.server.process = None;
+            status.server.gone();
             status.server.crashed = false;
             status.tailscale.status = None;
             status.endpoints = Vec::new();
@@ -668,18 +682,18 @@ enum Settled {
 
 impl Settled {
     /// Puts a server that is a process of its own, or none, into the status.
-    fn show(self, status: &mut HostStatus, home: &std::path::Path) {
+    fn show(self, status: &mut HostStatus, options: &HostOptions) {
         match self {
             // Shown by who holds it.
             Settled::Embedded { .. } => {}
-            Settled::Attached(port) => status.attach(home, port),
+            Settled::Attached(port) => status.attach(options, port),
             Settled::Separate { port, notice } => {
-                status.attach(home, port);
+                status.attach(options, port);
                 status.started_by_app = true;
                 status.notice = notice;
             }
             Settled::Stopped(reason) => {
-                let log = detached::log_file(home);
+                let log = detached::log_file(&options.home);
                 status.hosting = Hosting::Stopped;
                 status.notice = Some(reason);
                 status.server = LocalServer {

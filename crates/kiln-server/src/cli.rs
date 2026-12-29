@@ -25,7 +25,7 @@ use crate::{
 #[derive(Parser)]
 #[command(
     name = "kiln-server",
-    version,
+    version = kiln_build::Build::version_line(),
     about = "Kiln server: an environment compatible with T3 Code"
 )]
 pub struct Cli {
@@ -302,7 +302,7 @@ async fn serve(home: PathBuf, args: ServeArgs, lock: Option<HomeLock>) -> anyhow
     };
     println!(
         "kiln-server {} listening on {} (environment {environment_id}, home {})",
-        env!("CARGO_PKG_VERSION"),
+        kiln_build::Build::this(),
         server.local_addr(),
         home.display()
     );

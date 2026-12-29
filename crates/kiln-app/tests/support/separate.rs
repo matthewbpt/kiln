@@ -12,6 +12,7 @@ pub fn server(stop_on_quit: bool) -> SeparateServer {
     assert!(program.exists(), "run `cargo build -p kiln-server` first");
     SeparateServer {
         program,
+        build: kiln_build::Build::this().clone(),
         env: None,
         stop_on_quit,
     }

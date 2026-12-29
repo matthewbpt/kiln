@@ -51,6 +51,19 @@ fn prints_pairing_url_app_link_and_token_for_an_explicit_base_url() {
     assert!(out.contains('█'));
 }
 
+#[test]
+fn version_names_the_build() {
+    let output = Command::new(env!("CARGO_BIN_EXE_kiln-server"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("kiln-server {}\n", kiln_build::Build::this())
+    );
+}
+
 #[tokio::test]
 async fn a_cli_minted_code_pairs_with_the_running_server_it_finds() {
     let home = tempfile::tempdir().unwrap();
@@ -208,6 +221,7 @@ fn write_runtime(home: &std::path::Path, tailscale: Option<kiln_tailnet::Status>
             pid: std::process::id(),
             started_by_app: false,
             server_version: None,
+            build: None,
             started_at: None,
             tailscale,
         },

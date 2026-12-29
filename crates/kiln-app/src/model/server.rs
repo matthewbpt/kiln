@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use kiln_server::control::Work;
 
 use super::manage::{Confirmation, ConfirmedAction, plural};
-use super::network::{Hosting, NetworkAccess, ServerAction};
+use super::network::{Age, CutsOff, Hosting, NetworkAccess, ServerAction};
 
 /// What becomes of the terminals, in Settings and before a stop.
 pub const TERMINALS: &str = "Ordinary terminals end for good when the server stops. Terminal threads' CLIs reopen in the same conversation \
@@ -19,6 +19,14 @@ impl ServerAction {
             ServerAction::Restart => "Restarting…",
         }
     }
+}
+
+/// The app and the server come from different builds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildNotice {
+    pub text: String,
+    /// The app can restart the server, with its own build.
+    pub restart: bool,
 }
 
 impl NetworkAccess {
@@ -58,6 +66,54 @@ impl NetworkAccess {
             ),
             _ => None,
         }
+    }
+
+    /// What to say when the server that runs is not of this app's build.
+    pub fn build_notice(&self) -> Option<BuildNotice> {
+        let other = self.server.other_build.as_ref()?;
+        let mut text = match (other.age, self.started_by_app) {
+            (Age::Older, true) => {
+                "This computer's server is from an older build of Kiln than this app."
+            }
+            (Age::Older, false) => {
+                "The server you started is from an older build of Kiln than this app."
+            }
+            (Age::Newer, true) => "This app is older than this computer's server.",
+            (Age::Newer, false) => "This app is older than the server you started.",
+        }
+        .to_owned();
+        let mut say = |sentence: &str| {
+            text.push(' ');
+            text.push_str(sentence);
+        };
+        if let Some(reason) = &self.server.cant_restart {
+            say(reason);
+            return Some(BuildNotice {
+                text,
+                restart: false,
+            });
+        }
+        let restart = self.started_by_app && self.server.can_start;
+        if other.age == Age::Newer {
+            say("Update the app, or have the server run the app's older build.");
+        }
+        say(if restart {
+            "Restarting the server replaces it with this app's own."
+        } else if self.started_by_app {
+            "To replace it, run `kiln-server stop` and open Kiln again."
+        } else {
+            "To replace it, stop it where you started it, or with `kiln-server stop`. Then start \
+             the `kiln-server` that came with this app, or open Kiln again."
+        });
+        match &other.cuts_off {
+            CutsOff::NotAskedYet => {}
+            CutsOff::Unknown => say("It can't say what is running, which a restart cuts off."),
+            CutsOff::Work(work) if work.is_empty() => {
+                say("Nothing is running that a restart would cut off.");
+            }
+            CutsOff::Work(work) => say(&format!("A restart cuts off {}.", describe_work(work))),
+        }
+        Some(BuildNotice { text, restart })
     }
 
     /// The server doesn't run, and the app can start it.
@@ -147,6 +203,7 @@ pub fn confirmation(action: ServerAction, work: Option<&Work>) -> Confirmation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::network::{LocalServer, OtherBuild};
     use chrono::Duration;
 
     #[test]
@@ -161,6 +218,115 @@ mod tests {
         ] {
             assert_eq!(uptime(now - ago, now), expected);
         }
+    }
+
+    /// An older server that an app started, with nothing running.
+    fn other(age: Age) -> NetworkAccess {
+        NetworkAccess {
+            hosting: Hosting::Attached,
+            started_by_app: true,
+            stops_on_quit: false,
+            port: 3774,
+            remote_access: false,
+            switching: false,
+            notice: None,
+            addresses: Vec::new(),
+            devices: Vec::new(),
+            pending: Vec::new(),
+            devices_error: None,
+            tailscale: None,
+            server: LocalServer {
+                can_start: true,
+                other_build: Some(OtherBuild {
+                    age,
+                    cuts_off: CutsOff::Work(Work::default()),
+                }),
+                ..LocalServer::default()
+            },
+        }
+    }
+
+    fn cutting_off(cuts_off: CutsOff) -> String {
+        let mut network = other(Age::Older);
+        network.server.other_build.as_mut().unwrap().cuts_off = cuts_off;
+        network.build_notice().unwrap().text
+    }
+
+    #[test]
+    fn the_notice_names_each_kind_of_work_a_restart_would_cut_off() {
+        for (work, named) in [
+            (
+                Work {
+                    turns: 2,
+                    ..Work::default()
+                },
+                "A restart cuts off 2 turns.",
+            ),
+            (
+                Work {
+                    waiting: 1,
+                    ..Work::default()
+                },
+                "A restart cuts off 1 approval or question that waits for you.",
+            ),
+            (
+                Work {
+                    agents: 1,
+                    ..Work::default()
+                },
+                "A restart cuts off 1 Terminal thread's CLI.",
+            ),
+            (
+                Work {
+                    turns: 2,
+                    commands: vec!["npm".into()],
+                    ..Work::default()
+                },
+                "A restart cuts off 2 turns and `npm` in a terminal.",
+            ),
+        ] {
+            let text = cutting_off(CutsOff::Work(work));
+            assert!(text.ends_with(named), "{text}");
+        }
+        let idle = cutting_off(CutsOff::Work(Work::default()));
+        assert!(idle.contains("Nothing is running"), "{idle}");
+        let unknown = cutting_off(CutsOff::Unknown);
+        assert!(unknown.contains("can't say what is running"), "{unknown}");
+        let not_yet = cutting_off(CutsOff::NotAskedYet);
+        assert!(!not_yet.contains("cuts off") && !not_yet.contains("running"));
+    }
+
+    #[test]
+    fn the_notice_says_who_is_older_and_who_can_restart() {
+        let notice = |network: &NetworkAccess| {
+            let notice = network.build_notice().unwrap();
+            (notice.text, notice.restart)
+        };
+        let (text, restart) = notice(&other(Age::Older));
+        assert!(text.contains("server is from an older build"), "{text}");
+        assert!(restart);
+        let (text, restart) = notice(&other(Age::Newer));
+        assert!(text.starts_with("This app is older than"), "{text}");
+        assert!(text.contains("Update the app") && restart, "{text}");
+
+        let mut blocked = other(Age::Newer);
+        blocked.server.cant_restart = Some("The database is too new.".into());
+        let (text, restart) = notice(&blocked);
+        assert!(text.contains("The database is too new."), "{text}");
+        assert!(!text.contains("cut") && !restart, "{text}");
+
+        for age in [Age::Older, Age::Newer] {
+            let mut users = other(age);
+            users.started_by_app = false;
+            let (text, restart) = notice(&users);
+            assert!(text.contains("you started"), "{text}");
+            assert!(text.contains("`kiln-server stop`"), "{text}");
+            assert!(!restart);
+        }
+
+        let mut same = other(Age::Older);
+        same.server.other_build = None;
+        assert!(same.build_notice().is_none());
     }
 
     #[test]

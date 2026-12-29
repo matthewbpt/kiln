@@ -215,6 +215,7 @@ fn main() {
                 let beside = std::env::current_exe().expect("this program's path");
                 options.separate = Some(SeparateServer {
                     program: beside.with_file_name("../kiln-server"),
+                    build: kiln_build::Build::this().clone(),
                     env: None,
                     stop_on_quit: true,
                 });

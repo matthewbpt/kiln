@@ -9,20 +9,34 @@ use kiln_server::control::{self, Reply, Request, Work};
 use kiln_server::detached;
 use kiln_server::home_lock::{self, Holder};
 
-use super::{HostStatus, Hosting, SeparateStart, ServerControl, Settled};
-use crate::model::network::{LocalServer, ServerAction, ServerProcess};
+use super::{HostOptions, HostStatus, Hosting, SeparateStart, ServerControl, Settled};
+use crate::model::network::{CutsOff, LocalServer, OtherBuild, ServerAction, ServerProcess};
 use crate::network::{self, DesktopSettings, PortProbe};
 
 /// How often to look whether the server still has the home. While one does, a look takes no lock.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// In how many of these looks to ask an older or newer server what it is doing.
+const WORK_EVERY: u32 = 3;
 /// How long the server has to say what it is doing.
 const WORK_WAIT: Duration = Duration::from_secs(5);
 /// How long a process whose lock is free takes to be reaped, so that its exit status is known.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
 
+const NOT_SEPARATE: &str = "This app doesn't run the server as a process of its own.";
+
+/// Why this app's own server could not take over the home.
+fn cant_restart(home: &std::path::Path) -> Option<String> {
+    kiln_server::database_is_too_new(home).then(|| {
+        "A newer build of Kiln has upgraded the database, which this app's own server can't open, \
+         so it can't take over. Update the app."
+            .to_owned()
+    })
+}
+
 impl HostStatus {
-    /// Uses the server of `home` on `port`.
-    pub(super) fn attach(&mut self, home: &std::path::Path, port: u16) {
+    /// Uses the home's server on `port`.
+    pub(super) fn attach(&mut self, options: &HostOptions, port: u16) {
+        let home = &options.home;
         let state = kiln_server::runtime_state::read(home).filter(|state| state.port == port);
         self.hosting = Hosting::Attached;
         self.started_by_app = super::attached_to_an_apps(home, port);
@@ -35,10 +49,14 @@ impl HostStatus {
                  set by how that server was started (`--host`)."
             )
         });
+        let build = state.as_ref().and_then(|state| state.build.as_ref());
         self.server = LocalServer {
+            other_build: OtherBuild::of(build, options.build()),
+            cant_restart: cant_restart(home),
             process: state.map(|state| ServerProcess {
                 pid: state.pid,
                 version: state.server_version,
+                build: state.build,
                 started_at: state.started_at,
             }),
             // Any other server writes to its own terminal.
@@ -50,7 +68,7 @@ impl HostStatus {
     fn ended(&mut self, crash: Option<String>) {
         self.hosting = Hosting::Stopped;
         self.server.crashed = crash.is_some();
-        self.server.process = None;
+        self.server.gone();
         self.notice = crash.map(|reason| format!("The server crashed: {reason}."));
         self.tailscale.status = None;
         self.endpoints = Vec::new();
@@ -76,6 +94,15 @@ impl ServerControl {
         let Ok(_one) = self.changing.try_lock() else {
             return Err("The server is already being started or stopped.".to_owned());
         };
+        // Before the stop: afterwards there would be no server at all.
+        if action == ServerAction::Restart {
+            if self.options.separate.is_none() {
+                return Err(NOT_SEPARATE.to_owned());
+            }
+            if let Some(reason) = cant_restart(&self.home) {
+                return Err(reason);
+            }
+        }
         self.status
             .send_modify(|status| status.server.action = Some(action));
         let result = async {
@@ -97,7 +124,7 @@ impl ServerControl {
     async fn start_again(&self) -> Result<(), String> {
         let mut options = self.options.clone();
         let Some(separate) = options.separate.clone() else {
-            return Err("This app doesn't run the server as a process of its own.".to_owned());
+            return Err(NOT_SEPARATE.to_owned());
         };
         let before = self.status();
         // Paired devices know that port.
@@ -125,7 +152,7 @@ impl ServerControl {
         };
         let addresses = self.tailscale.lock().unwrap().clone();
         self.status.send_modify(|status| {
-            settled.show(status, &self.home);
+            settled.show(status, &self.options);
             status.stops_on_quit = ends_with_app;
             status.endpoints = super::endpoints(status, &addresses);
         });
@@ -164,13 +191,35 @@ impl ServerControl {
         if network::probe_port(port, &before.environment_id).await == PortProbe::OurServer {
             let addresses = self.tailscale.lock().unwrap().clone();
             self.change(&before, |status| {
-                status.attach(&self.home, port);
+                status.attach(&self.options, port);
                 // Someone else started it.
                 status.stops_on_quit = false;
                 status.endpoints = super::endpoints(status, &addresses);
             });
             self.attached.notify_one();
         }
+    }
+
+    /// Finds out what a restart would cut off, while the app suggests one.
+    async fn look_at_work(&self) {
+        let before = self.status();
+        if before.server.other_build.is_none() || before.server.action.is_some() {
+            return;
+        }
+        let cuts_off = self.work().await.map_or(CutsOff::Unknown, CutsOff::Work);
+        let known = before
+            .server
+            .other_build
+            .as_ref()
+            .map(|other| &other.cuts_off);
+        if known == Some(&cuts_off) {
+            return;
+        }
+        self.change(&before, |status| {
+            if let Some(other) = &mut status.server.other_build {
+                other.cuts_off = cuts_off;
+            }
+        });
     }
 
     /// Changes the status unless the app itself has started, stopped or changed the server since
@@ -211,11 +260,16 @@ impl ServerControl {
 
 /// Keeps the status true to what runs, for as long as the control lives.
 pub(super) async fn follow(control: Weak<ServerControl>) {
+    let mut looks: u32 = 0;
     loop {
         let Some(this) = control.upgrade() else {
             return;
         };
         this.look().await;
+        if looks.is_multiple_of(WORK_EVERY) {
+            this.look_at_work().await;
+        }
+        looks = looks.wrapping_add(1);
         let running = this.started.lock().unwrap().clone();
         let running = running.filter(|server| server.exited().is_none());
         drop(this);

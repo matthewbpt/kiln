@@ -29,6 +29,9 @@ pub struct RuntimeState {
         skip_serializing_if = "Option::is_none"
     )]
     pub server_version: Option<String>,
+    /// `None`: from before builds could be told apart, so older than any that can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<kiln_build::Build>,
     #[serde(default, rename = "startedAt", skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
     /// The server's own tailnet device (built-in Tailscale), when it has one.

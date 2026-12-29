@@ -1,6 +1,8 @@
 //! The Server section of Settings, and what the sidebar says when no server runs.
 
-use kiln_app::model::network::{Hosting, LocalServer, NetworkAccess, ServerAction, ServerProcess};
+use kiln_app::model::network::{
+    Age, CutsOff, Hosting, LocalServer, NetworkAccess, OtherBuild, ServerAction, ServerProcess,
+};
 use kiln_app::model::settings_nav::SettingsSection;
 use kiln_server::control::Work;
 
@@ -24,6 +26,7 @@ fn running() -> NetworkAccess {
             process: Some(ServerProcess {
                 pid: 4242,
                 version: Some("0.1.0".into()),
+                build: None,
                 started_at: Some(Utc::now() - chrono::Duration::minutes(125)),
             }),
             can_start: true,
@@ -242,4 +245,86 @@ fn the_users_own_server_cannot_be_restarted_or_stopped_here(cx: &mut TestAppCont
     page.click(cx, "server-restart");
     page.click(cx, "server-stop");
     assert_eq!(page.asked(), []);
+}
+
+fn from_another_build(age: Age) -> NetworkAccess {
+    let mut network = running();
+    network.server.process.as_mut().unwrap().build = Some(kiln_build::Build {
+        version: "0.1.0".into(),
+        commit: Some("66374e2c08a1f0de57bb1b2f6d6f1b1f5a3c9e10".into()),
+        built_at: "2026-12-28T22:10:31Z".parse().unwrap(),
+    });
+    network.server.other_build = Some(OtherBuild {
+        age,
+        cuts_off: CutsOff::Work(Work {
+            turns: 2,
+            commands: vec!["npm".into()],
+            ..Work::default()
+        }),
+    });
+    network
+}
+
+#[gpui_kit::test]
+fn an_older_server_is_announced_with_its_work_and_restarted_from_there(cx: &mut TestAppContext) {
+    let page = Page::open(cx, from_another_build(Age::Older));
+    page.see(cx, |window, _| {
+        let build = "Build: 66374e2c0, built 2026-12-28 22:10 UTC";
+        assert!(window.try_find_by_label(build).is_some());
+        let own = format!("This app: {}", kiln_build::Build::this());
+        assert!(window.try_find_by_label(&own).is_some(), "{own}");
+        assert!(window.try_find("settings-server-build-notice").is_some());
+        let button = window.find("settings-server-build-restart");
+        assert_eq!(button.role(), Some(gpui::Role::Button));
+    });
+    page.click(cx, "settings-server-build-restart");
+
+    // Seen without opening Settings.
+    page.click(cx, "settings-close");
+    page.see(cx, |window, _| {
+        let notice = window.find("server-build-notice");
+        assert_eq!(notice.role(), Some(gpui::Role::Status));
+        let said = notice.label().unwrap().to_string();
+        assert!(said.contains("older build"), "{said}");
+        assert!(said.contains("2 turns and `npm` in a terminal"), "{said}");
+        let button = window.find("server-build-restart");
+        assert_eq!(button.label(), Some("Restart the server now"));
+    });
+    page.click(cx, "server-build-restart");
+    assert_eq!(
+        page.asked(),
+        [
+            control(ServerAction::Restart, false),
+            control(ServerAction::Restart, false)
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn a_server_whose_database_is_too_new_offers_no_restart(cx: &mut TestAppContext) {
+    let mut network = from_another_build(Age::Newer);
+    network.server.cant_restart = Some("The database is too new.".into());
+    let page = Page::open(cx, network);
+    page.click(cx, "server-restart");
+    assert_eq!(page.asked(), []);
+    page.see(cx, |window, _| {
+        assert!(window.try_find("settings-server-build-restart").is_none());
+    });
+    page.click(cx, "settings-close");
+    page.see(cx, |window, _| {
+        let said = window.find("server-build-notice");
+        let said = said.label().unwrap().to_string();
+        assert!(said.contains("This app is older"), "{said}");
+        assert!(said.contains("The database is too new."), "{said}");
+        assert!(window.try_find("server-build-restart").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_server_from_before_builds_were_told_apart_says_so(cx: &mut TestAppContext) {
+    let page = Page::open(cx, running());
+    page.see(cx, |window, _| {
+        assert!(window.try_find_by_label("Build: Unknown").is_some());
+        assert!(window.try_find("server-build-notice").is_none());
+    });
 }
