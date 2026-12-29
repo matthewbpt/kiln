@@ -263,7 +263,7 @@ fn an_older_apps_server_is_explained_and_out_of_reach(cx: &mut TestAppContext) {
         let explained = window.find("server-out-of-reach");
         let why = explained.label().unwrap();
         assert!(why.contains("didn't start this server"), "{why}");
-        let notice = window.find("settings-build-notice");
+        let notice = window.find("settings-server-build-notice");
         let notice = notice.label().unwrap();
         assert!(notice.contains("quit that app"), "{notice}");
         assert!(window.try_find_by_label("Restart the server now").is_none());

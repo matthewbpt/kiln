@@ -183,10 +183,11 @@ struct PairingCreateArgs {
 ///
 /// Changes the process environment: call it first in `main`, before any other thread exists.
 pub unsafe fn main() -> anyhow::Result<()> {
+    // Ends here for `--version` and a wrong argument, which need no login shell.
+    let cli = Cli::parse();
     // Like T3's `fixPath`: take PATH etc. from the user's login shell.
     // SAFETY: the caller guarantees that this is the only thread.
     let shell_env = unsafe { crate::login_shell::hydrate_process_environment() };
-    let cli = Cli::parse();
     let home = cli.home.unwrap_or_else(default_home);
     // Before anything is logged: this is what says where to.
     let startup = match &cli.command {

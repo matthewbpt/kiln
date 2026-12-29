@@ -486,7 +486,7 @@ async fn an_idle_older_server_is_replaced_when_the_app_starts() {
         let (app, host) = open(home.path()).await;
         let new = host.status();
         assert_eq!(new.hosting, Hosting::Attached, "{:?}", new.notice);
-        assert_ne!(pid(&new), pid(&old));
+        assert_ne!(pid(&new), pid(&old), "{:?}", new.server.not_replaced);
         assert_eq!(new.port, old.port);
         assert!(new.started_by_app);
         let process = new.server.process.as_ref().unwrap();
