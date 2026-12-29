@@ -13,7 +13,7 @@ use super::Workspace;
 use super::settings::{heading, hint};
 use crate::model::Command;
 use crate::model::network::{NetworkAccess, ServerAction};
-use crate::model::server::{TERMINALS, confirmation, uptime};
+use crate::model::server::{TERMINALS, WhenIdle, confirmation, uptime};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 impl Workspace {
@@ -100,11 +100,53 @@ impl Workspace {
         )
     }
 
+    /// That the app has replaced the server by itself, until the user has seen it.
+    pub(super) fn render_replacement_notice(
+        &self,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (pid, text) = self.state.network_access()?.replacement_notice()?;
+        (self.replacement_seen != Some(pid)).then(|| {
+            div()
+                .flex_none()
+                .my_2()
+                .p_2()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(tokens.border)
+                .text_xs()
+                .child(
+                    div()
+                        .id("server-replaced")
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(text)
+                        .child(text),
+                )
+                .child(
+                    Button::new("server-replaced-dismiss")
+                        .outline()
+                        .small()
+                        .label("OK")
+                        .accessibility_label("Dismiss the notice about the replaced server")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.replacement_seen = Some(pid);
+                            cx.notify();
+                        })),
+                )
+        })
+    }
+
     /// That the server is from an older or newer build than this app, and the way out. `ids`: for
-    /// the text and the button.
+    /// the text, the button that restarts now, and the one for when nothing runs.
     pub(super) fn render_build_notice(
         &self,
-        ids: [&'static str; 2],
+        ids: [&'static str; 3],
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
@@ -112,6 +154,29 @@ impl Workspace {
         let notice = network.build_notice()?;
         let text = SharedString::from(notice.text);
         let busy = network.server.action.is_some();
+        let when_idle = notice.when_idle.map(|when_idle| {
+            let (label, name, wait) = match when_idle {
+                WhenIdle::Offered => (
+                    "Restart when idle",
+                    "Restart the server when nothing is running",
+                    true,
+                ),
+                WhenIdle::Waiting => (
+                    "Cancel restart",
+                    "Don't restart the server when nothing is running",
+                    false,
+                ),
+            };
+            Button::new(ids[2])
+                .outline()
+                .small()
+                .label(label)
+                .accessibility_label(name)
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.backend.execute(Command::RestartServerWhenIdle(wait));
+                }))
+        });
         Some(
             div()
                 .flex_none()
@@ -134,16 +199,22 @@ impl Workspace {
                         .child(text),
                 )
                 .when(notice.restart, |d| {
+                    let now = Button::new(ids[1])
+                        .primary()
+                        .small()
+                        .label("Restart now")
+                        .accessibility_label("Restart the server now")
+                        .disabled(busy)
+                        .on_click(
+                            cx.listener(|this, _, _, _| this.control_server(ServerAction::Restart)),
+                        );
                     d.child(
-                        Button::new(ids[1])
-                            .primary()
-                            .small()
-                            .label("Restart now")
-                            .accessibility_label("Restart the server now")
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.control_server(ServerAction::Restart)
-                            })),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(now)
+                            .children(when_idle),
                     )
                 }),
         )
@@ -269,6 +340,7 @@ impl Workspace {
                 [
                     "settings-server-build-notice",
                     "settings-server-build-restart",
+                    "settings-server-build-when-idle",
                 ],
                 &tokens,
                 cx,

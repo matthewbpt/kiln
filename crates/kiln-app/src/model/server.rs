@@ -32,6 +32,16 @@ pub struct BuildNotice {
     pub text: String,
     /// The app can restart the server, with its own build.
     pub restart: bool,
+    pub when_idle: Option<WhenIdle>,
+}
+
+/// Restarting the server once that cuts nothing off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhenIdle {
+    /// Something runs, so it can be chosen.
+    Offered,
+    /// Chosen; it can be cancelled.
+    Waiting,
 }
 
 impl NetworkAccess {
@@ -86,6 +96,7 @@ impl NetworkAccess {
             return Some(BuildNotice {
                 text: END_AN_OLDER_ONE.to_owned(),
                 restart: false,
+                when_idle: None,
             });
         }
         let mut text = match (other.age, self.started_by_app) {
@@ -108,6 +119,7 @@ impl NetworkAccess {
             return Some(BuildNotice {
                 text,
                 restart: false,
+                when_idle: None,
             });
         }
         let restart = self.started_by_app && self.server.can_start;
@@ -122,7 +134,16 @@ impl NetworkAccess {
             "To replace it, stop it where you started it, or with `kiln-server stop`. Then start \
              the `kiln-server` that came with this app, or open Kiln again."
         });
+        if let Some(reason) = &self.server.not_replaced {
+            say(reason);
+        }
+        let waiting = self.server.waits_for_idle;
         match &other.cuts_off {
+            CutsOff::Work(work) if waiting && !work.is_empty() => say(&format!(
+                "It restarts by itself once nothing is running. It still waits for {}.",
+                describe_work(work)
+            )),
+            _ if waiting => say("It restarts by itself once nothing is running."),
             CutsOff::NotAskedYet => {}
             CutsOff::Unknown => say("It can't say what is running, which a restart cuts off."),
             CutsOff::Work(work) if work.is_empty() => {
@@ -130,7 +151,27 @@ impl NetworkAccess {
             }
             CutsOff::Work(work) => say(&format!("A restart cuts off {}.", describe_work(work))),
         }
-        Some(BuildNotice { text, restart })
+        let busy = matches!(&other.cuts_off, CutsOff::Work(work) if !work.is_empty());
+        let when_idle = match (waiting, restart && busy) {
+            (true, _) => Some(WhenIdle::Waiting),
+            (false, true) => Some(WhenIdle::Offered),
+            (false, false) => None,
+        };
+        Some(BuildNotice {
+            text,
+            restart,
+            when_idle,
+        })
+    }
+
+    /// That the app has replaced the server by itself, and with which process.
+    pub fn replacement_notice(&self) -> Option<(u32, &'static str)> {
+        let process = self.server.process.as_ref()?;
+        self.server.replaced_another.then_some((
+            process.pid,
+            "This computer's server was from another build of Kiln. Nothing was running, so it \
+             was replaced with this app's own.",
+        ))
     }
 
     /// The server doesn't run, and the app can start it.

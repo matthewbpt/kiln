@@ -2405,6 +2405,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::StopServer
         | Command::SetBuiltInTailscale { .. }
         | Command::ControlServer { .. }
+        | Command::RestartServerWhenIdle(_)
         | Command::SetTailscaleHostname { .. }
         | Command::SetLinkedEnvironments { .. }
         | Command::SetLimitRecoverySetting { .. }

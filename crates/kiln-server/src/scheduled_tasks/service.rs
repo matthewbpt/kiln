@@ -778,6 +778,14 @@ impl ScheduledTaskService {
                 .await?;
             return Ok(skipped(active));
         }
+        // It stays due for the next server.
+        let gate = &self.inner.orchestrator.inner.work_gate;
+        let Some(_starting) = gate.starting() else {
+            return match trigger {
+                Trigger::Scheduled => Ok(skipped(active)),
+                Trigger::Manual => Err(fail(crate::work::CLOSED, Some(&active.id))),
+            };
+        };
 
         let started = ts(started_at);
         let key = active.id.clone();

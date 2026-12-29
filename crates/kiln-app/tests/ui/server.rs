@@ -356,3 +356,74 @@ fn a_server_from_before_builds_were_told_apart_says_so(cx: &mut TestAppContext) 
         assert!(window.try_find("server-build-notice").is_none());
     });
 }
+
+fn said(window: &gpui_kit::Window, id: &'static str) -> String {
+    window.find(id).label().unwrap().to_string()
+}
+
+#[gpui_kit::test]
+fn a_busy_servers_restart_can_wait_until_it_is_idle_and_be_cancelled(cx: &mut TestAppContext) {
+    let page = Page::open(cx, from_another_build(Age::Older));
+    page.click(cx, "settings-server-build-when-idle");
+    page.click(cx, "settings-close");
+    page.see(cx, |window, _| {
+        let button = window.find("server-build-when-idle");
+        assert_eq!(button.role(), Some(gpui::Role::Button));
+        let name = "Restart the server when nothing is running";
+        assert_eq!(button.label(), Some(name));
+    });
+    page.click(cx, "server-build-when-idle");
+
+    let mut waiting = from_another_build(Age::Older);
+    waiting.server.waits_for_idle = true;
+    page.push(cx, Update::NetworkAccessChanged(Box::new(waiting)));
+    page.see(cx, |window, _| {
+        let said = said(window, "server-build-notice");
+        let waits = "It still waits for 2 turns and `npm` in a terminal.";
+        assert!(said.ends_with(waits), "{said}");
+        let button = window.find("server-build-when-idle");
+        let name = "Don't restart the server when nothing is running";
+        assert_eq!(button.label(), Some(name));
+    });
+    page.click(cx, "server-build-when-idle");
+    let asked = [true, true, false].map(Command::RestartServerWhenIdle);
+    assert_eq!(page.asked(), asked);
+}
+
+#[gpui_kit::test]
+fn an_idle_server_is_not_offered_a_wait_and_a_failed_replacement_is_explained(
+    cx: &mut TestAppContext,
+) {
+    let mut idle = from_another_build(Age::Older);
+    idle.server.other_build.as_mut().unwrap().cuts_off = CutsOff::Work(Work::default());
+    idle.server.not_replaced = Some("It is missing.".into());
+    let page = Page::open(cx, idle);
+    page.click(cx, "settings-close");
+    page.see(cx, |window, _| {
+        assert!(window.try_find("server-build-when-idle").is_none());
+        assert!(window.try_find("server-build-restart").is_some());
+        let said = said(window, "server-build-notice");
+        assert!(said.contains("It is missing."), "{said}");
+    });
+}
+
+#[gpui_kit::test]
+fn a_replaced_server_is_announced_until_that_is_dismissed(cx: &mut TestAppContext) {
+    let mut replaced = running();
+    replaced.server.replaced_another = true;
+    let page = Page::open(cx, replaced.clone());
+    page.click(cx, "settings-close");
+    page.see(cx, |window, _| {
+        let notice = window.find("server-replaced");
+        assert_eq!(notice.role(), Some(gpui::Role::Status));
+        let said = said(window, "server-replaced");
+        assert!(said.contains("replaced with this app's own"), "{said}");
+        let button = window.find("server-replaced-dismiss");
+        assert_eq!(button.role(), Some(gpui::Role::Button));
+    });
+    page.click(cx, "server-replaced-dismiss");
+    page.push(cx, Update::NetworkAccessChanged(Box::new(replaced)));
+    page.see(cx, |window, _| {
+        assert!(window.try_find("server-replaced").is_none());
+    });
+}

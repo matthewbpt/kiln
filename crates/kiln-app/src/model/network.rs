@@ -130,6 +130,12 @@ pub struct LocalServer {
     pub other_build: Option<OtherBuild>,
     /// Why this app's own server could not take over from the one that runs.
     pub cant_restart: Option<String>,
+    /// The app restarts it as soon as that cuts nothing off.
+    pub waits_for_idle: bool,
+    /// Why the app did not replace it when it would have, in a sentence.
+    pub not_replaced: Option<String>,
+    /// The app has put it in the place of one from another build, without being asked just then.
+    pub replaced_another: bool,
     /// The log of a server that an app started.
     pub log: Option<std::path::PathBuf>,
 }
@@ -140,6 +146,9 @@ impl LocalServer {
         self.process = None;
         self.other_build = None;
         self.cant_restart = None;
+        self.waits_for_idle = false;
+        self.not_replaced = None;
+        self.replaced_another = false;
     }
 
     /// What stays true when another server, or none, takes this one's place.

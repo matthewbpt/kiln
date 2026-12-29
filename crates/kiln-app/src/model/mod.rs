@@ -900,6 +900,9 @@ pub enum Command {
         action: network::ServerAction,
         confirmed: bool,
     },
+    /// Restart this computer's server once that cuts nothing off, or (`false`) no longer wait for
+    /// that.
+    RestartServerWhenIdle(bool),
     /// Stop this computer's server, which runs as a process of its own that an app started
     /// (answered by [`Update::ServerStopped`]).
     StopServer,
