@@ -138,6 +138,11 @@ impl ClientBackend {
                         shared.broadcast(Update::ActionFailed { message });
                     }
                 }
+                Command::RestartServerWhenIdle(wait) => {
+                    if let Err(message) = host.restart_when_idle(wait).await {
+                        shared.broadcast(Update::ActionFailed { message });
+                    }
+                }
                 Command::StopServer => {
                     let result = host.stop_server().await;
                     shared.broadcast(Update::ServerStopped(result));

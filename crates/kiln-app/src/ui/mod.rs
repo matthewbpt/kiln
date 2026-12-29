@@ -286,6 +286,8 @@ pub struct Workspace {
     quit_notice_dismissed: bool,
     /// The server has stopped for Quit and Stop Server: quit once the window is at hand.
     quit_now: bool,
+    /// The process of the replaced server whose notice the user has closed.
+    replacement_seen: Option<u32>,
     /// The commit dialog of the header's Git actions, and the default-branch question.
     git_commit: Option<git_actions::CommitDialog>,
     git_confirm: Option<git_actions::DefaultBranchConfirm>,
@@ -525,6 +527,7 @@ impl Workspace {
             quit_dialog: None,
             quit_notice_dismissed: false,
             quit_now: false,
+            replacement_seen: None,
             git_commit: None,
             git_confirm: None,
             picking_project_folder: false,

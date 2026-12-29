@@ -39,6 +39,8 @@ const EVENT_BACKLOG: usize = 4_096;
 const SUBPROCESS_POLL: Duration = Duration::from_secs(1);
 /// A split paste whose sender went quiet is closed after this long.
 const PASTE_IDLE: Duration = Duration::from_secs(15);
+/// How long after input a shell may still be about to run it.
+const JUST_TOUCHED: Duration = Duration::from_secs(2);
 
 type Key = (String, String);
 
@@ -95,6 +97,8 @@ struct State {
     next_generation: u64,
     /// Set by [`TerminalManager::shutdown`]: no agent starts any more.
     shut_down: bool,
+    /// Set by [`TerminalManager::close_if_idle`]: nothing starts in a terminal any more.
+    closed_idle: bool,
 }
 
 struct Viewer {
@@ -139,6 +143,8 @@ struct Session {
     has_running_subprocess: bool,
     child_label: Option<String>,
     paste: Option<Paste>,
+    /// When it was started or last typed in.
+    touched: Instant,
     /// Closed when its thread settles (`stopOnSettle`, a project script's dev server, say).
     stop_on_settle: bool,
     /// Set for the terminal the server runs a program in, rather than a shell.
@@ -202,6 +208,7 @@ impl Session {
             has_running_subprocess: false,
             child_label: None,
             paste: None,
+            touched: Instant::now(),
             stop_on_settle: false,
             agent: None,
         }
@@ -269,6 +276,12 @@ impl Session {
 
     fn running(&self) -> bool {
         self.process.is_some() && self.status == TerminalSessionStatus::Running
+    }
+
+    /// Something other than the shell itself is in the foreground.
+    fn runs_command(&self) -> bool {
+        let foreground = self.process.as_ref().and_then(Pty::foreground_group);
+        foreground.is_some_and(|group| Some(group) != self.pid)
     }
 }
 
@@ -423,15 +436,27 @@ impl TerminalManager {
         let mut commands: Vec<String> = state
             .sessions
             .values()
-            .filter(|session| session.running() && session.agent.is_none())
             .filter(|session| {
-                let foreground = session.process.as_ref().and_then(Pty::foreground_group);
-                foreground.is_some_and(|group| Some(group) != session.pid)
+                session.running() && session.agent.is_none() && session.runs_command()
             })
             .map(Session::label)
             .collect();
         commands.sort();
         commands
+    }
+
+    /// Has no command or agent start any more, for a server about to stop. Not done, and `false`,
+    /// while one runs, or a shell may be about to start one.
+    pub(crate) fn close_if_idle(&self) -> bool {
+        let mut state = self.lock();
+        let busy = state.sessions.values().any(|session| {
+            session.running()
+                && (session.agent.is_some()
+                    || session.runs_command()
+                    || session.touched.elapsed() < JUST_TOUCHED)
+        });
+        state.closed_idle |= !busy;
+        !busy
     }
 
     /// `subscribeTerminalMetadata`.
@@ -453,7 +478,10 @@ impl TerminalManager {
         let mut state = self.lock();
         let key = key(&input.thread_id, &input.terminal_id);
         let State {
-            sessions, viewers, ..
+            sessions,
+            viewers,
+            closed_idle,
+            ..
         } = &mut *state;
         let lookup = || TerminalError::TerminalSessionLookupError {
             thread_id: key.0.clone(),
@@ -472,7 +500,7 @@ impl TerminalManager {
         {
             return Err(TerminalError::TerminalProcessChangedError {});
         }
-        if !running {
+        if !running || *closed_idle {
             if session.status == TerminalSessionStatus::Exited {
                 return Ok(());
             }
@@ -483,6 +511,9 @@ impl TerminalManager {
         }
         if input.reply == Some(true) && !accepts_query_reply(viewers.get_mut(&key), viewer) {
             return Ok(());
+        }
+        if input.reply != Some(true) {
+            session.touched = Instant::now();
         }
         let pid = session.pid.unwrap_or(0);
         let write_error = |cause: &str| TerminalError::TerminalWriteError {
@@ -827,6 +858,13 @@ impl Inner {
         request: OpenRequest,
     ) -> Result<(), TerminalError> {
         let key = key(&request.thread_id, &request.terminal_id);
+        let runs = |session: &Session| session.process.is_some();
+        if state.closed_idle && !state.sessions.get(&key).is_some_and(runs) {
+            return Err(TerminalError::TerminalNotRunningError {
+                thread_id: key.0,
+                terminal_id: key.1,
+            });
+        }
         let cols = request.cols.unwrap_or(DEFAULT_COLS);
         let rows = request.rows.unwrap_or(DEFAULT_ROWS);
         let worktree = request.worktree_path.clone().flatten();
@@ -932,6 +970,7 @@ impl Inner {
         session.has_running_subprocess = false;
         session.child_label = None;
         session.paste = None;
+        session.touched = Instant::now();
         session.generation = generation;
         session.updated_at = now();
 

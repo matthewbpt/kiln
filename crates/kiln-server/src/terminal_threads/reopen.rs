@@ -98,7 +98,13 @@ async fn reopen(
     if *stopping.borrow() || !is_meant_to_run(orchestrator, &thread_id).await {
         return;
     }
-    let Err(why) = resume(orchestrator, &thread_id).await else {
+    // The next server starts it.
+    let Some(starting) = orchestrator.inner.work_gate.starting() else {
+        return;
+    };
+    let resumed = resume(orchestrator, &thread_id).await;
+    drop(starting);
+    let Err(why) = resumed else {
         let ended = async {
             if let Some(launch) = orchestrator.inner.recordings.unfinished(&thread_id) {
                 launch.recorded().await;

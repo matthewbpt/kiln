@@ -13,6 +13,7 @@ use kiln_app::host::{HostStatus, Hosting, ServerControl};
 use kiln_app::launch::{Launch, LaunchOptions, launch};
 use kiln_app::model::network::{Age, CutsOff, OtherBuild, ServerAction};
 use kiln_app::model::{Command, ConnectionState, Update};
+use kiln_app::network::Exposure;
 use kiln_build::Build;
 use kiln_client::connection::WsConnector;
 use kiln_client::credentials::MemoryCredentialStore;
@@ -420,43 +421,243 @@ fn age(status: &HostStatus) -> Option<Age> {
     status.server.other_build.as_ref().map(|other| other.age)
 }
 
-#[tokio::test]
-async fn an_older_server_is_noticed_and_a_restart_replaces_it_with_the_apps_own() {
-    let home = tempfile::tempdir().unwrap();
-    let _ends = StopsServer(home.path());
-    let (app, host) = open(home.path()).await;
-    let own = host.status();
-    assert_eq!(age(&own), None);
-    let process = own.server.process.unwrap();
-    assert_eq!(process.build.as_ref(), Some(Build::this()));
-    drop((app, host));
+/// Runs `sleep 60` in a terminal of the server, as a paired device does.
+struct Sleeping {
+    device: Arc<EnvironmentRegistry>,
+    id: String,
+}
 
-    for older in [Some(built(-1)), None] {
-        pretend_the_server_is(home.path(), older.clone());
-        let (_app, host) = open(home.path()).await;
-        let found = host.status();
-        assert_eq!(age(&found), Some(Age::Older));
-        assert_eq!(found.server.process.as_ref().unwrap().build, older);
-        assert_eq!(found.server.cant_restart, None);
+impl Sleeping {
+    async fn start(home: &Path, host: &ServerControl) -> Sleeping {
+        let status = host.status();
+        let device = device(home, status.port).await;
+        device_is_ready(&device, &status.environment_id).await;
+        let sleeping = Sleeping {
+            device,
+            id: status.environment_id,
+        };
+        let client = sleeping.device.get(&sleeping.id).unwrap();
+        let shell = Shell::in_dir(home.display().to_string()).size(80, 24);
+        let terminals = client.terminals().unwrap();
+        terminals.open(&Self::terminal(), &shell).await.unwrap();
+        sleeping.write("sleep 60\n").await;
+        let runs = async {
+            while host.work().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        within("the command", runs).await;
+        sleeping
+    }
 
-        within("the restart", host.perform(ServerAction::Restart))
-            .await
-            .unwrap();
+    fn terminal() -> TerminalRef {
+        TerminalRef::new("thread-1", "term-1")
+    }
 
-        let after = host.status();
-        assert_ne!(pid(&after), pid(&found));
-        let process = after.server.process.as_ref().unwrap();
-        assert_eq!(process.build.as_ref(), Some(Build::this()));
-        assert_eq!(age(&after), None);
+    async fn write(&self, data: &str) {
+        let client = self.device.get(&self.id).unwrap();
+        let terminals = client.terminals().unwrap();
+        terminals.write(&Self::terminal(), data).await.unwrap();
+    }
+
+    async fn end(&self) {
+        self.write("\u{3}").await;
+    }
+}
+
+fn replaced(old: u32) -> impl FnMut(&HostStatus) -> bool {
+    move |status| {
+        let process = status.server.process.as_ref();
+        process.is_some_and(|process| process.pid != old) && status.server.action.is_none()
     }
 }
 
 #[tokio::test]
-async fn what_a_restart_of_an_older_server_would_cut_off_is_followed() {
+async fn an_idle_older_server_is_replaced_when_the_app_starts() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let (app, host) = open(home.path()).await;
+    let mut old = host.status();
+    assert_eq!(age(&old), None);
+    assert!(!old.server.replaced_another);
+    drop((app, host));
+
+    for older in [Some(built(-1)), None] {
+        pretend_the_server_is(home.path(), older);
+        let (app, host) = open(home.path()).await;
+        let new = host.status();
+        assert_eq!(new.hosting, Hosting::Attached, "{:?}", new.notice);
+        assert_ne!(pid(&new), pid(&old));
+        assert_eq!(new.port, old.port);
+        assert!(new.started_by_app);
+        let process = new.server.process.as_ref().unwrap();
+        assert_eq!(process.build.as_ref(), Some(Build::this()));
+        assert_eq!(age(&new), None);
+        assert!(new.server.replaced_another, "the user sees it");
+        local_is(&app.backend.subscribe(), true).await;
+        old = new;
+    }
+
+    // Nothing is left to replace, or to tell.
+    let (_app, host) = open(home.path()).await;
+    assert_eq!(pid(&host.status()), pid(&old));
+    assert!(!host.status().server.replaced_another);
+}
+
+#[tokio::test]
+async fn a_busy_older_server_is_left_alone_until_the_user_chooses() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let (app, host) = open(home.path()).await;
+    let sleeping = Sleeping::start(home.path(), &host).await;
+    let old = pid(&host.status());
+    drop((app, host));
+    pretend_the_server_is(home.path(), Some(built(-1)));
+
+    let (app, host) = open(home.path()).await;
+    let found = host.status();
+    assert_eq!(pid(&found), old);
+    assert_eq!(age(&found), Some(Age::Older));
+    assert_eq!(found.server.not_replaced, None);
+    let updates = app.backend.subscribe();
+    let when_idle = |wait| {
+        app.backend.execute(Command::RestartServerWhenIdle(wait));
+    };
+    when_idle(true);
+    status_where(&host, "the wait", |s| s.server.waits_for_idle).await;
+    when_idle(false);
+    status_where(&host, "the end of the wait", |s| !s.server.waits_for_idle).await;
+
+    // Not even once it is idle.
+    sleeping.end().await;
+    let idle = |status: &HostStatus| {
+        let other = status.server.other_build.as_ref();
+        other.is_some_and(|other| other.cuts_off == CutsOff::Work(Default::default()))
+    };
+    status_where(&host, "an idle server", idle).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(pid(&host.status()), old);
+
+    sleeping.write("sleep 60\n").await;
+    status_where(&host, "work", |status| !idle(status)).await;
+    when_idle(true);
+    status_where(&host, "the wait", |s| s.server.waits_for_idle).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(pid(&host.status()), old, "it waits");
+    sleeping.end().await;
+    let new = status_where(&host, "the replacement", replaced(old)).await;
+    assert_eq!(age(&new), None);
+    assert!(!new.server.waits_for_idle);
+    assert!(new.server.replaced_another);
+    local_is(&updates, false).await;
+    local_is(&updates, true).await;
+}
+
+/// Which it is told apart by not being started by an app, whatever its build.
+#[tokio::test]
+async fn the_users_own_older_server_is_not_replaced() {
+    let home = tempfile::tempdir().unwrap();
+    let mut server_options = ServerOptions::new(home.path().to_path_buf());
+    server_options.host = "127.0.0.1".into();
+    server_options.port = 0;
+    let server = App::open(server_options).unwrap();
+    let registry = server.default_registry();
+    let server = server.serve(registry).await.unwrap();
+    pretend_the_server_is(home.path(), Some(built(-1)));
+
+    let (app, host) = open(home.path()).await;
+    let found = host.status();
+    assert_eq!(age(&found), Some(Age::Older));
+    assert_eq!(pid(&found), std::process::id());
+    assert!(!found.started_by_app && !found.server.replaced_another);
+    drop((app, host));
+    server.shutdown().await;
+}
+
+/// Starts the app with `program` in place of its own server.
+async fn open_with(home: &Path, script: &str) -> (Launch, Arc<ServerControl>) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let program = home.join("own-server");
+    std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut options = options(home);
+    options.separate.as_mut().unwrap().program = program;
+    let opened = launch(tokio::runtime::Handle::current(), options);
+    let app = within("the launch", opened).await.unwrap();
+    let host = app.host.clone().unwrap();
+    (app, host)
+}
+
+#[tokio::test]
+async fn a_new_server_that_cannot_start_is_reported_and_not_tried_again() {
     let home = tempfile::tempdir().unwrap();
     let _ends = StopsServer(home.path());
     drop(open(home.path()).await);
-    pretend_the_server_is(home.path(), None);
+    pretend_the_server_is(home.path(), Some(built(-1)));
+    let starts = home.path().join("starts");
+    let script = format!(
+        "if [ \"$1\" = --version ]; then echo 'kiln-server {}'; exit; fi\n\
+         echo start >> '{}'\necho 'the disk is full' >&2\nexit 1",
+        Build::this(),
+        starts.display()
+    );
+
+    let (_app, host) = open_with(home.path(), &script).await;
+
+    let failed = host.status();
+    assert_eq!(failed.hosting, Hosting::Stopped);
+    let notice = failed.notice.unwrap();
+    assert!(notice.contains("the disk is full"), "{notice}");
+    assert!(!failed.server.replaced_another);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(host.status().hosting, Hosting::Stopped);
+    assert_eq!(std::fs::read_to_string(starts).unwrap(), "start\n");
+}
+
+/// As with a `kiln-server` that was not rebuilt with the app: its place would be taken by another
+/// older one, at every start.
+#[tokio::test]
+async fn an_older_server_stays_when_the_apps_own_is_missing_or_not_of_its_build() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    let (app, host) = open(home.path()).await;
+    let old = pid(&host.status());
+    drop((app, host));
+    pretend_the_server_is(home.path(), Some(built(-2)));
+
+    for script in [format!("echo 'kiln-server {}'", built(-1)), "exit 1".into()] {
+        let (_app, host) = open_with(home.path(), &script).await;
+        let found = host.status();
+        assert_eq!(pid(&found), old);
+        let reason = found.server.not_replaced.unwrap();
+        assert!(reason.contains("own-server"), "{reason}");
+        let refused = host.restart_when_idle(true).await.unwrap_err();
+        assert_eq!(refused, reason);
+    }
+}
+
+/// `--remote-access`: for the server that this app starts too.
+#[tokio::test]
+async fn the_replacement_keeps_what_the_app_was_started_with() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    drop(open(home.path()).await);
+    pretend_the_server_is(home.path(), Some(built(-1)));
+    let mut options = options(home.path());
+    options.exposure = Some(Exposure::NetworkAccessible);
+    let opened = launch(tokio::runtime::Handle::current(), options);
+    let app = within("the launch", opened).await.unwrap();
+    let status = app.host.as_ref().unwrap().status();
+    assert!(status.server.replaced_another);
+    assert_eq!(status.exposure, Exposure::NetworkAccessible);
+}
+
+#[tokio::test]
+async fn what_a_restart_of_a_server_from_another_build_would_cut_off_is_followed() {
+    let home = tempfile::tempdir().unwrap();
+    let _ends = StopsServer(home.path());
+    drop(open(home.path()).await);
+    pretend_the_server_is(home.path(), Some(built(1)));
     let (_app, host) = open(home.path()).await;
     let cuts_off = |accept: fn(&[String]) -> bool| {
         move |status: &HostStatus| {
@@ -492,6 +693,9 @@ async fn an_older_app_says_so_and_does_not_restart_a_server_whose_database_it_ca
     let found = host.status();
     assert_eq!(age(&found), Some(Age::Newer));
     assert_eq!(found.server.cant_restart, None);
+    // Idle, and yet.
+    assert!(!found.server.replaced_another);
+    let newer = pid(&found);
     drop((app, host));
 
     // As the newer build's migrations leave it.
@@ -500,6 +704,7 @@ async fn an_older_app_says_so_and_does_not_restart_a_server_whose_database_it_ca
     drop(database);
     let (_app, host) = open(home.path()).await;
     let found = host.status();
+    assert_eq!(pid(&found), newer);
     let reason = found.server.cant_restart.clone().unwrap();
     assert!(reason.contains("newer build"), "{reason}");
 

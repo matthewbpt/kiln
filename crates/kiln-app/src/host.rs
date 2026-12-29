@@ -273,6 +273,7 @@ impl ServerControl {
                     .send_modify(|status| status.notice = Some(notice));
             }
         }
+        control.replace_older().await;
         Ok(control)
     }
 

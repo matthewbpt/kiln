@@ -638,11 +638,17 @@ impl App {
         // Before the port is published: whoever finds that can use the socket.
         let stop_requests = self.stop_requests();
         let (network_ready, network) = watch::channel(None);
-        let state = self.state.clone();
-        let work: control::AskWork = Arc::new(move || {
-            let state = state.clone();
-            Box::pin(async move { work::current(&state).await })
-        });
+        let (current, closing) = (self.state.clone(), self.state.clone());
+        let work = control::AskWork {
+            current: Arc::new(move || {
+                let state = current.clone();
+                Box::pin(async move { work::current(&state).await })
+            }),
+            close_if_idle: Arc::new(move || {
+                let state = closing.clone();
+                Box::pin(async move { work::close_if_idle(&state).await })
+            }),
+        };
         let control =
             control::ControlSocket::listen(&self.state.home, self.stop_requested, work, network)
                 // It serves anyway: signals still stop it.

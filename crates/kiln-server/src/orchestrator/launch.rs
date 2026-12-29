@@ -109,6 +109,8 @@ impl Orchestrator {
             message,
         };
         let dispatch_failed = |e: DispatchError| fail(e.to_string());
+        let starting = self.inner.work_gate.starting();
+        let _starting = starting.ok_or_else(|| fail(crate::work::CLOSED.into()))?;
         let thread_id = ThreadId::new(match &input.thread_id {
             Some(id) => id.clone(),
             None => {
