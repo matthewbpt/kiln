@@ -268,6 +268,22 @@ Both take a `PullRequestRef` `{projectId, host?, repository, number}` and need `
   someone comments, or the branch conflicts").
 - Linking: "Link pull request" dialog (`LinkPullRequestDialog.tsx`) and the `#` composer trigger.
 
+### 7.1 Kiln's Pull request tab
+
+A view of the right panel (`model/pull_request_panel`, `ui/pull_request_panel`), there for a thread
+with a linked or branch pull request. It shows the current one (§1), else the branch's: failing and
+cancelled checks as items, running and awaiting ones as counts.
+
+- It reads only while on screen: at once when it opens, its pull request changes or the link's
+  snapshot changes, then checks every 45 or 60 seconds by T3's rule
+  (`pullRequestChecksRefreshIntervalMs`) and the detail every 10 minutes (T3's client: 5) while the
+  pull request is open. Checks are read by themselves only from a server with `pullRequestChecks`,
+  once the detail is there.
+- Detail and checks are settled by `resolvePullRequestDetailChecks`: the later `observedAt` wins.
+- An unknown method arrives as the defect `Unknown request tag: …`, which is how a server too old
+  for the tab is told from a failure. T3's error `message`s are not on the wire; the words come from
+  `requirement` or `detail`.
+
 ## 8. Scope of this build (GH1, PRW1)
 
 Done: types, all link/unlink/sync/watch commands and their events, projection of
@@ -315,6 +331,7 @@ Deferred:
 - Workflow runs with no check yet: T3 asks the Actions REST API for those awaiting approval or not
   finished and adds a check for each, with `workflowApprovalsRequired`. `detail` and `checks` leave
   that field out.
+- The `agent-desktop` check of the Pull request tab, for the same missing permission.
 - `pullRequests.activity|threadComments|diff|…` (the rest of the detail panel), `pull_request_read|list|create|update|
   respond|review|merge`, review guides, `ci_logs`, `ci_rerun`, the legacy
   `thread.metadata.update {linkedPullRequest}`.

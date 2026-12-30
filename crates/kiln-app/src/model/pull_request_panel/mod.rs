@@ -151,17 +151,18 @@ impl PullRequestPanel {
             (_, None) => false,
         };
         let mut wanted = Vec::new();
-        // A read under way may predate the news, but is as good as a new one when the tab opens.
-        let at_once = |pending: bool| news || (opened && !pending);
+        // Even over a read under way, which may predate the news or never be answered. The server
+        // shares one read of the host among those who ask at the same time.
+        let at_once = opened || news;
         let detail_every = reads.is_open().then_some(reads::DETAIL_INTERVAL);
-        if at_once(reads.detail.pending()) || reads.detail.is_due(detail_every, now) {
+        if at_once || reads.detail.is_due(detail_every, now) {
             let request = Self::next_request(&mut self.requests);
             reads.detail.ask(request, now);
             wanted.push((PullRequestMethod::Detail, request));
         }
         let checks_every = checks::latest(reads).map(|latest| checks::interval(latest.checks));
         if reads.polls_checks(checks_supported)
-            && (at_once(reads.checks.pending()) || reads.checks.is_due(checks_every, now))
+            && (at_once || reads.checks.is_due(checks_every, now))
         {
             let request = Self::next_request(&mut self.requests);
             reads.checks.ask(request, now);
@@ -354,7 +355,7 @@ impl AppState {
         on_screen: bool,
         now: Instant,
     ) -> (Option<Command>, Option<Instant>) {
-        let shown = self.selected_pull_request().filter(|_| on_screen);
+        let shown = on_screen.then(|| self.selected_pull_request()).flatten();
         let supported = shown
             .as_ref()
             .is_some_and(|shown| self.reads_checks_alone(&shown.target));

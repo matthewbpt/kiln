@@ -443,7 +443,18 @@ fn nothing_is_read_while_the_tab_is_off_screen(cx: &mut TestAppContext) {
     panel.show(PanelView::PullRequest, cx);
     assert_eq!(panel.only_read().methods(), [Detail, Checks]);
 
-    // Closing the panel stops the reads, and so does Settings on top of it.
+    // Settings covers it; closing Settings is seeing the tab again.
+    step_in(cx, panel.window, &|window, cx| {
+        window.press("secondary-,", cx)
+    });
+    panel.settle(cx);
+    panel.wait(3_600, cx);
+    assert!(panel.reads().is_empty());
+    step_in(cx, panel.window, &|window, cx| window.press("escape", cx));
+    panel.settle(cx);
+    assert!(!panel.reads().is_empty());
+
+    // Closing the panel stops the reads.
     panel.click("right-panel-close", cx);
     panel.wait(3_600, cx);
     assert!(panel.reads().is_empty());

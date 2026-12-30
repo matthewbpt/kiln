@@ -2304,6 +2304,12 @@ fn a_branchs_unlinked_pull_request_shows_as_a_plain_number() {
         Some("https://github.com/acme/app/pull/5")
     );
     assert!(mapped.pull_requests.links.is_empty());
+    // Where to read it from comes from its URL: the wire gives no host.
+    let branch = mapped.pull_requests.branch.unwrap();
+    assert_eq!(
+        (branch.host.as_str(), branch.repository.as_str()),
+        ("github.com", "acme/app")
+    );
 }
 
 // ---- tasks and subagents -----------------------------------------------------------------

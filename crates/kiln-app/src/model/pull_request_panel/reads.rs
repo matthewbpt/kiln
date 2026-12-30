@@ -63,10 +63,6 @@ impl<T> Slot<T> {
             .map(|(failure, answer)| (failure, *answer))
     }
 
-    pub fn pending(&self) -> bool {
-        self.pending
-    }
-
     /// The request whose answer is still to come.
     pub fn waits_for(&self) -> Option<u64> {
         self.asked
