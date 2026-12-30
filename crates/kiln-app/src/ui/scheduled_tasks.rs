@@ -3,6 +3,7 @@
 //! one-thread task posts to, and the "New task" form.
 
 use chrono::Utc;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -15,8 +16,8 @@ use super::Workspace;
 use super::backdrop::backdrop;
 use crate::model::scheduled::status_line;
 use crate::model::{
-    Command, EnvironmentId, LastRun, ProjectId, ScheduleKind, ScheduledTask, TaskAction, TaskDraft,
-    ThreadMode, WorkspaceKind, scheduled,
+    Command, Environment, EnvironmentId, LastRun, ONCE_NOT_SUPPORTED, ProjectId, ScheduleKind,
+    ScheduledTask, TaskAction, TaskDraft, ThreadMode, WorkspaceKind, scheduled,
 };
 use crate::theme::ActiveTokens as _;
 
@@ -30,6 +31,16 @@ pub(super) struct ScheduledUi {
     notice: Option<String>,
 }
 
+/// What a row's controls are.
+#[derive(Clone, Copy, PartialEq)]
+enum RowState {
+    Ready,
+    /// Its delete is being confirmed.
+    Deleting,
+    /// This app may not change it.
+    ReadOnly,
+}
+
 /// The form: the draft, and the fields the user types into.
 struct TaskForm {
     draft: TaskDraft,
@@ -41,8 +52,8 @@ struct TaskForm {
     base_ref: Entity<InputState>,
     checkout: Entity<InputState>,
     error: Option<String>,
-    /// A save is in flight: the form closes when the server answers.
-    busy: bool,
+    /// The save in flight, by its number: the form closes when the server answers it.
+    saving: Option<u64>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -58,6 +69,23 @@ impl TaskForm {
         d.base_ref = self.base_ref.read(cx).value().to_string();
         d.checkout_path = self.checkout.read(cx).value().to_string();
     }
+}
+
+/// A line that says why something is as it is, named for screen readers.
+fn message(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    color: Hsla,
+) -> impl IntoElement {
+    let text = text.into();
+    div()
+        .id(id.into())
+        .role(Role::Status)
+        .aria_label(text.clone())
+        .test_text(text.clone())
+        .text_sm()
+        .text_color(color)
+        .child(text)
 }
 
 fn field(
@@ -92,7 +120,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.open_scheduled_tasks(window, cx);
-        if form && let Some(environment) = self.state.add_project_target() {
+        if form && let Some(environment) = self.state.new_task_target() {
             let mut draft = TaskDraft::new(environment, Utc::now());
             draft.title = "Morning triage".into();
             draft.prompt = "Summarise the issues opened overnight and flag anything urgent.".into();
@@ -141,11 +169,16 @@ impl Workspace {
             return;
         };
         match (action, result) {
-            (TaskAction::Save, Ok(())) => ui.form = None,
-            (TaskAction::Save, Err(message)) => {
-                if let Some(form) = &mut ui.form {
-                    form.busy = false;
-                    form.error = Some(message);
+            // The form that asked may be gone, and another open in its place.
+            (TaskAction::Save(request), result) => {
+                if let Some(form) = ui.form.as_mut().filter(|f| f.saving == Some(request)) {
+                    match result {
+                        Ok(()) => ui.form = None,
+                        Err(message) => {
+                            form.saving = None;
+                            form.error = Some(message);
+                        }
+                    }
                 }
             }
             (_, Ok(())) => ui.notice = None,
@@ -155,26 +188,9 @@ impl Workspace {
         }
     }
 
-    fn open_task_form(
-        &mut self,
-        mut draft: TaskDraft,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if draft.model.is_none() {
-            draft.model = self.state.default_model().cloned().or_else(|| {
-                self.state
-                    .catalog_for(&draft.environment_id)
-                    .default_selection()
-            });
-        }
-        if draft.project_id.is_none() {
-            draft.project_id = self
-                .state
-                .task_projects(&draft.environment_id)
-                .first()
-                .map(|p| p.id.clone());
-        }
+    /// Opens the form. A draft without a project or model gets the environment's default as it
+    /// is shown and saved, so what the environment reports later still counts.
+    fn open_task_form(&mut self, draft: TaskDraft, window: &mut Window, cx: &mut Context<Self>) {
         let text =
             |window: &mut Window, cx: &mut Context<Self>, value: &str, hint: &'static str| {
                 let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
@@ -225,7 +241,7 @@ impl Workspace {
                 base_ref,
                 checkout,
                 error: None,
-                busy: false,
+                saving: None,
                 _subscriptions: subscriptions,
             });
         }
@@ -254,22 +270,52 @@ impl Workspace {
         self.open_task_form(TaskDraft::edit(environment.clone(), &task), window, cx);
     }
 
-    pub(super) fn submit_task_form(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    /// The "Runs on" pick: moves a new task to `environment`.
+    fn set_task_environment(
+        &mut self,
+        environment: EnvironmentId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.task_save_blocker(&environment).is_some() {
+            return;
+        }
         let Some(form) = self.scheduled.as_mut().and_then(|ui| ui.form.as_mut()) else {
             return;
         };
-        if form.busy {
+        if form.saving.is_some() {
             return;
         }
         form.sync(cx);
-        match form.draft.to_upsert(Utc::now()) {
+        form.draft.move_to(environment);
+        form.error = None;
+        for (input, value) in [
+            (&form.base_ref, &form.draft.base_ref),
+            (&form.checkout, &form.draft.checkout_path),
+        ] {
+            input.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_task_form(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(ui) = self.scheduled.as_mut() else {
+            return;
+        };
+        let Some(form) = ui.form.as_mut().filter(|form| form.saving.is_none()) else {
+            return;
+        };
+        form.sync(cx);
+        match self.state.task_input(&form.draft, Utc::now()) {
             Err(message) => form.error = Some(message),
             Ok(input) => {
                 form.error = None;
-                form.busy = true;
+                self.scheduled_saves += 1;
+                form.saving = Some(self.scheduled_saves);
                 let environment_id = form.draft.environment_id.clone();
                 self.backend.execute(Command::SaveScheduledTask {
                     environment_id,
+                    request: self.scheduled_saves,
                     input,
                 });
             }
@@ -277,7 +323,16 @@ impl Workspace {
         cx.notify();
     }
 
-    fn act_on_task(&mut self, command: Command, cx: &mut Context<Self>) {
+    fn act_on_task(
+        &mut self,
+        environment: &EnvironmentId,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) {
+        // A menu or a delete being confirmed can outlive the permission it was opened with.
+        if self.state.tasks_denied(environment).is_some() {
+            return;
+        }
         if let Some(ui) = &mut self.scheduled {
             ui.notice = None;
             ui.confirming_delete = None;
@@ -338,9 +393,12 @@ impl Workspace {
             .state
             .connected_environments()
             .into_iter()
-            .cloned()
+            .map(|e| Environment {
+                label: self.state.task_environment_label(e),
+                ..e.clone()
+            })
             .collect();
-        let new_target = environments.first().map(|e| e.id.clone());
+        let new_target = self.state.new_task_target();
         let many = environments.len() > 1;
 
         let mut sections = div().flex().flex_col().gap_4();
@@ -350,6 +408,14 @@ impl Workspace {
                 continue;
             };
             let mut rows = div().flex().flex_col().gap_2();
+            let denied = self.state.tasks_denied(&environment.id);
+            if let Some(reason) = denied {
+                rows = rows.child(message(
+                    SharedString::from(format!("scheduled-denied-{}", environment.id.as_str())),
+                    reason,
+                    tokens.muted_foreground,
+                ));
+            }
             if let Some(error) = &tasks.error
                 && !tasks.loaded
             {
@@ -380,10 +446,14 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|(e, id)| e == &environment.id && id == &task.id);
                 rows = rows.child(self.render_task_row(
-                    &environment.id,
+                    environment,
                     task,
                     tasks.time_zone.as_deref(),
-                    deleting,
+                    match (denied, deleting) {
+                        (Some(_), _) => RowState::ReadOnly,
+                        (None, true) => RowState::Deleting,
+                        (None, false) => RowState::Ready,
+                    },
                     now,
                     cx,
                 ));
@@ -478,14 +548,18 @@ impl Workspace {
 
     fn render_task_row(
         &self,
-        environment: &EnvironmentId,
+        machine: &Environment,
         task: &ScheduledTask,
         time_zone: Option<&str>,
-        deleting: bool,
+        state: RowState,
         now: chrono::DateTime<Utc>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = *cx.tokens();
+        let environment = &machine.id;
+        let deleting = state == RowState::Deleting;
+        let read_only = state == RowState::ReadOnly;
+        let named = format!("{} on {}", task.title, machine.label);
         let key = format!("{}-{}", environment.as_str(), task.id).replace(':', "-");
         let line = status_line(task, time_zone, now);
         let (badge, badge_color) = match task.last_run {
@@ -600,8 +674,10 @@ impl Workspace {
                                 .danger()
                                 .small()
                                 .label("Delete")
+                                .accessibility_label(format!("Delete {named}"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.act_on_task(
+                                        &del_env,
                                         Command::DeleteScheduledTask {
                                             environment_id: del_env.clone(),
                                             id: del_id.clone(),
@@ -626,9 +702,12 @@ impl Workspace {
                     .when(!deleting, |d| {
                         d.child(
                             Switch::new(SharedString::from(format!("scheduled-enabled-{key}")))
+                                .accessibility_label(format!("Enable {named}"))
                                 .checked(task.enabled)
+                                .disabled(read_only)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.act_on_task(
+                                        &toggle_env,
                                         Command::SetScheduledTaskEnabled {
                                             environment_id: toggle_env.clone(),
                                             id: toggle_id.clone(),
@@ -643,6 +722,8 @@ impl Workspace {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Ellipsis)
+                                .accessibility_label(format!("Actions for {named}"))
+                                .disabled(read_only)
                                 .dropdown_menu(move |mut menu, _, _| {
                                     if !webhook {
                                         let (edit_entity, env, id) =
@@ -664,7 +745,7 @@ impl Workspace {
                                                     id: id.clone(),
                                                 };
                                                 let _ = run_entity.update(cx, |this, cx| {
-                                                    this.act_on_task(command, cx)
+                                                    this.act_on_task(&env, command, cx)
                                                 });
                                             },
                                         ));
@@ -698,22 +779,41 @@ impl Workspace {
         let draft = form.draft.clone();
         let editing = draft.editing.is_some();
         let environment = draft.environment_id.clone();
-        let many_environments = self.state.connected_environments().len() > 1;
         let environment_label = self
             .state
             .environments()
             .iter()
             .find(|e| e.id == environment)
-            .map(|e| e.label.clone())
-            .unwrap_or_default();
+            .map_or_else(
+                || "Unavailable environment".to_owned(),
+                |e| self.state.task_environment_label(e),
+            );
+        let environments: Vec<(EnvironmentId, String, bool)> = self
+            .state
+            .connected_environments()
+            .into_iter()
+            .map(|e| {
+                let label = self.state.task_environment_label(e);
+                match self.state.tasks_denied(&e.id) {
+                    None => (e.id.clone(), label, true),
+                    Some(_) => {
+                        let label = format!("{label} (no permission to schedule tasks)");
+                        (e.id.clone(), label, false)
+                    }
+                }
+            })
+            .collect();
+        let blocker = self.state.task_save_blocker(&environment);
+        let support = self.state.task_support(&environment);
+        let offers_once = self.state.offers_once(&draft);
         let projects: Vec<(ProjectId, String)> = self
             .state
             .task_projects(&environment)
             .into_iter()
             .map(|p| (p.id.clone(), p.name.clone()))
             .collect();
-        let project_label = draft
-            .project_id
+        let project = self.state.task_project(&draft);
+        let project_label = project
             .as_ref()
             .and_then(|id| {
                 projects
@@ -722,12 +822,17 @@ impl Workspace {
                     .map(|(_, n)| n.clone())
             })
             .unwrap_or_else(|| "Select a project".into());
-        let catalog = self.state.catalog_for(&environment).clone();
-        let model_label = draft.model.as_ref().map_or_else(
+        let catalog = self
+            .state
+            .task_catalog(&environment)
+            .cloned()
+            .unwrap_or_default();
+        let model = self.state.task_model(&draft);
+        let model_label = model.as_ref().map_or_else(
             || "Select a model".to_owned(),
             |m| format!("{} · {}", catalog.provider_label(m), catalog.model_label(m)),
         );
-        let groups = catalog.picker(draft.model.as_ref());
+        let groups = catalog.picker(model.as_ref());
         let form = self
             .scheduled
             .as_ref()
@@ -741,6 +846,36 @@ impl Workspace {
             } else {
                 button.outline()
             }
+        };
+
+        let busy = form.saving.is_some();
+        let environment_menu = {
+            let entity = entity.clone();
+            let current = environment.clone();
+            Button::new("task-environment")
+                .outline()
+                .small()
+                .label(environment_label.clone())
+                .accessibility_label(format!("Runs on {environment_label}"))
+                .dropdown_caret(!editing)
+                .disabled(editing || busy)
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (id, label, permitted) in &environments {
+                        let (entity, id) = (entity.clone(), id.clone());
+                        menu = menu.item(
+                            PopupMenuItem::new(label.clone())
+                                .checked(id == current)
+                                .disabled(!permitted)
+                                .on_click(move |_, window, cx| {
+                                    let id = id.clone();
+                                    let _ = entity.update(cx, |this, cx| {
+                                        this.set_task_environment(id, window, cx)
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                })
         };
 
         // Destination, project, model, workspace pickers are menus; the schedule kind and the
@@ -783,6 +918,9 @@ impl Workspace {
                 .dropdown_caret(true)
                 .dropdown_menu(move |mut menu, _, _| {
                     for group in &groups {
+                        let can_run = catalog
+                            .instance(&group.instance_id)
+                            .is_some_and(|i| i.can_run());
                         menu = menu.label(group.label.clone());
                         for model in &group.models {
                             let (instance_id, slug) =
@@ -791,7 +929,7 @@ impl Workspace {
                             menu = menu.item(
                                 PopupMenuItem::new(model.name.clone())
                                     .checked(model.selected)
-                                    .disabled(!group.usable)
+                                    .disabled(!can_run)
                                     .on_click(move |_, _, cx| {
                                         let selection = catalog.select_model(&instance_id, &slug);
                                         let _ = entity.update(cx, |this, cx| {
@@ -868,24 +1006,31 @@ impl Workspace {
                 })
         };
 
-        let schedule_kind = div()
-            .flex()
-            .gap_1()
-            .children(ScheduleKind::ALL.into_iter().map(|kind| {
-                let id = match kind {
-                    ScheduleKind::Fixed => "task-kind-fixed",
-                    ScheduleKind::Interval => "task-kind-interval",
-                    ScheduleKind::Once => "task-kind-once",
-                };
-                choice(id, kind.label(), draft.kind == kind).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        if let Some(form) = this.scheduled.as_mut().and_then(|u| u.form.as_mut()) {
-                            form.draft.kind = kind;
-                        }
-                        cx.notify();
-                    },
-                ))
-            }));
+        let schedule_kind = div().flex().gap_1().children(
+            ScheduleKind::ALL
+                .into_iter()
+                .filter(|kind| {
+                    // The kind chosen stays in sight on a server that cannot save it.
+                    *kind != ScheduleKind::Once || offers_once || draft.kind == ScheduleKind::Once
+                })
+                .map(|kind| {
+                    let id = match kind {
+                        ScheduleKind::Fixed => "task-kind-fixed",
+                        ScheduleKind::Interval => "task-kind-interval",
+                        ScheduleKind::Once => "task-kind-once",
+                    };
+                    choice(id, kind.label(), draft.kind == kind).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(form) =
+                                this.scheduled.as_mut().and_then(|u| u.form.as_mut())
+                            {
+                                form.draft.kind = kind;
+                            }
+                            cx.notify();
+                        },
+                    ))
+                }),
+        );
         let weekdays = div().flex().gap_1().children((0..7usize).map(|day| {
             let button = Button::new(SharedString::from(format!("task-day-{day}")))
                 .small()
@@ -912,25 +1057,25 @@ impl Workspace {
                     &tokens,
                     "Time",
                     Some("24-hour, in the server's time zone."),
-                    Input::new(&form.time),
+                    Input::new(&form.time).aria_label("Time"),
                 ))
                 .child(field(&tokens, "Days to run", None, weekdays)),
             ScheduleKind::Interval => div().child(field(
                 &tokens,
                 "Every",
                 Some("minutes, at least 1"),
-                Input::new(&form.interval),
+                Input::new(&form.interval).aria_label("Every, in minutes"),
             )),
             ScheduleKind::Once => div().child(field(
                 &tokens,
                 "Run at",
                 Some("Your local date and time, like 2026-01-31 15:00."),
-                Input::new(&form.once),
+                Input::new(&form.once).aria_label("Run at"),
             )),
         };
 
         let error = form.error.clone();
-        let busy = form.busy;
+        let once_refused = draft.kind == ScheduleKind::Once && !offers_once;
         div()
             .flex()
             .flex_col()
@@ -941,15 +1086,21 @@ impl Workspace {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(if editing { "Edit task" } else { "New task" }),
             )
-            .when(many_environments && !editing, |d| {
-                d.child(field(
-                    &tokens,
-                    "Runs on",
-                    None,
-                    div().text_sm().child(environment_label.clone()),
-                ))
+            .when_some(blocker, |d, blocker| {
+                d.child(message("task-blocker", blocker, tokens.error_foreground))
             })
-            .child(field(&tokens, "Name", None, Input::new(&form.title)))
+            .child(field(
+                &tokens,
+                "Runs on",
+                None,
+                div().flex().child(environment_menu),
+            ))
+            .child(field(
+                &tokens,
+                "Name",
+                None,
+                Input::new(&form.title).aria_label("Name"),
+            ))
             .child(field(
                 &tokens,
                 "Project",
@@ -967,7 +1118,7 @@ impl Workspace {
                     &tokens,
                     "Base branch",
                     None,
-                    Input::new(&form.base_ref),
+                    Input::new(&form.base_ref).aria_label("Base branch"),
                 ))
             })
             .when(draft.workspace == WorkspaceKind::Existing, |d| {
@@ -975,10 +1126,15 @@ impl Workspace {
                     &tokens,
                     "Checkout path",
                     None,
-                    Input::new(&form.checkout),
+                    Input::new(&form.checkout).aria_label("Checkout path"),
                 ))
             })
-            .child(field(&tokens, "Prompt", None, Textarea::new(&form.prompt)))
+            .child(field(
+                &tokens,
+                "Prompt",
+                None,
+                Textarea::new(&form.prompt).aria_label("Prompt"),
+            ))
             .child(field(
                 &tokens,
                 "Model",
@@ -989,19 +1145,29 @@ impl Workspace {
                 &tokens,
                 "Destination",
                 Some(draft.thread_mode.hint()),
-                div().flex().child(destination_menu),
+                div()
+                    .flex()
+                    .map(|d| match (support.thread_modes, draft.thread_mode) {
+                        (true, _) => d.child(destination_menu),
+                        (false, mode) => d.text_sm().child(mode.label()),
+                    }),
             ))
             .child(field(&tokens, "Schedule", None, schedule_kind))
             .child(schedule_fields)
+            .when(once_refused, |d| {
+                d.child(message(
+                    "task-once-refused",
+                    ONCE_NOT_SUPPORTED,
+                    tokens.error_foreground,
+                ))
+            })
             .when_some(error, |d, error| {
                 d.child(
                     div()
                         .p_2()
                         .rounded_md()
-                        .text_sm()
                         .bg(tokens.error_surface)
-                        .text_color(tokens.error_foreground)
-                        .child(error),
+                        .child(message("task-error", error, tokens.error_foreground)),
                 )
             })
             .child(
@@ -1032,7 +1198,7 @@ impl Workspace {
                             } else {
                                 "Create task"
                             })
-                            .disabled(busy)
+                            .disabled(busy || blocker.is_some())
                             .on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.submit_task_form(window, cx)

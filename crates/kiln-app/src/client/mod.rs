@@ -686,6 +686,12 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
                 .read()
                 .as_ref()
                 .and_then(|c| map::terminal_threads(&c.environment.capabilities.other)),
+            scheduled_tasks: client
+                .config()
+                .read()
+                .as_ref()
+                .map(|c| map::task_support(&c.environment.capabilities.other))
+                .unwrap_or_default(),
             ..map::environment(&id, &label, kind, &client.connection_state().get())
         };
         let updates = {
@@ -3030,10 +3036,11 @@ impl Backend for ClientBackend {
             } => self.load_issue(environment_id, link),
             Command::SaveScheduledTask {
                 environment_id,
+                request,
                 input,
             } => self.scheduled_call(
                 environment_id,
-                TaskAction::Save,
+                TaskAction::Save(request),
                 "scheduledTasks.upsert",
                 input,
             ),

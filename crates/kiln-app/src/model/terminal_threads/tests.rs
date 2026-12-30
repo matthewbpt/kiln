@@ -13,6 +13,7 @@ fn env(id: &str, drivers: Option<&[&str]>) -> Environment {
         scratch_root: Some("/scratch".into()),
         pull_request_watch: false,
         telegram: false,
+        scheduled_tasks: Default::default(),
         terminal_threads: drivers.map(|drivers| Support {
             drivers: drivers.iter().map(|d| (*d).to_owned()).collect(),
             except: Vec::new(),

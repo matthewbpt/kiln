@@ -54,6 +54,7 @@ pub mod settings_nav;
 pub mod sidebar;
 pub mod snooze;
 pub mod subagent_bar;
+pub mod task_environments;
 mod tasks;
 pub mod terminal_threads;
 pub mod timeline;
@@ -121,6 +122,7 @@ pub use scheduled::{
 };
 pub use selection::SelectionOutcome;
 pub use sidebar::{GroupKey, RowTriage, SidebarGroup, SidebarList, SidebarRow, SidebarShelf};
+pub use task_environments::ONCE_NOT_SUPPORTED;
 pub use tasks::{
     RemoteTask, Task, TaskCounts, TaskDetail, TaskStatus, TaskTreeInfo, compact_duration,
     detail_preview, display_title, elapsed_label, summarize_tasks,
@@ -662,6 +664,8 @@ pub enum Command {
     /// [`Update::ScheduledTaskActionDone`].
     SaveScheduledTask {
         environment_id: EnvironmentId,
+        /// Comes back in [`TaskAction::Save`], so an answer finds the form that asked.
+        request: u64,
         input: serde_json::Value,
     },
     /// `scheduledTasks.setEnabled`: pause or resume.
@@ -1243,6 +1247,9 @@ pub struct AppState {
     access_requests: AccessRequests,
     /// What this app read of each environment with its session there (see [`machines`]).
     environment_access: HashMap<String, EnvironmentAccess>,
+    /// Where this app's session was last seen to lack `orchestration:operate`. A later read of
+    /// its scopes that fails does not change that.
+    tasks_denied: HashSet<EnvironmentId>,
     /// The local server's usage-limit settings; `None` until it reports.
     limit_recovery_settings: Option<LimitRecoverySettings>,
     /// Whether the local server makes worktrees with worktrunk; `None` until it reports.
@@ -1397,6 +1404,7 @@ impl AppState {
                 self.editor.configs.remove(&id);
                 self.provider_settings.remove(&id);
                 self.environment_access.remove(id.as_str());
+                self.tasks_denied.remove(&id);
                 self.received_project_lists.remove(&id);
                 self.forget_linked_via(&id);
                 self.environments.retain(|e| e.id != id);
@@ -1768,6 +1776,15 @@ impl AppState {
                 environment_id,
                 access,
             } => {
+                match access.can_operate() {
+                    Some(true) => {
+                        self.tasks_denied.remove(&environment_id);
+                    }
+                    Some(false) => {
+                        self.tasks_denied.insert(environment_id.clone());
+                    }
+                    None => {}
+                }
                 self.environment_access
                     .insert(environment_id.as_str().to_owned(), access);
             }
@@ -1876,7 +1893,7 @@ impl AppState {
         projects
     }
 
-    /// The catalog a task on `environment` picks its model from.
+    /// The models `environment` offers, or the built-in ones until it reports its own.
     pub fn catalog_for(&self, environment: &EnvironmentId) -> &Catalog {
         self.catalog_of_environment(environment)
     }

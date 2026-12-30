@@ -114,6 +114,7 @@ mod tests {
                 pull_request_watch: false,
                 telegram: false,
                 terminal_threads: None,
+                scheduled_tasks: Default::default(),
             }],
             projects: vec![crate::model::Project {
                 id: ProjectId::new("p"),

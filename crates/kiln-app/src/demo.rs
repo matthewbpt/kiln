@@ -61,8 +61,8 @@ struct DemoInner {
     /// How far each thread's pretend repository has come: 0 changes not committed, 1 committed,
     /// 2 pushed, 3 with a pull request.
     git_stage: HashMap<ThreadId, u8>,
-    /// The pretend scheduled tasks of the local environment.
-    scheduled: Vec<crate::model::ScheduledTask>,
+    /// Each pretend machine's scheduled tasks.
+    scheduled: std::collections::BTreeMap<EnvironmentId, Vec<crate::model::ScheduledTask>>,
     /// The pretend server's `linkedEnvironmentsEnabled` (Settings → Labs).
     linked_environments: bool,
     /// The pretend server's usage-limit settings (Settings → Threads).
@@ -200,26 +200,48 @@ fn demo_git_status(stage: u8) -> GitStatus {
 }
 
 impl DemoInner {
-    fn scheduled_update(&self) -> Update {
+    fn scheduled_update(&self, environment_id: &EnvironmentId) -> Update {
         Update::ScheduledTasksChanged {
-            environment_id: EnvironmentId::new("env-local"),
+            environment_id: environment_id.clone(),
             tasks: crate::model::EnvironmentTasks {
                 loaded: true,
-                tasks: self.scheduled.clone(),
+                tasks: self
+                    .scheduled
+                    .get(environment_id)
+                    .cloned()
+                    .unwrap_or_default(),
                 time_zone: Some("Europe/Berlin".into()),
                 error: None,
             },
         }
     }
 
-    fn finish_scheduled(&mut self, action: crate::model::TaskAction, result: Result<(), String>) {
-        let update = self.scheduled_update();
+    fn scheduled_task(
+        &mut self,
+        environment_id: &EnvironmentId,
+        id: &str,
+    ) -> Option<&mut crate::model::ScheduledTask> {
+        let tasks = self.scheduled.get_mut(environment_id)?;
+        tasks.iter_mut().find(|t| t.id == id)
+    }
+
+    fn finish_scheduled(
+        &mut self,
+        environment_id: &EnvironmentId,
+        action: crate::model::TaskAction,
+        result: Result<(), String>,
+    ) {
+        let update = self.scheduled_update(environment_id);
         self.broadcast(update);
         self.broadcast(Update::ScheduledTaskActionDone { action, result });
     }
 
     /// A save of the form: the same checks the server makes, on the fields the page lists.
-    fn save_scheduled(&mut self, input: &serde_json::Value) -> Result<(), String> {
+    fn save_scheduled(
+        &mut self,
+        environment_id: &EnvironmentId,
+        input: &serde_json::Value,
+    ) -> Result<(), String> {
         use crate::model::{LastRun, TaskSchedule, TaskWorkspace, ThreadMode};
         let text = |key: &str| input[key].as_str().unwrap_or_default().to_owned();
         let schedule = match input["schedule"]["type"].as_str() {
@@ -249,12 +271,13 @@ impl DemoInner {
             },
         };
         let existing = input["id"].as_str().map(str::to_owned);
+        let tasks = self.scheduled.entry(environment_id.clone()).or_default();
         let enabled = input["enabled"].as_bool().unwrap_or(true);
         let model = &input["modelSelection"];
         let task = crate::model::ScheduledTask {
             id: existing
                 .clone()
-                .unwrap_or_else(|| format!("scheduled-task:demo-{}", self.scheduled.len() + 1)),
+                .unwrap_or_else(|| format!("scheduled-task:demo-{}", tasks.len() + 1)),
             title: text("title"),
             prompt: text("prompt"),
             enabled,
@@ -285,11 +308,7 @@ impl DemoInner {
             run_count: 0,
             blocked_by_policy: None,
         };
-        match self
-            .scheduled
-            .iter_mut()
-            .find(|t| Some(&t.id) == existing.as_ref())
-        {
+        match tasks.iter_mut().find(|t| Some(&t.id) == existing.as_ref()) {
             Some(slot) => {
                 let (last_run, last_at, count) = (slot.last_run, slot.last_run_at, slot.run_count);
                 *slot = crate::model::ScheduledTask {
@@ -299,7 +318,7 @@ impl DemoInner {
                     ..task
                 };
             }
-            None => self.scheduled.insert(0, task),
+            None => tasks.insert(0, task),
         }
         Ok(())
     }
@@ -532,9 +551,26 @@ impl Backend for DemoBackend {
             }),
         });
         if inner.scheduled.is_empty() {
-            inner.scheduled = demo_scheduled_tasks(Utc::now());
+            let tasks = demo_scheduled_tasks(Utc::now());
+            // The other machine has one too, with an id this one uses as well.
+            let mut there = tasks[0].clone();
+            there.title = "Update the devbox".into();
+            there.prompt = "Install pending updates and say what changed.".into();
+            there.project_id = ProjectId::new("p-api");
+            inner
+                .scheduled
+                .insert(EnvironmentId::new("env-devbox"), vec![there]);
+            inner
+                .scheduled
+                .insert(EnvironmentId::new("env-local"), tasks);
         }
-        let _ = tx.try_send(inner.scheduled_update());
+        let _ = tx.try_send(Update::ProvidersUpdated {
+            environment_id: EnvironmentId::new("env-devbox"),
+            catalog: demo_catalog(),
+        });
+        for id in inner.scheduled.keys() {
+            let _ = tx.try_send(inner.scheduled_update(id));
+        }
         let _ = tx.try_send(Update::LinkedEnvironmentsSetting(inner.linked_environments));
         let _ = tx.try_send(Update::LimitRecoverySettings(inner.limit_recovery));
         let _ = tx.try_send(Update::WorktrunkSetting(inner.worktrunk));
@@ -618,35 +654,49 @@ impl Backend for DemoBackend {
                 let settings = inner.limit_recovery;
                 inner.broadcast(Update::LimitRecoverySettings(settings));
             }
-            Command::SaveScheduledTask { input, .. } => {
-                let result = self.inner.lock().unwrap().save_scheduled(&input);
-                self.inner
-                    .lock()
-                    .unwrap()
-                    .finish_scheduled(crate::model::TaskAction::Save, result);
-            }
-            Command::SetScheduledTaskEnabled { id, enabled, .. } => {
+            Command::SaveScheduledTask {
+                environment_id: on,
+                request,
+                input,
+            } => {
                 let mut inner = self.inner.lock().unwrap();
-                if let Some(task) = inner.scheduled.iter_mut().find(|t| t.id == id) {
+                let result = inner.save_scheduled(&on, &input);
+                inner.finish_scheduled(&on, crate::model::TaskAction::Save(request), result);
+            }
+            Command::SetScheduledTaskEnabled {
+                environment_id: on,
+                id,
+                enabled,
+            } => {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(task) = inner.scheduled_task(&on, &id) {
                     task.enabled = enabled;
                     task.next_run_at = (enabled && !task.is_webhook())
                         .then(|| Utc::now() + chrono::Duration::minutes(15));
                 }
-                inner.finish_scheduled(crate::model::TaskAction::Toggle, Ok(()));
+                inner.finish_scheduled(&on, crate::model::TaskAction::Toggle, Ok(()));
             }
-            Command::RunScheduledTask { id, .. } => {
+            Command::RunScheduledTask {
+                environment_id: on,
+                id,
+            } => {
                 let mut inner = self.inner.lock().unwrap();
-                if let Some(task) = inner.scheduled.iter_mut().find(|t| t.id == id) {
+                if let Some(task) = inner.scheduled_task(&on, &id) {
                     task.last_run = crate::model::LastRun::Succeeded;
                     task.last_run_at = Some(Utc::now());
                     task.run_count += 1;
                 }
-                inner.finish_scheduled(crate::model::TaskAction::RunNow, Ok(()));
+                inner.finish_scheduled(&on, crate::model::TaskAction::RunNow, Ok(()));
             }
-            Command::DeleteScheduledTask { id, .. } => {
+            Command::DeleteScheduledTask {
+                environment_id: on,
+                id,
+            } => {
                 let mut inner = self.inner.lock().unwrap();
-                inner.scheduled.retain(|t| t.id != id);
-                inner.finish_scheduled(crate::model::TaskAction::Delete, Ok(()));
+                if let Some(tasks) = inner.scheduled.get_mut(&on) {
+                    tasks.retain(|t| t.id != id);
+                }
+                inner.finish_scheduled(&on, crate::model::TaskAction::Delete, Ok(()));
             }
             Command::SendMessage {
                 thread_id,
@@ -2564,6 +2614,10 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 pull_request_watch: true,
                 telegram: false,
                 terminal_threads: None,
+                scheduled_tasks: crate::model::TaskSupport {
+                    once: true,
+                    thread_modes: true,
+                },
             },
             Environment {
                 id: EnvironmentId::new("env-devbox"),
@@ -2574,6 +2628,10 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 pull_request_watch: false,
                 telegram: false,
                 terminal_threads: None,
+                scheduled_tasks: crate::model::TaskSupport {
+                    once: true,
+                    thread_modes: true,
+                },
             },
         ],
         project_lists: vec![

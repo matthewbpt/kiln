@@ -18,6 +18,7 @@ fn env(id: &str, label: &str, kind: EnvironmentKind) -> Environment {
         pull_request_watch: false,
         telegram: false,
         terminal_threads: None,
+        scheduled_tasks: Default::default(),
     }
 }
 
