@@ -47,7 +47,12 @@ impl Panel {
     }
 
     /// The detail alone: the review comments are still to come.
-    fn detail_alone(&self, read: &Read, detail: PullRequestDetail, cx: &mut TestAppContext) {
+    pub(super) fn detail_alone(
+        &self,
+        read: &Read,
+        detail: PullRequestDetail,
+        cx: &mut TestAppContext,
+    ) {
         self.answer(read, PullRequestAnswer::Detail(Ok(Box::new(detail))), cx);
     }
 

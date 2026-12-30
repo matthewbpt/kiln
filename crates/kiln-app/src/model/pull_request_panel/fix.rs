@@ -4,7 +4,9 @@
 //! [`pull_request_fix`]: kiln_protocol::composer_context::pull_request_fix
 
 use kiln_protocol::composer_context::Excerpt;
-use kiln_protocol::composer_context::pull_request_fix::{Handoff, PullRequestContext};
+use kiln_protocol::composer_context::pull_request_fix::{
+    FINDING_LIMIT, Finding, FixAll, Handoff, PullRequestContext,
+};
 use kiln_protocol::orchestration::PullRequestState as WireState;
 
 use super::{FailingCheck, OutstandingComment, OutstandingKind, PullRequestResults};
@@ -20,6 +22,16 @@ pub enum FixAvailability {
     Never,
 }
 
+/// How many of the listed items one request for all of them holds, and how many it doesn't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixAllExtent {
+    pub included: usize,
+    /// Over the limit.
+    pub omitted: usize,
+    /// Comments in which a reader sees no text.
+    pub wordless: usize,
+}
+
 impl PullRequestResults {
     /// The request to fix one of its failing checks.
     pub fn fix_check(&self, check: &FailingCheck) -> Handoff {
@@ -33,6 +45,38 @@ impl PullRequestResults {
         match &comment.kind {
             OutstandingKind::Thread(thread) => context.fix_thread(thread),
             OutstandingKind::ChangesRequested(review) => context.fix_review(review),
+        }
+    }
+
+    /// The request to fix everything that is listed. `FixAll::included` counts through the failing
+    /// checks, then the comments, both as they are listed.
+    pub fn fix_all(&self) -> FixAll {
+        let checks = self.checks.failing.iter().map(|check| Finding::Check {
+            name: &check.name,
+            description: check.description.as_deref(),
+        });
+        let comments = self
+            .comments
+            .items()
+            .iter()
+            .map(|comment| match &comment.kind {
+                OutstandingKind::Thread(thread) => Finding::Thread(thread),
+                OutstandingKind::ChangesRequested(review) => Finding::Review(review),
+            });
+        let findings: Vec<_> = checks.chain(comments).collect();
+        self.context()
+            .fix_all(&findings, !self.comments.is_complete())
+    }
+
+    /// How [`Self::fix_all`] divides the items, without writing the request.
+    pub fn fix_all_extent(&self) -> FixAllExtent {
+        let comments = self.comments.items();
+        let wordless = comments.iter().filter(|c| !c.has_text()).count();
+        let findings = self.checks.failing.len() + comments.len() - wordless;
+        FixAllExtent {
+            included: findings.min(FINDING_LIMIT),
+            omitted: findings.saturating_sub(FINDING_LIMIT),
+            wordless,
         }
     }
 

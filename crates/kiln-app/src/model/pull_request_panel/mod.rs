@@ -22,7 +22,7 @@ use kiln_protocol::pull_request::{
 
 pub use checks::{CheckOutcome, CheckSummary, FailingCheck, is_https};
 pub use comments::{CommentSummary, OutstandingComment, OutstandingKind, Remark};
-pub use fix::FixAvailability;
+pub use fix::{FixAllExtent, FixAvailability};
 pub use reads::ReadFailure;
 use reads::Slot;
 

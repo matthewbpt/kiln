@@ -76,6 +76,11 @@ impl OutstandingComment {
         }
     }
 
+    /// Whether a reader sees any text in it.
+    pub fn has_text(&self) -> bool {
+        self.remarks.iter().any(|remark| remark.text.is_some())
+    }
+
     fn created_at(&self) -> Option<DateTime<Utc>> {
         instant(match &self.kind {
             OutstandingKind::Thread(thread) => &thread.comments.first()?.created_at,

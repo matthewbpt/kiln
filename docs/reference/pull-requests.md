@@ -323,6 +323,9 @@ tab only links to them. Comment text is shown as written, less the HTML comments
   composer (`selection-quotes.md`, "Pull requests to fix"). The buttons are disabled while the agent
   waits for an answer, and for comments shown while the pull request itself (so its branch) could
   not be read. They are absent on a finished pull request and in a thread without a composer.
+- **Fix all in this thread** does so for all the items at once, in the same cases. It waits for the
+  first answer about the comments, as T3's button does. The tab says how many items are over the
+  limit of 20, and how many comments have no visible text and so are not findings to T3.
 
 ## 8. Scope of this build (GH1, PRW1)
 
