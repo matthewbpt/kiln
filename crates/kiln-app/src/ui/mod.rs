@@ -306,6 +306,8 @@ pub struct Workspace {
     composer_stale: bool,
     /// The selection the backend was last told about.
     backend_selection: Option<ThreadId>,
+    /// The child threads the backend was last asked to read the requests of.
+    backend_requests: Vec<ThreadId>,
     /// How desktop notifications and alert sounds reach the user.
     delivery: Rc<dyn Delivery>,
     /// Whether the window is the one in front (notifications for what you can see are skipped).
@@ -541,6 +543,7 @@ impl Workspace {
             launched: false,
             composer_stale: false,
             backend_selection: None,
+            backend_requests: Vec::new(),
             delivery: Rc::new(NullDelivery),
             window_active: window.is_window_active(),
             notification_clicks,
@@ -901,6 +904,11 @@ impl Workspace {
             self.backend.select_thread(selected);
             // A thread's folder may have changed since it was last shown.
             self.refresh_git_status();
+        }
+        let waiting = self.state.child_request_threads();
+        if waiting != self.backend_requests {
+            self.backend_requests.clone_from(&waiting);
+            self.backend.watch_requests(waiting);
         }
     }
 
