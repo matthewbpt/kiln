@@ -223,6 +223,63 @@ tied to thread tracking: `pullRequests.invalidate {reference?}` and `pullRequest
 `pullRequests.linkedThreads {…ref}` → `{threads:[{id, projectId, title, archivedAt, settled?}]}`.
 Linking and unlinking from the UI are plain `orchestration.dispatchCommand`s.
 
+### 6.1 `detail` and `checks`
+
+Both take a `PullRequestRef` `{projectId, host?, repository, number}` and need `orchestration:read`.
+`pullRequests.detail` answers `PullRequestDetail`, `pullRequests.checks` answers `PullRequestChecks`
+`{observedAt, state, checks}` (types in `kiln-protocol/src/pull_request.rs`). Here:
+
+- One GraphQL read (`gh_facts.rs`, T3's `PullRequestCore`) serves both, from one cache by
+  `host/repository#number` (`reads.rs`): a detail may be 60 seconds old, or 10 minutes once merged;
+  checks 15 seconds. So a read for either refreshes both. Callers asking at once share the read and
+  its failure; failures are not kept. T3 may answer `detail` with a held older copy while it reads
+  again (`allowStale`); ours never does, and ignores the field.
+- A read pinned to an account (`expectedAccountId`; `preview` and `activity` take it too) fails with
+  `PullRequestOperationError` `routeIdentity` before the cache is looked at. T3 answers so when it
+  can't verify the account (`withRoutingCredential`), and we can't yet: `pullRequests.routing` and
+  `routingIdentity`, which T3's client asks before it pins a read, aren't served either.
+- `pullRequests.invalidate` and `reportState` clear the pull request's entry (`invalidate` with no
+  reference clears all of them, with `filesViewedOnly` none). So does a refresh sweep that finds the
+  link's snapshot changed, before clients see the new snapshot.
+- The project is the one that owns the repository, else one on the same host; any project can read
+  github.com (`requireProject`). A host that no GitHub project is on is `provider-unsupported`.
+- `capabilities`, `viewerPermissions` and `mergeCapabilities` refuse everything by name, because T3
+  reads an absent permission as granted. Only `checksAlwaysReport` is true.
+- The first 100 checks are read (T3 pages to 1,000). T3 has no truncation flag for checks, so when
+  there are more, the list ends in a check with `placeholder: true`, status `action-required` and the
+  name "More checks". A client must not count a placeholder as a check.
+- No `gh` or no login is `PullRequestUnavailableError` (`cli-missing`, `cli-unauthenticated`) with
+  the setup instruction as `requirement`. Anything else is `PullRequestOperationError`, with
+  `reason: "not-found"` when GitHub has no such pull request.
+- The environment advertises `pullRequestChecks`, and not `pullRequests`: T3 mobile offers its pull
+  request browser with that.
+
+### 6.2 `activity`
+
+`pullRequests.activity` takes the same reference and scope and answers `PullRequestActivity`:
+`comments` (the conversation, submitted reviews and every review-thread comment, oldest first, by
+`kind`), `reviewThreads`, `commits`, `author`, `reviewers`. Routing, errors, `invalidate` and sharing
+are those of `detail`; it is a read and a cache entry of its own, kept 60 seconds, or 10 minutes once
+merged. In T3, and so here:
+
+- Remarks GitHub marks as hidden are left out, and a thread with none left goes with them. So are
+  reviews that were not submitted, and `COMMENTED` reviews with no text (they only hold line comments).
+- A thread's `line` is null when the diff no longer has it. An outdated thread can still have one.
+- A dismissed review with no visible text has the dismissal's reason as its body.
+- `commentsTruncated` is true when any comment, review, thread or thread comment was left unread;
+  `reviewThreadsTruncated` only when threads were. A thread's `commentCount` counts the unread too.
+
+Here (`gh_activity.rs`):
+
+- One GraphQL query, where T3 pages through several up to 1,000 of each. It reads the newest 100
+  comments, reviews, threads and commits, so the latest verdicts are among them, and the oldest 100
+  comments of each thread (T3 sends 10 and a cursor).
+- `nextCommentsCursor` is never sent, since `pullRequests.threadComments` isn't served. A thread
+  with more has a `commentCount` above the length of `comments`.
+- Reactions and the line counts of commits are not read, and those optional fields are left out.
+- A failed read fails the call, deliberately (§7.1). T3 answers with the conversation alone when only
+  the threads fail.
+
 ## 7. Web UI
 
 - **Sidebar row** (`ThreadStatusIndicators.tsx`, `pullRequestIcons.tsx`): a badge from the thread's
@@ -241,6 +298,66 @@ Linking and unlinking from the UI are plain `orchestration.dispatchCommand`s.
   someone comments, or the branch conflicts").
 - Linking: "Link pull request" dialog (`LinkPullRequestDialog.tsx`) and the `#` composer trigger.
 
+### 7.1 Kiln's Pull request tab
+
+A view of the right panel (`model/pull_request_panel`, `ui/pull_request_panel`), there for a thread
+with a linked or branch pull request. It shows failing and cancelled checks as items, running and
+awaiting ones as counts, then the review comments left to deal with, oldest first: unresolved
+threads, and each reviewer's latest verdict when it asks for changes and has text
+(`latestPullRequestReviewOutcomes`). Conversation comments have no resolved state on GitHub, so the
+tab only links to them. Comment text is shown as written, less the HTML comments that T3's
+`readableBody` removes; nothing in it is rendered or loaded.
+
+- It starts on the current link (§1), else the branch's pull request. With several links the
+  toolbar's title is a picker, and *Show checks and comments for #N* in the thread menu's *Pull
+  requests* submenu opens the tab at one (also at a branch's, which has no other item there). The
+  choice is per thread, kept in memory until that link is removed; the header chip ignores it.
+- It reads only while on screen: at once when it opens, its pull request changes or the link's
+  snapshot changes, then checks every 45 or 60 seconds by T3's rule
+  (`pullRequestChecksRefreshIntervalMs`) and the detail every 10 minutes (T3's client: 5) while the
+  pull request is open. Checks are read by themselves only from a server with `pullRequestChecks`,
+  once the detail is there.
+- The checks' answer doesn't say which commit it is about. When a newer one differs from the detail's
+  own checks (names, URLs and statuses, in any order), the detail and the comments are read early, at
+  most once for each answer about the checks, so a push or a rerun shows within one checks read.
+- "On screen" includes the window: nothing is read while GPUI says it can't be seen, and it is read
+  at once when it can. macOS says so for a minimised or fully covered window, another Space and a
+  sleeping display; Windows only for a minimised one; X11 and Wayland as far as the window manager or
+  compositor tells. A window that is covered without the system saying so goes on reading.
+- When a later read of the detail fails while the checks' succeeds, the tab says so with the reason
+  and the time its title, branches and commit were read; likewise the other way round.
+- A link to a check or a comment is named for its site: *GitHub* for `github.com` and for the pull
+  request's own host when the detail's `provider` is `github`, else the host (`app.circleci.com`).
+- `activity` is read whenever the detail is, and by itself only to retry a failure. It fails apart
+  from the rest: what was read is shown, with the reason for what wasn't. That it fails as a whole
+  (§6.2) is deliberate: half an answer would hide comments without a word. Its answer has no
+  `observedAt`, so the time shown for it is when it arrived.
+- Detail and checks are settled by `resolvePullRequestDetailChecks`: the later `observedAt` wins.
+- An unknown method arrives as the defect `Unknown request tag: …`, which is how a server too old
+  for the tab is told from a failure. T3's error `message`s are not on the wire; the words come from
+  `requirement` or `detail`.
+- **Fix in this thread** on a failing check or a review comment adds T3's request to the thread's
+  composer (`selection-quotes.md`, "Pull requests to fix"). The buttons are disabled while the agent
+  waits for an answer, and for comments shown while the pull request itself (so its branch) could
+  not be read. They are absent on a finished pull request and in a thread without a composer.
+- **Fix all in this thread** does so for all the items at once, in the same cases. It waits for the
+  first answer about the comments, as T3's button does. The tab says how many items are over the
+  limit of 20, and how many comments have no visible text and so are not findings to T3.
+- An item has at most one label, also in its accessible name. **In your message**: the thread's draft
+  asks for it, read back from the text and attachments (`composer_context/pull_request_requested.rs`,
+  which knows T3's requests for one finding and for all of them), so an edited quote loses it.
+  **Sent**: a message sent or queued from this app asks for it. That is kept in memory, and ends for a
+  check at a new head commit (unless the check's page was first seen in the new commit's detail and
+  not in the old one's, so the request was about the new commit; one without a page always ends),
+  for a thread at a new reply, for a review when the reviewer writes
+  another, and for all of them when the message is refused or removed from the queue. A new head is
+  noticed when the detail is next read, which differing checks bring forward.
+  **Agent told**: a watch's wake (§5.1) that reached the thread's agent names it, read back from the
+  wake's text by `pull_request_watch/told.rs`. A check must be named on the current head commit (its
+  first 7 characters; the notification's `headSha` is null when the wake also has comments), with the
+  same outcome and page. A thread is told when any of its comments is. Items past the 10 a wake names
+  stay unmarked, as do those of a wake that is still queued.
+
 ## 8. Scope of this build (GH1, PRW1)
 
 Done: types, all link/unlink/sync/watch commands and their events, projection of
@@ -248,7 +365,8 @@ Done: types, all link/unlink/sync/watch commands and their events, projection of
 rate-limit pause, branch → PR discovery, a shell `gh pr create` linked as `created`,
 settle-on-merge/close and keep-PR rules (with per-project overrides read from `settings.json`),
 the seven link/watch MCP tools plus PR counts on thread list/read, `pullRequests.invalidate |
-reportState | linkedThreads | preview`, sidebar badge and thread header chip that open the PR, and a
+reportState | linkedThreads | preview | detail | checks | activity`, sidebar badge and thread header
+chip that open the PR, and a
 thread-menu *Pull requests* submenu (open, unlink, watch). PRW1 added the watch reactor (§5.1):
 the pure rules and wake texts, `thread.pull-request-watch.sync`, the `gh` GraphQL read, the stop-race
 guard, watch tasks in pending background work, the `threadPullRequestWatch` capability, and in the
@@ -267,6 +385,12 @@ Differences, by design:
 - Stacks (`stack`, native layers) are stored and shown if they arrive from another server but are
   not discovered here (`gh` has no stack read).
 
+Checked on macOS with `agent-desktop`: the Pull request tab's roles, names, status text and Tab
+order; Click on *Fix*, *Fix all*, *Refresh*, the picker and its items; the labels *In your message*,
+*Sent* and *Agent told*; the notice of a failed detail read; a check's link named for another host;
+disabled Fix buttons and the status line with their reason; and *Show checks and comments* reached
+from a sidebar row's *Thread actions* button. The "Open …" links were not pressed.
+
 Deferred:
 
 - Watches (PRW1): host change feeds (T3 reacts to webhooks and its own PR mutations at once) and
@@ -276,8 +400,8 @@ Deferred:
   kind, so an edit to an older one is missed. Rebuilding a queued wake that went stale before its
   turn started (`currentPullRequestWatchWake`) and `thread.pull-request-watch.checks-reopen`. Thread
   handoff does not exist here, so T3's "moved" end never happens. GitHub only.
-- The `agent-desktop` accessibility check of the watch actions (macOS Accessibility permission
-  denied); `kiln-app/tests/ui.rs` drives them by accessible name instead.
+- The `agent-desktop` accessibility check of the watch actions (not run);
+  `kiln-app/tests/ui.rs` drives them by accessible name instead.
 - `thread.pull-request.sync`'s `snapshotSequence` check and replacing a merged legacy
   `linkedPullRequest` by a newly detected one (discovery never sends `linkedPullRequest`); the
   "user checked it out" exception to dropping historical branch PRs; the boot backfill and the
@@ -285,7 +409,10 @@ Deferred:
 - A thread whose PR was only discovered through its branch (never linked) does not settle on merge:
   T3 reads that PR in the settlement sweep, ours only reads links. Linking (agent, `gh pr create`,
   the user) is what makes a thread settle on merge.
-- `pullRequests.detail|checks|activity|…` (the detail panel), `pull_request_read|list|create|update|
+- Workflow runs with no check yet: T3 asks the Actions REST API for those awaiting approval or not
+  finished and adds a check for each, with `workflowApprovalsRequired`. `detail` and `checks` leave
+  that field out.
+- `pullRequests.threadComments|diff|…` (the rest of the detail panel), `pull_request_read|list|create|update|
   respond|review|merge`, review guides, `ci_logs`, `ci_rerun`, the legacy
   `thread.metadata.update {linkedPullRequest}`.
 - App: a link-by-URL dialog, the PR list a stack or multi-PR badge opens in T3 (here a tooltip

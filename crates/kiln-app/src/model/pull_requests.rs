@@ -3,6 +3,8 @@
 //! badge's state and text, and tooltips. The wire links are read by [`crate::client`], which
 //! calls the same `kiln-protocol` helpers the server uses to pick the current link and the badge.
 
+use kiln_protocol::orchestration::PullRequestKey;
+
 /// What a pull request looks like (`PULL_REQUEST_STATE_PRESENTATION`): drafts are open pull
 /// requests marked as drafts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +30,7 @@ impl PullRequestState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PullRequestRef {
     pub number: u64,
+    pub host: String,
     /// `owner/repo`.
     pub repository: String,
     pub url: String,
@@ -35,9 +38,26 @@ pub struct PullRequestRef {
     /// `None` until the server has read it from the host; it shows as open meanwhile.
     pub state: Option<PullRequestState>,
     pub watching: bool,
+    /// What the server last read of it, whole.
+    pub snapshot: Option<Box<kiln_protocol::orchestration::PullRequestSnapshot>>,
+}
+
+/// The pull request a thread's branch has, which nobody linked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchPullRequest {
+    pub key: PullRequestKey,
+    pub url: String,
 }
 
 impl PullRequestRef {
+    pub fn key(&self) -> PullRequestKey {
+        PullRequestKey {
+            host: self.host.clone(),
+            repository: self.repository.clone(),
+            number: self.number,
+        }
+    }
+
     pub fn display_state(&self) -> PullRequestState {
         self.state.unwrap_or(PullRequestState::Open)
     }
@@ -70,8 +90,7 @@ pub struct ThreadPullRequests {
     /// Index into `links` of the one the header chip names.
     pub current: Option<usize>,
     pub badge: Option<PullRequestBadge>,
-    /// The pull request the thread's branch has, which nobody linked (number and URL).
-    pub branch: Option<(u64, String)>,
+    pub branch: Option<BranchPullRequest>,
 }
 
 impl ThreadPullRequests {
@@ -113,7 +132,7 @@ impl ThreadPullRequests {
             } else {
                 current.number.to_string()
             }),
-            (None, _, Some((number, _))) => Some(number.to_string()),
+            (None, _, Some(branch)) => Some(branch.key.number.to_string()),
             _ => None,
         }
     }
@@ -148,7 +167,7 @@ impl ThreadPullRequests {
                 state.label().to_lowercase()
             )),
             (Some(_), Some(current), _) => Some(current.tooltip()),
-            (None, _, Some((number, _))) => Some(format!("PR #{number}")),
+            (None, _, Some(branch)) => Some(format!("PR #{}", branch.key.number)),
             _ => None,
         }
     }
@@ -165,7 +184,7 @@ impl ThreadPullRequests {
                 Some(c),
                 _,
             ) => Some(&c.url),
-            (None, _, Some((_, url))) => Some(url),
+            (None, _, Some(branch)) => Some(&branch.url),
             _ => None,
         }
     }
@@ -222,11 +241,11 @@ impl ThreadPullRequests {
             }
             return Some((current.display_state(), label, Some(&current.url)));
         }
-        self.branch.as_ref().map(|(number, url)| {
+        self.branch.as_ref().map(|branch| {
             (
                 PullRequestState::Open,
-                format!("PR #{number}"),
-                Some(url.as_str()),
+                format!("PR #{}", branch.key.number),
+                Some(branch.url.as_str()),
             )
         })
     }
@@ -239,11 +258,13 @@ mod tests {
     fn link(number: u64, state: Option<PullRequestState>) -> PullRequestRef {
         PullRequestRef {
             number,
+            host: "github.com".into(),
             repository: "acme/app".into(),
             url: format!("https://github.com/acme/app/pull/{number}"),
             title: None,
             state,
             watching: false,
+            snapshot: None,
         }
     }
 
@@ -346,7 +367,14 @@ mod tests {
         prs.links[0].state = None;
         assert_eq!(prs.links[0].tooltip(), "PR #7 - Open");
         let branch = ThreadPullRequests {
-            branch: Some((5, "https://github.com/acme/app/pull/5".into())),
+            branch: Some(BranchPullRequest {
+                key: PullRequestKey {
+                    host: "github.com".into(),
+                    repository: "acme/app".into(),
+                    number: 5,
+                },
+                url: "https://github.com/acme/app/pull/5".into(),
+            }),
             ..ThreadPullRequests::default()
         };
         assert_eq!(branch.badge_text().as_deref(), Some("5"));

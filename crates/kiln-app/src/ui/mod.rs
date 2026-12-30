@@ -35,6 +35,7 @@ mod notifications;
 mod palette;
 mod project_dialog;
 mod project_settings;
+mod pull_request_panel;
 mod pull_requests;
 mod question_card;
 mod queue;
@@ -244,6 +245,7 @@ pub struct Workspace {
     branch_picker: Option<branch_picker::BranchPickerState>,
     worktree_picker: Option<worktree_picker::WorktreePickerState>,
     settings_open: bool,
+    pull_request_next_read: pull_request_panel::NextRead,
     /// Which section Settings shows; kept while closed, for the session.
     settings_nav: crate::model::settings_nav::SettingsNav,
     /// Settings' own focus, so its nav takes the arrow keys.
@@ -315,6 +317,9 @@ pub struct Workspace {
     delivery: Rc<dyn Delivery>,
     /// Whether the window is the one in front (notifications for what you can see are skipped).
     window_active: bool,
+    /// Whether any of the window can be seen: not minimised, nor wholly covered where the platform
+    /// can tell.
+    window_visible: bool,
     /// Where a clicked notification reports its thread (it may be clicked from any thread).
     notification_clicks: async_channel::Sender<ThreadId>,
     _notification_clicks: Task<()>,
@@ -335,12 +340,22 @@ impl Workspace {
         });
         let subscriptions = vec![
             cx.subscribe_in(&composer, window, Self::on_composer_event),
+            cx.observe_self(Self::read_pull_request_when_due),
             // Coming back to the window reads what finished while it was in the background.
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_active = window.is_window_active();
                 this.flush_visits(window);
                 cx.notify();
             }),
+            {
+                let this = cx.weak_entity();
+                window.observe_window_visibility(move |visibility, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.window_visible = visibility.is_visible();
+                        cx.notify();
+                    });
+                })
+            },
         ];
 
         let rx = backend.subscribe();
@@ -507,6 +522,7 @@ impl Workspace {
             branch_picker: None,
             worktree_picker: None,
             settings_open: false,
+            pull_request_next_read: Default::default(),
             settings_nav: Default::default(),
             settings_focus: cx.focus_handle(),
             settings_scroll: ScrollHandle::new(),
@@ -550,6 +566,7 @@ impl Workspace {
             backend_requests: Vec::new(),
             delivery: Rc::new(NullDelivery),
             window_active: window.is_window_active(),
+            window_visible: window.is_visible(),
             notification_clicks,
             _notification_clicks: clicks,
             _updates: updates,
@@ -741,6 +758,7 @@ impl Workspace {
         }
         let environments_changed =
             matches!(update, Update::Snapshot(_) | Update::EnvironmentUpserted(_));
+        let showed_changes = self.state.right_panel().shows_changes();
         let mut outcome = self.state.apply(update);
         if environments_changed {
             self.usage_follow_environments();
@@ -785,10 +803,11 @@ impl Workspace {
         self.terminals.retain(|id, _| state.thread(id).is_some());
         self.agents.retain(|id, _| state.thread(id).is_some());
         if self.state.right_panel().shows_changes()
-            && self
-                .state
-                .selected()
-                .is_some_and(|id| outcome.turns_changed.contains(id))
+            && (!showed_changes
+                || self
+                    .state
+                    .selected()
+                    .is_some_and(|id| outcome.turns_changed.contains(id)))
         {
             self.load_diff();
         }

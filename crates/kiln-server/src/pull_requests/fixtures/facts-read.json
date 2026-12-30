@@ -1,0 +1,279 @@
+{
+ "data": {
+  "viewer": {
+   "login": "octo"
+  },
+  "repository": {
+   "pullRequest": {
+    "title": "Handle nil values",
+    "url": "https://github.com/acme/app/pull/5",
+    "body": "Fixes #4\n\nThe field parser panicked.",
+    "state": "OPEN",
+    "isDraft": true,
+    "mergeable": "CONFLICTING",
+    "additions": 51,
+    "deletions": 0,
+    "changedFiles": 2,
+    "createdAt": "2026-11-10T03:25:05Z",
+    "updatedAt": "2026-11-10T04:11:48Z",
+    "mergedAt": null,
+    "closedAt": null,
+    "mergeCommit": null,
+    "mergedBy": null,
+    "headRefName": "nil-values",
+    "baseRefName": "main",
+    "headRefOid": "c4151a57d34034840748fb15977aea63e60be0af",
+    "maintainerCanModify": true,
+    "headRepository": {
+     "nameWithOwner": "contributor/app"
+    },
+    "author": {
+     "__typename": "User",
+     "login": "contributor",
+     "avatarUrl": "https://avatars.example/1",
+     "name": "Con Tributor"
+    },
+    "autoMergeRequest": {
+     "mergeMethod": "SQUASH"
+    },
+    "mergeQueueRemovals": {
+     "nodes": [
+      {
+       "id": "RFMQE_1",
+       "createdAt": "2026-11-10T04:00:00Z",
+       "reason": "Merge conflict"
+      }
+     ]
+    },
+    "baseRef": {
+     "compare": {
+      "behindBy": 294
+     }
+    },
+    "reviewRequests": {
+     "nodes": [
+      {
+       "requestedReviewer": null
+      },
+      {
+       "requestedReviewer": {
+        "__typename": "User",
+        "login": "reviewer",
+        "name": null,
+        "avatarUrl": "https://avatars.example/2"
+       }
+      },
+      {
+       "requestedReviewer": {
+        "__typename": "Team",
+        "combinedSlug": "acme/core",
+        "teamName": "Core",
+        "teamAvatarUrl": "https://avatars.example/3"
+       }
+      }
+     ]
+    },
+    "labels": {
+     "nodes": [
+      {
+       "name": "external",
+       "color": "2700AF",
+       "description": "pull request originating outside of the CLI core team"
+      },
+      {
+       "name": "unmet-requirements",
+       "color": "ee2329",
+       "description": ""
+      }
+     ]
+    },
+    "commits": {
+     "nodes": [
+      {
+       "commit": {
+        "statusCheckRollup": {
+         "contexts": {
+          "pageInfo": {
+           "hasNextPage": false
+          },
+          "nodes": [
+           {
+            "__typename": "CheckRun",
+            "name": "Linux",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "detailsUrl": "https://github.com/acme/app/actions/runs/1011/job/1",
+            "isRequired": true,
+            "startedAt": "2026-11-10T03:25:00Z",
+            "completedAt": "2026-11-10T03:10:00Z",
+            "checkSuite": {
+             "workflowRun": {
+              "event": "pull_request",
+              "runNumber": 11,
+              "workflow": {
+               "id": "W_CI",
+               "name": "CI"
+              }
+             }
+            }
+           },
+           {
+            "__typename": "CheckRun",
+            "name": "Linux",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "detailsUrl": "https://github.com/acme/app/actions/runs/1012/job/2",
+            "isRequired": true,
+            "startedAt": "2026-11-10T03:25:00Z",
+            "completedAt": "2026-11-10T03:30:00Z",
+            "checkSuite": {
+             "workflowRun": {
+              "event": "pull_request",
+              "runNumber": 12,
+              "workflow": {
+               "id": "W_CI",
+               "name": "CI"
+              }
+             }
+            }
+           },
+           {
+            "__typename": "CheckRun",
+            "name": "${{ matrix.os }}",
+            "status": "COMPLETED",
+            "conclusion": "CANCELLED",
+            "detailsUrl": "https://github.com/acme/app/actions/runs/1011/job/3",
+            "isRequired": false,
+            "startedAt": "2026-11-10T03:25:00Z",
+            "completedAt": "2026-11-10T03:10:00Z",
+            "checkSuite": {
+             "workflowRun": {
+              "event": "pull_request",
+              "runNumber": 11,
+              "workflow": {
+               "id": "W_CI",
+               "name": "CI"
+              }
+             }
+            }
+           },
+           {
+            "__typename": "CheckRun",
+            "name": "Windows",
+            "status": "COMPLETED",
+            "conclusion": "CANCELLED",
+            "detailsUrl": "https://github.com/acme/app/actions/runs/1012/job/4",
+            "isRequired": false,
+            "startedAt": "2026-11-10T03:25:00Z",
+            "completedAt": "2026-11-10T03:30:00Z",
+            "checkSuite": {
+             "workflowRun": {
+              "event": "pull_request",
+              "runNumber": 12,
+              "workflow": {
+               "id": "W_CI",
+               "name": "CI"
+              }
+             }
+            }
+           },
+           {
+            "__typename": "CheckRun",
+            "name": "macOS",
+            "status": "IN_PROGRESS",
+            "conclusion": null,
+            "detailsUrl": "https://github.com/acme/app/actions/runs/1012/job/5",
+            "isRequired": false,
+            "startedAt": "2026-11-10T03:25:00Z",
+            "completedAt": null,
+            "checkSuite": {
+             "workflowRun": {
+              "event": "pull_request",
+              "runNumber": 12,
+              "workflow": {
+               "id": "W_CI",
+               "name": "CI"
+              }
+             }
+            }
+           },
+           {
+            "__typename": "CheckRun",
+            "name": "build",
+            "status": "COMPLETED",
+            "conclusion": "SKIPPED",
+            "detailsUrl": "https://github.com/acme/app/actions/runs/1012/job/6",
+            "isRequired": false,
+            "startedAt": "2026-11-10T03:25:00Z",
+            "completedAt": "2026-11-10T03:30:00Z",
+            "checkSuite": {
+             "workflowRun": {
+              "event": "pull_request",
+              "runNumber": 12,
+              "workflow": {
+               "id": "W_CI",
+               "name": "CI"
+              }
+             }
+            }
+           },
+           {
+            "__typename": "CheckRun",
+            "name": "build",
+            "status": "COMPLETED",
+            "conclusion": "TIMED_OUT",
+            "detailsUrl": "https://github.com/acme/app/actions/runs/1003/job/7",
+            "isRequired": false,
+            "startedAt": "2026-11-10T03:25:00Z",
+            "completedAt": "2026-11-10T03:30:00Z",
+            "checkSuite": {
+             "workflowRun": {
+              "event": "push",
+              "runNumber": 3,
+              "workflow": {
+               "id": "W_Release",
+               "name": "Release"
+              }
+             }
+            }
+           },
+           {
+            "__typename": "CheckRun",
+            "name": "Approve me",
+            "status": "COMPLETED",
+            "conclusion": "ACTION_REQUIRED",
+            "detailsUrl": "https://github.com/acme/app/actions/runs/1002/job/8",
+            "isRequired": false,
+            "startedAt": "2026-11-10T03:25:00Z",
+            "completedAt": "2026-11-10T03:30:00Z",
+            "checkSuite": {
+             "workflowRun": {
+              "event": "pull_request",
+              "runNumber": 2,
+              "workflow": {
+               "id": "W_Gated",
+               "name": "Gated"
+              }
+             }
+            }
+           },
+           {
+            "__typename": "StatusContext",
+            "context": "ci/deploy",
+            "state": "PENDING",
+            "targetUrl": "https://deploy.example/5",
+            "description": "Waiting for a slot",
+            "isRequired": false,
+            "createdAt": "2026-11-10T03:26:00Z"
+           }
+          ]
+         }
+        }
+       }
+      }
+     ]
+    }
+   }
+  }
+ }
+}

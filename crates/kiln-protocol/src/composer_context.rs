@@ -8,8 +8,8 @@
 //! marker and the records follow in a `<t3_context>` block. Quotes of assistant responses in the
 //! text ([`crate::assistant_citation`]) are expanded on the way.
 //!
-//! Terminal excerpts are built here and comments on a diff in [`review_comment`]; other kinds a
-//! client sends are projected from their records too (a kind with no formatter of its own shows
+//! Terminal excerpts are built here, comments on a diff in [`review_comment`] and the pull request
+//! a fix is asked for in [`pull_request_fix`]; other kinds a client sends are projected from their records too (a kind with no formatter of its own shows
 //! its record as JSON).
 
 use std::collections::HashMap;
@@ -19,6 +19,8 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use unicode_segmentation::UnicodeSegmentation as _;
 
+pub mod pull_request_fix;
+pub mod pull_request_requested;
 pub mod review_comment;
 
 use review_comment::ReviewComment;
@@ -90,9 +92,9 @@ pub fn context_id(producer_id: &str) -> String {
             pending_dash = true;
         }
     }
+    // The cut comes last, so the slug can end in a dash.
     let slug: String = slug.trim_matches('-').chars().take(48).collect();
-    let slug = slug.trim_matches('-');
-    let slug = if slug.is_empty() { "ctx" } else { slug };
+    let slug = if slug.is_empty() { "ctx" } else { &slug };
     format!("{slug}-{}", digest(producer_id))
 }
 

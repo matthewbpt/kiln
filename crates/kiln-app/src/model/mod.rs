@@ -43,6 +43,7 @@ pub mod path_links;
 pub mod prefs;
 pub mod projects;
 pub mod providers;
+pub mod pull_request_panel;
 pub mod pull_requests;
 pub mod question;
 pub mod queue;
@@ -70,6 +71,7 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use kiln_domain::pull_request_watch::Told;
 use selection::{Cause, Destination, OpenDraft};
 
 pub use kiln_protocol::terminal_thread::Surface;
@@ -113,7 +115,8 @@ pub use prefs::{
 };
 pub use projects::AddProject;
 pub use pull_requests::{
-    BadgeKind, PullRequestBadge, PullRequestRef, PullRequestState, ThreadPullRequests,
+    BadgeKind, BranchPullRequest, PullRequestBadge, PullRequestRef, PullRequestState,
+    ThreadPullRequests,
 };
 pub use queue::{EditingQueued, FollowUp, QueuedMessage, SendMode, ThreadQueue};
 pub use scheduled::{
@@ -229,6 +232,13 @@ pub enum Update {
         /// The issue's identity ([`IssueRef::id`]).
         id: String,
         result: Result<IssueStatus, String>,
+    },
+    /// What one method of a [`Command::ReadPullRequest`] answered.
+    PullRequestRead {
+        target: pull_request_panel::PullRequestTarget,
+        /// The number the command gave that method.
+        request: u64,
+        answer: pull_request_panel::PullRequestAnswer,
     },
     /// A thread's checkpoints: the turns that have diffs and where it can be rewound to.
     Checkpoints {
@@ -438,6 +448,11 @@ pub enum Update {
     QueueLoaded {
         thread_id: ThreadId,
         queue: ThreadQueue,
+    },
+    /// What pull request watches have told a thread's agent, from its projection.
+    WatchTold {
+        thread_id: ThreadId,
+        told: Told,
     },
     /// A [`Command::LaunchThread`] the server refused (or could not be asked): the thread was
     /// never created.
@@ -688,6 +703,14 @@ pub enum Command {
     LoadIssue {
         environment_id: EnvironmentId,
         link: IssueRef,
+    },
+    /// Read a pull request (`pullRequests.detail`, `.checks`, `.activity`), each method under the
+    /// request number beside it and answered by its own [`Update::PullRequestRead`].
+    /// `invalidate` first drops what the server has cached of it (`pullRequests.invalidate`).
+    ReadPullRequest {
+        target: pull_request_panel::PullRequestTarget,
+        reads: Vec<(pull_request_panel::PullRequestMethod, u64)>,
+        invalidate: bool,
     },
     /// `thread.issue.unlink`: stop showing this issue beside the thread. The issue is untouched.
     UnlinkIssue {
@@ -1195,7 +1218,7 @@ pub struct AppState {
     /// The files waiting in each thread's composer.
     composer_attachments: HashMap<ThreadId, ComposerAttachments>,
     /// The terminal output and diff comments in each thread's draft (see `composer_context`).
-    composer_excerpts: HashMap<ThreadId, Vec<Excerpt>>,
+    draft_quotes: HashMap<ThreadId, composer_context::DraftQuotes>,
     /// What Enter does while the agent runs.
     follow_up: FollowUp,
     /// The messages waiting behind each thread's running agent.
@@ -1214,6 +1237,8 @@ pub struct AppState {
     image_viewer: Option<image_viewer::OpenImage>,
     /// What each linked issue looked like when last read.
     issue_states: issues::IssueStates,
+    /// The right panel's Pull request tab.
+    pull_request_panel: pull_request_panel::PullRequestPanel,
     /// Fetches the model wants made; the view hands them to the backend.
     pending_loads: Vec<Command>,
     composer_overrides: HashMap<ThreadId, (ModelSelection, RuntimeMode)>,
@@ -1456,6 +1481,9 @@ impl AppState {
                 result,
             } => self.apply_thread_search(query, environment_id, result),
             Update::QueueLoaded { thread_id, queue } => self.set_queue(thread_id, queue),
+            Update::WatchTold { thread_id, told } => {
+                self.pull_request_panel.watch_told(thread_id, told);
+            }
             Update::LinkedRead { thread_id, read } => {
                 self.set_linked_read(&thread_id, read);
                 self.citation_read_changed(&thread_id);
@@ -1490,6 +1518,7 @@ impl AppState {
                 let id = shell.id.clone();
                 self.removed_task_threads.remove(&id);
                 self.threads.insert(id.clone(), shell.clone());
+                self.keep_linked_choice(&id);
                 // After the insert: the move reads the thread's issues and reports its visit.
                 if let Some(moved) = self.finish_launch(&shell, Utc::now()) {
                     out.launched = Some(id.clone());
@@ -1506,6 +1535,14 @@ impl AppState {
             }
             Update::IssueLoaded { id, result } => {
                 self.issue_states.finish(&id, result, Utc::now());
+            }
+            Update::PullRequestRead {
+                target,
+                request,
+                answer,
+            } => {
+                self.pull_request_panel
+                    .answered(&target, request, answer, Utc::now());
             }
             Update::DraftWorktreesRead { request_id, result } => {
                 out.follow_ups
@@ -1596,6 +1633,8 @@ impl AppState {
                 for item in &items {
                     self.want_previews(&thread_id, &item.kind);
                 }
+                self.pull_request_panel
+                    .in_conversation(&thread_id, items.iter().map(|item| &item.id));
                 self.transcripts
                     .insert(thread_id.clone(), Transcript::new(items));
                 self.sync_pending_approval(&thread_id);
@@ -1604,6 +1643,8 @@ impl AppState {
                     .push((thread_id, TranscriptChange::Reset));
             }
             Update::ItemUpserted { thread_id, item } => {
+                self.pull_request_panel
+                    .in_conversation(&thread_id, std::iter::once(&item.id));
                 let transcript = self.transcripts.entry(thread_id.clone()).or_default();
                 let change = transcript.upsert(item);
                 // After the upsert: it keeps the bytes a message sent from here already has.
@@ -1827,6 +1868,7 @@ impl AppState {
         self.linked.remove(id);
         self.task_details.remove(id);
         self.threads.remove(id);
+        self.keep_linked_choice(id);
         self.diffs.forget(id);
         self.checkpoints.remove(id);
         self.files.forget_thread(id);
@@ -1839,10 +1881,11 @@ impl AppState {
             self.background_details = None;
         }
         self.drafts.remove(id);
-        self.composer_excerpts.remove(id);
+        self.draft_quotes.remove(id);
         self.composer_overrides.remove(id);
         self.pending_send.remove(id);
         self.queues.remove(id);
+        self.pull_request_panel.forget_thread(id);
         self.editing_queued.remove(id);
         self.terminal_threads.forget(id);
     }
@@ -2649,7 +2692,19 @@ impl AppState {
             }
             let editing = self.editing_queued.remove(&thread_id).expect("checked");
             self.drafts.insert(thread_id.clone(), editing.stashed);
+            let edited = self
+                .draft_quotes
+                .insert(thread_id.clone(), editing.stashed_quotes);
             self.prune_excerpts(&thread_id);
+            let queued = self
+                .queues
+                .get(&thread_id)
+                .and_then(|queue| queue.message(&editing.run_id));
+            if let Some(queued) = queued {
+                let origins = edited.unwrap_or_default().origins;
+                self.pull_request_panel
+                    .queued_message_edited(&thread_id, queued, origins);
+            }
             return Some(Command::EditQueuedRun {
                 thread_id,
                 run_id: editing.run_id,
@@ -2676,7 +2731,7 @@ impl AppState {
             .unwrap_or_default();
 
         self.drafts.remove(&thread_id);
-        self.composer_excerpts.remove(&thread_id);
+        let quotes = self.draft_quotes.remove(&thread_id).unwrap_or_default();
         // A queued message is not part of the conversation yet: it waits above the composer
         // until its run starts.
         if mode != SendMode::Queue {
@@ -2698,6 +2753,13 @@ impl AppState {
             }
             self.pending_send.insert(thread_id.clone());
         }
+        self.pull_request_panel.message_sent(
+            &thread_id,
+            &message_id,
+            &text,
+            context.as_ref(),
+            quotes.origins,
+        );
         Some(Command::SendMessage {
             thread_id,
             message_id,

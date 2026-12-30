@@ -4,6 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use kiln_client::supervisor::ConnectionState as Supervised;
+use kiln_domain::pull_request_watch::Told;
 use kiln_protocol::ids as wire_ids;
 use kiln_protocol::orchestration as wire;
 use kiln_protocol::project as wire_project;
@@ -15,11 +16,11 @@ use crate::model::diff::DiffRequest;
 use crate::model::projects::comparable;
 use crate::model::question::answers_to_json;
 use crate::model::{
-    ApprovalDecision, ApprovalOption, ApprovalState, ArchivedSnapshot, BadgeKind, ChangedFile,
-    Command, ConnectionState, DefaultWorkspace, DirectoryEntry, DirectoryListing, EntryKind,
-    Environment, EnvironmentId, EnvironmentKind, FileBody, FileEntry, GitRef, Handoff,
-    HandoffEndpoint, ItemId, ItemKind, ModelSelection, NoticeTone, PendingRequest, PlanStep,
-    PlanStepStatus, Project, ProjectChange, ProjectId, ProjectScript, ProjectSettings,
+    ApprovalDecision, ApprovalOption, ApprovalState, ArchivedSnapshot, BadgeKind,
+    BranchPullRequest, ChangedFile, Command, ConnectionState, DefaultWorkspace, DirectoryEntry,
+    DirectoryListing, EntryKind, Environment, EnvironmentId, EnvironmentKind, FileBody, FileEntry,
+    GitRef, Handoff, HandoffEndpoint, ItemId, ItemKind, ModelSelection, NoticeTone, PendingRequest,
+    PlanStep, PlanStepStatus, Project, ProjectChange, ProjectId, ProjectScript, ProjectSettings,
     ProviderKind, PullRequestBadge, PullRequestRef, PullRequestState, Question, QuestionOption,
     QuestionState, RefList, RequestId, RevertPoint, RuntimeMode, SecretAnswer, SecretCard,
     SecretCardField, SecretCardStatus, SessionStatus, SubagentStatus, TaskCard, ThreadActivity,
@@ -58,10 +59,16 @@ pub fn environment(
         connection: connection(state),
         scratch_root: None,
         pull_request_watch: false,
+        pull_request_checks: false,
         telegram: false,
         terminal_threads: None,
         scheduled_tasks: Default::default(),
     }
+}
+
+/// Whether a server's descriptor says it can do `name`.
+pub fn capability(capabilities: &std::collections::BTreeMap<String, Value>, name: &str) -> bool {
+    capabilities.get(name).and_then(Value::as_bool) == Some(true)
 }
 
 /// What a server's descriptor says of its Terminal threads (Kiln-only). One it cannot make sense
@@ -76,7 +83,7 @@ pub fn terminal_threads(
 pub fn task_support(
     capabilities: &std::collections::BTreeMap<String, Value>,
 ) -> crate::model::TaskSupport {
-    let on = |flag: &str| capabilities.get(flag).and_then(Value::as_bool) == Some(true);
+    let on = |flag: &str| capability(capabilities, flag);
     crate::model::TaskSupport {
         once: on("oneTimeSchedules"),
         thread_modes: on("scheduledTaskThreadModes"),
@@ -599,11 +606,13 @@ fn pull_requests(shell: &wire::ThreadShell) -> ThreadPullRequests {
     };
     let reference = |link: &wire::PullRequestLink| PullRequestRef {
         number: link.number,
+        host: link.host.clone(),
         repository: link.repository.clone(),
         url: link.url.clone(),
         title: link.snapshot.as_ref().map(|s| s.title.clone()),
         state: state_of(link),
         watching: link.watch.is_some(),
+        snapshot: link.snapshot.clone().map(Box::new),
     };
     // One stack after another, the most recently updated first.
     let updated = |link: &wire::PullRequestLink| {
@@ -642,7 +651,10 @@ fn pull_requests(shell: &wire::ThreadShell) -> ThreadPullRequests {
             .branch_pull_request
             .clone()
             .flatten()
-            .map(|branch| (branch.number, branch.url)),
+            .map(|branch| BranchPullRequest {
+                key: wire::legacy_key(&branch),
+                url: branch.url,
+            }),
     }
 }
 
@@ -1112,14 +1124,52 @@ fn transcript_items(
         .filter(|run| run.status == wire::RunStatus::Queued)
         .map(|run| run.user_message_id.as_str())
         .collect();
+    // Nor does one of its own that was removed from there before its run started (`isHeldRun`). One
+    // steered into another run leaves the same kind of run behind, but has an item in the other.
+    let removed: std::collections::HashSet<&str> = projection
+        .runs
+        .iter()
+        .filter(|run| run.status == wire::RunStatus::Cancelled && run.started_at.is_none())
+        .map(|run| run.id.as_str())
+        .collect();
     let limit_rows = usage_limit_notice_rows(projection);
     rows.into_iter()
-        .filter_map(|row| row.item.known())
-        .filter(move |item| !limit_rows.contains(item.id.as_str()))
-        .filter(move |item| {
-            !matches!(&item.body, wire::TurnItemBody::UserMessage(m) if queued.contains(m.message_id.as_str()))
+        .filter_map(|row| Some((row.visibility, row.item.known()?)))
+        .filter(move |(_, item)| !limit_rows.contains(item.id.as_str()))
+        .filter(move |(visibility, item)| {
+            let wire::TurnItemBody::UserMessage(message) = &item.body else {
+                return true;
+            };
+            let was_removed = *visibility == wire::TurnItemVisibility::Local
+                && message.input_intent == wire::InputIntent::QueuedTurn
+                && item
+                    .run_id
+                    .as_ref()
+                    .is_some_and(|run| removed.contains(run.as_str()));
+            !was_removed && !queued.contains(message.message_id.as_str())
         })
-        .filter_map(move |item| transcript_item(item, projection))
+        .filter_map(move |(_, item)| transcript_item(item, projection))
+}
+
+/// What pull request watches have told the agent. A wake still in the queue hasn't reached it, nor
+/// did one that was removed from there, and a rewound thread no longer has it.
+pub(super) fn watch_told(projection: &wire::ThreadProjection) -> Told {
+    let reached = |message: &wire::ConversationMessage| {
+        // One steered into another run is that run's message.
+        let run = message.run_id.as_ref();
+        let run = run.and_then(|id| projection.runs.iter().find(|run| run.id == *id));
+        run.is_some_and(|run| match run.status {
+            wire::RunStatus::Queued | wire::RunStatus::RolledBack => false,
+            wire::RunStatus::Cancelled => run.started_at.is_some(),
+            _ => true,
+        })
+    };
+    let wakes = projection.messages.iter().filter(|message| {
+        let source = message.notification.as_ref().map(|n| &n.source);
+        source.is_some_and(|s| s["kind"] == "monitor" && s["pullRequest"].is_object())
+            && reached(message)
+    });
+    Told::in_wakes(wakes.map(|message| message.text.as_str()))
 }
 
 // ---- the queue ---------------------------------------------------------------------------------
@@ -2387,6 +2437,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::ResumeCli { .. }
         | Command::LoadAttachment { .. }
         | Command::LoadIssue { .. }
+        | Command::ReadPullRequest { .. }
         | Command::SaveScheduledTask { .. }
         | Command::SetScheduledTaskEnabled { .. }
         | Command::RunScheduledTask { .. }

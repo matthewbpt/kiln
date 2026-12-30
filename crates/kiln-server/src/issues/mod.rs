@@ -11,6 +11,7 @@ mod rpc;
 mod service;
 
 pub(crate) use rpc::register;
+pub(crate) use service::scope_of;
 pub use service::{
     IssueError, IssueRef, IssueService, ListInput, ProjectScope, Resolved, SLOW_READ_BACKOFF,
 };

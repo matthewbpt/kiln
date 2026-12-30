@@ -1,7 +1,7 @@
 //! The pure watch rules, ported case for case from T3's `pullRequestWatch.test.ts` (afdba59e).
 
 use kiln_domain::pull_request_watch::{
-    Change, Check, CheckStatus, MergeQueueRemoval, Remark, WAKE_LIMIT, Wake, WatchRead,
+    Change, Check, CheckStatus, MergeQueueRemoval, Remark, Told, WAKE_LIMIT, Wake, WatchRead,
     combine_wakes, end_message, evaluate, watch_message,
 };
 use kiln_protocol::orchestration::{
@@ -1260,6 +1260,205 @@ fn several_wakes_combine_with_the_closing_said_once() {
         "#1: checks failed; #2: checks passed"
     );
     assert_eq!(combine_wakes(std::slice::from_ref(&one)), one);
+}
+
+// --- Finding an item of the pull request in a wake (Kiln's own) ---
+
+const PR1: &str = "https://github.com/o/r/pull/1";
+const HEAD: Option<&str> = Some("aaaaaaaaaa");
+
+/// What is told when these changes were found at `head`.
+fn told(changes: Vec<Change>, head: Option<&str>) -> Told {
+    let report = kiln_domain::pull_request_watch::Report {
+        changes,
+        next: watch(),
+        exhausted: false,
+    };
+    Told::in_wakes([message(&report, head).text.as_str()])
+}
+
+fn failing(name: &str) -> Vec<Check> {
+    vec![check(name, Failure)]
+}
+
+#[test]
+fn a_wake_tells_of_the_checks_that_failed_on_its_commit() {
+    let changes = vec![Change::ChecksFailed(vec![
+        check("lint", Failure),
+        check("Build (linux) https://x", Cancelled),
+        Check {
+            url: None,
+            ..check("no page", Failure)
+        },
+    ])];
+    let wake = told(changes.clone(), HEAD);
+    let tells = |check: &Check| wake.of_check(1, PR1, HEAD, check);
+    assert!(tells(&check("lint", Failure)));
+    assert!(tells(&check("Build (linux) https://x", Cancelled)));
+    assert!(tells(&Check {
+        url: None,
+        ..check("no page", Failure)
+    }));
+    // Another check, another outcome, and another run of the same check.
+    assert!(!tells(&check("test", Failure)));
+    assert!(!tells(&check("lint", Cancelled)));
+    assert!(!tells(&Check {
+        url: Some("https://ci.example/lint/2".into()),
+        ..check("lint", Failure)
+    }));
+
+    let lint = check("lint", Failure);
+    assert!(wake.of_check(1, PR1, Some("aaaaaaabbb"), &lint));
+    assert!(!wake.of_check(1, PR1, Some("bbbbbbbbbb"), &lint));
+    assert!(!wake.of_check(1, PR1, None, &lint));
+    assert!(!wake.of_check(1, PR1, Some(""), &lint));
+    // Another pull request, though its number may be the same.
+    assert!(!wake.of_check(11, "https://github.com/o/r/pull/11", HEAD, &lint));
+    assert!(!wake.of_check(1, "https://github.com/o/other/pull/1", HEAD, &lint));
+    // A wake that doesn't know its commit.
+    let unstamped = told(changes, None);
+    assert!(!unstamped.of_check(1, PR1, None, &lint));
+    assert!(!unstamped.of_check(1, PR1, HEAD, &lint));
+}
+
+#[test]
+fn a_wake_tells_of_the_checks_still_failing_when_all_have_finished() {
+    let wake = told(
+        vec![Change::ChecksFinished {
+            passed: 3,
+            failing: failing("lint"),
+        }],
+        HEAD,
+    );
+    assert!(wake.of_check(1, PR1, HEAD, &check("lint", Failure)));
+    assert!(!wake.of_check(1, PR1, Some("bbbbbbbbbb"), &check("lint", Failure)));
+}
+
+#[test]
+fn a_check_told_by_its_own_name_is_known_with_its_workflows() {
+    // The tab puts the workflow first when two have a job of the same name; the wake may not.
+    let wake = told(vec![Change::ChecksFailed(failing("build"))], HEAD);
+    let named = |name: &str, url: Option<&str>| Check {
+        url: url.map(str::to_owned),
+        ..check(name, Failure)
+    };
+    let page = Some("https://ci.example/build");
+    assert!(wake.of_check(1, PR1, HEAD, &named("CI / build", page)));
+    assert!(wake.of_check(1, PR1, HEAD, &named("CI / Nightly / build", page)));
+    assert!(!wake.of_check(
+        1,
+        PR1,
+        HEAD,
+        &named("CI / build", Some("https://ci.example/2"))
+    ));
+    assert!(!wake.of_check(1, PR1, HEAD, &named("rebuild", page)));
+    // Without a page, nothing says that it is this one.
+    let wake = told(vec![Change::ChecksFailed(vec![named("build", None)])], HEAD);
+    assert!(!wake.of_check(1, PR1, HEAD, &named("CI / build", None)));
+}
+
+#[test]
+fn a_wake_tells_of_its_comments_on_any_commit() {
+    let quoting = Remark {
+        body: format!("- Checks failed on aaaaaaa:\n  - lint https://ci.example/lint {PR1}#quoted"),
+        ..remark("octo", STARTED, "")
+    };
+    let verdict = Remark {
+        path: None,
+        review_state: Some("CHANGES_REQUESTED".into()),
+        ..remark("sam", STARTED, "")
+    };
+    let unlinked = Remark {
+        url: None,
+        ..remark("ghost", STARTED, &format!("{PR1}#unlinked"))
+    };
+    let wake = told(
+        vec![Change::Remarks(vec![quoting, verdict, unlinked])],
+        None,
+    );
+    assert!(wake.of_comment(1, PR1, &format!("{PR1}#octo")));
+    assert!(wake.of_comment(1, PR1, &format!("{PR1}#sam")));
+    for other in ["octo2", "oct", "quoted", "unlinked"] {
+        assert!(
+            !wake.of_comment(1, PR1, &format!("{PR1}#{other}")),
+            "{other}"
+        );
+    }
+    assert!(!wake.of_comment(1, PR1, ""));
+    assert!(!wake.of_comment(2, "https://github.com/o/r/pull/2", &format!("{PR1}#octo")));
+    // What a comment says is not a failed check.
+    assert!(!wake.of_check(1, PR1, HEAD, &check("lint", Failure)));
+}
+
+#[test]
+fn only_what_a_wake_names_is_told() {
+    let checks: Vec<Check> = (1..=12)
+        .map(|n| check(&format!("job{n}"), Failure))
+        .collect();
+    let wake = told(
+        vec![
+            Change::ChecksFailed(checks.clone()),
+            Change::ChecksAwaitingApproval(vec![check("deploy", ActionRequired)]),
+            Change::Conflicting,
+        ],
+        HEAD,
+    );
+    let named: Vec<bool> = checks
+        .iter()
+        .map(|check| wake.of_check(1, PR1, HEAD, check))
+        .collect();
+    // A wake names 10 and counts the rest.
+    assert_eq!(named, [[true; 10].as_slice(), &[false; 2]].concat());
+    // Waiting for a person's approval is not a failure.
+    assert!(!wake.of_check(1, PR1, HEAD, &check("deploy", Failure)));
+
+    let quiet = told(vec![Change::NeedsRebase, Change::Conflicting], HEAD);
+    assert!(quiet.is_empty());
+    let merged = end_message(1, PR1, true, "main", None, None);
+    assert!(Told::in_wakes([merged.text.as_str()]).is_empty());
+    assert!(Told::in_wakes([]).is_empty());
+}
+
+#[test]
+fn each_pull_request_of_a_combined_wake_is_told_its_own() {
+    let wake_for = |number: u64, exhausted: bool, changes: Vec<Change>| {
+        let report = kiln_domain::pull_request_watch::Report {
+            changes,
+            next: watch(),
+            exhausted,
+        };
+        let url = format!("https://github.com/o/r/pull/{number}");
+        watch_message(number, &url, "main", HEAD, &report)
+    };
+    let both = combine_wakes(&[
+        wake_for(1, false, vec![Change::ChecksFailed(failing("lint"))]),
+        end_message(3, "https://github.com/o/r/pull/3", true, "main", None, None),
+        wake_for(
+            2,
+            true,
+            vec![
+                Change::ChecksFailed(failing("test")),
+                Change::Remarks(vec![remark("octo", STARTED, "Why?")]),
+            ],
+        ),
+    ]);
+    let later = wake_for(1, false, vec![Change::ChecksFailed(failing("docs"))]);
+    let wakes = Told::in_wakes([both.text.as_str(), later.text.as_str()]);
+    let of = |number: u64, name: &str| {
+        let url = format!("https://github.com/o/r/pull/{number}");
+        wakes.of_check(number, &url, HEAD, &check(name, Failure))
+    };
+    assert_eq!(
+        [of(1, "lint"), of(1, "test"), of(1, "docs")],
+        [true, false, true]
+    );
+    assert_eq!(
+        [of(2, "lint"), of(2, "test"), of(2, "docs")],
+        [false, true, false]
+    );
+    let comment = format!("{PR1}#octo");
+    assert!(!wakes.of_comment(1, PR1, &comment));
+    assert!(wakes.of_comment(2, "https://github.com/o/r/pull/2", &comment));
 }
 
 // --- Pending background work (`orchestrationV2PendingBackgroundWork.ts` `pullRequestWatchTasks`) ---

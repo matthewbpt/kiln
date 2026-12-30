@@ -188,7 +188,7 @@ fn watch_status(status: CheckStatus) -> WatchStatus {
 }
 
 /// A review's verdict counts even without text (`isReviewVerdict`).
-fn is_verdict(state: Option<&str>) -> bool {
+pub(super) fn is_verdict(state: Option<&str>) -> bool {
     matches!(
         state.map(str::to_uppercase).as_deref(),
         Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED")

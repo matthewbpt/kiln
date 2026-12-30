@@ -347,7 +347,7 @@ async fn t3_clients_see_a_plain_version() {
 }
 
 #[tokio::test]
-async fn the_environment_descriptor_advertises_pull_request_watches() {
+async fn the_environment_descriptor_advertises_pull_request_watches_and_checks() {
     let harness = Harness::start().await;
     let descriptor: Value = harness
         .http
@@ -361,5 +361,10 @@ async fn the_environment_descriptor_advertises_pull_request_watches() {
     assert_eq!(
         descriptor["capabilities"]["threadPullRequestWatch"], true,
         "T3 clients offer Watch / Stop watching only with this capability"
+    );
+    assert_eq!(descriptor["capabilities"]["pullRequestChecks"], true);
+    assert!(
+        descriptor["capabilities"].get("pullRequests").is_none(),
+        "T3 mobile offers its pull request browser with this capability"
     );
 }

@@ -374,12 +374,14 @@ fn classify(update: &Update) -> Class<'_> {
         | Update::BackgroundWorkLoaded { .. }
         | Update::Checkpoints { .. }
         | Update::QueueLoaded { .. }
+        | Update::WatchTold { .. }
         | Update::LinkedRead { .. }
         // Answers, errors, notices and progress.
         | Update::EditorOpened { .. }
         | Update::UsageRead { .. }
         | Update::LimitsRead { .. }
         | Update::IssueLoaded { .. }
+        | Update::PullRequestRead { .. }
         | Update::DiffLoaded { .. }
         | Update::Import(_)
         | Update::AddEnvironmentFinished { .. }
