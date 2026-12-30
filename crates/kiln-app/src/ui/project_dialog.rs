@@ -180,11 +180,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.state.add_project(environment_id, path) {
-            Ok(AddProject::Existing { unarchive, command }) => {
+        let (added, outcome) = self
+            .state
+            .add_project(environment_id, path, chrono::Utc::now());
+        match added {
+            Ok(AddProject::Existing) => {
                 self.add_project = None;
-                self.execute(unarchive);
-                self.show_new_thread(command, window, cx);
+                self.show_new_thread(outcome, window, cx);
             }
             Ok(AddProject::Creating(command)) => {
                 self.notice = None;

@@ -8,6 +8,9 @@
 
 pub use kiln_protocol::assistant_citation::AssistantCitation;
 
+use chrono::{DateTime, Utc};
+
+use super::SelectionOutcome;
 use super::linked::LinkedHistory;
 use super::{AppState, Command, ConnectionState, ItemKind, ThreadId};
 
@@ -82,7 +85,7 @@ impl AppState {
         if !self.can_cite() {
             return None;
         }
-        let thread = self.selected.as_ref()?;
+        let thread = self.selected()?;
         let kind = &self.transcript(thread).get(item)?.kind;
         response_markdown(kind)?;
         let (offset, text) = quotable_text(kind, rendered);
@@ -98,18 +101,23 @@ impl AppState {
 
     /// Starts opening the response `citation` quotes: its thread is selected (over a link when
     /// only a linked environment has it), and [`Self::step_citation`] does the rest.
-    pub fn open_citation(&mut self, citation: &AssistantCitation) {
+    pub fn open_citation(
+        &mut self,
+        citation: &AssistantCitation,
+        now: DateTime<Utc>,
+    ) -> SelectionOutcome {
         self.citation_notice = None;
         self.citation_jump = None;
-        let previous = self.selected.clone();
+        let previous = self.selected().cloned();
         let thread = previous.as_ref().and_then(|from| {
             self.thread_in_environment(from, &citation.environment_id, &citation.thread_id)
         });
         let Some(thread) = thread else {
-            return self.citation_unavailable(citation);
+            self.citation_unavailable(citation);
+            return SelectionOutcome::default();
         };
         self.clear_find_target();
-        self.select(&thread);
+        let outcome = self.select(&thread, now);
         self.show_conversation(&thread, true);
         self.citation_jump = Some(CitationJump {
             // A thread that was not on screen is read again: what is held of it may be old.
@@ -119,6 +127,7 @@ impl AppState {
             shown: false,
             pages: 0,
         });
+        outcome
     }
 
     /// What the quote being opened needs now. Once the response is found, or cannot be, nothing
@@ -127,7 +136,7 @@ impl AppState {
         let Some(mut jump) = self.citation_jump.take() else {
             return CitationStep::Wait;
         };
-        if self.selected.as_ref() != Some(&jump.thread) {
+        if self.selected() != Some(&jump.thread) {
             return CitationStep::Wait; // The user went elsewhere.
         }
         let items = self.transcript(&jump.thread).items();

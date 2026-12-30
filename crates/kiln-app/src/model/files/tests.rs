@@ -542,7 +542,7 @@ fn showing_the_files_lists_the_selected_threads_top_level() {
     );
     // Nothing to list with no thread selected.
     assert!(state.show_right_panel(PanelView::Files).is_empty());
-    state.select(&tid("worktree"));
+    state.go_to(&tid("worktree"));
     let commands = state.show_right_panel(PanelView::Files);
     assert_eq!(
         commands,
@@ -556,7 +556,7 @@ fn showing_the_files_lists_the_selected_threads_top_level() {
     assert!(state.show_right_panel(PanelView::Changes).is_empty());
     assert!(state.show_right_panel(PanelView::Files).is_empty());
     // Selecting another thread with the files on screen lists that thread's folder.
-    state.select(&tid("remote"));
+    state.go_to(&tid("remote"));
     assert!(matches!(
         state.ensure_tree().as_slice(),
         [Command::ListDirectory { environment_id, cwd, .. }]
@@ -567,11 +567,11 @@ fn showing_the_files_lists_the_selected_threads_top_level() {
 #[test]
 fn the_tree_is_only_listed_while_it_is_on_screen() {
     let mut state = world();
-    state.select(&tid("plain"));
+    state.go_to(&tid("plain"));
     // Closed, or on the changes: selecting a thread lists nothing.
     assert!(state.ensure_tree().is_empty());
     state.show_right_panel(PanelView::Changes);
-    state.select(&tid("worktree"));
+    state.go_to(&tid("worktree"));
     assert!(state.ensure_tree().is_empty());
     // Opening the files lists the folder of whatever is selected.
     assert!(matches!(
@@ -580,7 +580,7 @@ fn the_tree_is_only_listed_while_it_is_on_screen() {
     ));
     // Closed with the files up last: nothing is listed for a new selection until it is opened.
     state.close_right_panel();
-    state.select(&tid("remote"));
+    state.go_to(&tid("remote"));
     assert!(state.ensure_tree().is_empty());
     assert_eq!(state.right_panel().view, PanelView::Files);
     assert!(matches!(
@@ -595,7 +595,7 @@ fn the_tree_is_only_listed_while_it_is_on_screen() {
 #[test]
 fn listings_and_reads_from_the_server_reach_the_tree_and_the_open_file() {
     let mut state = world();
-    state.select(&tid("plain"));
+    state.go_to(&tid("plain"));
     state.show_right_panel(PanelView::Files);
     state.apply(Update::DirectoryListed {
         environment_id: eid("local"),
@@ -622,16 +622,16 @@ fn listings_and_reads_from_the_server_reach_the_tree_and_the_open_file() {
     assert_eq!(state.file_tabs().len(), 2);
 
     // Another thread has its own tabs, even in the same folder.
-    state.select(&tid("worktree"));
+    state.go_to(&tid("worktree"));
     assert!(state.file_tabs().is_empty());
-    state.select(&tid("plain"));
+    state.go_to(&tid("plain"));
     assert_eq!(state.file_tabs().len(), 2);
 }
 
 #[test]
 fn close_shortcut_does_nothing_on_the_chat_and_rereads_the_tab_it_lands_on() {
     let mut state = world();
-    state.select(&tid("plain"));
+    state.go_to(&tid("plain"));
     assert_eq!(state.close_active_file_tab(), None);
     state.open_file("a.rs");
     state.open_file("b.rs");
@@ -648,7 +648,7 @@ fn close_shortcut_does_nothing_on_the_chat_and_rereads_the_tab_it_lands_on() {
 #[test]
 fn a_finished_turn_refreshes_the_open_file_and_the_visible_tree() {
     let mut state = world();
-    state.select(&tid("plain"));
+    state.go_to(&tid("plain"));
     state.show_right_panel(PanelView::Files);
     state.apply(Update::DirectoryListed {
         environment_id: eid("local"),
@@ -681,7 +681,7 @@ fn a_finished_turn_refreshes_the_open_file_and_the_visible_tree() {
 #[test]
 fn deleting_a_thread_closes_its_tabs() {
     let mut state = world();
-    state.select(&tid("plain"));
+    state.go_to(&tid("plain"));
     state.open_file("a.rs");
     state.apply(Update::ThreadRemoved(tid("plain")));
     assert!(state.files().tabs(&tid("plain")).is_empty());

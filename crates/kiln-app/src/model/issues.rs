@@ -6,7 +6,9 @@
 //! here, one read per issue, for as long as the app runs.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
 
 use super::types::ProjectId;
 
@@ -138,8 +140,13 @@ pub struct IssueStates {
 #[derive(Debug)]
 enum Live {
     Loading,
-    Ready { status: IssueStatus, at: Instant },
-    Failed { at: Instant },
+    Ready {
+        status: IssueStatus,
+        at: DateTime<Utc>,
+    },
+    Failed {
+        at: DateTime<Utc>,
+    },
 }
 
 impl IssueStates {
@@ -152,12 +159,13 @@ impl IssueStates {
 
     /// Whether `link` should be read now: never read, or read longer ago than `STALE_AFTER`
     /// (a failed read counts from when it failed). Marks it as being read.
-    pub fn want(&mut self, link: &IssueRef, now: Instant) -> bool {
+    pub fn want(&mut self, link: &IssueRef, now: DateTime<Utc>) -> bool {
         let due = match self.live.get(&link.id) {
             None => true,
             Some(Live::Loading) => false,
             Some(Live::Ready { at, .. } | Live::Failed { at }) => {
-                now.saturating_duration_since(*at) >= STALE_AFTER
+                // A clock set back reads as not yet stale.
+                (now - *at).to_std().is_ok_and(|age| age >= STALE_AFTER)
             }
         };
         if due {
@@ -173,7 +181,7 @@ impl IssueStates {
         due
     }
 
-    pub fn finish(&mut self, id: &str, result: Result<IssueStatus, String>, now: Instant) {
+    pub fn finish(&mut self, id: &str, result: Result<IssueStatus, String>, now: DateTime<Utc>) {
         let live = match result {
             Ok(status) => Live::Ready { status, at: now },
             Err(_) => match self.live.get(id) {
@@ -280,7 +288,7 @@ mod tests {
     fn an_issue_is_read_once_then_again_when_stale() {
         let mut states = IssueStates::default();
         let a = link("12");
-        let start = Instant::now();
+        let start = Utc::now();
         assert!(states.want(&a, start));
         assert!(
             !states.want(&a, start),
@@ -304,7 +312,7 @@ mod tests {
     fn a_failed_first_read_shows_nothing_and_is_retried_when_stale() {
         let mut states = IssueStates::default();
         let a = link("12");
-        let start = Instant::now();
+        let start = Utc::now();
         assert!(states.want(&a, start));
         states.finish(&a.id, Err("no gh".into()), start);
         assert!(states.status(&a).is_none());

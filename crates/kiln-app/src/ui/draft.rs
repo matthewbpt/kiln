@@ -30,9 +30,8 @@ impl Workspace {
         environment: &EnvironmentId,
         cx: &mut Context<Self>,
     ) {
-        let command = self.state.set_draft_machine(environment);
-        self.execute(command);
-        cx.notify();
+        let outcome = self.state.set_draft_machine(environment);
+        self.apply_selection_outcome(outcome, cx);
     }
 
     pub(super) fn pick_draft_workspace(&mut self, mode: WorkspaceMode, cx: &mut Context<Self>) {

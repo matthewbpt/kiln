@@ -4451,6 +4451,7 @@ dependencies = [
  "kiln-domain",
  "kiln-html",
  "kiln-protocol",
+ "kiln-providers",
  "kiln-search",
  "kiln-server",
  "kiln-tailnet",
