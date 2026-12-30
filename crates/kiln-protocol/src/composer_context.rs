@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 pub mod pull_request_fix;
+pub mod pull_request_requested;
 pub mod review_comment;
 
 use review_comment::ReviewComment;
