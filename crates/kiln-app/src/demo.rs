@@ -1895,7 +1895,9 @@ fn demo_pull_request_answer(
                 observed_at,
                 workflow_approvals_required: None,
                 facts: wire::PullRequestFacts {
-                    title: format!("Pull request {number}"),
+                    title: format!(
+                        "Pull request {number}: keep the sidebar in step with the server while a turn is running"
+                    ),
                     body: String::new(),
                     url: format!("https://github.com/{repository}/pull/{number}"),
                     author: None,

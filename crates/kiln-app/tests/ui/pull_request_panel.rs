@@ -368,31 +368,31 @@ fn a_check_and_the_pull_request_open_on_github_when_pressed(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn the_controls_work_from_the_keyboard(cx: &mut TestAppContext) {
     let panel = Panel::showing(cx, vec![check("Linux", "failure")]);
-    // Tab reaches each control; Enter presses it.
-    let mut opened = Vec::new();
-    for _ in 0..80 {
+    let press = |name: &'static str, cx: &mut TestAppContext| {
         step_in(cx, panel.window, &|window, cx| {
-            window.press("tab", cx);
-            window.render_frame(cx);
-            window.press("enter", cx);
-            window.render_frame(cx);
+            for _ in 0..400 {
+                if window.find_by_label(name).focused() == Some(true) {
+                    return window.press("enter", cx);
+                }
+                window.press("tab", cx);
+                window.render_frame(cx);
+            }
+            panic!("Tab never reached {name}");
         });
-        cx.run_until_parked();
-        opened.extend(cx.opened_url());
-        let refreshed = panel.reads().iter().any(|read| read.invalidate);
-        if refreshed {
-            opened.push("refreshed".into());
-        }
-        // Whatever else Enter pressed on the way (another tab, a thread) is undone.
-        panel.show(PanelView::PullRequest, cx);
-    }
-    for want in [
-        "https://github.com/pingdotgg/t3code/pull/482",
-        "https://github.com/pingdotgg/t3code/runs/Linux",
-        "refreshed",
-    ] {
-        assert!(opened.iter().any(|o| o == want), "{want} not in {opened:?}");
-    }
+        panel.settle(cx);
+    };
+    press("Open pull request #482 on GitHub", cx);
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/pingdotgg/t3code/pull/482")
+    );
+    press("Open check Linux on GitHub", cx);
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/pingdotgg/t3code/runs/Linux")
+    );
+    press("Refresh pull request #482", cx);
+    assert!(panel.only_read().invalidate);
 }
 
 #[gpui_kit::test]
@@ -792,4 +792,19 @@ fn the_servers_news_of_the_pull_request_is_read_at_once(cx: &mut TestAppContext)
     assert_eq!(read.methods(), [Detail, Checks]);
     panel.detail(&read, detail("merged", Some(2_000), vec![]), cx);
     panel.expect("This pull request is merged.", cx);
+}
+
+#[gpui_kit::test]
+fn a_long_title_leaves_the_controls_in_view(cx: &mut TestAppContext) {
+    let panel = Panel::open(cx);
+    let read = panel.only_read();
+    let mut long = detail("open", None, vec![]);
+    long.facts.title = "Keep the sidebar in step with the server ".repeat(8);
+    panel.detail(&read, long, cx);
+    step_in(cx, panel.window, &|window, _| {
+        let edge = window.find("right-panel").bounds().right();
+        for id in ["pull-request-open", "pull-request-refresh"] {
+            assert!(window.find(id).bounds().right() <= edge, "{id}");
+        }
+    });
 }

@@ -254,10 +254,13 @@ impl Workspace {
 }
 
 /// The segmented control holding the panel's view tabs.
-fn tabs(views: impl IntoIterator<Item = impl IntoElement>, tokens: &Tokens) -> Div {
+/// It scrolls sideways in a panel too narrow for all of them, which keeps the close button in view.
+fn tabs(views: impl IntoIterator<Item = impl IntoElement>, tokens: &Tokens) -> Stateful<Div> {
     div()
+        .id("right-panel-tabs")
         .flex()
-        .flex_none()
+        .min_w_0()
+        .overflow_x_scroll()
         .gap_0p5()
         .p_0p5()
         .rounded_md()

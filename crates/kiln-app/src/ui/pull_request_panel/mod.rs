@@ -157,9 +157,24 @@ impl Workspace {
             .px_3()
             .border_b_1()
             .border_color(tokens.border)
-            .child(pull_request_link(shown, title, tokens))
+            .child(
+                message(
+                    "pull-request-title",
+                    Role::Label,
+                    match title {
+                        Some(title) => format!("#{number} {title}"),
+                        None => format!("#{number}"),
+                    },
+                )
+                .min_w_0()
+                .truncate(),
+            )
+            .children(open_pull_request(shown))
             .children(state.map(|state| {
-                message("pull-request-state", Role::Label, state.label().to_owned())
+                div()
+                    .id("pull-request-state")
+                    .test_support()
+                    .role(Role::Label)
                     .aria_label(format!("Pull request #{number} is {}", state.label()))
                     .flex()
                     .flex_none()
@@ -168,6 +183,7 @@ impl Workspace {
                     .text_xs()
                     .text_color(state_color(state, tokens))
                     .child(Icon::new(state_glyph(state)).xsmall())
+                    .child(state.label())
             }))
             .child(div().flex_1())
             .children(results.map(|results| {
@@ -261,41 +277,18 @@ fn nothing_to_fix(results: &PullRequestResults) -> Option<&'static str> {
     }
 }
 
-/// The pull request's number and title, which open it on GitHub.
-fn pull_request_link(
-    shown: &ThreadPullRequest,
-    title: Option<String>,
-    tokens: &Tokens,
-) -> AnyElement {
-    let number = number(shown);
-    let url = shown.url.clone();
-    let label = match title {
-        Some(title) => format!("#{number} {title}"),
-        None => format!("#{number}"),
-    };
-    let row = div()
-        .id("pull-request-open")
-        .test_support()
-        .flex()
-        .items_center()
-        .gap_1()
-        .min_w_0()
-        .px_1()
-        .rounded_sm()
-        .text_xs()
-        .child(div().truncate().child(label.clone()));
-    if !is_https(&url) {
-        return row.role(Role::Label).aria_label(label).into_any_element();
-    }
-    row.role(Role::Button)
-        .aria_label(format!("Open pull request #{number} on GitHub"))
-        .tab_index(0)
-        .cursor_pointer()
-        .hover(|s| s.bg(tokens.accent))
-        .focus_visible(|s| s.bg(tokens.accent))
-        .on_click(move |_, _, cx| open_https(&url, cx))
-        .child(Icon::new(IconName::ExternalLink).xsmall())
-        .into_any_element()
+/// Opens the pull request itself.
+fn open_pull_request(shown: &ThreadPullRequest) -> Option<Button> {
+    let url = Some(shown.url.clone()).filter(|url| is_https(url))?;
+    Some(
+        Button::new("pull-request-open")
+            .ghost()
+            .small()
+            .icon(IconName::ExternalLink)
+            .tooltip("Open on GitHub")
+            .accessibility_label(format!("Open pull request #{} on GitHub", number(shown)))
+            .on_click(move |_, _, cx| open_https(&url, cx)),
+    )
 }
 
 fn number(shown: &ThreadPullRequest) -> u64 {
