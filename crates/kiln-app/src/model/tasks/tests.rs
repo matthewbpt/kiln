@@ -310,6 +310,29 @@ fn a_thread_shows_the_name_its_own_server_gives_the_model() {
 }
 
 #[test]
+fn a_transcript_read_from_a_linked_machine_does_not_use_this_machines_models() {
+    let mut s = world_with_models(vec![thread("p", "app")]);
+    s.go_to(&ThreadId::new("p"));
+    let handoff = Handoff {
+        from: Vec::new(),
+        to: HandoffEndpoint {
+            instance_id: "claudeAgent".into(),
+            model: Some("opus".into()),
+        },
+    };
+    assert_eq!(
+        s.transcript_catalog().handoff_label(&handoff),
+        "to Opus 5.6"
+    );
+    let row = remote_task("r1", "devbox", "far-thread");
+    let Some(RemoteOpening::Linked(id)) = open_remote(&mut s, "p", &row) else {
+        panic!("expected a linked read");
+    };
+    s.go_to(&id);
+    assert_eq!(s.transcript_catalog().handoff_label(&handoff), "to opus");
+}
+
+#[test]
 fn a_child_lists_its_own_children() {
     let s = world(vec![
         thread("p", "app"),

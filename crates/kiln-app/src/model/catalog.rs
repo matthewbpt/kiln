@@ -497,7 +497,8 @@ impl Catalog {
     }
 
     /// What to call `model` of an instance: its name in the list, else a readable form of the
-    /// ID (`resolveSubagentMetadata`).
+    /// ID (`resolveSubagentMetadata`, but with the full name the composer shows, not the short
+    /// one).
     pub fn model_name(&self, instance_id: &str, model: &str) -> String {
         let model = model.trim();
         self.instance(instance_id)

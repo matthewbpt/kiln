@@ -1603,7 +1603,7 @@ impl Workspace {
                 };
                 let label = format!(
                     "Context handoff {}",
-                    self.state.composer_catalog().handoff_label(endpoints)
+                    self.state.transcript_catalog().handoff_label(endpoints)
                 );
                 div()
                     .id(SharedString::from(format!("handoff-{}", item.id.as_str())))
