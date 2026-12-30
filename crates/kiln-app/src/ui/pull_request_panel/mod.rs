@@ -22,7 +22,8 @@ use super::pull_requests::{state_color, state_glyph};
 use super::right_panel::TOOLBAR_HEIGHT;
 use crate::model::PullRequestState;
 use crate::model::pull_request_panel::{
-    ItemProgress, PullRequestContent, PullRequestResults, ReadFailure, ThreadPullRequest, is_https,
+    ItemProgress, PullRequestContent, PullRequestResults, ReadFailure, ResultPart,
+    ThreadPullRequest, is_https,
 };
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -239,14 +240,21 @@ impl Workspace {
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let stale = results.failure.as_ref().map(|failure| {
-            alert(
-                "pull-request-stale",
-                format!(
-                    "Couldn't refresh. {} These results were read at {}.",
-                    failure_text(failure, machine),
-                    clock(results.read_at, Utc::now())
+        let stale = results.stale.iter().map(|stale| {
+            let (id, what, which) = match stale.part {
+                ResultPart::Everything => ("pull-request-stale", "", "These results"),
+                ResultPart::PullRequest => (
+                    "pull-request-itself-stale",
+                    " the pull request itself",
+                    "Its title, branches and commit",
                 ),
+                ResultPart::Checks => ("pull-request-checks-stale", " the checks", "They"),
+            };
+            let reason = failure_text(&stale.failure, machine);
+            let read_at = clock(stale.read_at, Utc::now());
+            alert(
+                id,
+                format!("Couldn't refresh{what}. {reason} {which} were read at {read_at}."),
                 tokens,
             )
         });

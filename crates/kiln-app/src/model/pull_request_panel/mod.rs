@@ -194,8 +194,26 @@ pub struct PullRequestResults {
     pub comments: CommentsReading,
     /// When what is shown was read from the host.
     pub read_at: DateTime<Utc>,
-    /// Why a later read failed: the results may be out of date.
-    pub failure: Option<ReadFailure>,
+    /// What could not be read since, so may be out of date.
+    pub stale: Vec<StalePart>,
+}
+
+/// Part of the results whose last read failed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StalePart {
+    pub part: ResultPart,
+    pub failure: ReadFailure,
+    /// When what is shown of it was read.
+    pub read_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultPart {
+    /// The pull request with its checks.
+    Everything,
+    /// The pull request itself, which a fix is asked for with. Its checks were read since.
+    PullRequest,
+    Checks,
 }
 
 impl PullRequestResults {
@@ -417,13 +435,28 @@ impl PullRequestPanel {
                 }
             };
         };
-        // A failure matters only while nothing newer than it is shown.
-        let failure = [reads.detail.failure(), reads.checks.failure()]
-            .into_iter()
-            .flatten()
-            .filter(|(_, answer)| *answer > latest.answer)
-            .max_by_key(|(_, answer)| *answer)
-            .map(|(failure, _)| failure.clone());
+        let part = |part, failure: &ReadFailure, read_at| StalePart {
+            part,
+            failure: failure.clone(),
+            read_at,
+        };
+        // The detail stays old however new the checks are. A failure of the checks matters only
+        // while nothing newer than it is shown.
+        let stale_detail = reads.detail.failure().map(|(failure, _)| {
+            let of = if latest.alone {
+                ResultPart::PullRequest
+            } else {
+                ResultPart::Everything
+            };
+            part(of, failure, detail.read_at)
+        });
+        let stale_checks = reads
+            .checks
+            .failure()
+            .filter(|(_, answer)| {
+                *answer > latest.answer && (latest.alone || stale_detail.is_none())
+            })
+            .map(|(failure, _)| part(ResultPart::Checks, failure, latest.read_at));
         PullRequestContent::Read(PullRequestResults {
             state: match latest.state {
                 PullRequestState::Open if detail.value.facts.is_draft => PullRequestState::Draft,
@@ -433,7 +466,7 @@ impl PullRequestPanel {
             comments: reads.comments(),
             read_at: latest.read_at,
             detail: detail.value.clone(),
-            failure,
+            stale: stale_detail.into_iter().chain(stale_checks).collect(),
         })
     }
 }

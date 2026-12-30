@@ -689,7 +689,7 @@ fn a_failed_read_keeps_the_last_results(cx: &mut TestAppContext) {
         cx,
     );
     let stale = format!(
-        "Couldn't refresh. GitHub API rate limit exceeded. These results were read at {read_at}."
+        "Couldn't refresh the checks. GitHub API rate limit exceeded. They were read at {read_at}."
     );
     panel.expect(&stale, cx);
     panel.expect("Check Linux: Failed", cx);
@@ -705,6 +705,55 @@ fn a_failed_read_keeps_the_last_results(cx: &mut TestAppContext) {
             .iter()
             .any(|n| n.starts_with("Couldn't refresh"))
     );
+}
+
+/// Fix asks with the detail's title, branches and commit, so a failed read of it is told even
+/// when the checks were read since.
+#[gpui_kit::test]
+fn a_failed_detail_is_told_while_the_checks_are_read(cx: &mut TestAppContext) {
+    let day = |millis: i64| {
+        chrono::DateTime::from_timestamp_millis(millis)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%b %-d, %H:%M")
+            .to_string()
+    };
+    let listed = vec![check("Linux", "failure")];
+    let panel = Panel::showing(cx, listed.clone());
+    panel.click("pull-request-refresh", cx);
+    let read = panel.only_read();
+    let limited = || ReadFailure::Other("GitHub API rate limit exceeded.".into());
+    panel.fail(&read, limited(), cx);
+    let later = 5 * 86_400_000;
+    panel.checks(&read, checks("open", Some(later), listed.clone()), cx);
+    let told = format!(
+        "Couldn't refresh the pull request itself. GitHub API rate limit exceeded. Its title, branches and commit were read at {}.",
+        day(1_000)
+    );
+    panel.expect(&told, cx);
+    panel.expect(&format!("Read {}", day(later)), cx);
+    let old = "Couldn't refresh. ";
+    assert!(!panel.names(cx).iter().any(|name| name.starts_with(old)));
+
+    // The checks fail as well: each says how old it is.
+    panel.click("pull-request-refresh", cx);
+    let read = panel.only_read();
+    panel.fail(&read, limited(), cx);
+    panel.answer(&read, PullRequestAnswer::Checks(Err(limited())), cx);
+    panel.expect(&told, cx);
+    panel.expect(
+        &format!(
+            "Couldn't refresh the checks. GitHub API rate limit exceeded. They were read at {}.",
+            day(later)
+        ),
+        cx,
+    );
+
+    // The next good detail clears its own.
+    panel.wait(60, cx);
+    let read = panel.only_read();
+    panel.detail(&read, detail("open", Some(later + 1), listed), cx);
+    assert!(!panel.has(&told, cx));
 }
 
 #[gpui_kit::test]
