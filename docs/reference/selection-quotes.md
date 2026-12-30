@@ -26,14 +26,23 @@ Terminal output ([#22](https://github.com/matthewbpt/kiln/issues/22)) and commen
 
 ### Diff comments
 
-- **The record** is `kiln_protocol::composer_context::review_comment`: T3's v1 `review-comment` with `sectionId`, `sectionTitle`, `filePath`, `startIndex`, `endIndex`, `rangeLabel`, `text` and `diff`. The indexes are places among the file's diff lines, not line numbers. A range label is `-2` for removed lines, `+2 to +3` for added ones and `4 to 6` when mixed. One turn's section is `turn:N` / "Turn N", as T3 mobile has it (T3 web puts the run's id there); the whole thread's, `all-turns` / "All turns", is Kiln's own. A `pullRequest` on a record T3 made is checked and kept; Kiln writes none.
+- **The record** is `kiln_protocol::composer_context::review_comment`: T3's v1 `review-comment` with `sectionId`, `sectionTitle`, `filePath`, `startIndex`, `endIndex`, `rangeLabel`, `text` and `diff`. The indexes are places among the file's diff lines, not line numbers. A range label is `-2` for removed lines, `+2 to +3` for added ones and `4 to 6` when mixed. One turn's section is `turn:N` / "Turn N", as T3 mobile has it (T3 web puts the run's id there); the whole thread's, `all-turns` / "All turns", is Kiln's own. A comment on a diff has no `pullRequest`; the record of a pull request itself does (below).
 - **Choosing lines** (`ui/diff_comment.rs`, rules in `model/diff_comment.rs`): each line's numbers are a button. Press one, drag, or Shift-click for a range within one file. Tab reaches the list, where Up and Down choose a line, Shift extends and Enter comments. In the field, Cmd/Ctrl-Enter adds and Escape cancels.
 - **The lines are captured when the field opens**, or when others are chosen while it is open, so a diff that changes while the comment is written, or after, changes neither. The selection and the unfinished comment belong to their thread and are not saved across restarts.
 - **In the message**, a press on the chip, or Alt-Enter beside it, shows the comment and the captured lines, before and after sending.
 - **Checked against T3**: expected values in the protocol tests came from running T3's own functions, and `kiln-client/tests/real_t3.rs` sends a comment through an isolated `t3 serve`.
 - **Checked with headless `agent-desktop`** on an isolated demo Kiln: line numbers, the comment field and its buttons, and the chips have names, and their accessibility Click works from choosing a line to reading the sent excerpt. Dragging and typing are covered by `kiln-app/tests/ui.rs`, because headless mode does neither.
 
-Not done: importing pull request conversations, and publishing comments to a forge.
+### Pull requests to fix
+
+As built for [#142](https://github.com/matthewbpt/kiln/issues/142): **Fix in this thread** on a failing check in the Pull request tab.
+
+- **The text** is `composer_context::pull_request_fix`: T3's prompt for one finding in an existing thread (`buildFixFindingHandoff` in `pullRequestDetail.logic.ts`), with the check's name and description in at most 1,000 UTF-16 units on one line. It has no CI log. T3 says "merge request" for a GitLab URL; Kiln reads GitHub only, so it always says "pull request".
+- **The pull request** is a `review-comment` record too, with an empty `diff`, the label `#42` and `pullRequest: {number, title, url, headBranch, baseBranch, state, isDraft}`. Its id comes from the URL, so one message holds one copy. The provider reads the record's `text`, not `pullRequest`.
+- **The draft** is extended by T3's rule (`appendHandoff`): text stays, a request that is there as whole paragraphs is not repeated, and an attachment with the same id is replaced by the newer one. A request the user edited no longer matches, so pressing again adds it again. New chips go at the end of the text.
+- **Checked against T3**: `kiln-protocol/tests/fixtures/pull_request_fixes.json` holds what T3's own functions made of the same input, and `kiln-client/tests/real_t3.rs` sends a request through an isolated `t3 serve`.
+
+Not done: publishing comments to a forge.
 
 Screenshots: `docs/reference/img/diff-comment-written.png`, `diff-comment-added.png`, `diff-comment-sent.png` (`cargo run -p kiln-app --example screenshot -- out.png --demo --select-thread t-diff --diff --diff-comment written|added|sent`).
 

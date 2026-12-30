@@ -308,6 +308,9 @@ cancelled checks as items, running and awaiting ones as counts.
 - An unknown method arrives as the defect `Unknown request tag: …`, which is how a server too old
   for the tab is told from a failure. T3's error `message`s are not on the wire; the words come from
   `requirement` or `detail`.
+- **Fix in this thread** on a failing check adds T3's request to the thread's composer
+  (`selection-quotes.md`, "Pull requests to fix"). The buttons are disabled while the agent waits
+  for an answer, and absent on a finished pull request and in a thread without a composer.
 
 ## 8. Scope of this build (GH1, PRW1)
 
@@ -357,7 +360,8 @@ Deferred:
 - Workflow runs with no check yet: T3 asks the Actions REST API for those awaiting approval or not
   finished and adds a check for each, with `workflowApprovalsRequired`. `detail` and `checks` leave
   that field out.
-- The `agent-desktop` check of the Pull request tab, for the same missing permission.
+- The `agent-desktop` check of the Pull request tab, its Fix buttons included, for the same missing
+  permission.
 - `pullRequests.threadComments|diff|…` (the rest of the detail panel), `pull_request_read|list|create|update|
   respond|review|merge`, review guides, `ci_logs`, `ci_rerun`, the legacy
   `thread.metadata.update {linkedPullRequest}`.

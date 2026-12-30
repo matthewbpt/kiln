@@ -138,7 +138,7 @@ fn fixing_a_check_writes_a_request_with_the_pull_request_attached(cx: &mut TestA
         "url": "https://github.com/pingdotgg/t3code/pull/482",
         "headBranch": "fix", "baseBranch": "main", "state": "open", "isDraft": false,
     });
-    assert_eq!(panel.attached(cx), [pull_request.clone()]);
+    assert_eq!(panel.attached(cx), std::slice::from_ref(&pull_request));
     let (chips, focused) = {
         let mut focused = false;
         cx.update_window(panel.window.into(), |_, window, cx| {
@@ -165,7 +165,7 @@ fn fixing_a_check_writes_a_request_with_the_pull_request_attached(cx: &mut TestA
     panel.detail(&read, renamed, cx);
     panel.expect("#482 Renamed", cx);
     assert_eq!(panel.message(cx), message);
-    assert_eq!(panel.attached(cx), [pull_request.clone()]);
+    assert_eq!(panel.attached(cx), std::slice::from_ref(&pull_request));
 
     panel.key("enter", cx);
     let sent = panel.sent();
