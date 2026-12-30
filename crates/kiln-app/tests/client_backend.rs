@@ -290,6 +290,7 @@ async fn a_pull_request_is_read_through_the_server_that_owns_it() {
             reads: vec![
                 (PullRequestMethod::Detail, 41),
                 (PullRequestMethod::Checks, 42),
+                (PullRequestMethod::Activity, 43),
             ],
             invalidate: true,
         });
@@ -303,7 +304,7 @@ async fn a_pull_request_is_read_through_the_server_that_owns_it() {
     ] {
         read(environment_id);
         let mut answers = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             answers.push(
                 next(&rx, |update| match update {
                     Update::PullRequestRead {
@@ -323,7 +324,8 @@ async fn a_pull_request_is_read_through_the_server_that_owns_it() {
             answers,
             [
                 (41, PullRequestAnswer::Detail(Err(failure.clone()))),
-                (42, PullRequestAnswer::Checks(Err(failure))),
+                (42, PullRequestAnswer::Checks(Err(failure.clone()))),
+                (43, PullRequestAnswer::Activity(Err(failure))),
             ]
         );
     }

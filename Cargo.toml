@@ -24,6 +24,8 @@ url = "2"
 unicode-segmentation = "1"
 unicode-normalization = "0.1"
 regex = "1"
+# Markdown syntax tree with source positions; the version GPUI Kit renders messages with.
+markdown = "1.0.0"
 # Lookaround and backreferences, for patterns ported from T3's JavaScript (kiln-html).
 fancy-regex = "0.14"
 sha2 = "0.10"

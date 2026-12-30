@@ -4,6 +4,8 @@
 //! is read while the tab is off screen.
 
 mod checks;
+mod comments;
+mod readable;
 mod reads;
 
 use std::collections::HashMap;
@@ -11,10 +13,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
-use kiln_protocol::orchestration::PullRequestSnapshot;
-use kiln_protocol::pull_request::{self as wire, PullRequestChecks, PullRequestDetail};
+use kiln_protocol::orchestration::{PullRequestSnapshot, PullRequestState as WireState};
+use kiln_protocol::pull_request::{
+    self as wire, PullRequestActivity, PullRequestChecks, PullRequestDetail,
+};
 
 pub use checks::{CheckOutcome, CheckSummary, FailingCheck, is_https};
+pub use comments::{CommentSummary, OutstandingComment, OutstandingKind, Remark};
 pub use reads::ReadFailure;
 use reads::Slot;
 
@@ -44,6 +49,8 @@ pub struct ThreadPullRequest {
 pub enum PullRequestMethod {
     Detail,
     Checks,
+    /// The conversation: reviews and review threads.
+    Activity,
 }
 
 /// What a [`PullRequestMethod`] answered.
@@ -52,6 +59,7 @@ pub enum PullRequestAnswer {
     Detail(Result<Box<PullRequestDetail>, ReadFailure>),
     /// `None`: the host's checks can't be read by themselves.
     Checks(Result<Option<PullRequestChecks>, ReadFailure>),
+    Activity(Result<Box<PullRequestActivity>, ReadFailure>),
 }
 
 /// What has been read of one pull request.
@@ -59,6 +67,7 @@ pub enum PullRequestAnswer {
 struct PullRequestReads {
     detail: Slot<Arc<PullRequestDetail>>,
     checks: Slot<Option<PullRequestChecks>>,
+    activity: Slot<Arc<CommentSummary>>,
     /// The detail request the user's **Refresh** made.
     refresh: Option<u64>,
     /// The link's snapshot when it was last read.
@@ -79,6 +88,16 @@ impl PullRequestReads {
     fn is_open(&self) -> bool {
         checks::latest(self).is_none_or(|latest| latest.state == PullRequestState::Open)
     }
+
+    fn comments(&self) -> CommentsReading {
+        CommentsReading {
+            last: self
+                .activity
+                .good()
+                .map(|good| (good.value.clone(), good.read_at)),
+            failure: self.activity.failure().map(|(failure, _)| failure.clone()),
+        }
+    }
 }
 
 /// The state of the tab, for every pull request shown so far.
@@ -98,7 +117,47 @@ pub enum PullRequestContent {
     Loading,
     /// Nothing was ever read, and this is why.
     Failed(ReadFailure),
+    /// Its comments were read, but nothing else ever was, and this is why.
+    CommentsOnly {
+        comments: CommentsReading,
+        failure: ReadFailure,
+    },
     Read(PullRequestResults),
+}
+
+impl PullRequestContent {
+    /// How many items are known to be left to fix.
+    pub fn outstanding(&self) -> usize {
+        match self {
+            Self::Loading | Self::Failed(_) => 0,
+            Self::CommentsOnly { comments, .. } => comments.items().len(),
+            Self::Read(results) => results.outstanding(),
+        }
+    }
+}
+
+/// The last reading of the review comments. They are read apart from the rest, so they can be
+/// missing, or older, on their own.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CommentsReading {
+    /// The last good answer, and when it came.
+    pub last: Option<(Arc<CommentSummary>, DateTime<Utc>)>,
+    /// Why the read after it failed. With neither, the first is still to come.
+    pub failure: Option<ReadFailure>,
+}
+
+impl CommentsReading {
+    /// The comments to deal with, oldest first.
+    pub fn items(&self) -> &[OutstandingComment] {
+        self.last
+            .as_ref()
+            .map_or(&[], |(summary, _)| &summary.outstanding)
+    }
+
+    /// Whether every comment there is has been read, and nothing has failed since.
+    pub fn is_complete(&self) -> bool {
+        self.failure.is_none() && self.last.as_ref().is_some_and(|(last, _)| !last.partial)
+    }
 }
 
 /// The last results.
@@ -107,6 +166,7 @@ pub struct PullRequestResults {
     pub detail: Arc<PullRequestDetail>,
     pub state: PullRequestState,
     pub checks: CheckSummary,
+    pub comments: CommentsReading,
     /// When what is shown was read from the host.
     pub read_at: DateTime<Utc>,
     /// Why a later read failed: the results may be out of date.
@@ -117,7 +177,9 @@ impl PullRequestResults {
     /// How many items are left to fix. A finished pull request has none.
     pub fn outstanding(&self) -> usize {
         match self.state {
-            PullRequestState::Open | PullRequestState::Draft => self.checks.failing.len(),
+            PullRequestState::Open | PullRequestState::Draft => {
+                self.checks.failing.len() + self.comments.items().len()
+            }
             PullRequestState::Closed | PullRequestState::Merged => 0,
         }
     }
@@ -160,6 +222,12 @@ impl PullRequestPanel {
             reads.detail.ask(request, now);
             wanted.push((PullRequestMethod::Detail, request));
         }
+        // With the detail, and again by itself only after failing.
+        if !wanted.is_empty() || (reads.is_open() && reads.activity.is_due(None, now)) {
+            let request = Self::next_request(&mut self.requests);
+            reads.activity.ask(request, now);
+            wanted.push((PullRequestMethod::Activity, request));
+        }
         let checks_every = checks::latest(reads).map(|latest| checks::interval(latest.checks));
         if reads.polls_checks(checks_supported)
             && (at_once || reads.checks.is_due(checks_every, now))
@@ -171,6 +239,10 @@ impl PullRequestPanel {
         reads.snapshot = shown.snapshot.clone();
         let next = [
             reads.detail.due_at(detail_every),
+            reads
+                .is_open()
+                .then(|| reads.activity.due_at(None))
+                .flatten(),
             reads
                 .polls_checks(checks_supported)
                 .then(|| reads.checks.due_at(checks_every))
@@ -196,6 +268,9 @@ impl PullRequestPanel {
         reads.detail.ask(request, now);
         reads.refresh = Some(request);
         let mut wanted = vec![(PullRequestMethod::Detail, request)];
+        let request = Self::next_request(&mut self.requests);
+        reads.activity.ask(request, now);
+        wanted.push((PullRequestMethod::Activity, request));
         if reads.polls_checks(checks_supported) {
             let request = Self::next_request(&mut self.requests);
             reads.checks.ask(request, now);
@@ -234,6 +309,12 @@ impl PullRequestPanel {
                 };
                 reads.checks.finish(request, result, self.answers, now)
             }
+            PullRequestAnswer::Activity(result) => reads.activity.finish(
+                request,
+                result.map(|activity| Arc::new(CommentSummary::of(&activity))),
+                self.answers,
+                now,
+            ),
         }
     }
 
@@ -242,9 +323,21 @@ impl PullRequestPanel {
             return PullRequestContent::Loading;
         };
         let Some((detail, latest)) = reads.detail.good().zip(checks::latest(reads)) else {
-            return match reads.detail.failure() {
-                Some((failure, _)) => PullRequestContent::Failed(failure.clone()),
-                None => PullRequestContent::Loading,
+            let Some((failure, _)) = reads.detail.failure() else {
+                return PullRequestContent::Loading;
+            };
+            let failure = failure.clone();
+            let finished = reads
+                .snapshot
+                .as_ref()
+                .is_some_and(|link| link.state != WireState::Open);
+            return if finished || reads.activity.good().is_none() {
+                PullRequestContent::Failed(failure)
+            } else {
+                PullRequestContent::CommentsOnly {
+                    comments: reads.comments(),
+                    failure,
+                }
             };
         };
         // A failure matters only while nothing newer than it is shown.
@@ -260,6 +353,7 @@ impl PullRequestPanel {
                 state => state,
             },
             checks: CheckSummary::of(latest.checks, &detail.value),
+            comments: reads.comments(),
             read_at: latest.read_at,
             detail: detail.value.clone(),
             failure,
@@ -323,11 +417,9 @@ impl AppState {
 
     /// The tab's name: with how many items are left, once that is known.
     pub fn pull_request_tab_label(&self, target: &PullRequestTarget) -> String {
-        match self.pull_request_content(target) {
-            PullRequestContent::Read(results) if results.outstanding() > 0 => {
-                format!("Pull request · {}", results.outstanding())
-            }
-            _ => "Pull request".to_owned(),
+        match self.pull_request_content(target).outstanding() {
+            0 => "Pull request".to_owned(),
+            left => format!("Pull request · {left}"),
         }
     }
 

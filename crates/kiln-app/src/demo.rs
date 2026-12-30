@@ -1847,6 +1847,47 @@ fn demo_pull_requests(prs: &[(u64, PullRequestState)]) -> ThreadPullRequests {
     }
 }
 
+/// Two review threads, one of them outdated, and a review that asks for changes.
+fn demo_activity(repository: &str, number: u64) -> wire::PullRequestActivity {
+    let url = format!("https://github.com/{repository}/pull/{number}");
+    let said = |id: &str, login: &str, body: &str, at: &str| {
+        serde_json::json!({
+            "id": id, "body": body, "createdAt": at, "url": format!("{url}#{id}"),
+            "author": {"login": login, "name": null, "avatarUrl": null},
+        })
+    };
+    let mut review = said(
+        "review-1",
+        "maria",
+        "Please add a test for a turn that ends while the sidebar is closed.",
+        "2026-12-01T12:00:00Z",
+    );
+    review["kind"] = "review".into();
+    review["path"] = serde_json::Value::Null;
+    review["reviewState"] = "CHANGES_REQUESTED".into();
+    serde_json::from_value(serde_json::json!({
+        "comments": [review], "commentCount": 4, "commentsTruncated": false, "commits": [],
+        "reviewThreads": [
+            {
+                "id": "thread-1", "path": "src/sidebar.rs", "line": 128, "side": "right",
+                "isResolved": false, "isOutdated": false,
+                "comments": [
+                    said("r1", "octo", "This reads the clock on every row. Can it be passed in?",
+                         "2026-12-01T10:00:00Z"),
+                    said("r2", "maria", "Agreed, one read per frame is enough.",
+                         "2026-12-01T10:05:00Z"),
+                ],
+            },
+            {
+                "id": "thread-2", "path": "src/state.rs", "line": null, "side": "right",
+                "isResolved": false, "isOutdated": true,
+                "comments": [said("r3", "octo", "Is this still needed?", "2026-12-01T11:00:00Z")],
+            },
+        ],
+    }))
+    .expect("the demo's activity follows the contract")
+}
+
 /// What reading a demo pull request says: two failing checks, one running and one waiting.
 fn demo_pull_request_answer(
     target: &PullRequestTarget,
@@ -1880,6 +1921,9 @@ fn demo_pull_request_answer(
             checks,
             workflow_approvals_required: None,
         }))),
+        PullRequestMethod::Activity => {
+            PullRequestAnswer::Activity(Ok(Box::new(demo_activity(repository, *number))))
+        }
         PullRequestMethod::Detail => {
             let now = Utc::now().to_rfc3339();
             PullRequestAnswer::Detail(Ok(Box::new(wire::PullRequestDetail {
