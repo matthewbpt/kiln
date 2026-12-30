@@ -254,6 +254,14 @@ pub(super) fn snooze_menu(
     }
 }
 
+/// Lets a screen reader press a button that opens a `dropdown_menu`. The menu opens on the
+/// pointer's press and not on the button's click, so GPUI finds no click listener and offers no
+/// accessible Click. With one, even an empty one, it does, and carries it out as a press and
+/// release at the button's centre: the pointer's own way in.
+pub(super) fn accessible_menu_button(button: Button) -> Button {
+    button.on_click(|_, _, _| {})
+}
+
 /// The items of a thread's menu, after T3's `buildThreadActionMenuItems`.
 pub(super) fn thread_menu(workspace: Entity<Workspace>, info: Rc<ThreadMenu>) -> MenuBuilder {
     Box::new(move |menu, window, cx| {

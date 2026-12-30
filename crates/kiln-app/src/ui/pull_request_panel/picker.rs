@@ -11,6 +11,7 @@ use super::message;
 use crate::model::pull_request_panel::ThreadPullRequest;
 use crate::model::{PanelView, PullRequestState, ThreadId};
 use crate::ui::Workspace;
+use crate::ui::manage::accessible_menu_button;
 
 /// How much of a title fits a menu row beside the number and the state.
 const TITLE_CHARS: usize = 48;
@@ -64,7 +65,7 @@ impl Workspace {
             })
             .collect();
         let (entity, thread) = (cx.entity().downgrade(), thread.id.clone());
-        let picker = Button::new("pull-request-picker")
+        let picker = accessible_menu_button(Button::new("pull-request-picker"))
             .ghost()
             .small()
             .max_w_full()

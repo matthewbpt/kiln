@@ -2496,6 +2496,59 @@ fn project_and_thread_rows_offer_an_actions_button_and_archiving_a_project_hides
     });
 }
 
+/// The "…" button on a thread row opens the thread's menu once from a press that stays where it
+/// is (which is also what GPUI makes of an accessible Click) and once from the keyboard, and
+/// neither opens the thread. (The headless test platform builds no AccessKit tree, so that the
+/// button offers a Click is checked with agent-desktop.)
+#[gpui_kit::test]
+fn a_thread_rows_actions_button_opens_its_menu(cx: &mut TestAppContext) {
+    use gpui_kit::MouseButton;
+    use gpui_kit::test::{TestEventExt as _, TestQueryExt as _};
+    const BUTTON: &str = "thread-menu-button-t-relay";
+    let (window, workspace, commands) = open(cx);
+    let menu_is_open = |cx: &mut TestAppContext, open: bool, after: &str| {
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            let items = window.find_all_by_label("Rename thread").len();
+            assert_eq!(items, usize::from(open), "{after}");
+        });
+        assert_eq!(
+            workspace.read_with(cx, |ws, _| ws.state().selected().cloned()),
+            Some(ThreadId::new("t-sidebar")),
+            "{after}"
+        );
+    };
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        let button = window.find(BUTTON);
+        assert_eq!(button.role(), Some(gpui::Role::Button));
+        assert!(button.label().unwrap().starts_with("Thread actions for "));
+        let at = button.bounds().center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    });
+    menu_is_open(cx, true, "pressed");
+    step_in(cx, window, &|window, cx| window.press("escape", cx));
+    menu_is_open(cx, false, "closed again");
+    for key in ["enter", "space"] {
+        step_in(cx, window, &|window, cx| {
+            for _ in 0..200 {
+                if window.find(BUTTON).focused() == Some(true) {
+                    return window.press(key, cx);
+                }
+                window.press("tab", cx);
+                window.render_frame(cx);
+            }
+            panic!("Tab never reached the button");
+        });
+        menu_is_open(cx, true, key);
+        step_in(cx, window, &|window, cx| window.press("escape", cx));
+        menu_is_open(cx, false, "closed again");
+    }
+    assert!(commands.borrow().is_empty());
+}
+
 #[gpui_kit::test]
 fn a_refused_command_shows_in_the_sidebar(cx: &mut TestAppContext) {
     let (window, _workspace, _, _, pushed) = open_with_hooks(cx);
