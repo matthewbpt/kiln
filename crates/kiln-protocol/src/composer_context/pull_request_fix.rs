@@ -5,6 +5,8 @@
 //! Names, titles and branches are whatever someone wrote on the pull request. T3's text says so to
 //! the agent, and each is bounded and kept on one line.
 
+mod all;
+
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -15,6 +17,8 @@ use crate::orchestration::{PullRequestActor, PullRequestState};
 use crate::pull_request::{
     PullRequestComment, PullRequestDiffSide, PullRequestReviewThread, readable_body,
 };
+
+pub use all::{FINDING_LIMIT, Finding, FixAll};
 
 /// `FINDING_BODY_MAX_LENGTH`, in UTF-16 code units.
 const FINDING_MAX_UTF16: usize = 1_000;
@@ -43,14 +47,10 @@ impl PullRequestContext {
     /// Asks for one failing check to be fixed in the thread the request is added to. The check
     /// reaches the agent by name and description only.
     pub fn fix_check(&self, name: &str, description: Option<&str>) -> Handoff {
-        let finding = match description.filter(|text| !text.is_empty()) {
-            Some(description) => format!("{name}: {description}"),
-            None => name.to_owned(),
-        };
         Handoff {
             prompt: format!(
                 "Fix the failing check quoted below. Reproduce it locally first. The name is all the host reported, and the run may fail for a reason the code cannot show.\n{PREAMBLE}\n> {}",
-                bounded_field(&finding)
+                check_line(name, description)
             ),
             attachments: vec![self.attachment()],
         }
@@ -69,16 +69,10 @@ impl PullRequestContext {
 
     /// Asks for what a review says to be done. A review names no line, so the prompt quotes it.
     pub fn fix_review(&self, review: &PullRequestComment) -> Handoff {
-        let place = review
-            .path
-            .as_deref()
-            .map(|path| format!(" on `{}`", bounded_field(path)))
-            .unwrap_or_default();
         Handoff {
             prompt: format!(
-                "Fix the review remark quoted below. It names no line, so find what it refers to before changing anything.\n{PREAMBLE}\n> {}{place}: {}",
-                bounded_field(login(review.author.as_ref())),
-                bounded_field(&readable_body(&review.body).unwrap_or_default())
+                "Fix the review remark quoted below. It names no line, so find what it refers to before changing anything.\n{PREAMBLE}\n> {}",
+                review_line(review)
             ),
             attachments: vec![self.attachment()],
         }
@@ -93,14 +87,6 @@ impl PullRequestContext {
             (Some(line), PullRequestDiffSide::Right) => format!("L{line}"),
         };
         let index = thread.line.unwrap_or(1).saturating_sub(1);
-        let said: Vec<String> = thread
-            .comments
-            .iter()
-            .filter_map(|comment| {
-                let body = readable_body(&comment.body)?;
-                Some(format!("{}: {body}", login(comment.author.as_ref())))
-            })
-            .collect();
         ReviewComment {
             context_id: kind_scoped_id(KIND, &format!("pull-request-finding:{}", thread.id)),
             label: chip_label(&section_id, &thread.path, &range_label),
@@ -110,7 +96,7 @@ impl PullRequestContext {
             start_index: index,
             end_index: index,
             range_label,
-            text: bounded(&said.join("\n")),
+            text: bounded(&thread_text(thread)),
             diff: String::new(),
             fence_language: Some(fence_language(&thread.path)),
             pull_request: None,
@@ -151,6 +137,42 @@ impl PullRequestContext {
 /// GitHub shows a deleted account as "ghost".
 fn login(author: Option<&PullRequestActor>) -> &str {
     author.map_or("ghost", |author| &author.login)
+}
+
+/// A check as a request quotes it.
+fn check_line(name: &str, description: Option<&str>) -> String {
+    match description.filter(|text| !text.is_empty()) {
+        Some(description) => bounded_field(&format!("{name}: {description}")),
+        None => bounded_field(name),
+    }
+}
+
+/// A review as a request quotes it.
+fn review_line(review: &PullRequestComment) -> String {
+    let place = review
+        .path
+        .as_deref()
+        .map(|path| format!(" on `{}`", bounded_field(path)))
+        .unwrap_or_default();
+    format!(
+        "{}{place}: {}",
+        bounded_field(login(review.author.as_ref())),
+        bounded_field(&readable_body(&review.body).unwrap_or_default())
+    )
+}
+
+/// `reviewThreadText`: who said what in a thread, without the comments that say nothing to a
+/// reader.
+fn thread_text(thread: &PullRequestReviewThread) -> String {
+    let said: Vec<String> = thread
+        .comments
+        .iter()
+        .filter_map(|comment| {
+            let body = readable_body(&comment.body)?;
+            Some(format!("{}: {body}", login(comment.author.as_ref())))
+        })
+        .collect();
+    said.join("\n")
 }
 
 /// What T3 says of every single finding (`handoffPreamble`, in an existing thread).
