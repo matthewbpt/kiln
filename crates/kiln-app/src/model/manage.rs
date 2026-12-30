@@ -92,7 +92,7 @@ impl AppState {
         let mut outcome = if archived && !self.show_archived {
             self.select_outside_project(id, now)
         } else {
-            SelectionOutcome::default()
+            self.stay_on_thread(now)
         };
         outcome.commands.push(Command::SetProjectArchived {
             project_id: id.clone(),
@@ -240,7 +240,16 @@ impl AppState {
                 None
             }
             ConfirmedAction::DeleteThread(id) => return self.delete_thread(id, now),
-            ConfirmedAction::DeleteArchivedThread(id) => self.delete_archived_thread(id),
+            ConfirmedAction::DeleteArchivedThread(id) => {
+                let Some(command) = self.delete_archived_thread(id) else {
+                    return SelectionOutcome::default();
+                };
+                // A locally archived thread can still be open in the sidebar.
+                if self.thread(id).is_some_and(|thread| thread.archived) {
+                    return self.delete_thread(id, now);
+                }
+                Some(command)
+            }
             ConfirmedAction::ArchiveThread(id) => return self.archive_thread(id, now),
             ConfirmedAction::UnpinThread(id) => self.set_thread_pinned(id, false),
             ConfirmedAction::RemoveEnvironment(id) => Some(Command::RemoveEnvironment {
@@ -255,7 +264,17 @@ impl AppState {
                 confirmed: true,
             }),
         };
-        SelectionOutcome::sending(command)
+        let mut outcome = self.stay_on_thread(now);
+        outcome.commands.extend(command);
+        outcome
+    }
+
+    /// A management action can acknowledge a finished run without changing composers.
+    pub(super) fn stay_on_thread(&mut self, now: DateTime<Utc>) -> SelectionOutcome {
+        SelectionOutcome {
+            follow_ups: self.pending_visit(now).into_iter().collect(),
+            ..SelectionOutcome::default()
+        }
     }
 
     fn delete_project(&mut self, id: &ProjectId, now: DateTime<Utc>) -> SelectionOutcome {
@@ -277,7 +296,7 @@ impl AppState {
             let to = Destination::of(self.neighbour_of(id, |_| true), now);
             self.move_selection(to, OpenDraft::SetAside, Cause::User)
         } else {
-            SelectionOutcome::default()
+            self.stay_on_thread(now)
         };
         if archived {
             // The live stream no longer lists it, so it will not report its removal.
@@ -517,7 +536,7 @@ impl AppState {
         now: DateTime<Utc>,
     ) -> SelectionOutcome {
         let Some(selected) = self.selected_thread().filter(|t| &t.project_id == project) else {
-            return SelectionOutcome::default();
+            return self.stay_on_thread(now);
         };
         let next = self.neighbour_of(&selected.id, |candidate| {
             self.threads

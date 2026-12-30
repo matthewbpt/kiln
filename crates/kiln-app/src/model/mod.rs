@@ -2998,10 +2998,12 @@ impl AppState {
         if let Some(thread) = self.threads.get_mut(id) {
             thread.archived = true;
         }
-        let mut outcome = next.map_or_else(SelectionOutcome::default, |next| {
+        let mut outcome = if let Some(next) = next {
             let to = Destination::of(next, now);
             self.move_selection(to, OpenDraft::SetAside, Cause::User)
-        });
+        } else {
+            self.stay_on_thread(now)
+        };
         outcome.commands.push(Command::ArchiveThread {
             thread_id: id.clone(),
         });
