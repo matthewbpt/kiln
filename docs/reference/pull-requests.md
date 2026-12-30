@@ -323,6 +323,13 @@ tab only links to them. Comment text is shown as written, less the HTML comments
   composer (`selection-quotes.md`, "Pull requests to fix"). The buttons are disabled while the agent
   waits for an answer, and for comments shown while the pull request itself (so its branch) could
   not be read. They are absent on a finished pull request and in a thread without a composer.
+- An item has at most one label, also in its accessible name. **In your message**: the thread's draft
+  asks for it, read back from the text and attachments (`composer_context/pull_request_requested.rs`,
+  which knows T3's requests for one finding and for all of them), so an edited quote loses it.
+  **Sent**: a message sent or queued from this app asks for it. That is kept in memory, and ends for a
+  check at a new head commit, for a thread at a new reply, for a review when the reviewer writes
+  another, and for all of them when the message is refused or removed from the queue. A new head is
+  noticed when the detail is next read; the checks' own answer doesn't say which commit it is about.
 
 ## 8. Scope of this build (GH1, PRW1)
 
