@@ -6,6 +6,7 @@
 mod checks;
 mod comments;
 mod fix;
+mod progress;
 mod reads;
 
 use std::collections::HashMap;
@@ -19,14 +20,18 @@ use kiln_protocol::orchestration::{
 use kiln_protocol::pull_request::{
     self as wire, PullRequestActivity, PullRequestChecks, PullRequestDetail,
 };
+use serde_json::Value;
 
 pub use checks::{CheckOutcome, CheckSummary, FailingCheck, is_https};
 pub use comments::{CommentSummary, OutstandingComment, OutstandingKind, Remark};
 pub use fix::FixAvailability;
+use progress::SentMessages;
+pub use progress::{ItemProgress, PullRequestProgress};
 pub use reads::ReadFailure;
 use reads::Slot;
 
-use super::{AppState, Command, EnvironmentId, PullRequestState, ThreadId, ThreadShell};
+use super::queue::{QueuedMessage, ThreadQueue};
+use super::{AppState, Command, EnvironmentId, ItemId, PullRequestState, ThreadId, ThreadShell};
 
 /// A pull request and the server it is read through.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -113,6 +118,7 @@ pub struct PullRequestPanel {
     /// The linked pull request the user chose for a thread, until it is unlinked.
     chosen: HashMap<ThreadId, PullRequestKey>,
     reads: HashMap<PullRequestTarget, PullRequestReads>,
+    sent: SentMessages,
     /// The pull request on screen when reads were last considered.
     shown: Option<PullRequestTarget>,
     /// The last request and answer numbers given out.
@@ -325,6 +331,46 @@ impl PullRequestPanel {
                 now,
             ),
         }
+        self.sent.follow(target, reads);
+    }
+
+    /// The user sent a message.
+    pub(super) fn message_sent(
+        &mut self,
+        thread: &ThreadId,
+        id: &ItemId,
+        text: &str,
+        context: Option<&Value>,
+    ) {
+        self.sent.sent(thread, id, text, context, &self.reads);
+    }
+
+    /// The user changed a message in the queue, which still says this there.
+    pub(super) fn queued_message_edited(&mut self, thread: &ThreadId, queued: &QueuedMessage) {
+        let (id, context) = (&queued.message_id, queued.context.as_ref());
+        self.sent
+            .edited(thread, id, &queued.text, context, &self.reads);
+    }
+
+    pub(super) fn message_refused(&mut self, thread: &ThreadId, id: &ItemId) {
+        self.sent.refused(thread, id);
+    }
+
+    pub(super) fn queue_changed(&mut self, thread: &ThreadId, queue: &ThreadQueue) {
+        self.sent.queue_changed(thread, queue, &self.reads);
+    }
+
+    /// The server shows these items in the thread's conversation.
+    pub(super) fn in_conversation<'a>(
+        &mut self,
+        thread: &ThreadId,
+        items: impl Iterator<Item = &'a ItemId> + Clone,
+    ) {
+        self.sent.in_conversation(thread, items);
+    }
+
+    pub(super) fn forget_thread(&mut self, thread: &ThreadId) {
+        self.sent.forget(thread);
     }
 
     fn content(&self, target: &PullRequestTarget) -> PullRequestContent {

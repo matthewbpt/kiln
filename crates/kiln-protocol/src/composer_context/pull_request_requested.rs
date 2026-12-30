@@ -76,6 +76,10 @@ impl RequestedFixes {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.quotes.is_empty() && self.attached.is_empty()
+    }
+
     pub fn holds_check(
         &self,
         on: &PullRequestName<'_>,

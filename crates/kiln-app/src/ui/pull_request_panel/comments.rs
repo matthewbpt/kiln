@@ -10,7 +10,8 @@ use gpui_kit::*;
 use super::fix::is_finished;
 use super::{Item, alert, clock, failure_text, item_with_body, message, number, open_https};
 use crate::model::pull_request_panel::{
-    CommentsReading, OutstandingComment, PullRequestResults, ThreadPullRequest, is_https,
+    CommentsReading, ItemProgress, OutstandingComment, PullRequestResults, ThreadPullRequest,
+    is_https,
 };
 use crate::theme::Tokens;
 use crate::ui::Workspace;
@@ -27,6 +28,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let fixable = results.is_some() || !is_finished(shown);
+        let url = results.map_or(&shown.url, |results| &results.detail.facts.url);
+        let progress = self.state.pull_request_progress(shown, url);
         let mut rows: Vec<_> = comments
             .items()
             .iter()
@@ -45,7 +48,7 @@ impl Workspace {
                         )
                     })
                     .flatten();
-                comment_row(ix, comment, shown, fix, tokens)
+                comment_row(ix, comment, shown, progress.comment(comment), fix, tokens)
             })
             .collect();
         let note = |id, text: &str| {
@@ -91,6 +94,7 @@ fn comment_row(
     ix: usize,
     comment: &OutstandingComment,
     shown: &ThreadPullRequest,
+    progress: Option<ItemProgress>,
     fix: Option<AnyElement>,
     tokens: &Tokens,
 ) -> AnyElement {
@@ -160,6 +164,7 @@ fn comment_row(
                 .unwrap_or_else(|| format!("Review by {}", comment.author())),
             status: comment.status(),
             description: outdated,
+            progress,
             actions: open_button(ix, comment, &name, shown)
                 .into_iter()
                 .chain(fix)

@@ -1601,6 +1601,8 @@ impl AppState {
                 for item in &items {
                     self.want_previews(&thread_id, &item.kind);
                 }
+                self.pull_request_panel
+                    .in_conversation(&thread_id, items.iter().map(|item| &item.id));
                 self.transcripts
                     .insert(thread_id.clone(), Transcript::new(items));
                 self.sync_pending_approval(&thread_id);
@@ -1609,6 +1611,8 @@ impl AppState {
                     .push((thread_id, TranscriptChange::Reset));
             }
             Update::ItemUpserted { thread_id, item } => {
+                self.pull_request_panel
+                    .in_conversation(&thread_id, std::iter::once(&item.id));
                 let transcript = self.transcripts.entry(thread_id.clone()).or_default();
                 let change = transcript.upsert(item);
                 // After the upsert: it keeps the bytes a message sent from here already has.
@@ -1836,6 +1840,7 @@ impl AppState {
         self.composer_overrides.remove(id);
         self.pending_send.remove(id);
         self.queues.remove(id);
+        self.pull_request_panel.forget_thread(id);
         self.editing_queued.remove(id);
         self.terminal_threads.forget(id);
         if self.selected.as_ref() == Some(id) {
@@ -2690,6 +2695,14 @@ impl AppState {
             let editing = self.editing_queued.remove(&thread_id).expect("checked");
             self.drafts.insert(thread_id.clone(), editing.stashed);
             self.prune_excerpts(&thread_id);
+            let queued = self
+                .queues
+                .get(&thread_id)
+                .and_then(|queue| queue.message(&editing.run_id));
+            if let Some(queued) = queued {
+                self.pull_request_panel
+                    .queued_message_edited(&thread_id, queued);
+            }
             return Some(Command::EditQueuedRun {
                 thread_id,
                 run_id: editing.run_id,
@@ -2738,6 +2751,8 @@ impl AppState {
             }
             self.pending_send.insert(thread_id.clone());
         }
+        self.pull_request_panel
+            .message_sent(&thread_id, &message_id, &text, context.as_ref());
         Some(Command::SendMessage {
             thread_id,
             message_id,

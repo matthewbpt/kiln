@@ -2758,6 +2758,40 @@ fn a_queued_runs_message_is_left_out_of_the_conversation() {
 }
 
 #[test]
+fn a_message_removed_from_the_queue_does_not_join_the_conversation() {
+    let plain = projections().remove(0);
+    let run = |status: &str, started: bool| -> wire::ThreadProjection {
+        let mut value = serde_json::to_value(&plain).unwrap();
+        value["runs"][0]["status"] = json!(status);
+        if !started {
+            value["runs"][0]["startedAt"] = json!(null);
+        }
+        for list in ["turnItems", "visibleTurnItems"] {
+            for row in value[list].as_array_mut().unwrap() {
+                let item = if list == "turnItems" {
+                    row
+                } else {
+                    &mut row["item"]
+                };
+                if item["type"] == "user_message" {
+                    item["inputIntent"] = json!("queued_turn");
+                }
+            }
+        }
+        serde_json::from_value(value).unwrap()
+    };
+    let message = plain.runs[0].user_message_id.as_str().to_owned();
+    let has = |projection: &wire::ThreadProjection| {
+        transcript(projection)
+            .iter()
+            .any(|item| item.id.as_str() == message)
+    };
+    assert!(!has(&run("cancelled", false)));
+    assert!(has(&run("cancelled", true)), "stopped once it had started");
+    assert!(has(&run("completed", true)));
+}
+
+#[test]
 fn the_queue_lists_waiting_messages_in_order_with_what_can_be_done() {
     let queue = queue(&projection_with_a_queue());
     assert_eq!(queue.messages.len(), 1);

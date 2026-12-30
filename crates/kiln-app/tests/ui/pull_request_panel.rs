@@ -21,6 +21,8 @@ mod fix;
 mod fix_comments;
 #[path = "pull_request_picker.rs"]
 mod picker;
+#[path = "pull_request_progress.rs"]
+mod progress;
 #[path = "pull_request_comments.rs"]
 mod pull_request_comments;
 

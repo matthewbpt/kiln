@@ -1107,12 +1107,28 @@ fn transcript_items(
         .filter(|run| run.status == wire::RunStatus::Queued)
         .map(|run| run.user_message_id.as_str())
         .collect();
+    // Nor does one that was removed from there before its run started (`isHeldRun`). One steered
+    // into another run leaves the same kind of run behind, but has an item in the other.
+    let removed: std::collections::HashSet<&str> = projection
+        .runs
+        .iter()
+        .filter(|run| run.status == wire::RunStatus::Cancelled && run.started_at.is_none())
+        .map(|run| run.id.as_str())
+        .collect();
     let limit_rows = usage_limit_notice_rows(projection);
     rows.into_iter()
         .filter_map(|row| row.item.known())
         .filter(move |item| !limit_rows.contains(item.id.as_str()))
         .filter(move |item| {
-            !matches!(&item.body, wire::TurnItemBody::UserMessage(m) if queued.contains(m.message_id.as_str()))
+            let wire::TurnItemBody::UserMessage(message) = &item.body else {
+                return true;
+            };
+            let was_removed = message.input_intent == wire::InputIntent::QueuedTurn
+                && item
+                    .run_id
+                    .as_ref()
+                    .is_some_and(|run| removed.contains(run.as_str()));
+            !was_removed && !queued.contains(message.message_id.as_str())
         })
         .filter_map(move |item| transcript_item(item, projection))
 }

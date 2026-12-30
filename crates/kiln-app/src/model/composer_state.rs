@@ -111,6 +111,7 @@ impl AppState {
                 self.prune_excerpts(&thread_id);
             }
         }
+        self.pull_request_panel.queue_changed(&thread_id, &queue);
         self.queues.insert(thread_id, queue);
     }
 
@@ -152,6 +153,8 @@ impl AppState {
         reason: String,
     ) -> bool {
         self.send_refusals.insert(thread_id.clone(), reason);
+        self.pull_request_panel
+            .message_refused(thread_id, message_id);
         let editing = self.editing_queued.get_mut(thread_id);
         let draft = match editing {
             // The draft waits for the edit to end.

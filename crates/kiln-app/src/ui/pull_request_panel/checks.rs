@@ -5,7 +5,9 @@ use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::*;
 
 use super::{Item, item_row, message, open_https};
-use crate::model::pull_request_panel::{CheckSummary, FailingCheck, PullRequestResults};
+use crate::model::pull_request_panel::{
+    CheckSummary, FailingCheck, PullRequestResults, ThreadPullRequest,
+};
 use crate::theme::Tokens;
 use crate::ui::Workspace;
 
@@ -13,10 +15,14 @@ impl Workspace {
     /// A row for each failing check.
     pub(super) fn render_failing_checks(
         &self,
+        shown: &ThreadPullRequest,
         results: &PullRequestResults,
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let progress = self
+            .state
+            .pull_request_progress(shown, &results.detail.facts.url);
         results
             .checks
             .failing
@@ -39,6 +45,7 @@ impl Workspace {
                         title: check.name.clone(),
                         status: check.outcome.label(),
                         description: check.description.clone(),
+                        progress: progress.check(check),
                         actions: open_button(ix, check).into_iter().chain(fix).collect(),
                     },
                     tokens,

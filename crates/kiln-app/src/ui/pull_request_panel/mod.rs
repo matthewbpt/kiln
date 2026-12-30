@@ -20,7 +20,7 @@ use super::pull_requests::{state_color, state_glyph};
 use super::right_panel::TOOLBAR_HEIGHT;
 use crate::model::PullRequestState;
 use crate::model::pull_request_panel::{
-    PullRequestContent, PullRequestResults, ReadFailure, ThreadPullRequest, is_https,
+    ItemProgress, PullRequestContent, PullRequestResults, ReadFailure, ThreadPullRequest, is_https,
 };
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -263,7 +263,7 @@ impl Workspace {
                     .text_color(tokens.muted_foreground)
             }))
             .children(fix_held_back)
-            .children(self.render_failing_checks(results, tokens, cx))
+            .children(self.render_failing_checks(shown, results, tokens, cx))
             .children(checks::notes(&results.checks, tokens))
             .children(self.render_comments(shown, &results.comments, Some(results), tokens, cx))
             .into_any_element()
@@ -316,11 +316,13 @@ pub(super) fn open_https(url: &str, cx: &mut App) {
 /// One thing to fix: what it is, how it stands, more about it, and what can be done.
 struct Item {
     id: SharedString,
-    /// All of it in words: plain text is not in the accessibility tree by itself.
+    /// All of it but `progress` in words: plain text is not in the accessibility tree by itself.
     accessible_name: String,
     title: String,
     status: &'static str,
     description: Option<String>,
+    /// Whether it was asked for already.
+    progress: Option<ItemProgress>,
     actions: Vec<AnyElement>,
 }
 
@@ -330,6 +332,10 @@ fn item_row(item: Item, tokens: &Tokens) -> AnyElement {
 
 /// An [`Item`] with more below it, over the row's whole width.
 fn item_with_body(item: Item, body: Vec<AnyElement>, tokens: &Tokens) -> AnyElement {
+    let accessible_name = match item.progress {
+        Some(progress) => format!("{}. {}", item.accessible_name, progress.label()),
+        None => item.accessible_name,
+    };
     let heading = div()
         .flex()
         .items_center()
@@ -349,6 +355,7 @@ fn item_with_body(item: Item, body: Vec<AnyElement>, tokens: &Tokens) -> AnyElem
                         .gap_x_2()
                         .text_xs()
                         .child(div().text_color(tokens.error_foreground).child(item.status))
+                        .children(item.progress.map(|progress| progress.label()))
                         .children(
                             item.description
                                 .map(|text| div().text_color(tokens.muted_foreground).child(text)),
@@ -360,7 +367,7 @@ fn item_with_body(item: Item, body: Vec<AnyElement>, tokens: &Tokens) -> AnyElem
         .id(item.id)
         .test_support()
         .role(Role::Group)
-        .aria_label(item.accessible_name)
+        .aria_label(accessible_name)
         .flex()
         .flex_col()
         .flex_none()
