@@ -1,6 +1,6 @@
 //! The `pullRequests.*` methods that tie pull requests to threads: `invalidate`, `reportState`,
-//! `linkedThreads` and `preview`, and the ones that read a single pull request: `detail` and
-//! `checks`. The rest of the family (activity, diff, review, merge) is not served yet.
+//! `linkedThreads` and `preview`, and the ones that read a single pull request: `detail`,
+//! `checks` and `activity`. The rest of the family (diff, review, merge) is not served yet.
 
 use kiln_protocol::auth::AuthScope;
 use kiln_protocol::orchestration::{PullRequestKey, PullRequestState, thread_links, visible_links};
@@ -360,6 +360,24 @@ pub(crate) fn register(
                     checks: read.value.checks.clone(),
                     workflow_approvals_required: None,
                 })
+            }
+        },
+    );
+
+    let (o, s) = (orchestrator.clone(), sync.clone());
+    registry.register_unary(
+        "pullRequests.activity",
+        AuthScope::OrchestrationRead,
+        move |_, reference: PullRequestRef| {
+            let (o, s) = (o.clone(), s.clone());
+            async move {
+                let Routed { key, project } = route(&o, &reference).await?;
+                let read = s
+                    .reads()
+                    .activity(&project.root, &key)
+                    .await
+                    .map_err(|error| host_error("activity", &error))?;
+                Ok(read.value.activity.clone())
             }
         },
     );

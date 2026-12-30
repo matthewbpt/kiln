@@ -1,5 +1,6 @@
-//! A pull request's details and checks as `pullRequests.detail` and `pullRequests.checks` answer
-//! them (`packages/contracts/src/pullRequest.ts`).
+//! A pull request's details, checks and conversation as `pullRequests.detail`,
+//! `pullRequests.checks` and `pullRequests.activity` answer them
+//! (`packages/contracts/src/pullRequest.ts`).
 //!
 //! Lists T3 may extend (actions, merge methods, verdicts) are plain strings, so a newer server's
 //! answer still decodes.
@@ -270,4 +271,105 @@ pub struct PullRequestChecks {
     pub checks: Vec<PullRequestCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_approvals_required: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PullRequestCommentKind {
+    /// On the conversation.
+    IssueComment,
+    /// In a review thread, which [`PullRequestActivity::review_threads`] holds too.
+    ReviewComment,
+    /// A review's verdict and summary.
+    Review,
+}
+
+/// `PullRequestComment`: anything said on a pull request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestComment {
+    pub id: String,
+    pub kind: PullRequestCommentKind,
+    pub author: Option<PullRequestActor>,
+    pub body: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub edited_at: Option<String>,
+    pub url: Option<String>,
+    /// The file of a review comment.
+    pub path: Option<String>,
+    /// A review's verdict as the host spells it, such as `CHANGES_REQUESTED`.
+    pub review_state: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PullRequestDiffSide {
+    Left,
+    Right,
+}
+
+/// `PullRequestThreadComment`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestThreadComment {
+    pub id: String,
+    pub author: Option<PullRequestActor>,
+    pub body: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub edited_at: Option<String>,
+    pub url: Option<String>,
+    /// The review that posted the comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_url: Option<String>,
+}
+
+/// `PullRequestReviewThread`: a comment on the diff, and its replies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestReviewThread {
+    pub id: String,
+    pub path: String,
+    /// `None` when the diff no longer has the line, or the comment is on the whole file.
+    pub line: Option<u64>,
+    pub side: PullRequestDiffSide,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    /// Oldest first.
+    pub comments: Vec<PullRequestThreadComment>,
+    /// More than `comments` holds when not all of them were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_count: Option<u64>,
+}
+
+/// `PullRequestCommit`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestCommit {
+    pub oid: String,
+    pub message_headline: String,
+    pub committed_date: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authors: Option<Vec<PullRequestActor>>,
+}
+
+/// `PullRequestActivity`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestActivity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<PullRequestActor>,
+    /// Those asked to review, then those who did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewers: Option<Vec<PullRequestActor>>,
+    /// Oldest first, with those of every review thread.
+    pub comments: Vec<PullRequestComment>,
+    pub comment_count: u64,
+    /// Some comments, reviews or thread comments were not read.
+    pub comments_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_threads_truncated: Option<bool>,
+    pub review_threads: Vec<PullRequestReviewThread>,
+    pub commits: Vec<PullRequestCommit>,
 }

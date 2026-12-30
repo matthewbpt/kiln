@@ -42,43 +42,41 @@ impl GhCli {
         cwd: &Path,
         key: &PullRequestKey,
     ) -> Result<PullRequestFacts, SourceError> {
+        let head = format!("headRef=refs/pull/{}/head", key.number);
+        let query = query_for(&key.normalized().host);
+        parse_facts(&self.query_pull_request(cwd, key, &query, &[&head]).await?)
+    }
+
+    /// Runs a GraphQL query about one pull request. It gets `$owner`, `$name` and `$number`, and
+    /// the text `variables`, each as `name=value`.
+    pub(super) async fn query_pull_request(
+        &self,
+        cwd: &Path,
+        key: &PullRequestKey,
+        query: &str,
+        variables: &[&str],
+    ) -> Result<String, SourceError> {
         let key = key.normalized();
         let (owner, name) = key
             .repository
             .split_once('/')
             .ok_or(SourceError::NotFound)?;
-        let query = format!("query={}", query_for(&key.host));
-        // `-f` sends text as it is; `-F` would read a file for a value that starts with `@`.
+        let query = format!("query={query}");
         let owner = format!("owner={owner}");
         let name = format!("name={name}");
-        let head = format!("headRef=refs/pull/{}/head", key.number);
         let number = format!("number={}", key.number);
-        let output = self
-            .run_for_output(
-                cwd,
-                &[
-                    "api",
-                    "graphql",
-                    "--hostname",
-                    &key.host,
-                    "-f",
-                    &query,
-                    "-f",
-                    &owner,
-                    "-f",
-                    &name,
-                    "-f",
-                    &head,
-                    "-F",
-                    &number,
-                ],
-            )
-            .await?;
+        let mut args = vec!["api", "graphql", "--hostname", &key.host];
+        // `-f` sends text as it is; `-F` would read a file for a value that starts with `@`.
+        for text in [query.as_str(), &owner, &name].iter().chain(variables) {
+            args.extend(["-f", text]);
+        }
+        args.extend(["-F", &number]);
+        let output = self.run_for_output(cwd, &args).await?;
         // `gh` fails when any part of the answer did, but prints the rest.
         if !output.success && only_optional_parts_failed(&output.stdout) {
-            return parse_facts(&output.stdout);
+            return Ok(output.stdout);
         }
-        parse_facts(&output.into_result()?)
+        output.into_result()
     }
 }
 
@@ -140,12 +138,12 @@ struct Repository {
 }
 
 #[derive(Deserialize)]
-struct Nodes<T> {
+pub(super) struct Nodes<T> {
     #[serde(default = "Vec::new")]
     nodes: Vec<Option<T>>,
 }
 
-fn nodes_of<T>(connection: Option<Nodes<T>>) -> impl Iterator<Item = T> {
+pub(super) fn nodes_of<T>(connection: Option<Nodes<T>>) -> impl Iterator<Item = T> {
     connection
         .into_iter()
         .flat_map(|connection| connection.nodes)
@@ -224,12 +222,12 @@ struct Comparison {
 /// A user, a bot, or (as a requested reviewer) a team.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Actor {
+pub(super) struct Actor {
     #[serde(rename = "__typename")]
     kind: Option<String>,
     /// `org/slug`, which can't be mistaken for a user's login.
     #[serde(alias = "combinedSlug")]
-    login: Option<String>,
+    pub(super) login: Option<String>,
     #[serde(alias = "teamName")]
     name: Option<String>,
     #[serde(alias = "teamAvatarUrl")]
@@ -238,8 +236,8 @@ struct Actor {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ReviewRequest {
-    requested_reviewer: Option<Actor>,
+pub(super) struct ReviewRequest {
+    pub(super) requested_reviewer: Option<Actor>,
 }
 
 #[derive(Deserialize)]
@@ -280,13 +278,13 @@ struct PageInfo {
     has_next_page: bool,
 }
 
-fn trimmed(text: Option<&str>) -> Option<String> {
+pub(super) fn trimmed(text: Option<&str>) -> Option<String> {
     text.map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
 }
 
-fn actor(raw: Option<Actor>) -> Option<PullRequestActor> {
+pub(super) fn actor(raw: Option<Actor>) -> Option<PullRequestActor> {
     let raw = raw?;
     Some(PullRequestActor {
         login: trimmed(raw.login.as_deref())?,

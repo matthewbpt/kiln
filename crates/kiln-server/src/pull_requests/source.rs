@@ -13,7 +13,7 @@ use kiln_protocol::orchestration::{
     ChecksState, Mergeability, PullRequestActor, PullRequestKey, PullRequestSnapshot,
     PullRequestState, ReviewDecision,
 };
-use kiln_protocol::pull_request::PullRequestFacts;
+use kiln_protocol::pull_request::{PullRequestActivity, PullRequestFacts};
 
 /// What the host said about one pull request (T3's `PullRequestSummary`, minus what threads do
 /// not keep).
@@ -171,6 +171,13 @@ pub struct WatchDetail {
     pub remarks: Option<Vec<kiln_domain::pull_request_watch::Remark>>,
 }
 
+/// A pull request's conversation, and its state when that was read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivityRead {
+    pub state: PullRequestState,
+    pub activity: PullRequestActivity,
+}
+
 /// Why the host could not answer.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum SourceError {
@@ -263,6 +270,15 @@ pub trait SourceControl: Debug + Send + Sync + 'static {
         _cwd: &Path,
         _key: &PullRequestKey,
     ) -> Result<PullRequestFacts, SourceError> {
+        Err(SourceError::UnknownProvider)
+    }
+
+    /// Reads a pull request's comments, reviews and review threads, without hidden ones.
+    async fn pull_request_activity(
+        &self,
+        _cwd: &Path,
+        _key: &PullRequestKey,
+    ) -> Result<ActivityRead, SourceError> {
         Err(SourceError::UnknownProvider)
     }
 
