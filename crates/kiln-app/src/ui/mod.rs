@@ -317,6 +317,9 @@ pub struct Workspace {
     delivery: Rc<dyn Delivery>,
     /// Whether the window is the one in front (notifications for what you can see are skipped).
     window_active: bool,
+    /// Whether any of the window can be seen: not minimised, nor wholly covered where the platform
+    /// can tell.
+    window_visible: bool,
     /// Where a clicked notification reports its thread (it may be clicked from any thread).
     notification_clicks: async_channel::Sender<ThreadId>,
     _notification_clicks: Task<()>,
@@ -344,6 +347,15 @@ impl Workspace {
                 this.flush_visits(window);
                 cx.notify();
             }),
+            {
+                let this = cx.weak_entity();
+                window.observe_window_visibility(move |visibility, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.window_visible = visibility.is_visible();
+                        cx.notify();
+                    });
+                })
+            },
         ];
 
         let rx = backend.subscribe();
@@ -554,6 +566,7 @@ impl Workspace {
             backend_requests: Vec::new(),
             delivery: Rc::new(NullDelivery),
             window_active: window.is_window_active(),
+            window_visible: window.is_visible(),
             notification_clicks,
             _notification_clicks: clicks,
             _updates: updates,

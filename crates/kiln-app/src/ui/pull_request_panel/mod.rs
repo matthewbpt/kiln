@@ -38,9 +38,11 @@ pub(super) struct NextRead {
 impl Workspace {
     /// Reads the pull request if the tab is on screen and a read is due, and sets a timer for
     /// the next. Runs after every change to the workspace, so opening the tab, switching thread,
-    /// closing Settings and the server's news all come through here.
+    /// closing Settings, the window coming back into view and the server's news all come through
+    /// here.
     pub(super) fn read_pull_request_when_due(&mut self, cx: &mut Context<Self>) {
-        let on_screen = self.right_panel_shown()
+        let on_screen = self.window_visible
+            && self.right_panel_shown()
             && self.state.right_panel().shows_pull_request()
             && !self.settings_open
             && self.scheduled.is_none();

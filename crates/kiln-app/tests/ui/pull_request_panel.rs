@@ -1148,3 +1148,17 @@ fn checks_unlike_the_details_have_the_detail_read_at_once(cx: &mut TestAppContex
         panel.expect("Check Windows: Failed", cx);
     }
 }
+
+#[gpui_kit::test]
+fn nothing_is_read_while_the_window_cannot_be_seen(cx: &mut TestAppContext) {
+    use gpui_kit::WindowVisibility::{Hidden, Visible};
+    let panel = Panel::showing(cx, vec![check("Linux", "failure")]);
+    // Minimised, or wholly behind other windows.
+    cx.simulate_window_visibility_change(panel.window.into(), Hidden);
+    panel.settle(cx);
+    panel.wait(3_600, cx);
+    assert!(panel.reads().is_empty());
+    cx.simulate_window_visibility_change(panel.window.into(), Visible);
+    panel.settle(cx);
+    assert_eq!(panel.only_read().methods(), [Detail, Checks]);
+}
