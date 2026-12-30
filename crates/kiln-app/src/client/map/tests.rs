@@ -2789,6 +2789,13 @@ fn a_message_removed_from_the_queue_does_not_join_the_conversation() {
     assert!(!has(&run("cancelled", false)));
     assert!(has(&run("cancelled", true)), "stopped once it had started");
     assert!(has(&run("completed", true)));
+
+    // T3 hides only the thread's own (`activeVisibleTurnItems`): one that came with a fork stays.
+    let mut inherited = run("cancelled", false);
+    for row in std::sync::Arc::make_mut(&mut inherited.visible_turn_items) {
+        row.visibility = wire::TurnItemVisibility::Inherited;
+    }
+    assert!(has(&inherited));
 }
 
 #[test]
