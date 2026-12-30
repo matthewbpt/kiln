@@ -180,7 +180,8 @@ impl ScheduledTasks {
 /// What the page asked a server to do, for the answer to name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskAction {
-    Save,
+    /// Carries the request number of its [`super::Command::SaveScheduledTask`].
+    Save(u64),
     Toggle,
     RunNow,
     Delete,
@@ -190,7 +191,7 @@ impl TaskAction {
     /// The heading of the failure notice (T3's toast titles).
     pub fn failure_title(self) -> &'static str {
         match self {
-            Self::Save => "Could not save scheduled task",
+            Self::Save(_) => "Could not save scheduled task",
             _ => "Could not update scheduled task",
         }
     }

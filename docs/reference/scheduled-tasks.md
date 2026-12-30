@@ -124,7 +124,7 @@ disabled: a task belongs to one server.
   model is the project's default, else the app's, else the first default model listed
   (`scheduledTaskDefaultModel`), each only when an enabled, installed, signed-in provider there has
   it. They are worked out as the form is shown and saved, so a catalogue that arrives late counts.
-  Unlike T3, an edited task keeps its stored model even when its provider cannot run now.
+  A model picked or stored stays while its provider is there and enabled, as in T3.
 - **Connection.** While the environment is disconnected the form says *Reconnect this environment
   before saving.* and keeps everything typed.
 - **Permission.** Every change needs `orchestration:operate`. Where the app's session is known to lack
@@ -136,7 +136,7 @@ disabled: a task belongs to one server.
   before switching to an older server stays selected, and cannot be saved there. This server
   advertises both.
 
-Not checked with `agent-desktop` (macOS Accessibility permission denied); `kiln-app/tests/ui.rs`
+Not checked with `agent-desktop` (macOS Accessibility permission denied); `kiln-app/tests/ui/scheduled_tasks.rs`
 drives the picker by accessible name and from the keyboard instead.
 
 ## 6. Deferred

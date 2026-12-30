@@ -100,3 +100,21 @@ fn the_apps_default_keeps_only_the_options_the_environment_offers() {
         [("fast".to_owned(), OptionValue::Flag(true))]
     );
 }
+
+#[test]
+fn a_picked_model_stays_while_its_provider_is_switched_on() {
+    let providers = |codex: Value| {
+        let mut codex = codex;
+        codex["instanceId"] = json!("codex");
+        codex["models"] = json!([{"slug": "gpt", "name": "GPT"}]);
+        state(
+            json!([codex, {"instanceId": "claudeAgent", "status": "ready",
+            "models": [{"slug": "opus", "name": "Opus"}]}]),
+        )
+    };
+    let mut draft = draft();
+    draft.model = Some(ModelSelection::new(ProviderKind::Codex, "gpt"));
+    let model = |state: AppState| state.task_model(&draft).unwrap().model;
+    assert_eq!(model(providers(json!({"status": "error"}))), "gpt");
+    assert_eq!(model(providers(json!({"enabled": false}))), "opus");
+}

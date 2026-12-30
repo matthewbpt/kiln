@@ -656,11 +656,12 @@ impl Backend for DemoBackend {
             }
             Command::SaveScheduledTask {
                 environment_id: on,
+                request,
                 input,
             } => {
                 let mut inner = self.inner.lock().unwrap();
                 let result = inner.save_scheduled(&on, &input);
-                inner.finish_scheduled(&on, crate::model::TaskAction::Save, result);
+                inner.finish_scheduled(&on, crate::model::TaskAction::Save(request), result);
             }
             Command::SetScheduledTaskEnabled {
                 environment_id: on,

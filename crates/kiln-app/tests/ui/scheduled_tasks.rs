@@ -76,6 +76,7 @@ fn nightly(title: &str, project: &str) -> ScheduledTask {
 }
 
 struct Page {
+    workspace: Entity<Workspace>,
     window: WindowHandle<Root>,
     commands: Rc<RefCell<Vec<Command>>>,
     updates: async_channel::Sender<Update>,
@@ -87,6 +88,7 @@ impl Page {
         let (window, workspace, commands, _, pushed) = open_sized(cx, size(px(1200.), px(1400.)));
         let updates = pushed.borrow().clone().unwrap();
         let page = Page {
+            workspace: workspace.clone(),
             window,
             commands,
             updates,
@@ -222,6 +224,7 @@ impl Page {
                 Command::SaveScheduledTask {
                     environment_id,
                     input,
+                    ..
                 },
             ] => (environment_id.as_str().to_owned(), input.clone()),
             other => panic!("expected one save, got {other:?}"),
@@ -247,7 +250,7 @@ fn a_new_task_starts_here_and_can_be_moved_to_another_environment(cx: &mut TestA
     page.push(
         cx,
         Update::ScheduledTaskActionDone {
-            action: kiln_app::model::TaskAction::Save,
+            action: kiln_app::model::TaskAction::Save(1),
             result: Err("no".into()),
         },
     );
@@ -474,13 +477,60 @@ fn a_late_answer_does_not_close_the_form_opened_since(cx: &mut TestAppContext) {
     page.type_prompt(cx);
     page.click(cx, "task-save");
     page.click(cx, "task-cancel");
-    page.click(cx, "scheduled-new");
+    // Even with the page itself closed and opened again.
+    page.click(cx, "scheduled-close");
+    page.step(cx, &|window, cx| {
+        page.workspace
+            .update(cx, |ws, cx| ws.open_scheduled_tasks(window, cx));
+    });
+    page.start_task(cx);
+    page.type_prompt(cx);
+    page.pick(cx, "task-environment", "Devbox");
+    page.click(cx, "task-save");
     page.push(
         cx,
         Update::ScheduledTaskActionDone {
-            action: kiln_app::model::TaskAction::Save,
+            action: kiln_app::model::TaskAction::Save(1),
             result: Ok(()),
         },
     );
-    assert!(page.named(cx, "Runs on Laptop"));
+    assert!(page.named(cx, "Runs on Devbox"), "the second save is open");
+    page.push(
+        cx,
+        Update::ScheduledTaskActionDone {
+            action: kiln_app::model::TaskAction::Save(2),
+            result: Ok(()),
+        },
+    );
+    assert!(!page.named(cx, "Runs on Devbox"));
+}
+
+#[gpui_kit::test]
+fn a_failed_scope_read_does_not_unlock_a_read_only_environment(cx: &mut TestAppContext) {
+    let page = Page::open(cx);
+    page.scopes(cx, "devbox", &["orchestration:read"]);
+    page.push(
+        cx,
+        Update::MachineAccess {
+            environment_id: EnvironmentId::new("devbox"),
+            access: EnvironmentAccess::default(),
+        },
+    );
+    page.click(cx, "scheduled-enabled-devbox-nightly");
+    assert!(page.sent().is_empty());
+}
+
+#[gpui_kit::test]
+fn machines_of_the_same_name_are_told_apart(cx: &mut TestAppContext) {
+    let page = Page::open(cx);
+    page.push(
+        cx,
+        Update::EnvironmentUpserted(Environment {
+            label: "Laptop".into(),
+            ..devbox()
+        }),
+    );
+    page.click(cx, "scheduled-new");
+    page.pick(cx, "task-environment", "Laptop (devbox)");
+    assert!(page.named(cx, "Runs on Laptop (devbox)"));
 }

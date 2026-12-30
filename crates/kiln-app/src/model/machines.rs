@@ -19,6 +19,8 @@
 //! wire is used, so it works with T3 machines too. Otherwise the row says why and offers an
 //! access request (a found Kiln that takes them) or a pairing code.
 
+use kiln_protocol::auth::AuthScope;
+
 use super::discovery::{AccessParts, AvailableMachine};
 use super::links::{LinkAccess, LinkStatus, LinkedEnvironment};
 use super::manage::{Confirmation, ConfirmedAction};
@@ -95,29 +97,24 @@ pub struct EnvironmentAccess {
 }
 
 impl EnvironmentAccess {
+    fn has_scope(&self, scope: AuthScope) -> Option<bool> {
+        let scopes = self.scopes.as_ref()?;
+        Some(scopes.iter().any(|s| s == scope.as_str()))
+    }
+
     pub fn can_manage_providers(&self) -> Option<bool> {
-        self.scopes.as_ref().map(|scopes| {
-            scopes
-                .iter()
-                .any(|s| s == kiln_protocol::auth::AuthScope::ProvidersManage.as_str())
-        })
+        self.has_scope(AuthScope::ProvidersManage)
     }
 
     /// This app's session there may start work and change scheduled tasks
     /// (`orchestration:operate`).
     pub fn can_operate(&self) -> Option<bool> {
-        self.scopes.as_ref().map(|scopes| {
-            scopes
-                .iter()
-                .any(|s| s == kiln_protocol::auth::AuthScope::OrchestrationOperate.as_str())
-        })
+        self.has_scope(AuthScope::OrchestrationOperate)
     }
 
     /// This app's session there may create pairing codes and links (`access:write`).
     pub fn can_manage_links(&self) -> Option<bool> {
-        self.scopes
-            .as_ref()
-            .map(|scopes| scopes.iter().any(|s| s == "access:write"))
+        self.has_scope(AuthScope::AccessWrite)
     }
 }
 

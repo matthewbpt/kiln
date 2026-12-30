@@ -2940,10 +2940,11 @@ impl Backend for ClientBackend {
             } => self.load_issue(environment_id, link),
             Command::SaveScheduledTask {
                 environment_id,
+                request,
                 input,
             } => self.scheduled_call(
                 environment_id,
-                TaskAction::Save,
+                TaskAction::Save(request),
                 "scheduledTasks.upsert",
                 input,
             ),

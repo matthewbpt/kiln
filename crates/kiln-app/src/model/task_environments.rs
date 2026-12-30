@@ -7,8 +7,8 @@ use serde_json::Value;
 
 use super::catalog::{Catalog, ModelEntry, ProviderInstance};
 use super::{
-    AppState, ConnectionState, EnvironmentAccess, EnvironmentId, ModelSelection, Project,
-    ProjectId, ScheduleKind, TaskDraft, TaskSupport,
+    AppState, ConnectionState, Environment, EnvironmentId, ModelSelection, Project, ProjectId,
+    ScheduleKind, TaskDraft, TaskSupport,
 };
 
 /// Why an environment's tasks are read-only, where they are listed and in the form.
@@ -20,11 +20,9 @@ impl AppState {
     /// Why this app may not change `environment`'s tasks. Only a session known to lack the scope
     /// is refused: until its scopes are read, the server decides.
     pub fn tasks_denied(&self, environment: &EnvironmentId) -> Option<&'static str> {
-        (self
-            .environment_access(environment.as_str())
-            .and_then(EnvironmentAccess::can_operate)
-            == Some(false))
-        .then_some(TASKS_NOT_PERMITTED)
+        self.tasks_denied
+            .contains(environment)
+            .then_some(TASKS_NOT_PERMITTED)
     }
 
     /// Why a task cannot be saved on `environment` now.
@@ -77,15 +75,31 @@ impl AppState {
         })
     }
 
-    /// The model `draft` runs with: the one picked while the environment can still run it, else
-    /// the environment's default. An edited task keeps the model it was saved with.
+    /// `environment`'s name, told apart from another machine of the same name by its id.
+    pub fn task_environment_label(&self, environment: &Environment) -> String {
+        let shared = self
+            .environments()
+            .iter()
+            .any(|e| e.id != environment.id && e.label == environment.label);
+        if shared {
+            format!("{} ({})", environment.label, environment.id.as_str())
+        } else {
+            environment.label.clone()
+        }
+    }
+
+    /// The model `draft` runs with: the one picked or stored while its provider is there and
+    /// switched on (one that is failing just now may recover), else the environment's default.
     pub fn task_model(&self, draft: &TaskDraft) -> Option<ModelSelection> {
-        let stored = draft.kept.as_ref().map(|kept| &kept.model);
+        let catalog = self
+            .task_catalog(&draft.environment_id)
+            .filter(|catalog| !catalog.is_empty());
         let picked = draft.model.as_ref().filter(|model| {
-            stored == Some(*model)
-                || self
-                    .task_catalog(&draft.environment_id)
-                    .is_some_and(|catalog| available(catalog, model).is_some())
+            catalog.is_none_or(|catalog| {
+                catalog
+                    .instance(&model.instance_id)
+                    .is_some_and(|instance| instance.account.enabled)
+            })
         });
         picked.cloned().or_else(|| self.default_task_model(draft))
     }

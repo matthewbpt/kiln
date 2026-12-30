@@ -264,6 +264,9 @@ pub struct Workspace {
     usage_filter: Option<usage_page::UsageFilter>,
     /// The Scheduled tasks page, when open.
     scheduled: Option<scheduled_tasks::ScheduledUi>,
+    /// How many task saves this window asked for. It outlives the page, so a late answer never
+    /// matches a later form.
+    scheduled_saves: u64,
     telegram: Option<settings_telegram::TelegramUi>,
     settings_rename: Option<settings::RenameState>,
     /// Settings → Providers' selection and editor inputs, once shown.
@@ -509,6 +512,7 @@ impl Workspace {
             usage: Default::default(),
             usage_filter: None,
             scheduled: None,
+            scheduled_saves: 0,
             telegram: None,
             settings_rename: None,
             providers_ui: None,

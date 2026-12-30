@@ -31,6 +31,16 @@ pub(super) struct ScheduledUi {
     notice: Option<String>,
 }
 
+/// What a row's controls are.
+#[derive(Clone, Copy, PartialEq)]
+enum RowState {
+    Ready,
+    /// Its delete is being confirmed.
+    Deleting,
+    /// This app may not change it.
+    ReadOnly,
+}
+
 /// The form: the draft, and the fields the user types into.
 struct TaskForm {
     draft: TaskDraft,
@@ -42,8 +52,8 @@ struct TaskForm {
     base_ref: Entity<InputState>,
     checkout: Entity<InputState>,
     error: Option<String>,
-    /// A save is in flight: the form closes when the server answers.
-    busy: bool,
+    /// The save in flight, by its number: the form closes when the server answers it.
+    saving: Option<u64>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -160,12 +170,12 @@ impl Workspace {
         };
         match (action, result) {
             // The form that asked may be gone, and another open in its place.
-            (TaskAction::Save, result) => {
-                if let Some(form) = ui.form.as_mut().filter(|form| form.busy) {
+            (TaskAction::Save(request), result) => {
+                if let Some(form) = ui.form.as_mut().filter(|f| f.saving == Some(request)) {
                     match result {
                         Ok(()) => ui.form = None,
                         Err(message) => {
-                            form.busy = false;
+                            form.saving = None;
                             form.error = Some(message);
                         }
                     }
@@ -231,7 +241,7 @@ impl Workspace {
                 base_ref,
                 checkout,
                 error: None,
-                busy: false,
+                saving: None,
                 _subscriptions: subscriptions,
             });
         }
@@ -273,7 +283,7 @@ impl Workspace {
         let Some(form) = self.scheduled.as_mut().and_then(|ui| ui.form.as_mut()) else {
             return;
         };
-        if form.busy {
+        if form.saving.is_some() {
             return;
         }
         form.sync(cx);
@@ -289,21 +299,23 @@ impl Workspace {
     }
 
     pub(super) fn submit_task_form(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(form) = self.scheduled.as_mut().and_then(|ui| ui.form.as_mut()) else {
+        let Some(ui) = self.scheduled.as_mut() else {
             return;
         };
-        if form.busy {
+        let Some(form) = ui.form.as_mut().filter(|form| form.saving.is_none()) else {
             return;
-        }
+        };
         form.sync(cx);
         match self.state.task_input(&form.draft, Utc::now()) {
             Err(message) => form.error = Some(message),
             Ok(input) => {
                 form.error = None;
-                form.busy = true;
+                self.scheduled_saves += 1;
+                form.saving = Some(self.scheduled_saves);
                 let environment_id = form.draft.environment_id.clone();
                 self.backend.execute(Command::SaveScheduledTask {
                     environment_id,
+                    request: self.scheduled_saves,
                     input,
                 });
             }
@@ -381,7 +393,10 @@ impl Workspace {
             .state
             .connected_environments()
             .into_iter()
-            .cloned()
+            .map(|e| Environment {
+                label: self.state.task_environment_label(e),
+                ..e.clone()
+            })
             .collect();
         let new_target = self.state.new_task_target();
         let many = environments.len() > 1;
@@ -434,8 +449,11 @@ impl Workspace {
                     environment,
                     task,
                     tasks.time_zone.as_deref(),
-                    deleting && denied.is_none(),
-                    denied.is_some(),
+                    match (denied, deleting) {
+                        (Some(_), _) => RowState::ReadOnly,
+                        (None, true) => RowState::Deleting,
+                        (None, false) => RowState::Ready,
+                    },
                     now,
                     cx,
                 ));
@@ -533,13 +551,14 @@ impl Workspace {
         machine: &Environment,
         task: &ScheduledTask,
         time_zone: Option<&str>,
-        deleting: bool,
-        read_only: bool,
+        state: RowState,
         now: chrono::DateTime<Utc>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = *cx.tokens();
         let environment = &machine.id;
+        let deleting = state == RowState::Deleting;
+        let read_only = state == RowState::ReadOnly;
         let named = format!("{} on {}", task.title, machine.label);
         let key = format!("{}-{}", environment.as_str(), task.id).replace(':', "-");
         let line = status_line(task, time_zone, now);
@@ -765,16 +784,22 @@ impl Workspace {
             .environments()
             .iter()
             .find(|e| e.id == environment)
-            .map_or_else(|| "Unavailable environment".to_owned(), |e| e.label.clone());
+            .map_or_else(
+                || "Unavailable environment".to_owned(),
+                |e| self.state.task_environment_label(e),
+            );
         let environments: Vec<(EnvironmentId, String, bool)> = self
             .state
             .connected_environments()
             .into_iter()
-            .map(|e| match self.state.tasks_denied(&e.id) {
-                None => (e.id.clone(), e.label.clone(), true),
-                Some(_) => {
-                    let label = format!("{} (no permission to schedule tasks)", e.label);
-                    (e.id.clone(), label, false)
+            .map(|e| {
+                let label = self.state.task_environment_label(e);
+                match self.state.tasks_denied(&e.id) {
+                    None => (e.id.clone(), label, true),
+                    Some(_) => {
+                        let label = format!("{label} (no permission to schedule tasks)");
+                        (e.id.clone(), label, false)
+                    }
                 }
             })
             .collect();
@@ -823,7 +848,7 @@ impl Workspace {
             }
         };
 
-        let busy = form.busy;
+        let busy = form.saving.is_some();
         let environment_menu = {
             let entity = entity.clone();
             let current = environment.clone();

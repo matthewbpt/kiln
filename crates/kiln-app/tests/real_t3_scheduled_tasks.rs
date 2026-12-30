@@ -16,6 +16,7 @@ use kiln_app::backend::Backend as _;
 use kiln_app::launch::{LaunchOptions, launch};
 use kiln_app::model::*;
 use separate::within;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 struct RealT3 {
     child: Child,
@@ -53,16 +54,33 @@ impl RealT3 {
     async fn pairing_code(&self) -> String {
         within("a pairing code from the t3 CLI", async {
             loop {
-                let listening = tokio::net::TcpStream::connect(("127.0.0.1", self.port))
+                if let Some(code) = self
+                    .ready()
                     .await
-                    .is_ok();
-                if let Some(code) = listening.then(|| self.make_pairing_code()).flatten() {
+                    .then(|| self.make_pairing_code())
+                    .flatten()
+                {
                     return code;
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
         })
         .await
+    }
+
+    /// Whether it answers with its descriptor: while starting it listens, and answers 503.
+    async fn ready(&self) -> bool {
+        let answer = async {
+            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", self.port)).await?;
+            let request = "GET /.well-known/t3/environment HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            socket.write_all(request.as_bytes()).await?;
+            let mut answer = Vec::new();
+            socket.read_to_end(&mut answer).await?;
+            std::io::Result::Ok(answer)
+        };
+        answer
+            .await
+            .is_ok_and(|answer| answer.starts_with(b"HTTP/1.1 200"))
     }
 
     fn make_pairing_code(&self) -> Option<String> {
@@ -101,6 +119,9 @@ impl App {
                 let update = self.updates.recv().await.expect("backend closed");
                 if let Update::ScheduledTaskActionDone { result, .. } = &update {
                     assert_eq!(result, &Ok(()), "while waiting for {what}");
+                }
+                if let Update::AddEnvironmentFinished { error: Some(error) } = &update {
+                    panic!("pairing failed while waiting for {what}: {error}");
                 }
                 self.state.apply(update);
             }
@@ -201,6 +222,7 @@ async fn a_task_is_created_and_managed_on_a_real_t3_server() {
     assert_eq!(input["projectId"], "project-tasks");
     app.backend.execute(Command::SaveScheduledTask {
         environment_id: real.id.clone(),
+        request: 1,
         input,
     });
     let task = app
@@ -225,6 +247,7 @@ async fn a_task_is_created_and_managed_on_a_real_t3_server() {
     let input = app.state.task_input(&edit, now).unwrap();
     app.backend.execute(Command::SaveScheduledTask {
         environment_id: real.id.clone(),
+        request: 1,
         input,
     });
     let current = |s: &AppState| s.scheduled_tasks().task(&real.id, &task.id).cloned();
