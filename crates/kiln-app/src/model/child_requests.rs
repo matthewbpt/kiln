@@ -127,9 +127,9 @@ impl AppState {
             .and_then(|id| Some((id, self.transcripts.get(id)?)))
             .into_iter()
             .flat_map(|(id, transcript)| transcript.items().iter().map(move |item| (id, item)));
-        let children = self
-            .child_requests()
-            .into_iter()
+        // Only walked for a request the open thread does not have.
+        let children = std::iter::once_with(|| self.child_requests())
+            .flatten()
             .map(|request| (request.thread, request.item));
         open.map(|(id, item)| (id, item.as_ref())).chain(children)
     }

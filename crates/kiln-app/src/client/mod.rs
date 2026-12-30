@@ -348,10 +348,37 @@ impl Shared {
         self.registry.get(env.as_str())
     }
 
-    /// Reads the pending requests of exactly these threads, the open thread's waiting children.
-    fn watch_requests(self: &Arc<Self>, threads: Vec<ThreadId>) {
+    /// A child's answer that failed: says so where the user is (the child's transcript is not on
+    /// screen), and reads its requests afresh, so the card the answer removed comes back.
+    fn reassert_requests(self: &Arc<Self>, thread_id: &ThreadId, message: String) {
+        let mut watched = self.request_watches.lock().unwrap();
+        let Some(task) = watched.remove(thread_id) else {
+            return;
+        };
+        task.abort();
+        self.broadcast(Update::ActionFailed { message });
+        if let Some(task) = self.watch_thread_requests(thread_id) {
+            watched.insert(thread_id.clone(), task);
+        }
+    }
+
+    fn watch_thread_requests(
+        self: &Arc<Self>,
+        thread_id: &ThreadId,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         // `subscribe_thread` spawns on the ambient runtime.
         let _runtime = self.handle.enter();
+        let client = self.environment_of(thread_id)?;
+        let subscription = client.subscribe_thread(&wire_ids::ThreadId::new(thread_id.as_str()));
+        Some(self.handle.spawn(mirror_requests(
+            self.clone(),
+            thread_id.clone(),
+            subscription,
+        )))
+    }
+
+    /// Reads the pending requests of exactly these threads, the open thread's waiting children.
+    fn watch_requests(self: &Arc<Self>, threads: Vec<ThreadId>) {
         let mut watched = self.request_watches.lock().unwrap();
         watched.retain(|id, task| {
             let keep = threads.contains(id);
@@ -369,17 +396,9 @@ impl Shared {
                 continue;
             }
             // Not known yet: asked again when the set next changes.
-            let Some(client) = self.environment_of(&thread_id) else {
-                continue;
-            };
-            let subscription =
-                client.subscribe_thread(&wire_ids::ThreadId::new(thread_id.as_str()));
-            let task = self.handle.spawn(mirror_requests(
-                self.clone(),
-                thread_id.clone(),
-                subscription,
-            ));
-            watched.insert(thread_id, task);
+            if let Some(task) = self.watch_thread_requests(&thread_id) {
+                watched.insert(thread_id, task);
+            }
         }
     }
 
@@ -528,7 +547,12 @@ impl Shared {
         }
     }
 
-    fn report_failure(&self, thread_id: &ThreadId, what: &str, error: impl std::fmt::Display) {
+    fn report_failure(
+        self: &Arc<Self>,
+        thread_id: &ThreadId,
+        what: &str,
+        error: impl std::fmt::Display,
+    ) {
         tracing::warn!(thread = thread_id.as_str(), "{what}: {error}");
         self.broadcast(Update::ItemUpserted {
             thread_id: thread_id.clone(),
@@ -543,6 +567,7 @@ impl Shared {
             }),
         });
         self.reassert_thread(thread_id);
+        self.reassert_requests(thread_id, format!("{what}: {error}"));
     }
 
     /// The server would not take a message: says why beside the composer.
@@ -1025,7 +1050,7 @@ async fn mirror_requests(
     subscription: ThreadSubscription,
 ) {
     let mut changes = subscription.state().subscribe();
-    let mut prev: Vec<Arc<TranscriptItem>> = Vec::new();
+    let mut prev: Option<Vec<Arc<TranscriptItem>>> = None;
     loop {
         let next = subscription
             .state()
@@ -1038,9 +1063,9 @@ async fn mirror_requests(
                 items
             });
         if let Some(next) = next
-            && next != prev
+            && prev.as_ref() != Some(&next)
         {
-            prev.clone_from(&next);
+            prev = Some(next.clone());
             shared.broadcast(Update::RequestsLoaded {
                 thread_id: thread_id.clone(),
                 items: next,

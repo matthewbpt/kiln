@@ -19,6 +19,7 @@ use kiln_client::credentials::FileCredentialStore;
 use kiln_client::pairing::{ClientIdentity, PairingTarget};
 use kiln_client::registry::EnvironmentRegistry;
 use kiln_client::supervisor::BackoffPolicy;
+use kiln_protocol::auth::AuthScope;
 use kiln_providers::events::ApprovalDecision as ProviderDecision;
 use kiln_server::auth::{PairingOptions, issue_pairing_credential};
 use kiln_server::providers::{ProviderInstanceSpec, ProviderSetup};
@@ -70,6 +71,45 @@ async fn eventually(what: &str, done: impl Fn() -> bool) {
     tokio::time::timeout(Duration::from_secs(20), wait)
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// A second app on the same server, paired with `scopes` (or a pairing's usual ones).
+async fn pair(
+    server_home: &std::path::Path,
+    address: &str,
+    scopes: Option<Vec<AuthScope>>,
+) -> (Client, String, tempfile::TempDir) {
+    let options = PairingOptions {
+        scopes,
+        ..PairingOptions::default()
+    };
+    let code = issue_pairing_credential(server_home, options)
+        .unwrap()
+        .credential;
+    let client_home = tempfile::tempdir().unwrap();
+    let registry = Arc::new(EnvironmentRegistry::new(
+        Arc::new(FileCredentialStore::new(client_home.path().to_path_buf())),
+        Arc::new(WsConnector::default()),
+        BackoffPolicy::default(),
+    ));
+    let target = PairingTarget::from_host_and_code(address, &code).unwrap();
+    let paired = registry
+        .pair(&target, &ClientIdentity::default())
+        .await
+        .unwrap();
+    let environment_id = paired.record().environment_id;
+    let backend = ClientBackend::new(
+        tokio::runtime::Handle::current(),
+        registry,
+        Some(environment_id.clone()),
+    );
+    let client = Client {
+        updates: backend.subscribe(),
+        backend,
+        state: AppState::default(),
+        watched: Vec::new(),
+    };
+    (client, environment_id, client_home)
 }
 
 /// An agent's `delegate_task` call over the server's MCP endpoint.
@@ -146,33 +186,8 @@ async fn a_delegated_childs_approval_and_question_are_answered_from_the_parent()
     let providers = app.default_registry();
     let server = app.serve(providers).await.unwrap();
 
-    let code = issue_pairing_credential(server_home.path(), PairingOptions::default())
-        .unwrap()
-        .credential;
-    let client_home = tempfile::tempdir().unwrap();
-    let registry = Arc::new(EnvironmentRegistry::new(
-        Arc::new(FileCredentialStore::new(client_home.path().to_path_buf())),
-        Arc::new(WsConnector::default()),
-        BackoffPolicy::default(),
-    ));
-    let target =
-        PairingTarget::from_host_and_code(&server.local_addr().to_string(), &code).unwrap();
-    let paired = registry
-        .pair(&target, &ClientIdentity::default())
-        .await
-        .unwrap();
-    let environment_id = paired.record().environment_id;
-    let backend = ClientBackend::new(
-        tokio::runtime::Handle::current(),
-        registry,
-        Some(environment_id.clone()),
-    );
-    let mut client = Client {
-        updates: backend.subscribe(),
-        backend,
-        state: AppState::default(),
-        watched: Vec::new(),
-    };
+    let address = server.local_addr().to_string();
+    let (mut client, environment_id, _client_home) = pair(server_home.path(), &address, None).await;
     client
         .until("the machine", |s| {
             s.environments()
@@ -270,6 +285,35 @@ async fn a_delegated_childs_approval_and_question_are_answered_from_the_parent()
     client
         .until("the last approval", |s| !s.child_requests().is_empty())
         .await;
+    // An answer the server refuses (this pairing may only read) puts the card back.
+    let (mut reader, _, _reader_home) = pair(
+        server_home.path(),
+        &address,
+        Some(vec![AuthScope::OrchestrationRead]),
+    )
+    .await;
+    reader
+        .until("the reader's parent", |s| s.thread(&parent).is_some())
+        .await;
+    reader.open(&parent);
+    reader
+        .until("the reader's card", |s| !s.child_requests().is_empty())
+        .await;
+    let command = reader
+        .state
+        .respond_to_approval(
+            &RequestId::new("approval-stopped"),
+            ApprovalDecision::Approve,
+        )
+        .unwrap();
+    assert!(reader.state.child_requests().is_empty());
+    reader.backend.execute(command);
+    reader
+        .until("the refused card to come back", |s| {
+            !s.child_requests().is_empty()
+        })
+        .await;
+
     client.backend.execute(Command::Stop { thread_id: child });
     client
         .until("the stopped child's approval to clear", |s| {

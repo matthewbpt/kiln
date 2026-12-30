@@ -184,14 +184,14 @@ pub enum Update {
         thread_id: ThreadId,
         tasks: Vec<Task>,
     },
-    /// Where a provider-native subagent thread's work stands, from its projection (`None`: not
-    /// started yet).
     /// What a child of the open thread is waiting on the user for, whole (none once it is no
     /// longer watched).
     RequestsLoaded {
         thread_id: ThreadId,
         items: Vec<Arc<TranscriptItem>>,
     },
+    /// Where a provider-native subagent thread's work stands, from its projection (`None`: not
+    /// started yet).
     SubagentRunLoaded {
         thread_id: ThreadId,
         run: Option<subagent_bar::SubagentRun>,
