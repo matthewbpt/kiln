@@ -2307,7 +2307,7 @@ fn a_branchs_unlinked_pull_request_shows_as_a_plain_number() {
     // Where to read it from comes from its URL: the wire gives no host.
     let branch = mapped.pull_requests.branch.unwrap();
     assert_eq!(
-        (branch.host.as_str(), branch.repository.as_str()),
+        (branch.key.host.as_str(), branch.key.repository.as_str()),
         ("github.com", "acme/app")
     );
 }

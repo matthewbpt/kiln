@@ -14,6 +14,14 @@ use serde::{Deserialize, Serialize};
 use crate::ids::ProjectId;
 use crate::orchestration::{Mergeability, PullRequestActor, PullRequestState};
 
+/// Who GitHub shows as the author when the account was deleted.
+pub const DELETED_ACCOUNT: &str = "ghost";
+
+/// The author's login, as GitHub shows it.
+pub fn author_login(author: Option<&PullRequestActor>) -> &str {
+    author.map_or(DELETED_ACCOUNT, |author| &author.login)
+}
+
 /// `PullRequestRef`: names one pull request, read through a project's server.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

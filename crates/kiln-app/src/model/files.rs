@@ -957,9 +957,9 @@ impl AppState {
         &mut self.files
     }
 
-    /// The right panel: open or not, and which view it is on.
-    /// The panel as the selected thread has it: one without a pull request shows its changes
-    /// in that tab's place, and the next one that has a pull request shows it again.
+    /// The right panel as the selected thread has it: open or not, and which view it is on. With no
+    /// thread selected, or one without a pull request, the changes stand in for the Pull request
+    /// view, which stays chosen for the next thread that has one.
     pub fn right_panel(&self) -> RightPanel {
         let mut panel = self.files.panel();
         if panel.view == PanelView::PullRequest && !self.has_pull_request_tab(self.selected()) {

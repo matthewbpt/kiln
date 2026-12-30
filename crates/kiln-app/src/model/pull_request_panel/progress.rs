@@ -272,6 +272,12 @@ impl SentMessages {
         }
     }
 
+    /// The thread's messages, but for those removed from the queue.
+    fn still_sent(&self, thread: &ThreadId) -> impl Iterator<Item = &SentMessage> {
+        let messages = self.0.get(thread).into_iter().flatten();
+        messages.filter(|message| message.delivery != Delivery::LeftQueue)
+    }
+
     pub(super) fn refused(&mut self, thread: &ThreadId, id: &ItemId) {
         if let Some(messages) = self.0.get_mut(thread) {
             messages.retain(|message| message.id != *id);
@@ -385,6 +391,7 @@ impl AppState {
             let aside = self.editing_queued.get(id).map(|editing| &editing.stashed);
             self.drafts.get(id).into_iter().chain(aside)
         });
+        let panel = &self.pull_request_panel;
         PullRequestProgress {
             target: &shown.target,
             on: PullRequestName {
@@ -396,18 +403,11 @@ impl AppState {
                 .map(|text| RequestedFixes::of(text, self.composer_excerpts()))
                 .collect(),
             sent: id
-                .and_then(|id| self.pull_request_panel.sent.0.get(id))
-                .into_iter()
-                .flatten()
-                .filter(|message| message.delivery != Delivery::LeftQueue)
-                .collect(),
-            told: id.and_then(|id| self.pull_request_panel.told.get(id)),
+                .map(|id| panel.sent.still_sent(id).collect())
+                .unwrap_or_default(),
+            told: id.and_then(|id| panel.told.get(id)),
             linked_url: &shown.url,
-            head: self
-                .pull_request_panel
-                .reads
-                .get(&shown.target)
-                .and_then(|reads| reads.facts()?.head_sha.as_deref()),
+            head: panel.head(&shown.target),
         }
     }
 }

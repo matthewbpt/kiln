@@ -13,9 +13,9 @@ use serde_json::json;
 use super::review_comment::{KIND, ReviewComment, chip_label, fence_language};
 use super::{collect_references, kind_scoped_id};
 use crate::assistant_citation::{collapse_spaces, is_space, splits_pair};
-use crate::orchestration::{PullRequestActor, PullRequestState};
+use crate::orchestration::PullRequestState;
 use crate::pull_request::{
-    PullRequestComment, PullRequestDiffSide, PullRequestReviewThread, readable_body,
+    PullRequestComment, PullRequestDiffSide, PullRequestReviewThread, author_login, readable_body,
 };
 
 pub(super) use all::{FAILING_CHECKS, FIX_ALL_ON, REVIEW_REMARKS};
@@ -131,11 +131,6 @@ impl PullRequestContext {
     }
 }
 
-/// GitHub shows a deleted account as "ghost".
-fn login(author: Option<&PullRequestActor>) -> &str {
-    author.map_or("ghost", |author| &author.login)
-}
-
 /// The attachment of a pull request. By URL, since two repositories can have the same number.
 pub(super) fn pull_request_context_id(url: &str) -> String {
     kind_scoped_id(KIND, &format!("pull-request-context:{url}"))
@@ -163,7 +158,7 @@ pub(super) fn review_line(review: &PullRequestComment) -> String {
         .unwrap_or_default();
     format!(
         "{}{place}: {}",
-        bounded_field(login(review.author.as_ref())),
+        bounded_field(author_login(review.author.as_ref())),
         bounded_field(&readable_body(&review.body).unwrap_or_default())
     )
 }
@@ -182,7 +177,7 @@ fn thread_text(thread: &PullRequestReviewThread) -> String {
         .iter()
         .filter_map(|comment| {
             let body = readable_body(&comment.body)?;
-            Some(format!("{}: {body}", login(comment.author.as_ref())))
+            Some(format!("{}: {body}", author_login(comment.author.as_ref())))
         })
         .collect();
     said.join("\n")

@@ -317,12 +317,7 @@ fn the_thread_menu_shows_a_pull_request_from_the_keyboard(cx: &mut TestAppContex
 fn a_branchs_pull_request_can_be_shown_but_not_unlinked(cx: &mut TestAppContext) {
     let panel = Panel::closed(cx);
     let prs = ThreadPullRequests {
-        branch: Some(BranchPullRequest {
-            number: 12,
-            host: "github.com".into(),
-            repository: "acme/app".into(),
-            url: "https://github.com/acme/app/pull/12".into(),
-        }),
+        branch: Some(branch_only("acme/app", 12)),
         ..Default::default()
     };
     panel.link("t-relay", prs, cx);

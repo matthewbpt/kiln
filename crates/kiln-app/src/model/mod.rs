@@ -704,7 +704,7 @@ pub enum Command {
         environment_id: EnvironmentId,
         link: IssueRef,
     },
-    /// Read a pull request (`pullRequests.detail`, `pullRequests.checks`), each method under the
+    /// Read a pull request (`pullRequests.detail`, `.checks`, `.activity`), each method under the
     /// request number beside it and answered by its own [`Update::PullRequestRead`].
     /// `invalidate` first drops what the server has cached of it (`pullRequests.invalidate`).
     ReadPullRequest {

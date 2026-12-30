@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::{DateTime, Utc};
 use kiln_protocol::orchestration::PullRequestActor;
 use kiln_protocol::pull_request::{
-    PullRequestActivity, PullRequestComment, PullRequestCommentKind, PullRequestDiffSide,
-    PullRequestReviewThread, readable_body,
+    DELETED_ACCOUNT, PullRequestActivity, PullRequestComment, PullRequestCommentKind,
+    PullRequestDiffSide, PullRequestReviewThread, author_login, readable_body,
 };
 
 /// The review comments as the tab lists and counts them.
@@ -50,15 +50,10 @@ pub struct Remark {
 impl Remark {
     fn new(author: Option<&PullRequestActor>, body: &str) -> Self {
         Remark {
-            author: login(author),
+            author: author_login(author).to_owned(),
             text: readable_body(body),
         }
     }
-}
-
-/// GitHub shows a deleted account as "ghost".
-fn login(author: Option<&PullRequestActor>) -> String {
-    author.map_or_else(|| "ghost".to_owned(), |author| author.login.clone())
 }
 
 impl OutstandingComment {
@@ -89,7 +84,8 @@ impl OutstandingComment {
     }
 
     pub fn author(&self) -> &str {
-        self.remarks.first().map_or("ghost", |first| &first.author)
+        let first = self.remarks.first();
+        first.map_or(DELETED_ACCOUNT, |first| &first.author)
     }
 
     /// The file and line it is about, such as `src/lib.rs line 12`. The line is the old file's
@@ -213,7 +209,7 @@ fn changes_requested(comments: &[PullRequestComment]) -> Vec<OutstandingComment>
         let reviewer = match &review.author {
             Some(author) => author.login.clone(),
             // Deleted accounts can't be told apart.
-            None => format!("ghost:{}", review.id),
+            None => format!("{DELETED_ACCOUNT}:{}", review.id),
         };
         // Hosts can return reviews out of order.
         let older = latest.get(&reviewer).is_some_and(|(_, current)| {

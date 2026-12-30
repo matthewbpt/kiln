@@ -631,6 +631,9 @@ impl super::thread::AppThread {
     }
 }
 
+/// The host in the key of a legacy link whose URL names none.
+pub const UNKNOWN_HOST: &str = "unknown";
+
 /// `legacyThreadPullRequestKey`: the key of a legacy `linkedPullRequest`/`branchPullRequest`.
 pub fn legacy_key(linked: &LinkedPullRequest) -> PullRequestKey {
     if let Some(parsed) = parse_pull_request_url(&linked.url)
@@ -642,7 +645,7 @@ pub fn legacy_key(linked: &LinkedPullRequest) -> PullRequestKey {
         .ok()
         .and_then(|url| url.host_str().map(str::to_lowercase))
         .filter(|host| !host.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned());
+        .unwrap_or_else(|| UNKNOWN_HOST.to_owned());
     PullRequestKey {
         host,
         repository: linked.repository.trim().to_lowercase(),

@@ -66,6 +66,11 @@ pub fn environment(
     }
 }
 
+/// Whether a server's descriptor says it can do `name`.
+pub fn capability(capabilities: &std::collections::BTreeMap<String, Value>, name: &str) -> bool {
+    capabilities.get(name).and_then(Value::as_bool) == Some(true)
+}
+
 /// What a server's descriptor says of its Terminal threads (Kiln-only). One it cannot make sense
 /// of counts as none.
 pub fn terminal_threads(
@@ -78,7 +83,7 @@ pub fn terminal_threads(
 pub fn task_support(
     capabilities: &std::collections::BTreeMap<String, Value>,
 ) -> crate::model::TaskSupport {
-    let on = |flag: &str| capabilities.get(flag).and_then(Value::as_bool) == Some(true);
+    let on = |flag: &str| capability(capabilities, flag);
     crate::model::TaskSupport {
         once: on("oneTimeSchedules"),
         thread_modes: on("scheduledTaskThreadModes"),
@@ -642,15 +647,14 @@ fn pull_requests(shell: &wire::ThreadShell) -> ThreadPullRequests {
                 wire::BadgeKind::PullRequest { others } => BadgeKind::PullRequest { others },
             },
         }),
-        branch: shell.branch_pull_request.clone().flatten().map(|branch| {
-            let key = wire::legacy_key(&branch);
-            BranchPullRequest {
-                number: branch.number,
-                host: key.host,
-                repository: key.repository,
+        branch: shell
+            .branch_pull_request
+            .clone()
+            .flatten()
+            .map(|branch| BranchPullRequest {
+                key: wire::legacy_key(&branch),
                 url: branch.url,
-            }
-        }),
+            }),
     }
 }
 

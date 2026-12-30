@@ -662,35 +662,19 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
             EnvironmentKind::Local => LOCAL_LABEL.to_owned(),
             EnvironmentKind::Remote => client.record().label,
         };
+        let can = |name: &str| {
+            let config = client.config().read();
+            let capabilities = config.as_ref().map(|c| &c.environment.capabilities.other);
+            capabilities.is_some_and(|capabilities| map::capability(capabilities, name))
+        };
         let environment = Environment {
             scratch_root: client.config().read().as_ref().and_then(|c| {
                 let root = c.other.get("scratchWorkspaceRoot")?.as_str()?;
                 Some(root.to_owned())
             }),
-            telegram: client.config().read().as_ref().is_some_and(|c| {
-                c.environment
-                    .capabilities
-                    .other
-                    .get(kiln_protocol::telegram::CAPABILITY)
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-            }),
-            pull_request_watch: client.config().read().as_ref().is_some_and(|c| {
-                c.environment
-                    .capabilities
-                    .other
-                    .get("threadPullRequestWatch")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-            }),
-            pull_request_checks: client.config().read().as_ref().is_some_and(|c| {
-                c.environment
-                    .capabilities
-                    .other
-                    .get("pullRequestChecks")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-            }),
+            telegram: can(kiln_protocol::telegram::CAPABILITY),
+            pull_request_watch: can("threadPullRequestWatch"),
+            pull_request_checks: can("pullRequestChecks"),
             terminal_threads: client
                 .config()
                 .read()

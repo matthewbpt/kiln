@@ -36,19 +36,26 @@ pub fn readable_body(raw: &str) -> Option<String> {
     Some(readable.trim_matches(is_space).to_owned()).filter(|text| !text.is_empty())
 }
 
+/// The first comment that starts in `within`: its start, and its end if it is ever closed.
+fn next_comment(text: &str, within: Range<usize>) -> Option<(usize, Option<usize>)> {
+    let start = within.start + text[within].find("<!--")?;
+    let inside = start + 4;
+    let end = text[inside..].find("-->").map(|end| inside + end + 3);
+    Some((start, end))
+}
+
 /// `visibleBody`: whether anything is left without whatever looks like a comment.
 fn has_visible_text(raw: &str) -> bool {
-    let mut rest = raw;
-    while let Some(start) = rest.find("<!--") {
-        if !rest[..start].trim_matches(is_space).is_empty() {
+    let blank = |text: &str| text.trim_matches(is_space).is_empty();
+    let mut from = 0;
+    while let Some((start, end)) = next_comment(raw, from..raw.len()) {
+        // One that is never closed is no comment.
+        let Some(end) = end.filter(|_| blank(&raw[from..start])) else {
             return true;
-        }
-        match rest[start + 4..].find("-->") {
-            Some(end) => rest = &rest[start + 4 + end + 3..],
-            None => return true,
-        }
+        };
+        from = end;
     }
-    !rest.trim_matches(is_space).is_empty()
+    !blank(&raw[from..])
 }
 
 /// `markdownHtmlComments`: the comments that Markdown reads as HTML, in order. One that is never
@@ -69,18 +76,15 @@ fn html_comments(body: &str) -> Vec<Range<usize>> {
     for range in html {
         from = from.max(range.start);
         while from < range.end {
-            let Some(start) = body[from..range.end].find("<!--").map(|at| from + at) else {
+            let Some((start, end)) = next_comment(body, from..range.end) else {
                 break;
             };
-            let after = &body[start + 4..];
             // `<!-->` and `<!--->` are whole comments, and empty.
-            if after.starts_with('>') || after.starts_with("->") {
+            if body[start + 4..].starts_with('>') || body[start + 4..].starts_with("->") {
                 from = start + 4;
                 continue;
             }
-            from = after
-                .find("-->")
-                .map_or(body.len(), |end| start + 4 + end + 3);
+            from = end.unwrap_or(body.len());
             comments.push(start..from);
         }
     }

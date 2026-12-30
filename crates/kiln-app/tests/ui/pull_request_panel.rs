@@ -10,6 +10,7 @@ use kiln_app::model::pull_request_panel::{
 use kiln_app::model::{
     BranchPullRequest, EnvironmentId, PanelView, PullRequestState, ThreadPullRequests, ThreadShell,
 };
+use kiln_protocol::orchestration::PullRequestKey;
 use kiln_protocol::pull_request::{PullRequestChecks, PullRequestDetail};
 use serde_json::{Value, json};
 
@@ -27,6 +28,18 @@ mod picker;
 mod progress;
 #[path = "pull_request_comments.rs"]
 mod pull_request_comments;
+
+/// A pull request on github.com that only the thread's branch has.
+fn branch_only(repository: &str, number: u64) -> BranchPullRequest {
+    BranchPullRequest {
+        key: PullRequestKey {
+            host: "github.com".into(),
+            repository: repository.into(),
+            number,
+        },
+        url: format!("https://github.com/{repository}/pull/{number}"),
+    }
+}
 
 const TAB: &str = "right-panel-pull-request";
 
@@ -305,12 +318,7 @@ fn the_tab_is_there_only_for_a_thread_with_a_pull_request(cx: &mut TestAppContex
     // Its branch's pull request is enough, though nobody linked it.
     let mut shell = panel.shell("t-relay", cx);
     shell.pull_requests = ThreadPullRequests {
-        branch: Some(BranchPullRequest {
-            number: 12,
-            host: "github.com".into(),
-            repository: "acme/app".into(),
-            url: "https://github.com/acme/app/pull/12".into(),
-        }),
+        branch: Some(branch_only("acme/app", 12)),
         ..Default::default()
     };
     panel.reads();
@@ -965,12 +973,7 @@ fn however_the_open_thread_changes_the_tab_follows_it(cx: &mut TestAppContext) {
     let number = |id: &str| 600 + ids.iter().position(|other| other == id).unwrap() as u64;
     let with_its_own = |mut shell: ThreadShell, number: u64| {
         shell.pull_requests = ThreadPullRequests {
-            branch: Some(BranchPullRequest {
-                number,
-                host: "github.com".into(),
-                repository: "acme/app".into(),
-                url: format!("https://github.com/acme/app/pull/{number}"),
-            }),
+            branch: Some(branch_only("acme/app", number)),
             ..Default::default()
         };
         shell
@@ -1093,12 +1096,7 @@ fn checks_unlike_the_details_have_the_detail_read_at_once(cx: &mut TestAppContex
     // Only the branch has it, so the server gives no news of it.
     let mut shell = panel.shell("t-sidebar", cx);
     shell.pull_requests = ThreadPullRequests {
-        branch: Some(BranchPullRequest {
-            number: 482,
-            host: "github.com".into(),
-            repository: "pingdotgg/t3code".into(),
-            url: "https://github.com/pingdotgg/t3code/pull/482".into(),
-        }),
+        branch: Some(branch_only("pingdotgg/t3code", 482)),
         ..Default::default()
     };
     panel.push(Update::ThreadUpserted(shell), cx);

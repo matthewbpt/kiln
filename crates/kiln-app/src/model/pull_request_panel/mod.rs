@@ -16,7 +16,7 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use kiln_domain::pull_request_watch::Told;
 use kiln_protocol::orchestration::{
-    PullRequestKey, PullRequestSnapshot, PullRequestState as WireState,
+    PullRequestKey, PullRequestSnapshot, PullRequestState as WireState, UNKNOWN_HOST,
 };
 use kiln_protocol::pull_request::{
     self as wire, PullRequestActivity, PullRequestChecks, PullRequestDetail, PullRequestFacts,
@@ -97,6 +97,25 @@ impl PullRequestReads {
             && self.is_open()
             && self.detail.good().is_some()
             && self.checks.good().is_none_or(|good| good.value.is_some())
+    }
+
+    /// Notes that these are asked for now, and gives each a request number.
+    fn ask(
+        &mut self,
+        methods: Vec<PullRequestMethod>,
+        requests: &mut u64,
+        now: Instant,
+    ) -> Vec<(PullRequestMethod, u64)> {
+        let mut number = |method| {
+            *requests += 1;
+            match method {
+                PullRequestMethod::Detail => self.detail.ask(*requests, now),
+                PullRequestMethod::Checks => self.checks.ask(*requests, now),
+                PullRequestMethod::Activity => self.activity.ask(*requests, now),
+            }
+            (method, *requests)
+        };
+        methods.into_iter().map(&mut number).collect()
     }
 
     /// The pull request itself, as the detail last gave it.
@@ -229,11 +248,6 @@ impl PullRequestResults {
 }
 
 impl PullRequestPanel {
-    fn next_request(requests: &mut u64) -> u64 {
-        *requests += 1;
-        *requests
-    }
-
     /// What to read now that `shown` is on screen, and when to ask again if nothing changes.
     fn due(
         &mut self,
@@ -268,24 +282,19 @@ impl PullRequestPanel {
             reads.outdated_by = outdated_by;
         }
         if at_once || outdated || reads.detail.is_due(detail_every, now) {
-            let request = Self::next_request(&mut self.requests);
-            reads.detail.ask(request, now);
-            wanted.push((PullRequestMethod::Detail, request));
+            wanted.push(PullRequestMethod::Detail);
         }
         // With the detail, and again by itself only after failing.
         if !wanted.is_empty() || (reads.is_open() && reads.activity.is_due(None, now)) {
-            let request = Self::next_request(&mut self.requests);
-            reads.activity.ask(request, now);
-            wanted.push((PullRequestMethod::Activity, request));
+            wanted.push(PullRequestMethod::Activity);
         }
         let checks_every = checks::latest(reads).map(|latest| checks::interval(latest.checks));
         if reads.polls_checks(checks_supported)
             && (at_once || reads.checks.is_due(checks_every, now))
         {
-            let request = Self::next_request(&mut self.requests);
-            reads.checks.ask(request, now);
-            wanted.push((PullRequestMethod::Checks, request));
+            wanted.push(PullRequestMethod::Checks);
         }
+        let wanted = reads.ask(wanted, &mut self.requests, now);
         reads.snapshot = shown.snapshot.clone();
         let next = [
             reads.detail.due_at(detail_every),
@@ -314,18 +323,12 @@ impl PullRequestPanel {
         now: Instant,
     ) -> Command {
         let reads = self.reads.entry(target.clone()).or_default();
-        let request = Self::next_request(&mut self.requests);
-        reads.detail.ask(request, now);
-        reads.refresh = Some(request);
-        let mut wanted = vec![(PullRequestMethod::Detail, request)];
-        let request = Self::next_request(&mut self.requests);
-        reads.activity.ask(request, now);
-        wanted.push((PullRequestMethod::Activity, request));
+        let mut wanted = vec![PullRequestMethod::Detail, PullRequestMethod::Activity];
         if reads.polls_checks(checks_supported) {
-            let request = Self::next_request(&mut self.requests);
-            reads.checks.ask(request, now);
-            wanted.push((PullRequestMethod::Checks, request));
+            wanted.push(PullRequestMethod::Checks);
         }
+        let wanted = reads.ask(wanted, &mut self.requests, now);
+        reads.refresh = reads.detail.waits_for();
         Command::ReadPullRequest {
             target: target.clone(),
             reads: wanted,
@@ -413,6 +416,11 @@ impl PullRequestPanel {
         self.told.remove(thread);
     }
 
+    /// The head commit of a pull request, as last read.
+    fn head(&self, target: &PullRequestTarget) -> Option<&str> {
+        self.reads.get(target)?.facts()?.head_sha.as_deref()
+    }
+
     fn content(&self, target: &PullRequestTarget) -> PullRequestContent {
         let Some(reads) = self.reads.get(target) else {
             return PullRequestContent::Loading;
@@ -471,20 +479,9 @@ impl PullRequestPanel {
     }
 }
 
-fn key(host: &str, repository: &str, number: u64) -> PullRequestKey {
-    PullRequestKey {
-        host: host.to_owned(),
-        repository: repository.to_owned(),
-        number,
-    }
-    .normalized()
-}
-
 fn links(thread: &ThreadShell, wanted: &PullRequestKey) -> bool {
     let links = &thread.pull_requests.links;
-    links
-        .iter()
-        .any(|link| key(&link.host, &link.repository, link.number) == *wanted)
+    links.iter().any(|link| link.key().same_as(wanted))
 }
 
 impl AppState {
@@ -506,21 +503,21 @@ impl AppState {
         let Some(project) = self.project(&thread.project_id) else {
             return Vec::new();
         };
-        let target = |host: &str, repository: &str, number: u64| PullRequestTarget {
+        let target = |key: &PullRequestKey| PullRequestTarget {
             environment_id: project.environment_id.clone(),
             reference: wire::PullRequestRef {
                 project_id: kiln_protocol::ids::ProjectId::new(thread.project_id.as_str()),
-                host: Some(host.to_owned()).filter(|host| host != "unknown"),
-                repository: repository.to_owned(),
-                number,
+                host: Some(key.host.clone()).filter(|host| host != UNKNOWN_HOST),
+                repository: key.repository.clone(),
+                number: key.number,
             },
         };
         let prs = &thread.pull_requests;
         if prs.links.is_empty() {
             let branch = prs.branch.iter().map(|branch| ThreadPullRequest {
-                target: target(&branch.host, &branch.repository, branch.number),
-                key: key(&branch.host, &branch.repository, branch.number),
-                name: format!("#{}", branch.number),
+                target: target(&branch.key),
+                key: branch.key.normalized(),
+                name: format!("#{}", branch.key.number),
                 url: branch.url.clone(),
                 title: None,
                 state: None,
@@ -531,8 +528,8 @@ impl AppState {
         let links = prs.links.iter().map(|link| {
             let same_number = prs.links.iter().filter(|other| other.number == link.number);
             ThreadPullRequest {
-                target: target(&link.host, &link.repository, link.number),
-                key: key(&link.host, &link.repository, link.number),
+                target: target(&link.key()),
+                key: link.key().normalized(),
                 name: match same_number.count() {
                     1 => format!("#{}", link.number),
                     _ => format!("{}#{}", link.repository, link.number),

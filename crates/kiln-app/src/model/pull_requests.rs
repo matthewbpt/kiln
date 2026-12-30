@@ -3,6 +3,8 @@
 //! badge's state and text, and tooltips. The wire links are read by [`crate::client`], which
 //! calls the same `kiln-protocol` helpers the server uses to pick the current link and the badge.
 
+use kiln_protocol::orchestration::PullRequestKey;
+
 /// What a pull request looks like (`PULL_REQUEST_STATE_PRESENTATION`): drafts are open pull
 /// requests marked as drafts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,14 +45,19 @@ pub struct PullRequestRef {
 /// The pull request a thread's branch has, which nobody linked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BranchPullRequest {
-    pub number: u64,
-    pub host: String,
-    /// `owner/repo`.
-    pub repository: String,
+    pub key: PullRequestKey,
     pub url: String,
 }
 
 impl PullRequestRef {
+    pub fn key(&self) -> PullRequestKey {
+        PullRequestKey {
+            host: self.host.clone(),
+            repository: self.repository.clone(),
+            number: self.number,
+        }
+    }
+
     pub fn display_state(&self) -> PullRequestState {
         self.state.unwrap_or(PullRequestState::Open)
     }
@@ -125,7 +132,7 @@ impl ThreadPullRequests {
             } else {
                 current.number.to_string()
             }),
-            (None, _, Some(branch)) => Some(branch.number.to_string()),
+            (None, _, Some(branch)) => Some(branch.key.number.to_string()),
             _ => None,
         }
     }
@@ -160,7 +167,7 @@ impl ThreadPullRequests {
                 state.label().to_lowercase()
             )),
             (Some(_), Some(current), _) => Some(current.tooltip()),
-            (None, _, Some(branch)) => Some(format!("PR #{}", branch.number)),
+            (None, _, Some(branch)) => Some(format!("PR #{}", branch.key.number)),
             _ => None,
         }
     }
@@ -237,7 +244,7 @@ impl ThreadPullRequests {
         self.branch.as_ref().map(|branch| {
             (
                 PullRequestState::Open,
-                format!("PR #{}", branch.number),
+                format!("PR #{}", branch.key.number),
                 Some(branch.url.as_str()),
             )
         })
@@ -361,9 +368,11 @@ mod tests {
         assert_eq!(prs.links[0].tooltip(), "PR #7 - Open");
         let branch = ThreadPullRequests {
             branch: Some(BranchPullRequest {
-                number: 5,
-                host: "github.com".into(),
-                repository: "acme/app".into(),
+                key: PullRequestKey {
+                    host: "github.com".into(),
+                    repository: "acme/app".into(),
+                    number: 5,
+                },
                 url: "https://github.com/acme/app/pull/5".into(),
             }),
             ..ThreadPullRequests::default()
