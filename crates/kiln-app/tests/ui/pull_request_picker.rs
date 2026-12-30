@@ -355,7 +355,7 @@ fn every_one_of_many_pull_requests_can_be_shown(cx: &mut TestAppContext) {
             .iter()
             .filter(|e| e.role() == Some(gpui::Role::Menu))
             .map(|e| e.bounds())
-            .last()
+            .next_back()
             .unwrap();
         assert!(menu.bottom() <= window.viewport_size().height);
         assert!(last.top() >= menu.bottom(), "the rest is scrolled to");
