@@ -4,14 +4,17 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use kiln_protocol::issue::{IssueComment, IssueState, IssueSummary};
-use kiln_protocol::orchestration::{PullRequestKey, PullRequestState};
+use kiln_protocol::orchestration::{Mergeability, PullRequestKey, PullRequestState};
+use kiln_protocol::pull_request::{PullRequestActivity, PullRequestFacts};
 
 use super::source::{
-    Availability, BranchPullRequest, CreatedIssue, IssueQuery, IssueRead, IssueTarget, NewIssue,
-    NewPullRequest, OpenPullRequest, PullRequestSummary, SourceControl, SourceError, WatchDetail,
+    ActivityRead, Availability, BranchPullRequest, CreatedIssue, IssueQuery, IssueRead,
+    IssueTarget, NewIssue, NewPullRequest, OpenPullRequest, PullRequestSummary, SourceControl,
+    SourceError, WatchDetail,
 };
 
 /// What a test did to the issues through the fake, in order. Nothing leaves the process.
@@ -30,6 +33,12 @@ struct State {
     summary_calls: Vec<String>,
     watch_details: HashMap<String, Result<WatchDetail, SourceError>>,
     watch_calls: Vec<String>,
+    facts: HashMap<String, Result<PullRequestFacts, SourceError>>,
+    facts_calls: Vec<String>,
+    facts_delay: Duration,
+    activities: HashMap<String, Result<ActivityRead, SourceError>>,
+    activity_calls: Vec<String>,
+    activity_delay: Duration,
     branch_calls: Vec<String>,
     open: HashMap<String, OpenPullRequest>,
     /// What creating a pull request answers: a URL, or why it failed.
@@ -91,6 +100,36 @@ impl FakeSourceControl {
     /// The `host/repository#number` of every watch read, in order.
     pub fn watch_calls(&self) -> Vec<String> {
         self.state().watch_calls.clone()
+    }
+
+    /// What reading the details and checks of `host/repository#number` answers from now on.
+    pub fn set_facts(&self, key_id: &str, answer: Result<PullRequestFacts, SourceError>) {
+        self.state().facts.insert(key_id.to_owned(), answer);
+    }
+
+    /// How long the host takes to answer a read of details and checks from now on.
+    pub fn set_facts_delay(&self, delay: Duration) {
+        self.state().facts_delay = delay;
+    }
+
+    /// The `host/repository#number` of every read of details and checks, in order.
+    pub fn facts_calls(&self) -> Vec<String> {
+        self.state().facts_calls.clone()
+    }
+
+    /// What reading the conversation of `host/repository#number` answers from now on.
+    pub fn set_activity(&self, key_id: &str, answer: Result<ActivityRead, SourceError>) {
+        self.state().activities.insert(key_id.to_owned(), answer);
+    }
+
+    /// How long the host takes to answer a read of a conversation from now on.
+    pub fn set_activity_delay(&self, delay: Duration) {
+        self.state().activity_delay = delay;
+    }
+
+    /// The `host/repository#number` of every read of a conversation, in order.
+    pub fn activity_calls(&self) -> Vec<String> {
+        self.state().activity_calls.clone()
     }
 
     /// The `host/repository#number` of every summary read, in order.
@@ -155,6 +194,39 @@ impl SourceControl for FakeSourceControl {
             .get(&id)
             .cloned()
             .unwrap_or(Err(SourceError::NotFound))
+    }
+
+    async fn pull_request_facts(
+        &self,
+        _cwd: &Path,
+        key: &PullRequestKey,
+    ) -> Result<PullRequestFacts, SourceError> {
+        let id = key.id();
+        // What the host knew when it was asked, however long it takes to say so.
+        let (answer, delay) = {
+            let mut state = self.state();
+            state.facts_calls.push(id.clone());
+            let answer = state.facts.get(&id).cloned();
+            (answer, state.facts_delay)
+        };
+        tokio::time::sleep(delay).await;
+        answer.unwrap_or(Err(SourceError::NotFound))
+    }
+
+    async fn pull_request_activity(
+        &self,
+        _cwd: &Path,
+        key: &PullRequestKey,
+    ) -> Result<ActivityRead, SourceError> {
+        let id = key.id();
+        let (answer, delay) = {
+            let mut state = self.state();
+            state.activity_calls.push(id.clone());
+            let answer = state.activities.get(&id).cloned();
+            (answer, state.activity_delay)
+        };
+        tokio::time::sleep(delay).await;
+        answer.unwrap_or(Err(SourceError::NotFound))
     }
 
     async fn branch_pull_request(
@@ -358,7 +430,61 @@ pub fn summary(number: u64, state: PullRequestState) -> PullRequestSummary {
         changed_files: Some(3),
         review_decision: None,
         checks_state: None,
-        mergeability: kiln_protocol::orchestration::Mergeability::Mergeable,
+        mergeability: Mergeability::Mergeable,
+    }
+}
+
+/// Details with sensible defaults and no checks, for tests.
+pub fn facts(number: u64, state: PullRequestState) -> PullRequestFacts {
+    let summary = summary(number, state);
+    PullRequestFacts {
+        title: summary.title,
+        body: format!("Body of PR {number}"),
+        url: summary.url,
+        author: None,
+        state,
+        is_draft: false,
+        mergeability: summary.mergeability,
+        additions: 10,
+        deletions: 2,
+        changed_files: 3,
+        head_branch: summary.head_branch,
+        head_repository_name_with_owner: Some("acme/app".into()),
+        head_sha: Some("c875dd69e1387455a0b0d1d6856a862995536bc1".into()),
+        base_branch: summary.base_branch,
+        created_at: summary.created_at,
+        updated_at: summary.updated_at,
+        merged_at: summary.merged_at,
+        merge_commit_sha: None,
+        merged_by: None,
+        closed_at: summary.closed_at,
+        reviewers: vec![],
+        labels: vec![],
+        checks: vec![],
+        viewer: Some("octo".into()),
+        base_comparison: None,
+        behind_by: None,
+        auto_merge_enabled: Some(false),
+        auto_merge_method: None,
+        merge_queue_removal: None,
+        maintainer_can_modify: Some(true),
+    }
+}
+
+/// A conversation nobody has said anything in, for tests.
+pub fn activity(state: PullRequestState) -> ActivityRead {
+    ActivityRead {
+        state,
+        activity: PullRequestActivity {
+            author: None,
+            reviewers: Some(vec![]),
+            comments: vec![],
+            comment_count: 0,
+            comments_truncated: false,
+            review_threads_truncated: Some(false),
+            review_threads: vec![],
+            commits: vec![],
+        },
     }
 }
 

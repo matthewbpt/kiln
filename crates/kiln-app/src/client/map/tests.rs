@@ -2304,6 +2304,12 @@ fn a_branchs_unlinked_pull_request_shows_as_a_plain_number() {
         Some("https://github.com/acme/app/pull/5")
     );
     assert!(mapped.pull_requests.links.is_empty());
+    // Where to read it from comes from its URL: the wire gives no host.
+    let branch = mapped.pull_requests.branch.unwrap();
+    assert_eq!(
+        (branch.key.host.as_str(), branch.key.repository.as_str()),
+        ("github.com", "acme/app")
+    );
 }
 
 // ---- tasks and subagents -----------------------------------------------------------------
@@ -2752,6 +2758,47 @@ fn a_queued_runs_message_is_left_out_of_the_conversation() {
 }
 
 #[test]
+fn a_message_removed_from_the_queue_does_not_join_the_conversation() {
+    let plain = projections().remove(0);
+    let run = |status: &str, started: bool| -> wire::ThreadProjection {
+        let mut value = serde_json::to_value(&plain).unwrap();
+        value["runs"][0]["status"] = json!(status);
+        if !started {
+            value["runs"][0]["startedAt"] = json!(null);
+        }
+        for list in ["turnItems", "visibleTurnItems"] {
+            for row in value[list].as_array_mut().unwrap() {
+                let item = if list == "turnItems" {
+                    row
+                } else {
+                    &mut row["item"]
+                };
+                if item["type"] == "user_message" {
+                    item["inputIntent"] = json!("queued_turn");
+                }
+            }
+        }
+        serde_json::from_value(value).unwrap()
+    };
+    let message = plain.runs[0].user_message_id.as_str().to_owned();
+    let has = |projection: &wire::ThreadProjection| {
+        transcript(projection)
+            .iter()
+            .any(|item| item.id.as_str() == message)
+    };
+    assert!(!has(&run("cancelled", false)));
+    assert!(has(&run("cancelled", true)), "stopped once it had started");
+    assert!(has(&run("completed", true)));
+
+    // T3 hides only the thread's own (`activeVisibleTurnItems`): one that came with a fork stays.
+    let mut inherited = run("cancelled", false);
+    for row in std::sync::Arc::make_mut(&mut inherited.visible_turn_items) {
+        row.visibility = wire::TurnItemVisibility::Inherited;
+    }
+    assert!(has(&inherited));
+}
+
+#[test]
 fn the_queue_lists_waiting_messages_in_order_with_what_can_be_done() {
     let queue = queue(&projection_with_a_queue());
     assert_eq!(queue.messages.len(), 1);
@@ -2804,6 +2851,71 @@ fn automatic_wake_ups_are_not_the_persons_queue() {
     value["runs"][5]["status"] = json!("queued");
     let projection: wire::ThreadProjection = serde_json::from_value(value).unwrap();
     assert!(queue(&projection).messages.is_empty());
+}
+
+#[test]
+fn a_wake_is_told_once_its_run_starts() {
+    use kiln_domain::pull_request_watch as watch;
+    let url = "https://github.com/o/r/pull/7";
+    let lint = watch::Check {
+        name: "lint".into(),
+        status: watch::CheckStatus::Failure,
+        url: None,
+        required: None,
+        placeholder: false,
+    };
+    let report = watch::Report {
+        changes: vec![watch::Change::ChecksFailed(vec![lint.clone()])],
+        next: serde_json::from_value(json!({
+            "startedAt": "2026-12-01T09:00:00Z", "headSha": "abc", "failedChecks": [],
+            "passed": false, "passedChecks": [], "remarksThrough": "2026-12-01T09:00:00Z",
+            "remarkIds": [], "conflicting": false, "wakes": 0,
+        }))
+        .unwrap(),
+        exhausted: false,
+    };
+    let text = watch::watch_message(7, url, "main", Some("abc"), &report).text;
+    let plain = projections().remove(0);
+    let own_run = plain.runs[0].id.clone();
+    let other_run = plain.runs[1].id.clone();
+    let told = |source: Value, run: &wire::Run, status: &str, started: bool, in_run: &str| {
+        let mut value = serde_json::to_value(&plain).unwrap();
+        value["runs"][0]["status"] = json!(status);
+        if !started {
+            value["runs"][0]["startedAt"] = json!(null);
+        }
+        let messages = value["messages"].as_array_mut().unwrap();
+        let message = messages
+            .iter_mut()
+            .find(|message| message["id"] == json!(run.user_message_id))
+            .unwrap();
+        message["text"] = json!(text);
+        message["runId"] = json!(in_run);
+        message["notification"] = source;
+        watch_told(&serde_json::from_value(value).unwrap()).of_check(7, url, Some("abc"), &lint)
+    };
+    let monitor = json!({
+        "source": {"kind": "monitor", "pullRequest": {
+            "host": "github.com", "repository": "o/r", "number": 7,
+            "watchStartedAt": "2026-12-01T09:00:00Z", "headSha": null,
+        }},
+        "outcome": "failed", "summary": "#7: checks failed",
+    });
+    let (run, own) = (&plain.runs[0], own_run.as_str());
+    let state = |status, started, in_run| told(monitor.clone(), run, status, started, in_run);
+    assert!(state("running", true, own));
+    assert!(state("completed", true, own));
+    assert!(state("cancelled", true, own), "stopped once it had started");
+    assert!(!state("queued", false, own), "still waiting");
+    assert!(!state("cancelled", false, own), "removed from the queue");
+    assert!(!state("rolled_back", true, own), "the thread was rewound");
+    // Steered into another run, which leaves its own behind.
+    assert!(state("cancelled", false, other_run.as_str()));
+
+    // Someone quoting a wake, and a monitor that isn't a pull request's.
+    assert!(!told(json!(null), run, "running", true, own));
+    let other = json!({"source": {"kind": "monitor"}, "outcome": "failed", "summary": "x"});
+    assert!(!told(other, run, "running", true, own));
 }
 
 #[test]

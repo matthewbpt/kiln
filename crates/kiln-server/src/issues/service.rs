@@ -772,7 +772,11 @@ pub struct ListResult {
 }
 
 /// The project's GitHub repository, from its checkout's remotes.
-async fn scope_of(project_id: &ProjectId, title: &str, root: &str) -> Option<ProjectScope> {
+pub(crate) async fn scope_of(
+    project_id: &ProjectId,
+    title: &str,
+    root: &str,
+) -> Option<ProjectScope> {
     if root.is_empty() {
         return None;
     }

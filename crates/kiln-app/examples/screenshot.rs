@@ -32,7 +32,8 @@
 //! message (`""` for none) and starts the thread, `--settle` seconds before the shot.
 //! `--compose TEXT` types TEXT in the composer (`@ma` and `/` open the suggestion popup); `--queue`
 //! shows the thread working with two messages queued behind it.
-//! `--diff` / `--files` / `--tasks` open the right panel on Changes / Files / Subagents;
+//! `--diff` / `--files` / `--tasks` / `--pull-request` open the right panel on Changes / Files /
+//! Subagents / Pull request;
 //! `--open-task ID` clicks a task of the selected thread (a detail pane, or a read through a link).
 //! `--open-link HREF` clicks a transcript link (`crates/x.rs:42`); `--expand-tools` opens the
 //! folded turns, tool groups and tool calls' output.
@@ -126,6 +127,7 @@ fn main() {
     let mut settle = 3u64;
     let (mut demo, mut terminal, mut diff) = (false, None::<String>, false);
     let (mut tasks, mut select_thread) = (false, None::<String>);
+    let mut pull_request = false;
     let mut open_task = None::<String>;
     let (mut palette, mut settings) = (None::<String>, false);
     let mut settings_section: Option<String> = None;
@@ -162,6 +164,7 @@ fn main() {
             "--demo" => demo = true,
             "--diff" => diff = true,
             "--tasks" => tasks = true,
+            "--pull-request" => pull_request = true,
             "--open-task" => open_task = args.next(),
             "--select-thread" => select_thread = args.next(),
             "--settings" => settings = true,
@@ -367,6 +370,9 @@ fn main() {
                             }
                             if tasks {
                                 ws.show_right_panel(kiln_app::model::PanelView::Tasks, cx);
+                            }
+                            if pull_request {
+                                ws.show_right_panel(kiln_app::model::PanelView::PullRequest, cx);
                             }
                             if diff {
                                 ws.show_right_panel(kiln_app::model::PanelView::Changes, cx);

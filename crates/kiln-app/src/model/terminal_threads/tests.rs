@@ -12,6 +12,7 @@ fn env(id: &str, drivers: Option<&[&str]>) -> Environment {
         connection: ConnectionState::Connected,
         scratch_root: Some("/scratch".into()),
         pull_request_watch: false,
+        pull_request_checks: false,
         telegram: false,
         scheduled_tasks: Default::default(),
         terminal_threads: drivers.map(|drivers| Support {

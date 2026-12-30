@@ -574,6 +574,8 @@ pub enum PanelView {
     Files,
     /// The tasks and subagents the selected thread started.
     Tasks,
+    /// What is left to fix on the selected thread's pull request.
+    PullRequest,
 }
 
 /// The right panel: whether it is open, and the view it was last on (kept while it is closed, so
@@ -598,6 +600,11 @@ impl RightPanel {
     /// The tasks list is on screen.
     pub fn shows_tasks(&self) -> bool {
         self.open && self.view == PanelView::Tasks
+    }
+
+    /// The pull request is on screen.
+    pub fn shows_pull_request(&self) -> bool {
+        self.open && self.view == PanelView::PullRequest
     }
 }
 
@@ -950,9 +957,15 @@ impl AppState {
         &mut self.files
     }
 
-    /// The right panel: open or not, and which view it is on.
+    /// The right panel as the selected thread has it: open or not, and which view it is on. With no
+    /// thread selected, or one without a pull request, the changes stand in for the Pull request
+    /// view, which stays chosen for the next thread that has one.
     pub fn right_panel(&self) -> RightPanel {
-        self.files.panel()
+        let mut panel = self.files.panel();
+        if panel.view == PanelView::PullRequest && !self.has_pull_request_tab(self.selected()) {
+            panel.view = PanelView::Changes;
+        }
+        panel
     }
 
     /// Opens the right panel on `view` (the Files view lists the selected thread's folder).

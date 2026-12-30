@@ -85,6 +85,20 @@ fn ids_are_kept_or_slugged_with_a_digest() {
     assert_eq!(slugged.len(), "a-b-c-".len() + 16);
     assert_ne!(context_id("a b/c"), context_id("a b/d"));
     assert!(ID_PATTERN.is_match(&context_id("")));
+    // T3 cuts the slug last, so a dash can end it (its `toComposerContextId` gave these).
+    for (producer, id) in [
+        (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bcdef",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa--e084cccffe29ee2c",
+        ),
+        (
+            "review-comment_pull-request-finding:PRRT_kwDOABCDEFabcd:x",
+            "review-comment_pull-request-finding-PRRT_kwDOABC-6258f9dcd51c3d07",
+        ),
+        ("//", "ctx-a2d266e386fa7992"),
+    ] {
+        assert_eq!(context_id(producer), id);
+    }
 }
 
 #[test]

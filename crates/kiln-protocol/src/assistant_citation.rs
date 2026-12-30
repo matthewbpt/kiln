@@ -62,11 +62,11 @@ pub fn comment_too_long(comment: &str) -> bool {
 }
 
 /// JavaScript's `\s`, which `trim` uses too.
-fn is_space(c: char) -> bool {
+pub(crate) fn is_space(c: char) -> bool {
     (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 
-fn collapse_spaces(text: &str) -> String {
+pub(crate) fn collapse_spaces(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_space = false;
     for c in text.chars() {
@@ -85,7 +85,7 @@ fn normalized_units(text: &str) -> Vec<u16> {
 }
 
 /// Whether `offset` falls between the halves of a surrogate pair.
-fn splits_pair(units: &[u16], offset: usize) -> bool {
+pub(crate) fn splits_pair(units: &[u16], offset: usize) -> bool {
     offset > 0
         && matches!(units.get(offset - 1), Some(0xd800..=0xdbff))
         && matches!(units.get(offset), Some(0xdc00..=0xdfff))

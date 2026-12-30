@@ -13,7 +13,9 @@ use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::manage::{ProjectMenu, ThreadMenu, project_group_menu, thread_menu};
+use super::manage::{
+    ProjectMenu, ThreadMenu, accessible_menu_button, project_group_menu, thread_menu,
+};
 use super::window_frame::claim_press;
 use super::{NewThread, NewThreadInCurrentProject, Workspace};
 use crate::model::{
@@ -1204,7 +1206,7 @@ fn row_controls(
     }
     controls.when_some(menu, |d, info| {
         d.child(
-            button("menu-button")
+            accessible_menu_button(button("menu-button"))
                 .icon(IconName::Ellipsis)
                 .accessibility_label(format!("Thread actions for {title}"))
                 .tooltip("Thread actions")

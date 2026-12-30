@@ -419,6 +419,8 @@ impl Workspace {
             let toggle = key.clone();
             let what = match excerpt {
                 Excerpt::Terminal(_) => "captured output",
+                Excerpt::Review(comment) if comment.pull_request.is_some() => "pull request",
+                Excerpt::Review(comment) if comment.diff.trim().is_empty() => "comment",
                 Excerpt::Review(_) => "comment and captured lines",
             };
             div()

@@ -3,13 +3,14 @@
 //! [`evaluate`] compares one read of the pull request with where the watch left off
 //! ([`PullRequestWatch`]) and returns the news and where the watch is now. The messages turn news
 //! into the text that wakes the agent. Pure: the reactor in `kiln-server` reads the host and
-//! dispatches what these decide.
+//! dispatches what these decide. [`Told`] finds the items a wake named.
 //!
 //! The wake texts are T3's, word for word, "T3 Code" and tool names included: agents and the
 //! T3 clients read them.
 
 mod message;
 mod tasks;
+mod told;
 
 use std::collections::HashSet;
 
@@ -21,6 +22,7 @@ pub use message::{
     watch_message,
 };
 pub use tasks::{WATCH_TASK_PREFIX, with_watch_tasks};
+pub use told::Told;
 
 /// Bounds consecutive comment-only wakes to stop bot reply loops; check, conflict, or push news
 /// resets it (`PULL_REQUEST_WATCH_WAKE_LIMIT`).

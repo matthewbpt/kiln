@@ -15,6 +15,7 @@ pub(super) const KIND: &str = "review-comment";
 const TEXT_MAX_UTF16: usize = 16_000;
 const DIFF_MAX_UTF16: usize = 32_000;
 const SHORT_STRING_MAX_UTF16: usize = 2_048;
+const FENCE_LANGUAGE_MAX_UTF16: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineChange {
@@ -111,8 +112,12 @@ fn format_range(lines: &[ExcerptLine]) -> String {
 static DIFF_RANGE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([+-]?)([0-9]+)(?: to ([+-]?)([0-9]+))?$").unwrap());
 
-/// "app.ts L3 to L4", or "app.ts L3 (before)" for removed lines.
-fn chip_label(file_path: &str, range_label: &str) -> String {
+static PULL_REQUEST_SECTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^pull-request:([0-9]+)$").unwrap());
+
+/// "app.ts L3 to L4", or "app.ts L3 (before)" for removed lines. A comment from a pull request
+/// starts with its number: "#42 app.ts L3" (`reviewCommentContextLabel`).
+pub(super) fn chip_label(section_id: &str, file_path: &str, range_label: &str) -> String {
     let file = file_path.rsplit(['/', '\\']).next().unwrap_or(file_path);
     let range = DIFF_RANGE
         .captures(range_label)
@@ -128,7 +133,29 @@ fn chip_label(file_path: &str, range_label: &str) -> String {
                 format!("L{}{end}{before}", &c[2])
             },
         );
-    sanitize_label(&format!("{file} {range}"), KIND)
+    let pull_request = PULL_REQUEST_SECTION
+        .captures(section_id)
+        .map(|c| format!("#{} ", &c[1]))
+        .unwrap_or_default();
+    sanitize_label(&format!("{pull_request}{file} {range}"), KIND)
+}
+
+/// The language a file is quoted in, by its name (`inferReviewCommentFenceLanguage`).
+pub(super) fn fence_language(path: &str) -> String {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_lowercase();
+    let language = match name.rsplit_once('.') {
+        Some((_, extension)) if !extension.is_empty() => extension,
+        _ => "text",
+    };
+    // T3 has no such check, and a server refuses the whole message for a longer one.
+    if utf16_len(language) > FENCE_LANGUAGE_MAX_UTF16 {
+        return "text".to_owned();
+    }
+    language.to_owned()
 }
 
 /// A person's comment on lines of a diff, with the lines as they were.
@@ -152,7 +179,7 @@ pub struct ReviewComment {
     pub diff: String,
     /// `None` reads as "diff"; T3 quotes files with their language here.
     pub fence_language: Option<String>,
-    /// The pull request T3 attached, kept as sent.
+    /// The pull request it stands for, when it is one rather than a comment.
     pub pull_request: Option<Value>,
 }
 
@@ -174,7 +201,7 @@ impl ReviewComment {
         Some(
             Self {
                 context_id: kind_scoped_id(KIND, producer_id),
-                label: chip_label(file_path, &range_label),
+                label: chip_label(section.0, file_path, &range_label),
                 section_id: section.0.to_owned(),
                 section_title: section.1.to_owned(),
                 file_path: file_path.to_owned(),
@@ -275,7 +302,8 @@ pub(super) fn valid_fields(record: &Map<String, Value>) -> bool {
         && field("rangeLabel", SHORT_STRING_MAX_UTF16)
         && field("text", TEXT_MAX_UTF16)
         && field("diff", DIFF_MAX_UTF16)
-        && (!record.contains_key("fenceLanguage") || field("fenceLanguage", 64))
+        && (!record.contains_key("fenceLanguage")
+            || field("fenceLanguage", FENCE_LANGUAGE_MAX_UTF16))
         && record.get("pullRequest").is_none_or(pull_request)
 }
 

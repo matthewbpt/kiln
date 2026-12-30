@@ -16,6 +16,7 @@ fn env(id: &str, label: &str, kind: EnvironmentKind, scratch: Option<&str>) -> E
         connection: ConnectionState::Connected,
         scratch_root: scratch.map(str::to_owned),
         pull_request_watch: false,
+        pull_request_checks: false,
         telegram: false,
         terminal_threads: None,
         scheduled_tasks: Default::default(),

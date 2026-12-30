@@ -255,3 +255,20 @@ fn the_provider_reads_the_file_range_comment_and_diff() {
     let projected = project_for_provider(link, Some(&message_context(vec![file])));
     assert!(projected.contains("section: Changes\n</context>"));
 }
+
+#[test]
+fn a_chip_from_a_pull_request_starts_with_its_number() {
+    let on = |section: &str| {
+        ReviewComment::on_lines("abc", (section, ""), "src/app.ts", &lines(), 1..=1, "")
+            .unwrap()
+            .label
+    };
+    assert_eq!(on("pull-request:42"), "#42 app.ts L2 (before)");
+    assert_eq!(on("pull-request:x"), "app.ts L2 (before)");
+}
+
+#[test]
+fn a_file_extension_too_long_for_the_contract_is_no_language() {
+    assert_eq!(fence_language(&format!("a.{}", "x".repeat(64))).len(), 64);
+    assert_eq!(fence_language(&format!("a.{}", "x".repeat(65))), "text");
+}

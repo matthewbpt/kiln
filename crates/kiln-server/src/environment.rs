@@ -93,6 +93,9 @@ pub fn descriptor(
                 kiln_protocol::telegram::CAPABILITY,
                 // PRW1: pull request watches wake the agent.
                 "threadPullRequestWatch",
+                // `pullRequests.checks`. Not `pullRequests`: T3 mobile offers its pull request
+                // browser with that, which this server does not serve.
+                "pullRequestChecks",
                 // Kiln-only (LINK2): delegated tasks in a worktree of their own.
                 kiln_mcp::forward::KILN_REMOTE_WORKTREE_TASKS,
             ]

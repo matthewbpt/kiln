@@ -91,6 +91,7 @@ fn snapshot(threads: Vec<ThreadShell>) -> Snapshot {
             connection: ConnectionState::Connected,
             scratch_root: None,
             pull_request_watch: false,
+            pull_request_checks: false,
             telegram: false,
             terminal_threads: None,
             scheduled_tasks: Default::default(),
@@ -223,7 +224,7 @@ type Threads = fn() -> Vec<ThreadShell>;
 #[test]
 fn every_route_to_a_thread_applies_the_same_rules() {
     // The route, where it lands, and whether the user caused it.
-    let routes: [(&str, Route, &str, bool); 12] = [
+    let routes: [(&str, Route, &str, bool); 13] = [
         (
             "select",
             |s, now| s.select(&tid("below"), now),
@@ -262,6 +263,33 @@ fn every_route_to_a_thread_applies_the_same_rules() {
             |s, now| {
                 archived_open(s);
                 s.confirmed(&ConfirmedAction::DeleteThread(tid("open")), now)
+            },
+            "below",
+            true,
+        ),
+        (
+            "delete the open thread from the archived browser",
+            |s, now| {
+                archived_open(s);
+                s.load_archived();
+                s.apply(Update::ArchivedLoaded {
+                    environment_id: environment(),
+                    result: Ok(ArchivedSnapshot {
+                        projects: vec![project("app")],
+                        threads: vec![s.selected_thread().unwrap().clone()],
+                    }),
+                });
+                let prompt = s.archived_deletion_prompt(&tid("open")).unwrap();
+                let outcome = s.confirmed(&prompt.action, now);
+                assert!(s.archived_list().groups.is_empty());
+                assert_eq!(
+                    outcome.commands,
+                    [Command::DeleteThread {
+                        thread_id: tid("open")
+                    }]
+                );
+                assert!(s.thread(&tid("open")).is_none());
+                outcome
             },
             "below",
             true,
@@ -554,4 +582,57 @@ fn a_snapshot_leaves_an_open_draft_up() {
     assert_eq!(outcome, SelectionOutcome::default());
     assert_eq!(s.draft(), "half a thought");
     assert_eq!(s.selected(), None);
+}
+
+#[test]
+fn confirming_an_unpin_reports_an_unseen_completion_without_reopening_the_thread() {
+    let now = Utc::now();
+    let mut s = world(threads(), now);
+    let mut shell = neighbour("open", "app", 2);
+    shell.activity.pinned_at = Some(now);
+    s.apply(Update::ThreadUpserted(shell));
+
+    let outcome = s.confirmed(&ConfirmedAction::UnpinThread(tid("open")), now);
+
+    assert!(matches!(
+        outcome.commands.as_slice(),
+        [Command::SetThreadPinned { pinned: false, .. }]
+    ));
+    assert!(!outcome.composer_retargeted);
+    assert!(
+        matches!(outcome.follow_ups.as_slice(), [Command::VisitThread { thread_id, opened: false, .. }] if *thread_id == tid("open"))
+    );
+    assert_eq!(s.pending_visit(now), None);
+}
+
+#[test]
+fn managing_another_thread_or_project_reports_the_open_threads_unseen_completion() {
+    let routes: [(&str, Route); 4] = [
+        ("archive thread", |s, now| {
+            s.archive_thread(&tid("below"), now)
+        }),
+        ("delete thread", |s, now| {
+            s.confirmed(&ConfirmedAction::DeleteThread(tid("below")), now)
+        }),
+        ("archive project", |s, now| {
+            s.set_project_archived(&pid("docs"), true, now)
+        }),
+        ("delete project", |s, now| {
+            s.confirmed(&ConfirmedAction::DeleteProject(pid("docs")), now)
+        }),
+    ];
+    for (route, go) in routes {
+        let now = Utc::now();
+        let mut s = world(threads(), now);
+        s.apply(Update::ThreadUpserted(neighbour("open", "app", 2)));
+
+        let outcome = go(&mut s, now);
+
+        assert_eq!(s.selected(), Some(&tid("open")), "{route}");
+        assert!(!outcome.composer_retargeted, "{route}");
+        assert!(
+            matches!(outcome.follow_ups.as_slice(), [Command::VisitThread { thread_id, opened: false, .. }] if *thread_id == tid("open")),
+            "{route}"
+        );
+    }
 }

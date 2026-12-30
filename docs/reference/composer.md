@@ -94,6 +94,9 @@ automatic wake-ups (messages with `delegatedCompletion` / `notification`). Each 
 | send now | `queued-run.start {runId}` | nothing is running (a failure or stop holds the queue: `queueHeld`) |
 | remove | `queued-run.cancel {runId}` | always |
 
+A message removed from the queue (its run `cancelled` without having started) leaves the timeline too, but only among the
+thread's own items: T3 hides a held run's rows only when their `visibility` is `local`, and Kiln does the same.
+
 Steering is also refused by T3 once Stop was requested or while compacting (`threadCanSteer`); we only look at the provider's capabilities. T3's `restart` delivery is not offered. Send-now and steer are two buttons here, one "Send now" in T3. More than three rows fold behind *Show N more*. Deferred: reordering (`queued-run.reorder`), `queue.resume`, keyboard
 shortcuts for steer-next / edit-latest, editing a queued message's attachments.
 

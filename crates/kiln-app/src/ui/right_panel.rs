@@ -1,4 +1,5 @@
-//! The right panel: the selected thread's changes, its project's files and its tasks, one view at a time,
+//! The right panel: the selected thread's changes, its project's files, its tasks and its pull
+//! request, one view at a time,
 //! switched by tabs at the top. Resizable by its left edge, closable; it remembers the view it
 //! was last on (as T3 does for its right panel, which has Diff and Files tabs).
 
@@ -104,12 +105,17 @@ impl Workspace {
             PanelView::Changes => self.render_changes_view(cx),
             PanelView::Files => self.render_files_view(&tokens, cx),
             PanelView::Tasks => self.render_tasks_view(tasks, &tokens, cx),
+            PanelView::PullRequest => self.render_pull_request_view(cx),
         };
         let tasks_label = if working > 0 {
             format!("Subagents · {working}")
         } else {
             "Subagents".to_owned()
         };
+        let pull_request_label = self
+            .state
+            .selected_pull_request()
+            .map(|shown| self.state.pull_request_tab_label(&shown.target));
         let tab = |view: PanelView, id: &'static str, label: String| {
             let active = panel.view == view;
             div()
@@ -202,14 +208,31 @@ impl Workspace {
                                 })
                                 .child(claim_press(tabs(
                                     [
-                                        tab(
+                                        Some(tab(
                                             PanelView::Changes,
                                             "right-panel-changes",
                                             "Changes".into(),
-                                        ),
-                                        tab(PanelView::Files, "right-panel-files", "Files".into()),
-                                        tab(PanelView::Tasks, "right-panel-tasks", tasks_label),
-                                    ],
+                                        )),
+                                        Some(tab(
+                                            PanelView::Files,
+                                            "right-panel-files",
+                                            "Files".into(),
+                                        )),
+                                        Some(tab(
+                                            PanelView::Tasks,
+                                            "right-panel-tasks",
+                                            tasks_label,
+                                        )),
+                                        pull_request_label.map(|label| {
+                                            tab(
+                                                PanelView::PullRequest,
+                                                "right-panel-pull-request",
+                                                label,
+                                            )
+                                        }),
+                                    ]
+                                    .into_iter()
+                                    .flatten(),
                                     &tokens,
                                 )))
                                 .child(div().flex_1().min_w_0())
@@ -231,10 +254,13 @@ impl Workspace {
 }
 
 /// The segmented control holding the panel's view tabs.
-fn tabs(views: impl IntoIterator<Item = impl IntoElement>, tokens: &Tokens) -> Div {
+/// It scrolls sideways in a panel too narrow for all of them, which keeps the close button in view.
+fn tabs(views: impl IntoIterator<Item = impl IntoElement>, tokens: &Tokens) -> Stateful<Div> {
     div()
+        .id("right-panel-tabs")
         .flex()
-        .flex_none()
+        .min_w_0()
+        .overflow_x_scroll()
         .gap_0p5()
         .p_0p5()
         .rounded_md()

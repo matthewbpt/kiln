@@ -6,6 +6,9 @@
 
 use std::ops::Range;
 
+use kiln_protocol::composer_context::Excerpt;
+
+use super::composer_context::DraftQuotes;
 use super::composer_menu::{
     self as rules, BuiltInCommand, MenuItem, Trigger, TriggerKind, detect_trigger,
 };
@@ -105,12 +108,15 @@ impl AppState {
             if self.drafts.get(&thread_id).map(String::as_str) == Some(editing.original.as_str()) {
                 self.drafts
                     .insert(thread_id.clone(), editing.stashed.clone());
+                self.draft_quotes
+                    .insert(thread_id.clone(), editing.stashed_quotes);
                 if self.selected() == Some(&thread_id) {
                     self.composer_reset = Some(editing.stashed);
                 }
                 self.prune_excerpts(&thread_id);
             }
         }
+        self.pull_request_panel.queue_changed(&thread_id, &queue);
         self.queues.insert(thread_id, queue);
     }
 
@@ -148,6 +154,8 @@ impl AppState {
         reason: String,
     ) -> bool {
         self.send_refusals.insert(thread_id.clone(), reason);
+        self.pull_request_panel
+            .message_refused(thread_id, message_id);
         let editing = self.editing_queued.get_mut(thread_id);
         let draft = match editing {
             // The draft waits for the edit to end.
@@ -223,10 +231,19 @@ impl AppState {
         let thread_id = self.selected().cloned()?;
         let queued = self.queues.get(&thread_id)?.message(run_id)?;
         let (text, original_context) = (queued.text.clone(), queued.context.clone());
+        let quotes = DraftQuotes {
+            excerpts: Excerpt::in_context(original_context.as_ref()),
+            origins: self
+                .pull_request_panel
+                .origins_of(&thread_id, &queued.message_id),
+        };
         // Editing a second message keeps the first's stashed draft, not the first's text.
-        let stashed = match self.editing_queued.remove(&thread_id) {
-            Some(previous) => previous.stashed,
-            None => self.draft().to_owned(),
+        let (stashed, stashed_quotes) = match self.editing_queued.remove(&thread_id) {
+            Some(previous) => (previous.stashed, previous.stashed_quotes),
+            None => (
+                self.draft().to_owned(),
+                self.draft_quotes.remove(&thread_id).unwrap_or_default(),
+            ),
         };
         self.editing_queued.insert(
             thread_id.clone(),
@@ -234,11 +251,12 @@ impl AppState {
                 run_id: run_id.to_owned(),
                 original: text.clone(),
                 stashed,
-                original_context: original_context.clone(),
+                stashed_quotes,
+                original_context,
             },
         );
-        // Its quoted output goes back in the draft's pool before the text, which links to it.
-        self.restore_excerpts(&thread_id, original_context.as_ref());
+        // Before the text, which links to them.
+        self.draft_quotes.insert(thread_id, quotes);
         self.set_draft(text.clone());
         self.menu = None;
         Some(text)
@@ -249,6 +267,7 @@ impl AppState {
     pub fn cancel_edit_queued(&mut self) -> Option<String> {
         let thread_id = self.selected().cloned()?;
         let editing = self.editing_queued.remove(&thread_id)?;
+        self.draft_quotes.insert(thread_id, editing.stashed_quotes);
         self.set_draft(editing.stashed.clone());
         self.menu = None;
         Some(editing.stashed)
