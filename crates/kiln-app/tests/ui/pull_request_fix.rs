@@ -26,7 +26,7 @@ impl Panel {
         )
     }
 
-    fn press(&self, name: &'static str, cx: &mut TestAppContext) {
+    fn press_named(&self, name: &'static str, cx: &mut TestAppContext) {
         step_in(cx, self.window, &|window, cx| click_label(window, name, cx));
         self.settle(cx);
     }
@@ -122,7 +122,7 @@ fn fixing_a_check_writes_a_request_with_the_pull_request_attached(cx: &mut TestA
         assert_eq!(fix.role(), Some(gpui::Role::Button));
         assert_ne!(fix.disabled(), Some(true));
     });
-    panel.press(LINUX, cx);
+    panel.press_named(LINUX, cx);
 
     let message = panel.message(cx);
     assert!(
@@ -180,7 +180,7 @@ fn fixing_a_check_writes_a_request_with_the_pull_request_attached(cx: &mut TestA
     // The sent message still shows what was attached.
     cx.simulate_window_resize(panel.window.into(), size(px(1200.), px(1600.)));
     panel.settle(cx);
-    panel.press("#482, show pull request", cx);
+    panel.press_named("#482, show pull request", cx);
     assert!(
         panel
             .names(cx)
@@ -193,18 +193,18 @@ fn fixing_a_check_writes_a_request_with_the_pull_request_attached(cx: &mut TestA
 fn fixes_add_up_to_one_message_beside_what_was_written(cx: &mut TestAppContext) {
     let panel = Panel::failing(cx);
     panel.type_in_composer("Keep it small.", cx);
-    panel.press(LINUX, cx);
+    panel.press_named(LINUX, cx);
     let once = panel.message(cx);
     assert!(once.starts_with("Keep it small.\n\nFix the failing check"));
-    panel.press(LINUX, cx);
+    panel.press_named(LINUX, cx);
     assert_eq!(panel.message(cx), once, "pressing twice changes nothing");
 
-    panel.press(MACOS, cx);
+    panel.press_named(MACOS, cx);
     let both = panel.message(cx);
     assert_eq!(count(&both, "Fix the failing check"), 2);
     assert_eq!(count(&both, CHIP), 1, "{both}");
     assert!(both.contains("\n> Linux ") && both.ends_with("\n> macOS"));
-    panel.press(LINUX, cx);
+    panel.press_named(LINUX, cx);
     assert_eq!(panel.message(cx), both);
     assert_eq!(panel.attached(cx).len(), 1);
     // The caret is after the request, ready to add to it.
@@ -217,7 +217,7 @@ fn fixes_add_up_to_one_message_beside_what_was_written(cx: &mut TestAppContext) 
 #[gpui_kit::test]
 fn the_attachment_can_be_read_and_removed(cx: &mut TestAppContext) {
     let panel = Panel::failing(cx);
-    panel.press(LINUX, cx);
+    panel.press_named(LINUX, cx);
     // Beside the chip, Alt-Enter opens it; Backspace takes it out.
     for key in ["left", "alt-enter"] {
         panel.key(key, cx);
@@ -247,7 +247,7 @@ fn a_fix_sent_while_the_agent_works_steers_or_queues_like_any_message(cx: &mut T
     let modes: Vec<SendMode> = [(LINUX, "enter"), (MACOS, "secondary-enter")]
         .into_iter()
         .flat_map(|(fix, send)| {
-            panel.press(fix, cx);
+            panel.press_named(fix, cx);
             panel.key(send, cx);
             panel.sent()
         })
@@ -269,7 +269,7 @@ fn a_fix_sent_while_the_agent_works_steers_or_queues_like_any_message(cx: &mut T
 #[gpui_kit::test]
 fn a_queued_message_keeps_its_attachment_when_edited(cx: &mut TestAppContext) {
     let panel = Panel::failing(cx);
-    panel.press(LINUX, cx);
+    panel.press_named(LINUX, cx);
     panel.key("enter", cx);
     let sent = panel.sent();
     let [
@@ -301,7 +301,7 @@ fn a_queued_message_keeps_its_attachment_when_edited(cx: &mut TestAppContext) {
     );
     panel.click("queued-edit-r1", cx);
     // Another fix goes to the message being edited.
-    panel.press(MACOS, cx);
+    panel.press_named(MACOS, cx);
     panel.key("enter", cx);
     let sent = panel.sent();
     let [
@@ -330,13 +330,13 @@ fn a_question_holds_fixes_back_and_the_tab_says_why(cx: &mut TestAppContext) {
         step_in(cx, panel.window, &|window, _| {
             assert_eq!(window.find_by_label(name).disabled(), Some(true), "{name}");
         });
-        panel.press(name, cx);
+        panel.press_named(name, cx);
     }
     assert!(!panel.message(cx).contains("Fix the failing"));
 
     panel.question(QuestionState::Answered, cx);
     assert!(!panel.has(why, cx));
-    panel.press(LINUX, cx);
+    panel.press_named(LINUX, cx);
     assert!(panel.message(cx).contains("Fix the failing"));
 }
 
