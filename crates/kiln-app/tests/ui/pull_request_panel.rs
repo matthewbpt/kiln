@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 
 use super::*;
 
+#[path = "pull_request_fix.rs"]
+mod fix;
+
 const TAB: &str = "right-panel-pull-request";
 
 /// A check as T3's contract writes it.

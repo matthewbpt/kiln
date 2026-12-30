@@ -4,6 +4,7 @@
 //! is read while the tab is off screen.
 
 mod checks;
+mod fix;
 mod reads;
 
 use std::collections::HashMap;
@@ -15,6 +16,7 @@ use kiln_protocol::orchestration::PullRequestSnapshot;
 use kiln_protocol::pull_request::{self as wire, PullRequestChecks, PullRequestDetail};
 
 pub use checks::{CheckOutcome, CheckSummary, FailingCheck, is_https};
+pub use fix::FixAvailability;
 pub use reads::ReadFailure;
 use reads::Slot;
 

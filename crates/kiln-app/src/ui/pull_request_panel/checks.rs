@@ -15,7 +15,7 @@ impl Workspace {
         &self,
         results: &PullRequestResults,
         tokens: &Tokens,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         results
             .checks
@@ -23,6 +23,15 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(ix, check)| {
+                let fix = self.fix_button(
+                    ("pull-request-check-fix", ix),
+                    format!("check {}", check.name),
+                    {
+                        let (results, check) = (results.clone(), check.clone());
+                        move || results.fix_check(&check)
+                    },
+                    cx,
+                );
                 item_row(
                     Item {
                         id: format!("pull-request-check-{ix}").into(),
@@ -30,7 +39,7 @@ impl Workspace {
                         title: check.name.clone(),
                         status: check.outcome.label(),
                         description: check.description.clone(),
-                        actions: open_button(ix, check).into_iter().collect(),
+                        actions: open_button(ix, check).into_iter().chain(fix).collect(),
                     },
                     tokens,
                 )

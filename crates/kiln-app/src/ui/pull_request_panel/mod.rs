@@ -1,8 +1,9 @@
 //! The Pull request tab of the right panel: what is left to fix on the selected thread's pull
 //! request, with links to GitHub. Each kind of item has a file of its own ([`checks`]); they
-//! share [`item_row`].
+//! share [`item_row`] and the button that asks for a fix ([`fix`]).
 
 mod checks;
+mod fix;
 
 use std::time::Instant;
 
@@ -257,6 +258,7 @@ impl Workspace {
             message("pull-request-nothing", Role::Status, text.to_owned())
                 .text_color(tokens.muted_foreground)
         }))
+        .children(self.fix_held_back(results, tokens))
         .children(self.render_failing_checks(results, tokens, cx))
         .children(checks::notes(&results.checks, tokens))
         .into_any_element()
