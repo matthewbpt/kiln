@@ -250,6 +250,31 @@ Both take a `PullRequestRef` `{projectId, host?, repository, number}` and need `
 - The environment advertises `pullRequestChecks`, and not `pullRequests`: T3 mobile offers its pull
   request browser with that.
 
+### 6.2 `activity`
+
+`pullRequests.activity` takes the same reference and scope and answers `PullRequestActivity`:
+`comments` (the conversation, submitted reviews and every review-thread comment, oldest first, by
+`kind`), `reviewThreads`, `commits`, `author`, `reviewers`. Routing, errors, `invalidate` and sharing
+are those of `detail`; it is a read and a cache entry of its own, kept 60 seconds, or 10 minutes once
+merged. In T3, and so here:
+
+- Remarks GitHub marks as hidden are left out, and a thread with none left goes with them. So are
+  reviews that were not submitted, and `COMMENTED` reviews with no text (they only hold line comments).
+- A thread's `line` is null when the diff no longer has it. An outdated thread can still have one.
+- A dismissed review with no visible text has the dismissal's reason as its body.
+- `commentsTruncated` is true when any comment, review, thread or thread comment was left unread;
+  `reviewThreadsTruncated` only when threads were. A thread's `commentCount` counts the unread too.
+
+Here (`gh_activity.rs`):
+
+- One GraphQL query, where T3 pages through several up to 1,000 of each. It reads the newest 100
+  comments, reviews, threads and commits, so the latest verdicts are among them, and the oldest 100
+  comments of each thread (T3 sends 10 and a cursor).
+- `nextCommentsCursor` is never sent, since `pullRequests.threadComments` isn't served. A thread
+  with more has a `commentCount` above the length of `comments`.
+- Reactions and the line counts of commits are not read, and those optional fields are left out.
+- A failed read fails the call. T3 answers with the conversation alone when only the threads fail.
+
 ## 7. Web UI
 
 - **Sidebar row** (`ThreadStatusIndicators.tsx`, `pullRequestIcons.tsx`): a badge from the thread's
@@ -275,7 +300,8 @@ Done: types, all link/unlink/sync/watch commands and their events, projection of
 rate-limit pause, branch → PR discovery, a shell `gh pr create` linked as `created`,
 settle-on-merge/close and keep-PR rules (with per-project overrides read from `settings.json`),
 the seven link/watch MCP tools plus PR counts on thread list/read, `pullRequests.invalidate |
-reportState | linkedThreads | preview | detail | checks`, sidebar badge and thread header chip that open the PR, and a
+reportState | linkedThreads | preview | detail | checks | activity`, sidebar badge and thread header
+chip that open the PR, and a
 thread-menu *Pull requests* submenu (open, unlink, watch). PRW1 added the watch reactor (§5.1):
 the pure rules and wake texts, `thread.pull-request-watch.sync`, the `gh` GraphQL read, the stop-race
 guard, watch tasks in pending background work, the `threadPullRequestWatch` capability, and in the
@@ -315,7 +341,7 @@ Deferred:
 - Workflow runs with no check yet: T3 asks the Actions REST API for those awaiting approval or not
   finished and adds a check for each, with `workflowApprovalsRequired`. `detail` and `checks` leave
   that field out.
-- `pullRequests.activity|threadComments|diff|…` (the rest of the detail panel), `pull_request_read|list|create|update|
+- `pullRequests.threadComments|diff|…` (the rest of the detail panel), `pull_request_read|list|create|update|
   respond|review|merge`, review guides, `ci_logs`, `ci_rerun`, the legacy
   `thread.metadata.update {linkedPullRequest}`.
 - App: a link-by-URL dialog, the PR list a stack or multi-PR badge opens in T3 (here a tooltip
