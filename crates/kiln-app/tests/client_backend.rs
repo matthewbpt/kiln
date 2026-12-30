@@ -254,6 +254,81 @@ async fn paired_backend(scopes: Option<Vec<AuthScope>>) -> PairedBackend {
     }
 }
 
+/// A read of a pull request goes to the server that owns the thread, each method is answered
+/// under its own number, and the server's refusal arrives in words.
+#[tokio::test]
+async fn a_pull_request_is_read_through_the_server_that_owns_it() {
+    use kiln_app::model::pull_request_panel::{
+        PullRequestAnswer, PullRequestMethod, PullRequestTarget, ReadFailure,
+    };
+    let paired = paired_backend(None).await;
+    let rx = paired.backend.subscribe();
+    let environment = next(&rx, |update| match update {
+        Update::Snapshot(snapshot) => snapshot
+            .environments
+            .iter()
+            .find(|e| e.connection == ConnectionState::Connected)
+            .cloned(),
+        Update::EnvironmentUpserted(e) if e.connection == ConnectionState::Connected => {
+            Some(e.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert!(environment.pull_request_checks, "Kiln's server says so");
+
+    let read = |environment_id: &str| {
+        // A host this server can't read, so nothing leaves this machine.
+        let reference = serde_json::json!({
+            "projectId": "none", "host": "git.example.com", "repository": "acme/app", "number": 7,
+        });
+        paired.backend.execute(Command::ReadPullRequest {
+            target: PullRequestTarget {
+                environment_id: EnvironmentId::new(environment_id),
+                reference: serde_json::from_value(reference).unwrap(),
+            },
+            reads: vec![
+                (PullRequestMethod::Detail, 41),
+                (PullRequestMethod::Checks, 42),
+            ],
+            invalidate: true,
+        });
+    };
+    for (environment_id, failure) in [
+        (
+            paired.environment_id.as_str(),
+            ReadFailure::Other("The server can't read pull requests from this host yet.".into()),
+        ),
+        ("elsewhere", ReadFailure::NotConnected),
+    ] {
+        read(environment_id);
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            answers.push(
+                next(&rx, |update| match update {
+                    Update::PullRequestRead {
+                        target,
+                        request,
+                        answer,
+                    } if target.environment_id.as_str() == environment_id => {
+                        Some((*request, answer.clone()))
+                    }
+                    _ => None,
+                })
+                .await,
+            );
+        }
+        answers.sort_by_key(|(request, _)| *request);
+        assert_eq!(
+            answers,
+            [
+                (41, PullRequestAnswer::Detail(Err(failure.clone()))),
+                (42, PullRequestAnswer::Checks(Err(failure))),
+            ]
+        );
+    }
+}
+
 /// The switch moves before the server answers, so a refusal has to put it back: the watcher only
 /// has the value it already sent. The refusal is real: this window's session may read access
 /// requests but not change them.
