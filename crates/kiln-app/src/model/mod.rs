@@ -1047,6 +1047,13 @@ pub enum Command {
         thread_id: ThreadId,
         instance_id: String,
     },
+    /// Read the skills a provider offers in a folder (`server.refreshProviders` with `cwd`), for
+    /// the composer's popup. The answer arrives as `providerStatuses`.
+    RefreshWorkspaceSkills {
+        environment_id: EnvironmentId,
+        instance_id: String,
+        cwd: String,
+    },
     /// Settings → Usage: read `window` from each environment. `refresh` asks for new prices and
     /// a fresh scan. Answered by [`Update::UsageRead`].
     ReadUsage {
@@ -1682,6 +1689,7 @@ impl AppState {
                 catalog,
             } => {
                 self.catalogs.insert(environment_id, catalog);
+                self.refill_composer_menu();
             }
             Update::Checkpoints {
                 thread_id,

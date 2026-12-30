@@ -75,6 +75,8 @@ pub fn scan_skills(root: &Path, scope: &str) -> Vec<ProviderSkill> {
                 path: file.display().to_string(),
                 scope: Some(scope.to_owned()),
                 enabled: true,
+                display_name: None,
+                short_description: None,
                 user_invocation_only: (flag(front.get("disable-model-invocation")) == Some(true))
                     .then_some(true),
                 user_invocable: (flag(front.get("user-invocable")) == Some(false)).then_some(false),

@@ -698,7 +698,7 @@ Client to server requests T3 uses:
 - `thread/start` (`V2ThreadStartParams`: `cwd, model, config{}, approvalPolicy?, sandbox?, baseInstructions?, developerInstructions?, threadSource?`; `schema.gen.ts:55882`)
 - `thread/resume {threadId, …}`, `thread/fork`, `thread/read {threadId, includeTurns}`, `thread/revert` (`CodexThreadRevert.ts`), `thread/compact/start`, `thread/name/set`, `thread/settings/update {serviceTier}`, `thread/unsubscribe`, `thread/inject_items`
 - `turn/start` (below), `turn/steer {threadId, expectedTurnId, input[], clientUserMessageId?}` returns `{turnId}`, `turn/interrupt {threadId, turnId}`
-- `model/list {cursor?}` (paginated), `account/read`, `account/rateLimits/read`, `skills/list`, `mcpServerStatus/list`, `feedback/upload`
+- `model/list {cursor?}` (paginated), `account/read`, `account/rateLimits/read`, `skills/list {cwds[], forceReload?}` (→ `{data: [{cwd, skills[], errors[]}]}`; cached until `forceReload`), `mcpServerStatus/list`, `feedback/upload`
 
 ### Codex MCP sign-in (`MSI3`)
 

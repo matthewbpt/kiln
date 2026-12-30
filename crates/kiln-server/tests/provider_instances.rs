@@ -412,3 +412,119 @@ async fn the_sign_in_a_probe_reads_is_reported() {
     assert!(claude.get("message").is_none());
     assert!(ws_schema_validator("ServerProvider").is_valid(claude));
 }
+
+/// The names of the skills the instance offers in `cwd` (`workspaceSnapshots`), if it was asked.
+fn skills_in(provider: &Value, cwd: &str) -> Option<Vec<String>> {
+    let snapshots = provider["workspaceSnapshots"].as_array()?;
+    let snapshot = snapshots.iter().find(|s| s["cwd"] == cwd)?;
+    let skills = snapshot["skills"].as_array().unwrap().iter();
+    Some(
+        skills
+            .map(|s| s["name"].as_str().unwrap().to_owned())
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn a_refresh_naming_a_folder_reads_that_folders_skills() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake_drivers(&fake, &["claudeAgent", "codex"]).await;
+    let mut watcher = harness.rpc().await;
+    let mut rpc = harness.rpc().await;
+    rpc.ok("server.refreshProviders", json!({})).await;
+    fake.set_workspace_skills(&[("/a", None, "deploy"), ("/b", None, "lint")]);
+    let stream = watcher.subscribe("subscribeServerConfig", json!({})).await;
+    watcher.next(stream).await;
+    let refresh = |cwd: &str| json!({"instanceId": "codex", "cwd": cwd});
+
+    let answer = rpc.ok("server.refreshProviders", refresh("/a")).await;
+    let codex = provider(&answer["providers"], "codex");
+    assert!(
+        ws_schema_validator("ServerProvider").is_valid(codex),
+        "{codex}"
+    );
+    assert_eq!(skills_in(codex, "/a").unwrap(), ["deploy"]);
+    assert_eq!(
+        codex["workspaceSnapshots"][0]["slashCommands"],
+        codex["slashCommands"]
+    );
+    // What the provider offers outside that folder stays as it was.
+    assert_eq!(codex["skills"][0]["name"], "review");
+    let other = provider(&answer["providers"], "claudeAgent");
+    assert_eq!(skills_in(other, "/a"), None);
+    // Everyone who watches the config hears of it.
+    let event = watcher.next(stream).await;
+    let watched = provider(&event["payload"]["providers"], "codex");
+    assert_eq!(skills_in(watched, "/a").unwrap(), ["deploy"]);
+
+    // Another folder has its own, beside the first's.
+    let answer = rpc.ok("server.refreshProviders", refresh("/b")).await;
+    let codex = provider(&answer["providers"], "codex");
+    assert_eq!(skills_in(codex, "/a").unwrap(), ["deploy"]);
+    assert_eq!(skills_in(codex, "/b").unwrap(), ["lint"]);
+
+    // A folder read a moment ago is not read again, unless the client insists.
+    fake.set_workspace_skills(&[("/a", None, "release")]);
+    let answer = rpc.ok("server.refreshProviders", refresh("/a")).await;
+    let codex = provider(&answer["providers"], "codex");
+    assert_eq!(skills_in(codex, "/a").unwrap(), ["deploy"]);
+    assert_eq!(fake.skill_scans(), ["/a", "/b"]);
+    let mut fresh = refresh("/a");
+    fresh["fresh"] = json!(true);
+    let answer = rpc.ok("server.refreshProviders", fresh).await;
+    let codex = provider(&answer["providers"], "codex");
+    assert_eq!(skills_in(codex, "/a").unwrap(), ["release"]);
+
+    // Insisting for another instance drops this one's answer for that folder only.
+    let other = json!({"instanceId": "claudeAgent", "cwd": "/a", "fresh": true});
+    let answer = rpc.ok("server.refreshProviders", other).await;
+    let codex = provider(&answer["providers"], "codex");
+    assert_eq!(skills_in(codex, "/a"), None);
+    assert_eq!(skills_in(codex, "/b").unwrap(), ["lint"]);
+}
+
+#[tokio::test]
+async fn a_changed_codex_home_does_not_keep_the_other_homes_skills() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake_drivers(&fake, &["codex"]).await;
+    let mut rpc = harness.rpc().await;
+    fake.set_workspace_skills(&[("/a", None, "mine"), ("/a", Some("/work-home"), "theirs")]);
+    let refresh = json!({"instanceId": "codex", "cwd": "/a"});
+    let answer = rpc.ok("server.refreshProviders", refresh.clone()).await;
+    let codex = provider(&answer["providers"], "codex");
+    assert_eq!(skills_in(codex, "/a").unwrap(), ["mine"]);
+
+    let config = json!({"driver": "codex", "config": {"homePath": "/work-home"}});
+    rpc.ok("server.updateSettings", mutation("upsert", "codex", config))
+        .await;
+    let shown = rpc.ok("server.getConfig", json!({})).await;
+    assert_eq!(
+        skills_in(provider(&shown["providers"], "codex"), "/a"),
+        None
+    );
+    let answer = rpc.ok("server.refreshProviders", refresh).await;
+    let codex = provider(&answer["providers"], "codex");
+    assert_eq!(skills_in(codex, "/a").unwrap(), ["theirs"]);
+}
+
+#[tokio::test]
+async fn a_folder_whose_skills_cannot_be_read_leaves_the_provider_as_it_was() {
+    let fake = FakeProvider::new();
+    let harness = Harness::start_fake_drivers(&fake, &["codex"]).await;
+    let mut rpc = harness.rpc().await;
+    rpc.ok("server.refreshProviders", json!({})).await;
+    fake.set_workspace_skills(&[("/a", None, "deploy")]);
+    fake.fail_skill_scans(true);
+    let refresh = json!({"instanceId": "codex", "cwd": "/a"});
+    let answer = rpc.ok("server.refreshProviders", refresh.clone()).await;
+    let codex = provider(&answer["providers"], "codex");
+    assert_eq!(codex["status"], "ready");
+    assert_eq!(codex["models"][0]["slug"], "fake-model");
+    assert_eq!(skills_in(codex, "/a"), None);
+
+    // The next ask tries again.
+    fake.fail_skill_scans(false);
+    let answer = rpc.ok("server.refreshProviders", refresh).await;
+    let codex = provider(&answer["providers"], "codex");
+    assert_eq!(skills_in(codex, "/a").unwrap(), ["deploy"]);
+}

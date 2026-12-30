@@ -5390,8 +5390,12 @@ mod composer_f2 {
             assert_eq!(workspace.read(cx).state().draft(), "/compact ");
             assert!(window.try_find("composer-menu").is_none());
         });
-        // Picking is not sending.
-        assert!(commands.borrow().is_empty(), "{:?}", commands.borrow());
+        // Picking is not sending; opening the list asked for the folder's skills.
+        let sent = commands.borrow().clone();
+        assert!(
+            matches!(&sent[..], [Command::RefreshWorkspaceSkills { instance_id, .. }] if instance_id == "codex"),
+            "{sent:?}"
+        );
     }
 
     #[gpui_kit::test]
@@ -5441,7 +5445,8 @@ mod composer_f2 {
         step_in(cx, window, &|window, cx| window.press("enter", cx));
         let sent = commands.borrow().clone();
         assert!(
-            matches!(&sent[..], [Command::SendMessage { text, .. }] if text == "/nothing"),
+            matches!(&sent[..], [Command::RefreshWorkspaceSkills { .. }, Command::SendMessage { text, .. }]
+                if text == "/nothing"),
             "{sent:?}"
         );
     }

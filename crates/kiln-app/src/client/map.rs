@@ -2429,6 +2429,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::UpdateAllProviders(_)
         | Command::RefreshProviders
         | Command::RefreshUsageLimits { .. }
+        | Command::RefreshWorkspaceSkills { .. }
         | Command::ReadUsage { .. }
         | Command::RefreshLimits { .. }
         | Command::CreatePairingLink { .. }

@@ -60,6 +60,12 @@ struct State {
     usage: Option<kiln_providers::models::UsageProbe>,
     /// What the next probes report about the sign-in (`ServerProviderAuth`).
     auth: Option<serde_json::Value>,
+    /// What an instance's folders offer (`workspace_skills`): the folder, the instance's
+    /// `CODEX_HOME` and the skill's name. `None`: skills come with the probe only.
+    workspace_skills: Option<Vec<(String, Option<String>, String)>>,
+    /// The folders asked about, and whether asking fails.
+    skill_scans: Vec<String>,
+    fail_skill_scans: bool,
     /// Background tasks the sessions say are running (`await_background_tasks`).
     background: Vec<String>,
     /// Selections open sessions were told to use, with how many turns had started by then.
@@ -240,6 +246,24 @@ impl FakeProvider {
         self.inner.state.lock().unwrap().applied.clone()
     }
 
+    /// Skills each folder offers from now on: `(folder, CODEX_HOME, name)`.
+    pub fn set_workspace_skills(&self, skills: &[(&str, Option<&str>, &str)]) {
+        let skills = skills.iter().map(|(cwd, home, name)| {
+            let home = home.map(str::to_owned);
+            ((*cwd).to_owned(), home, (*name).to_owned())
+        });
+        self.inner.state.lock().unwrap().workspace_skills = Some(skills.collect());
+    }
+
+    pub fn fail_skill_scans(&self, fail: bool) {
+        self.inner.state.lock().unwrap().fail_skill_scans = fail;
+    }
+
+    /// The folders whose skills were asked for, in order.
+    pub fn skill_scans(&self) -> Vec<String> {
+        self.inner.state.lock().unwrap().skill_scans.clone()
+    }
+
     /// The allowance probes will find from now on.
     pub fn set_auth(&self, auth: serde_json::Value) {
         self.inner.state.lock().unwrap().auth = Some(auth);
@@ -378,6 +402,40 @@ impl ProviderInstance for FakeInstance {
     async fn list_models(&self, _cwd: PathBuf) -> Result<Vec<ProviderModel>> {
         Ok(FakeProvider::models())
     }
+    async fn workspace_skills(
+        &self,
+        cwd: PathBuf,
+    ) -> Result<Option<Vec<kiln_providers::models::ProviderSkill>>> {
+        let mut state = self.provider.inner.state.lock().unwrap();
+        let Some(skills) = state.workspace_skills.clone() else {
+            return Ok(None);
+        };
+        let cwd = cwd.display().to_string();
+        state.skill_scans.push(cwd.clone());
+        if state.fail_skill_scans {
+            return Err(ProviderError::Protocol("skills/list failed".into()));
+        }
+        let mut env = self.config.iter().flat_map(|config| &config.env);
+        let home = env.rfind(|(key, _)| key == "CODEX_HOME");
+        let home = home.map(|(_, value)| value.clone());
+        let here = skills
+            .into_iter()
+            .filter(|(folder, of, _)| *folder == cwd && *of == home);
+        Ok(Some(
+            here.map(|(folder, _, name)| kiln_providers::models::ProviderSkill {
+                path: format!("{folder}/{name}/SKILL.md"),
+                name,
+                description: None,
+                scope: Some("repo".into()),
+                enabled: true,
+                display_name: None,
+                short_description: None,
+                user_invocation_only: None,
+                user_invocable: None,
+            })
+            .collect(),
+        ))
+    }
     async fn probe(&self, _cwd: PathBuf) -> Result<kiln_providers::models::ProviderProbe> {
         use kiln_providers::models::{ProviderSkill, ProviderSlashCommand, SlashCommandInput};
         let (usage, auth) = {
@@ -406,6 +464,8 @@ impl ProviderInstance for FakeInstance {
                 path: "/skills/review/SKILL.md".into(),
                 scope: Some("user".into()),
                 enabled: true,
+                display_name: None,
+                short_description: None,
                 user_invocation_only: Some(true),
                 user_invocable: None,
             }],

@@ -12,7 +12,7 @@ use crate::capabilities::ProviderCapabilities;
 use crate::cli::{AttachCli, AttachedCli};
 use crate::error::{ProviderError, Result};
 use crate::events::{ApprovalDecision, ProviderEvent};
-use crate::models::{ModelSelection, ProviderModel, ProviderProbe};
+use crate::models::{ModelSelection, ProviderModel, ProviderProbe, ProviderSkill};
 use crate::transport::LaunchSpec;
 
 /// Driver kind slugs (`ProviderDriverKind`).
@@ -66,6 +66,12 @@ pub trait ProviderInstance: Send + Sync {
             models: self.list_models(cwd).await?,
             ..ProviderProbe::default()
         })
+    }
+
+    /// The skills on offer in `cwd` alone, read afresh. `None`: this provider reports skills only
+    /// with [`Self::probe`].
+    async fn workspace_skills(&self, _cwd: PathBuf) -> Result<Option<Vec<ProviderSkill>>> {
+        Ok(None)
     }
 
     /// Refreshes account allowance without opening a model probe, when supported.

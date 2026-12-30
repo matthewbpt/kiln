@@ -185,7 +185,10 @@ impl Workspace {
         let commands = self.state.composer_text_changed(&key.1, key.2);
         self.menu_synced = Some(key);
         for command in commands {
-            self.search_entries(command, cx);
+            match command {
+                Command::SearchEntries { .. } => self.search_entries(command, cx),
+                command => self.backend.execute(command),
+            }
         }
     }
 

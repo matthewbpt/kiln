@@ -12,7 +12,8 @@ use super::composer_menu::{
 use super::files::{EntryKind, FileEntry};
 use super::queue::{EditingQueued, FollowUp, ThreadQueue};
 use super::{
-    AppState, Command, ComposerTarget, EnvironmentId, Handoff, ItemId, ItemKind, ThreadId, Update,
+    AppState, Command, ComposerTarget, EnvironmentId, Handoff, ItemId, ItemKind, ProviderKind,
+    ThreadId, Update,
 };
 
 /// How many files a `@` search asks for (T3's `COMPOSER_PATH_SEARCH_LIMIT`).
@@ -288,11 +289,10 @@ impl AppState {
         else {
             return items;
         };
-        let skill_names: std::collections::HashSet<String> = instance
-            .skills
-            .iter()
-            .map(|s| s.name.to_lowercase())
-            .collect();
+        let folder = self.mention_root();
+        let skills = instance.skills_in(folder.as_ref().map(|(_, cwd)| cwd.as_str()));
+        let skill_names: std::collections::HashSet<String> =
+            skills.iter().map(|s| s.name.to_lowercase()).collect();
         // T3's own commands replace the provider's of the same name, and a skill shows once,
         // as a skill. (T3 also replaces `/clear`, with a fresh session we do not have yet: the
         // provider's stays.)
@@ -308,7 +308,7 @@ impl AppState {
                     hint: c.hint.clone(),
                 }),
         );
-        items.extend(instance.skills.iter().map(|s| MenuItem::Skill {
+        items.extend(skills.iter().map(|s| MenuItem::Skill {
             name: s.name.clone(),
             description: s.description.clone(),
             scope: s.scope.clone(),
@@ -323,8 +323,59 @@ impl AppState {
             .collect()
     }
 
+    /// The rows for a `/` or `$` word.
+    fn command_rows(&self, trigger: &Trigger) -> Vec<MenuItem> {
+        match trigger.kind {
+            TriggerKind::Slash => {
+                let items =
+                    rules::slash_items_for_position(self.slash_items(), trigger.range.start == 0);
+                rules::search_slash(&items, &trigger.query)
+            }
+            TriggerKind::Skill => rules::search_skills(&self.skill_items(), &trigger.query),
+            TriggerKind::Path => Vec::new(),
+        }
+    }
+
+    /// Asks for the skills Codex offers in the composer's folder: plugins and projects add their
+    /// own. The server answers from memory when it read them a moment ago.
+    fn ask_for_workspace_skills(&self) -> Option<Command> {
+        let instance_id = self.composer_model()?.instance_id;
+        let driver = &self.composer_catalog().instance(&instance_id)?.driver;
+        if ProviderKind::from_instance(driver) != ProviderKind::Codex {
+            return None;
+        }
+        let (environment_id, cwd) = self.mention_root()?;
+        Some(Command::RefreshWorkspaceSkills {
+            environment_id,
+            instance_id,
+            cwd,
+        })
+    }
+
+    /// The providers changed: an open `/` or `$` popup lists what they offer now, with the
+    /// highlight on the row it was on.
+    pub(super) fn refill_composer_menu(&mut self) {
+        let Some(menu) = &self.menu else { return };
+        let Some(trigger) = menu
+            .trigger
+            .as_ref()
+            .filter(|t| t.kind != TriggerKind::Path)
+        else {
+            return;
+        };
+        let items = self.command_rows(trigger);
+        let highlighted = menu
+            .highlighted_item()
+            .and_then(|row| items.iter().position(|item| item.label() == row.label()))
+            .unwrap_or(0);
+        if let Some(menu) = &mut self.menu {
+            menu.items = items;
+            menu.highlighted = highlighted;
+        }
+    }
+
     /// The composer's text or caret changed: show, update or close the popup. Returns the
-    /// search the popup needs, if any.
+    /// requests the popup needs, if any.
     pub fn composer_text_changed(&mut self, text: &str, cursor: usize) -> Vec<Command> {
         let target = self.composer_target();
         if matches!(target, ComposerTarget::Nothing) || self.new_draft_is_launching() {
@@ -355,13 +406,14 @@ impl AppState {
             models_for: None,
         };
         match trigger.kind {
-            TriggerKind::Slash => {
-                let items =
-                    rules::slash_items_for_position(self.slash_items(), trigger.range.start == 0);
-                menu.items = rules::search_slash(&items, &trigger.query);
-            }
-            TriggerKind::Skill => {
-                menu.items = rules::search_skills(&self.skill_items(), &trigger.query);
+            TriggerKind::Slash | TriggerKind::Skill => {
+                menu.items = self.command_rows(&trigger);
+                let was_open = previous.is_some_and(|p| {
+                    matches!(p.kind(), Some(TriggerKind::Slash | TriggerKind::Skill))
+                });
+                if !was_open {
+                    commands.extend(self.ask_for_workspace_skills());
+                }
             }
             TriggerKind::Path => {
                 // The last answer stays up while the next is awaited, so the list does not

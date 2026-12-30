@@ -946,3 +946,121 @@ fn a_refused_queued_message_comes_back_ahead_of_what_was_typed_since() {
     assert_eq!(s.draft(), "go\n\nnext");
     assert_eq!(s.take_composer_reset(), Some("go\n\nnext".into()));
 }
+
+// ---- a folder's own skills -------------------------------------------------------------------
+
+/// Codex as Kiln's server reports it: what it offers anywhere, and in the folders asked about.
+fn codex_catalog(folders: serde_json::Value) -> Catalog {
+    let skill = |name: &str, description: &str, enabled: bool| {
+        json!({"name": name, "description": description, "path": format!("/s/{name}/SKILL.md"),
+               "scope": "user", "enabled": enabled})
+    };
+    let mut provider = json!({
+        "instanceId": "codex", "driver": "codex", "displayName": "Codex",
+        "enabled": true, "installed": true, "status": "ready",
+        "models": [{"slug": "gpt-6-luna", "name": "Luna", "isCustom": false}],
+        "slashCommands": [],
+        "skills": [
+            skill("herdr", "Control Herdr, a terminal multiplexer for coding agents.", true),
+            skill("mattpocock-skills:hidden", "A switched-off skill.", false),
+            skill("mattpocock-skills:to-spec", "Turn the conversation into a spec.", true),
+            skill("tailscale", "Reach machines on the tailnet.", true),
+        ],
+    });
+    if !folders.is_null() {
+        provider["workspaceSnapshots"] = folders;
+    }
+    Catalog::from_wire(&[provider])
+}
+
+fn codex_state() -> AppState {
+    let mut s = state();
+    report(&mut s, codex_catalog(json!(null)));
+    s.set_composer_model(ModelSelection::new(ProviderKind::Codex, "gpt-6-luna"));
+    s
+}
+
+fn report(s: &mut AppState, catalog: Catalog) {
+    s.apply(Update::ProvidersUpdated {
+        environment_id: EnvironmentId::new("local"),
+        catalog,
+    });
+}
+
+fn deploy_in(cwd: &str) -> serde_json::Value {
+    json!([{"cwd": cwd, "checkedAt": "2026-12-30T00:00:00.000Z", "slashCommands": [], "skills": [
+        {"name": "deploy", "path": "/wt/t1/.agents/skills/deploy/SKILL.md", "scope": "repo",
+         "enabled": true}
+    ]}])
+}
+
+#[test]
+fn a_plugins_skill_is_offered_found_and_written_with_its_namespace() {
+    let mut s = codex_state();
+    typed(&mut s, "$");
+    assert_eq!(
+        labels(&s),
+        [
+            "/skill:herdr",
+            "/skill:mattpocock-skills:to-spec",
+            "/skill:tailscale"
+        ]
+    );
+    typed(&mut s, "$tospe");
+    assert_eq!(labels(&s), ["/skill:mattpocock-skills:to-spec"]);
+    assert_eq!(
+        s.accept_menu_item(None, "$tospe"),
+        Some(MenuAccept::Replace {
+            range: 0..6,
+            text: "$mattpocock-skills:to-spec ".into(),
+            mention: None
+        })
+    );
+}
+
+#[test]
+fn opening_the_skills_asks_for_those_of_the_threads_folder_once() {
+    let mut s = codex_state();
+    let ask = Command::RefreshWorkspaceSkills {
+        environment_id: EnvironmentId::new("local"),
+        instance_id: "codex".into(),
+        cwd: "/wt/t1".into(),
+    };
+    assert_eq!(typed(&mut s, "$"), std::slice::from_ref(&ask));
+    assert_eq!(typed(&mut s, "$d"), []);
+    // Opened again, it asks again: the server knows whether its answer still stands.
+    assert_eq!(typed(&mut s, "d"), []);
+    assert_eq!(typed(&mut s, "/"), [ask]);
+}
+
+#[test]
+fn a_folders_skills_replace_the_providers_in_that_folder_only() {
+    let mut s = codex_state();
+    report(&mut s, codex_catalog(deploy_in("/elsewhere")));
+    typed(&mut s, "$");
+    assert_eq!(labels(&s).len(), 3);
+
+    // The answer arrives while the popup is open.
+    report(&mut s, codex_catalog(deploy_in("/wt/t1")));
+    assert_eq!(labels(&s), ["/skill:deploy"]);
+}
+
+#[test]
+fn skills_that_arrive_leave_the_highlight_on_its_row() {
+    let mut s = codex_state();
+    typed(&mut s, "$");
+    s.move_menu_highlight(1);
+    let mut folder = deploy_in("/wt/t1");
+    let to_spec = json!({"name": "mattpocock-skills:to-spec", "scope": "user", "enabled": true,
+        "description": "Turn the conversation into a spec.", "path": "/s/to-spec/SKILL.md"});
+    folder[0]["skills"].as_array_mut().unwrap().push(json!({
+        "name": "herdr", "path": "/s/herdr/SKILL.md", "enabled": true}));
+    folder[0]["skills"].as_array_mut().unwrap().push(to_spec);
+    report(&mut s, codex_catalog(folder));
+    let menu = s.composer_menu().unwrap();
+    assert_eq!(menu.items.len(), 3);
+    assert_eq!(
+        menu.highlighted_item().unwrap().label(),
+        "/skill:mattpocock-skills:to-spec"
+    );
+}

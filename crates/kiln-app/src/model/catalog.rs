@@ -88,6 +88,8 @@ pub struct ProviderInstance {
     pub slash_commands: Vec<SlashCommandEntry>,
     /// The skills it found that a person may invoke.
     pub skills: Vec<SkillEntry>,
+    /// The same in the folders the server was asked about (`workspaceSnapshots`), by folder.
+    workspace_skills: Vec<(String, Vec<SkillEntry>)>,
     /// The provider can rewind a conversation (`supportsConversationRollback`), which "edit from
     /// here" needs.
     pub supports_rollback: bool,
@@ -261,6 +263,26 @@ fn skills(v: &Value) -> Vec<SkillEntry> {
         .collect()
 }
 
+/// `ServerProvider.workspaceSnapshots`, reduced to each folder's skills.
+fn workspace_skills(v: &Value) -> Vec<(String, Vec<SkillEntry>)> {
+    let snapshots = v.get("workspaceSnapshots").and_then(Value::as_array);
+    snapshots
+        .into_iter()
+        .flatten()
+        .filter_map(|snapshot| Some((str_of(snapshot, "cwd")?.to_owned(), skills(snapshot))))
+        .collect()
+}
+
+impl ProviderInstance {
+    /// `resolveProviderSkillsForCwd`: the folder's own skills, else what is offered anywhere.
+    pub fn skills_in(&self, cwd: Option<&str>) -> &[SkillEntry] {
+        let mut folders = self.workspace_skills.iter();
+        folders
+            .find(|(folder, _)| Some(folder.as_str()) == cwd)
+            .map_or(&self.skills, |(_, skills)| skills)
+    }
+}
+
 fn instance_name(instance_id: &str, kind: ProviderKind) -> String {
     if instance_id == kind.default_instance_id() {
         return kind.label().to_owned();
@@ -313,6 +335,7 @@ fn instance(v: &Value) -> Option<ProviderInstance> {
             .map(|a| a.iter().filter_map(slash_command).collect())
             .unwrap_or_default(),
         skills: skills(v),
+        workspace_skills: workspace_skills(v),
         supports_rollback: flag("supportsConversationRollback", false),
         supports_text_generation: flag("supportsTextGeneration", true)
             && !v["usageLimits"]["zeroSpendCap"].as_bool().unwrap_or(false),
@@ -399,6 +422,7 @@ impl Catalog {
                         .collect(),
                     slash_commands: Vec::new(),
                     skills: Vec::new(),
+                    workspace_skills: Vec::new(),
                 })
                 .collect(),
         }

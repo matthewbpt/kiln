@@ -182,7 +182,7 @@ pub struct SlashCommandInput {
     pub hint: String,
 }
 
-/// `ServerProviderSkill`: a skill folder the provider found (`SKILL.md`).
+/// `ServerProviderSkill`: a skill the provider found (`SKILL.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSkill {
@@ -193,6 +193,10 @@ pub struct ProviderSkill {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_description: Option<String>,
     /// Claude's `disable-model-invocation`: only the user can invoke it, so composers offer it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_invocation_only: Option<bool>,
