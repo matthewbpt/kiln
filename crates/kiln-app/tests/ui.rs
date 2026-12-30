@@ -34,6 +34,7 @@ struct RecordingBackend {
 }
 
 thread_local! {
+    static WATCHED: RefCell<Vec<Vec<ThreadId>>> = const { RefCell::new(Vec::new()) };
     /// The `thread.visit`s a test's backend was asked for. They are bookkeeping that every
     /// click on a thread causes, so they stay out of the command list tests compare.
     static VISITS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
@@ -71,6 +72,10 @@ impl Backend for RecordingBackend {
 
     fn select_thread(&self, thread: Option<ThreadId>) {
         self.selections.borrow_mut().push(thread);
+    }
+
+    fn watch_requests(&self, threads: Vec<ThreadId>) {
+        WATCHED.with(|w| w.borrow_mut().push(threads));
     }
 
     fn open_terminal(&self, request: TerminalRequest) -> Option<RemoteLink> {
@@ -10460,4 +10465,190 @@ fn a_question_asked_by_message_is_answered_from_the_timeline(cx: &mut TestAppCon
         panic!("{sent:?}");
     };
     assert_eq!(answers, &[("0".to_owned(), Answer::Single("dev".into()))]);
+}
+
+// ---- #169: a child's approval and question, answered from the parent ----
+
+/// A delegated child of the demo's open thread, running and waiting on the user.
+fn waiting_child(id: &str, title: &str, is_question: bool) -> kiln_app::model::ThreadShell {
+    let mut shell = demo_snapshot(Utc::now())
+        .threads
+        .into_iter()
+        .find(|t| t.id.as_str() == "t-sidebar")
+        .unwrap();
+    shell.id = ThreadId::new(id);
+    shell.title = title.into();
+    shell.lineage = kiln_app::model::Lineage {
+        parent: Some(ThreadId::new("t-sidebar")),
+        subagent: true,
+        ..Default::default()
+    };
+    shell.activity.run_active = true;
+    shell.activity.pending_request = Some(kiln_app::model::PendingRequest {
+        is_question,
+        created_at: Utc::now(),
+    });
+    shell
+}
+
+fn request_item(id: &str, kind: kiln_app::model::ItemKind) -> Arc<kiln_app::model::TranscriptItem> {
+    Arc::new(kiln_app::model::TranscriptItem {
+        id: kiln_app::model::ItemId::new(format!("item-{id}")),
+        created_at: Utc::now(),
+        turn: Default::default(),
+        kind,
+    })
+}
+
+#[gpui_kit::test]
+fn a_childs_approval_is_shown_in_the_parent_and_answered_on_the_child(cx: &mut TestAppContext) {
+    use kiln_app::model::{ApprovalDecision, ApprovalState, ItemKind, RequestId};
+    let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+    cx.run_until_parked();
+    push(
+        &pushed,
+        Update::ThreadUpserted(waiting_child("kid", "Fix the build", false)),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        WATCHED.with(|w| w.borrow().last().cloned()),
+        Some(vec![ThreadId::new("kid")])
+    );
+    push(
+        &pushed,
+        Update::RequestsLoaded {
+            thread_id: ThreadId::new("kid"),
+            items: vec![request_item(
+                "r1",
+                ItemKind::Approval {
+                    request_id: RequestId::new("r1"),
+                    summary: "Run a command".into(),
+                    detail: "cargo build".into(),
+                    app_name: None,
+                    options: Vec::new(),
+                    state: ApprovalState::Pending,
+                    unanswerable: None,
+                    by_subagent: false,
+                },
+            )],
+        },
+    );
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        let card = window.find("child-approval-card-r1");
+        assert_eq!(card.label(), Some("Approval needed from Fix the build"));
+        assert_eq!(
+            window.find("child-approval-choice-r1-1").label(),
+            Some("Approve Fix the build: Run a command")
+        );
+        window.click("child-approval-choice-r1-1", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("child-approval-card-r1").is_none());
+    });
+    assert_eq!(
+        commands.borrow().as_slice(),
+        [Command::RespondToApproval {
+            thread_id: ThreadId::new("kid"),
+            request_id: RequestId::new("r1"),
+            decision: ApprovalDecision::Approve,
+        }]
+    );
+    // The open thread is still the parent.
+    cx.update(|cx| {
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        )
+    });
+}
+
+#[gpui_kit::test]
+fn a_childs_question_is_answered_from_the_parent_by_keyboard(cx: &mut TestAppContext) {
+    use kiln_app::model::{ItemKind, Question, QuestionOption, QuestionState, RequestId};
+    let (window, _workspace, commands, _, pushed) = open_with_hooks(cx);
+    cx.run_until_parked();
+    push(
+        &pushed,
+        Update::ThreadUpserted(waiting_child("kid", "Pick a colour", true)),
+    );
+    cx.run_until_parked();
+    let option = |label: &str| QuestionOption {
+        label: label.into(),
+        description: String::new(),
+        value: None,
+    };
+    push(
+        &pushed,
+        Update::RequestsLoaded {
+            thread_id: ThreadId::new("kid"),
+            items: vec![request_item(
+                "r2",
+                ItemKind::Question {
+                    request_id: RequestId::new("r2"),
+                    questions: vec![Question {
+                        id: "colour".into(),
+                        header: "Colour".into(),
+                        question: "Which colour?".into(),
+                        options: vec![option("Red"), option("Blue")],
+                        multi_select: false,
+                        allow_custom_answer: Some(false),
+                        initial_answer: None,
+                        required: None,
+                    }],
+                    state: QuestionState::Pending,
+                    answers: Vec::new(),
+                    by_message: false,
+                    unanswerable: None,
+                    by_subagent: false,
+                },
+            )],
+        },
+    );
+    cx.run_until_parked();
+    step_in(cx, window, &|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("child-question-card-r2").label(),
+            Some("Pick a colour has a question")
+        );
+        assert_eq!(
+            window.find("child-r2-q-colour-opt-1").label(),
+            Some("Pick a colour: Blue")
+        );
+    });
+    // Tab to the second choice and press it.
+    let option_focused = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        window.render_frame(cx);
+        window.find("child-r2-q-colour-opt-1").focused() == Some(true)
+    };
+    let mut reached = false;
+    for _ in 0..60 {
+        reached = cx
+            .update_window(window.into(), |_, window, cx| option_focused(window, cx))
+            .unwrap();
+        if reached {
+            break;
+        }
+        step_in(cx, window, &|window, cx| window.press("tab", cx));
+    }
+    assert!(reached, "the option takes focus");
+    step_in(cx, window, &|window, cx| {
+        window.press("enter", cx);
+        window.render_frame(cx);
+        window.click("child-r2-question-submit", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("child-question-card-r2").is_none());
+    });
+    let sent = commands.borrow().clone();
+    let [
+        Command::RespondToQuestion {
+            thread_id, answers, ..
+        },
+    ] = sent.as_slice()
+    else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(thread_id.as_str(), "kid");
+    assert_eq!(answers.len(), 1);
 }

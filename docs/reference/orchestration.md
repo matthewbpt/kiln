@@ -177,6 +177,13 @@ Verified against t3code (`R` = `packages/contracts/src/orchestrationV2.ts`, `TS`
   lists **only when the delegating parent's environment is also connected in this client and the
   parent is not archived**; otherwise it keeps its own row so the work is never out of reach
   (`TS:57-64`).
+- **A child's approval is answered from the parent.** The web and mobile apps list every pending
+  approval of the open thread's descendants above its composer (`createChildThreadApprovalsAtom`,
+  `ChildThreadApprovals.tsx`) and respond on the child's thread. Which children ask is
+  `subagentRequest`/`sideChatRequest` (`TS`): a subagent with a live run, or a side chat.
+  Provider-native subagents are skipped, as their requests are recorded on the parent. T3 shows no
+  card for a subagent's *question* (its coordinator answers it); Kiln desktop also shows the
+  blocking ones, so the user can answer (#169, `model/child_requests.rs`).
 - **Where they are shown instead:** inside the parent. The thread's projection lists
   `subagents` rows (`OrchestrationV2Subagent`, `R:1038`) and the details panel's lineage section
   (`ThreadRelationshipsControl.tsx:552-610`) joins them to child threads by `childThreadId`. A

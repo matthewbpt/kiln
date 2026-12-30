@@ -16,6 +16,10 @@ pub trait Backend: 'static {
     /// The thread the UI is showing (or none). A backend that streams thread detail
     /// subscribes to exactly this one and drops the previous subscription.
     fn select_thread(&self, _thread: Option<ThreadId>) {}
+    /// The children of the shown thread that wait on the user (all of them, each time). A
+    /// backend that streams thread detail reads these too and reports what each asks as
+    /// [`Update::RequestsLoaded`].
+    fn watch_requests(&self, _threads: Vec<ThreadId>) {}
     /// Opens Telegram configuration against a server that advertises it.
     /// No default: a wrapper that forgot to forward it would leave Settings loading for ever.
     fn telegram_session(

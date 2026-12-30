@@ -13,6 +13,7 @@ pub mod attachments;
 pub mod background;
 pub mod catalog;
 pub mod checkpoints;
+pub mod child_requests;
 pub mod citations;
 pub mod composer_context;
 pub mod composer_menu;
@@ -182,6 +183,12 @@ pub enum Update {
     TasksLoaded {
         thread_id: ThreadId,
         tasks: Vec<Task>,
+    },
+    /// What a child of the open thread is waiting on the user for, whole (none once it is no
+    /// longer watched).
+    RequestsLoaded {
+        thread_id: ThreadId,
+        items: Vec<Arc<TranscriptItem>>,
     },
     /// Where a provider-native subagent thread's work stands, from its projection (`None`: not
     /// started yet).
@@ -1146,6 +1153,7 @@ pub struct AppState {
     task_details: HashMap<ThreadId, String>,
     /// Where each provider-native subagent thread's work stands (see [`subagent_bar`]).
     subagent_runs: HashMap<ThreadId, subagent_bar::SubagentRun>,
+    child_requests: HashMap<ThreadId, Vec<Arc<TranscriptItem>>>,
     /// Each thread's context-window fill, from its projection (see [`usage`]).
     contexts: HashMap<ThreadId, usage::ContextWindow>,
     /// The background work each thread's agent left running (see [`background`]).
@@ -1602,6 +1610,9 @@ impl AppState {
             }
             Update::TasksLoaded { thread_id, tasks } => self.set_tasks(thread_id, tasks),
             Update::SubagentRunLoaded { thread_id, run } => self.set_subagent_run(thread_id, run),
+            Update::RequestsLoaded { thread_id, items } => {
+                self.set_child_requests(thread_id, items)
+            }
             Update::ContextLoaded { thread_id, context } => self.set_context(thread_id, context),
             Update::BackgroundWorkLoaded { thread_id, tasks } => {
                 self.set_background_work(thread_id, tasks)
@@ -1805,6 +1816,7 @@ impl AppState {
         self.transcripts.remove(id);
         self.tasks.remove(id);
         self.subagent_runs.remove(id);
+        self.child_requests.remove(id);
         self.background.remove(id);
         if self.background_details.as_ref() == Some(id) {
             self.background_details = None;
@@ -1819,10 +1831,13 @@ impl AppState {
     }
 
     fn sync_pending_approval(&mut self, thread_id: &ThreadId) {
-        let pending = self
-            .transcripts
-            .get(thread_id)
-            .is_some_and(Transcript::has_pending_approval);
+        let pending = match self.transcripts.get(thread_id) {
+            Some(transcript) => transcript.has_pending_approval(),
+            None => self
+                .child_requests
+                .get(thread_id)
+                .is_some_and(|items| items.iter().any(|item| item.is_pending_approval())),
+        };
         if let Some(shell) = self.threads.get_mut(thread_id) {
             shell.has_pending_approval = pending;
         }
@@ -3234,16 +3249,9 @@ impl AppState {
     }
 
     fn question_of(&self, request: &RequestId, question_id: &str) -> Option<Question> {
-        let transcript = self.transcripts.get(self.selected()?)?;
-        transcript.items().iter().find_map(|i| match &i.kind {
-            ItemKind::Question {
-                request_id,
-                questions,
-                state: QuestionState::Pending,
-                ..
-            } if request_id == request => questions.iter().find(|q| q.id == question_id).cloned(),
-            _ => None,
-        })
+        self.pending_question_questions(request)?
+            .into_iter()
+            .find(|q| q.id == question_id)
     }
 
     pub fn toggle_question_option(&mut self, request: &RequestId, question_id: &str, value: &str) {
@@ -3300,24 +3308,33 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    /// The thread a pending question was asked in: the open one, or a child of it.
+    pub fn question_thread(&self, request: &RequestId) -> Option<ThreadId> {
+        self.question_owner(request).map(|(thread, _)| thread)
+    }
+
     fn pending_question_questions(&self, request: &RequestId) -> Option<Vec<Question>> {
-        let transcript = self.transcripts.get(self.selected()?)?;
-        transcript.items().iter().find_map(|i| match &i.kind {
-            ItemKind::Question {
-                request_id,
-                questions,
-                state: QuestionState::Pending,
-                ..
-            } if request_id == request => Some(questions.clone()),
-            _ => None,
-        })
+        self.question_owner(request).map(|(_, questions)| questions)
+    }
+
+    /// The thread that asked a pending question (the open one, or a child of it), and what.
+    fn question_owner(&self, request: &RequestId) -> Option<(ThreadId, Vec<Question>)> {
+        self.answerable_items()
+            .find_map(|(thread, item)| match &item.kind {
+                ItemKind::Question {
+                    request_id,
+                    questions,
+                    state: QuestionState::Pending,
+                    ..
+                } if request_id == request => Some((thread.clone(), questions.clone())),
+                _ => None,
+            })
     }
 
     /// Sends the answers (marking the question answered locally). `None` while a required
     /// question is unanswered.
     pub fn submit_question(&mut self, request: &RequestId) -> Option<Command> {
-        let thread_id = self.selected().cloned()?;
-        let questions = self.pending_question_questions(request)?;
+        let (thread_id, questions) = self.question_owner(request)?;
         let answers = question::build_answers(&questions, &self.drafts_of(request))?;
         let summary: Vec<(String, String)> = answers
             .iter()
@@ -3342,8 +3359,7 @@ impl AppState {
     }
 
     pub fn dismiss_question(&mut self, request: &RequestId) -> Option<Command> {
-        let thread_id = self.selected().cloned()?;
-        self.pending_question_questions(request)?;
+        let (thread_id, _) = self.question_owner(request)?;
         self.resolve_question(&thread_id, request, QuestionState::Dismissed, Vec::new());
         Some(Command::DismissQuestion {
             thread_id,
@@ -3359,22 +3375,12 @@ impl AppState {
         summary: Vec<(String, String)>,
     ) {
         self.question_drafts.remove(request);
-        if let Some(transcript) = self.transcripts.get_mut(thread_id) {
-            let item = transcript
-                .items()
-                .iter()
-                .find(|i| matches!(&i.kind, ItemKind::Question { request_id, .. } if request_id == request))
-                .map(|i| i.id.clone());
-            if let Some(item) = item {
-                transcript.update_kind(&item, |kind| {
-                    if let ItemKind::Question { state, answers, .. } = kind {
-                        *state = new_state;
-                        *answers = summary;
-                    }
-                    true
-                });
+        self.edit_request(thread_id, request, |kind| {
+            if let ItemKind::Question { state, answers, .. } = kind {
+                *state = new_state;
+                answers.clone_from(&summary);
             }
-        }
+        });
         self.sync_pending_approval(thread_id);
     }
 
@@ -3400,27 +3406,20 @@ impl AppState {
             })
     }
 
-    /// Resolves a pending approval in the selected thread optimistically.
+    /// Resolves a pending approval of the open thread, or of a child of it, optimistically.
     pub fn respond_to_approval(
         &mut self,
         request: &RequestId,
         decision: ApprovalDecision,
     ) -> Option<Command> {
-        let thread_id = self.selected().cloned()?;
-        let transcript = self.transcripts.get_mut(&thread_id)?;
-        let item_id = transcript
-            .items()
-            .iter()
-            .find(|i| {
-                matches!(&i.kind, ItemKind::Approval { request_id, state: ApprovalState::Pending, .. } if request_id == request)
-            })?
-            .id
-            .clone();
-        transcript.update_kind(&item_id, |kind| {
+        let thread_id = self.answerable_items().find_map(|(thread, item)| {
+            matches!(&item.kind, ItemKind::Approval { request_id, state: ApprovalState::Pending, .. } if request_id == request)
+                .then(|| thread.clone())
+        })?;
+        self.edit_request(&thread_id, request, |kind| {
             if let ItemKind::Approval { state, .. } = kind {
                 *state = ApprovalState::Resolved(decision);
             }
-            true
         });
         self.sync_pending_approval(&thread_id);
         Some(Command::RespondToApproval {
