@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 
 use super::*;
 
+#[path = "pull_request_picker.rs"]
+mod picker;
 #[path = "pull_request_comments.rs"]
 mod pull_request_comments;
 

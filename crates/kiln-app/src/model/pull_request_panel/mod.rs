@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
-use kiln_protocol::orchestration::{PullRequestSnapshot, PullRequestState as WireState};
+use kiln_protocol::orchestration::{
+    PullRequestKey, PullRequestSnapshot, PullRequestState as WireState,
+};
 use kiln_protocol::pull_request::{
     self as wire, PullRequestActivity, PullRequestChecks, PullRequestDetail,
 };
@@ -36,6 +38,10 @@ pub struct PullRequestTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThreadPullRequest {
     pub target: PullRequestTarget,
+    /// Tells it from the thread's others, whatever the case of its host and repository.
+    pub key: PullRequestKey,
+    /// `#7`, or `owner/repo#7` when the thread has another #7.
+    pub name: String,
     pub url: String,
     /// `None` until something has read it, and for one only the branch has.
     pub title: Option<String>,
@@ -103,6 +109,8 @@ impl PullRequestReads {
 /// The state of the tab, for every pull request shown so far.
 #[derive(Debug, Default)]
 pub struct PullRequestPanel {
+    /// The linked pull request the user chose for a thread, until it is unlinked.
+    chosen: HashMap<ThreadId, PullRequestKey>,
     reads: HashMap<PullRequestTarget, PullRequestReads>,
     /// The pull request on screen when reads were last considered.
     shown: Option<PullRequestTarget>,
@@ -361,13 +369,43 @@ impl PullRequestPanel {
     }
 }
 
+fn key(host: &str, repository: &str, number: u64) -> PullRequestKey {
+    PullRequestKey {
+        host: host.to_owned(),
+        repository: repository.to_owned(),
+        number,
+    }
+    .normalized()
+}
+
+fn links(thread: &ThreadShell, wanted: &PullRequestKey) -> bool {
+    let links = &thread.pull_requests.links;
+    links
+        .iter()
+        .any(|link| key(&link.host, &link.repository, link.number) == *wanted)
+}
+
 impl AppState {
-    /// The pull request the tab shows for this thread: T3's current link, else the one its
-    /// branch has (`threadPullRequestPanelTarget`).
+    /// The pull request the tab shows for this thread: the one the user chose, else T3's current
+    /// link, else the one its branch has (`threadPullRequestPanelTarget`).
     pub fn thread_pull_request(&self, thread: &ThreadShell) -> Option<ThreadPullRequest> {
-        let environment_id = self.project(&thread.project_id)?.environment_id.clone();
+        let mut all = self.thread_pull_requests(thread);
+        let chosen = self.pull_request_panel.chosen.get(&thread.id);
+        let shown = chosen
+            .and_then(|chosen| all.iter().position(|one| one.key == *chosen))
+            .or(thread.pull_requests.current)
+            .unwrap_or(0);
+        (shown < all.len()).then(|| all.swap_remove(shown))
+    }
+
+    /// The pull requests the tab can show for this thread: its links, in their order, else the
+    /// one its branch has.
+    pub fn thread_pull_requests(&self, thread: &ThreadShell) -> Vec<ThreadPullRequest> {
+        let Some(project) = self.project(&thread.project_id) else {
+            return Vec::new();
+        };
         let target = |host: &str, repository: &str, number: u64| PullRequestTarget {
-            environment_id,
+            environment_id: project.environment_id.clone(),
             reference: wire::PullRequestRef {
                 project_id: kiln_protocol::ids::ProjectId::new(thread.project_id.as_str()),
                 host: Some(host.to_owned()).filter(|host| host != "unknown"),
@@ -376,23 +414,51 @@ impl AppState {
             },
         };
         let prs = &thread.pull_requests;
-        if let Some(link) = prs.current_link() {
-            return Some(ThreadPullRequest {
+        if prs.links.is_empty() {
+            let branch = prs.branch.iter().map(|branch| ThreadPullRequest {
+                target: target(&branch.host, &branch.repository, branch.number),
+                key: key(&branch.host, &branch.repository, branch.number),
+                name: format!("#{}", branch.number),
+                url: branch.url.clone(),
+                title: None,
+                state: None,
+                snapshot: None,
+            });
+            return branch.collect();
+        }
+        let links = prs.links.iter().map(|link| {
+            let same_number = prs.links.iter().filter(|other| other.number == link.number);
+            ThreadPullRequest {
                 target: target(&link.host, &link.repository, link.number),
+                key: key(&link.host, &link.repository, link.number),
+                name: match same_number.count() {
+                    1 => format!("#{}", link.number),
+                    _ => format!("{}#{}", link.repository, link.number),
+                },
                 url: link.url.clone(),
                 title: link.title.clone(),
                 state: link.state,
                 snapshot: link.snapshot.clone(),
-            });
+            }
+        });
+        links.collect()
+    }
+
+    /// Has the tab show this one of a thread's linked pull requests.
+    pub fn choose_pull_request(&mut self, id: &ThreadId, key: &PullRequestKey) {
+        if self.thread(id).is_some_and(|thread| links(thread, key)) {
+            self.pull_request_panel
+                .chosen
+                .insert(id.clone(), key.clone());
         }
-        let branch = prs.branch.as_ref()?;
-        Some(ThreadPullRequest {
-            target: target(&branch.host, &branch.repository, branch.number),
-            url: branch.url.clone(),
-            title: None,
-            state: None,
-            snapshot: None,
-        })
+    }
+
+    /// Drops the choice of a pull request that the thread no longer links.
+    pub(super) fn keep_linked_choice(&mut self, id: &ThreadId) {
+        let chosen = self.pull_request_panel.chosen.get(id);
+        if chosen.is_some_and(|key| !self.thread(id).is_some_and(|thread| links(thread, key))) {
+            self.pull_request_panel.chosen.remove(id);
+        }
     }
 
     /// The selected thread's pull request; `None` leaves the tab out.
