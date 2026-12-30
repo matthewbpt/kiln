@@ -318,7 +318,7 @@ fn editing_a_queued_message_changes_what_was_sent(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn only_what_a_request_for_all_findings_names_is_labelled(cx: &mut TestAppContext) {
     let t3: Value = serde_json::from_str(include_str!(
-        "../../../kiln-protocol/tests/fixtures/pull_request_fix_all.json"
+        "../../../kiln-protocol/tests/fixtures/pull_request_requested.json"
     ))
     .unwrap();
     let case = &t3[0];

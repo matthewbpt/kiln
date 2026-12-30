@@ -1,5 +1,5 @@
 //! Which findings of a pull request a message already asks to have fixed. The requests for all of
-//! them are what T3 Code's `buildFixFindingsHandoff` wrote (`fixtures/pull_request_fix_all.json`,
+//! them are what T3 Code's `buildFixFindingsHandoff` wrote (`fixtures/pull_request_requested.json`,
 //! from `afdba59e`).
 
 use kiln_protocol::composer_context::Excerpt;
@@ -54,7 +54,7 @@ fn message(start: &str, handoffs: &[Handoff]) -> (String, Vec<Excerpt>) {
 #[test]
 fn t3s_request_for_all_findings_holds_those_it_names_and_not_those_it_omits() {
     let t3: Value =
-        serde_json::from_str(include_str!("fixtures/pull_request_fix_all.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/pull_request_requested.json")).unwrap();
     let held: Vec<Value> = t3
         .as_array()
         .unwrap()

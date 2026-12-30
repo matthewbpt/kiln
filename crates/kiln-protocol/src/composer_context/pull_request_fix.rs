@@ -46,7 +46,7 @@ impl PullRequestContext {
         Handoff {
             prompt: format!(
                 "{FIX_CHECK}\n{PREAMBLE}\n> {}",
-                quoted_check(name, description)
+                check_line(name, description)
             ),
             attachments: vec![self.attachment()],
         }
@@ -66,7 +66,7 @@ impl PullRequestContext {
     /// Asks for what a review says to be done. A review names no line, so the prompt quotes it.
     pub fn fix_review(&self, review: &PullRequestComment) -> Handoff {
         Handoff {
-            prompt: format!("{FIX_REVIEW}\n{PREAMBLE}\n> {}", quoted_review(review)),
+            prompt: format!("{FIX_REVIEW}\n{PREAMBLE}\n> {}", review_line(review)),
             attachments: vec![self.attachment()],
         }
     }
@@ -150,7 +150,7 @@ pub(super) fn thread_context_id(thread: &str) -> String {
 }
 
 /// A failing check as a request quotes it.
-pub(super) fn quoted_check(name: &str, description: Option<&str>) -> String {
+pub(super) fn check_line(name: &str, description: Option<&str>) -> String {
     match description.filter(|text| !text.is_empty()) {
         Some(description) => bounded_field(&format!("{name}: {description}")),
         None => bounded_field(name),
@@ -158,7 +158,7 @@ pub(super) fn quoted_check(name: &str, description: Option<&str>) -> String {
 }
 
 /// A review as a request quotes it.
-pub(super) fn quoted_review(review: &PullRequestComment) -> String {
+pub(super) fn review_line(review: &PullRequestComment) -> String {
     let place = review
         .path
         .as_deref()

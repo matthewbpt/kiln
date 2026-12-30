@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use super::pull_request_fix::{
-    FIX_CHECK, FIX_REVIEW, bounded_field, pull_request_context_id, quoted_check, quoted_review,
+    FIX_CHECK, FIX_REVIEW, bounded_field, check_line, pull_request_context_id, review_line,
     thread_context_id,
 };
 use super::{Excerpt, collect_references};
@@ -86,7 +86,7 @@ impl RequestedFixes {
         name: &str,
         description: Option<&str>,
     ) -> bool {
-        let exact = quoted_check(name, description);
+        let exact = check_line(name, description);
         // Only commit statuses have a description, and it can change while the check stays the
         // same one: "Failing after 3m".
         let named = description.map(|_| format!("{}: ", bounded_field(name)));
@@ -96,7 +96,7 @@ impl RequestedFixes {
     }
 
     pub fn holds_review(&self, on: &PullRequestName<'_>, review: &PullRequestComment) -> bool {
-        let line = quoted_review(review);
+        let line = review_line(review);
         self.quotes_on(on, Quoted::Review)
             .any(|quote| quote == line)
     }
