@@ -508,3 +508,76 @@ fn a_check_without_a_page_of_its_own_is_told_too(cx: &mut TestAppContext) {
     panel.tell("t-sidebar", &[wake], cx);
     panel.expect_labels([TOLD, None, None], cx);
 }
+
+/// A check's run on one commit.
+fn run_of(name: &str, run: &str) -> Value {
+    let mut check = check(name, "failure");
+    check["url"] = json!(format!("https://github.com/pingdotgg/t3code/runs/{run}"));
+    check
+}
+
+/// The checks can show a new commit's failures while the detail still names the commit before.
+#[gpui_kit::test]
+fn a_fix_sent_before_the_detail_names_the_new_commit_stays_sent(cx: &mut TestAppContext) {
+    let panel = Panel::reviewed(cx);
+    let mut unlinked = check("Unlinked", "failure");
+    unlinked["url"] = json!(null);
+    // macOS is as it was on the old commit.
+    let listed = vec![
+        run_of("Linux", "linux-on-def"),
+        check("macOS", "failure"),
+        unlinked,
+    ];
+    panel.wait(60, cx);
+    let read = panel.only_read();
+    panel.checks(&read, checks("open", Some(2_000), listed.clone()), cx);
+    let late = panel.only_read();
+    for fix in [
+        FIX_LINUX,
+        "Fix check macOS in this thread",
+        "Fix check Unlinked in this thread",
+    ] {
+        panel.press_named(fix, cx);
+    }
+    panel.send(cx);
+    let label = |item: &str, cx: &mut TestAppContext| panel.label_of(item, cx);
+    for item in [LINUX, "Check macOS: Failed", "Check Unlinked: Failed"] {
+        assert_eq!(label(item, cx).as_deref(), SENT, "{item}");
+    }
+
+    let at = |head: &str, observed: i64, listed: &[Value]| {
+        let mut now = detail("open", Some(observed), listed.to_vec());
+        now.facts.head_sha = Some(head.into());
+        PullRequestAnswer::Detail(Ok(Box::new(now)))
+    };
+    panel.answer(&late, at("def", 3_000, &listed), cx);
+    assert_eq!(label(LINUX, cx).as_deref(), SENT, "it failed on def");
+    // Its page was there on the old commit, so this may be another failure.
+    assert_eq!(label("Check macOS: Failed", cx), None);
+    // Nothing says which commit this was about.
+    assert_eq!(label("Check Unlinked: Failed", cx), None);
+
+    // The next commit is news, though the check still names the same page.
+    panel.reads();
+    panel.click("pull-request-refresh", cx);
+    let read = panel.only_read();
+    panel.answer(&read, at("fed", 4_000, &listed), cx);
+    assert_eq!(label(LINUX, cx), None);
+}
+
+#[gpui_kit::test]
+fn another_run_on_the_new_commit_is_not_the_one_that_was_sent(cx: &mut TestAppContext) {
+    let panel = Panel::reviewed(cx);
+    panel.wait(60, cx);
+    let read = panel.only_read();
+    // Run again on the old commit.
+    let rerun = vec![run_of("Linux", "linux-again")];
+    panel.checks(&read, checks("open", Some(2_000), rerun), cx);
+    let late = panel.only_read();
+    panel.press_named(FIX_LINUX, cx);
+    panel.send(cx);
+    let mut now = detail("open", Some(3_000), vec![run_of("Linux", "linux-on-def")]);
+    now.facts.head_sha = Some("def".into());
+    panel.answer(&late, PullRequestAnswer::Detail(Ok(Box::new(now))), cx);
+    assert_eq!(panel.label_of(LINUX, cx), None);
+}

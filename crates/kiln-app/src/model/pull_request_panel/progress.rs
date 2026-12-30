@@ -7,12 +7,12 @@ use std::collections::{HashMap, HashSet};
 use kiln_domain::pull_request_watch::Told;
 use kiln_protocol::composer_context::Excerpt;
 use kiln_protocol::composer_context::pull_request_requested::{PullRequestName, RequestedFixes};
-use kiln_protocol::pull_request::PullRequestReviewThread;
+use kiln_protocol::pull_request::{PullRequestCheck, PullRequestReviewThread};
 use serde_json::Value;
 
 use super::{
     FailingCheck, OutstandingComment, OutstandingKind, PullRequestReads, PullRequestTarget,
-    ThreadPullRequest,
+    ThreadPullRequest, checks,
 };
 use crate::model::queue::ThreadQueue;
 use crate::model::{AppState, ItemId, ThreadId};
@@ -60,11 +60,25 @@ enum Delivery {
     LeftQueue,
 }
 
+/// A check's name and page. Each run has a page of its own on GitHub; one without says nothing of
+/// which commit it is on.
+type CheckRun = (String, String);
+
+fn check_runs(checks: &[PullRequestCheck]) -> HashSet<CheckRun> {
+    let run = |check: &PullRequestCheck| Some((check.name.clone(), check.url.clone()?));
+    checks.iter().filter_map(run).collect()
+}
+
 /// How a pull request was when it was first read for a message, and what is news since.
 #[derive(Debug, Default)]
 struct Since {
     head: Option<String>,
     new_head: bool,
+    /// The checks there were that the detail, read before them, didn't list with that head. They
+    /// may be a newer commit's.
+    unplaced: HashSet<CheckRun>,
+    /// Those the detail then listed with a new head: the message was about that commit.
+    of_new_head: HashSet<CheckRun>,
     /// The reviews there were: a later one can say the same.
     reviews: Option<HashSet<String>>,
     threads: HashMap<String, Replies>,
@@ -95,10 +109,27 @@ impl Replies {
 }
 
 impl Since {
+    fn when_sent(reads: &PullRequestReads) -> Self {
+        let mut since = Since::default();
+        if let Some(latest) = checks::latest(reads).filter(|latest| latest.alone) {
+            since.unplaced = check_runs(latest.checks);
+        }
+        since.follow(reads);
+        since
+    }
+
     fn follow(&mut self, reads: &PullRequestReads) {
-        let detail = reads.detail.good();
-        if let Some(head) = detail.and_then(|good| good.value.facts.head_sha.as_ref()) {
-            self.new_head |= self.head.as_ref().is_some_and(|known| known != head);
+        if let Some(facts) = reads.facts()
+            && let Some(head) = &facts.head_sha
+        {
+            let listed = check_runs(&facts.checks);
+            if self.head.as_ref().is_some_and(|known| known != head) {
+                self.new_head = true;
+                self.of_new_head = std::mem::take(&mut self.unplaced);
+                self.of_new_head.retain(|run| listed.contains(run));
+            } else {
+                self.unplaced.retain(|run| !listed.contains(run));
+            }
             self.head = Some(head.clone());
         }
         let Some(activity) = reads.activity.good() else {
@@ -120,6 +151,15 @@ impl Since {
         }
         self.reviews.get_or_insert(reviews);
     }
+
+    /// Whether the check may be the failure the message was about.
+    fn same_commit(&self, check: &FailingCheck) -> bool {
+        !self.new_head
+            || check.reported_url.as_ref().is_some_and(|url| {
+                self.of_new_head
+                    .contains(&(check.name.clone(), url.clone()))
+            })
+    }
 }
 
 type Reads = HashMap<PullRequestTarget, PullRequestReads>;
@@ -135,9 +175,10 @@ impl SentMessage {
             delivery: Delivery::Sent,
             since: HashMap::new(),
         };
-        for (target, reads) in reads {
-            message.follow(target, reads);
-        }
+        message.since = reads
+            .iter()
+            .map(|(target, reads)| (target.clone(), Since::when_sent(reads)))
+            .collect();
         message
     }
 
@@ -153,7 +194,10 @@ impl SentMessage {
     ) -> bool {
         self.asks
             .holds_check(on, &check.name, check.description.as_deref())
-            && self.since.get(target).is_none_or(|since| !since.new_head)
+            && self
+                .since
+                .get(target)
+                .is_none_or(|since| since.same_commit(check))
     }
 
     fn asks_for_comment(
@@ -363,8 +407,7 @@ impl AppState {
                 .pull_request_panel
                 .reads
                 .get(&shown.target)
-                .and_then(|reads| reads.detail.good())
-                .and_then(|good| good.value.facts.head_sha.as_deref()),
+                .and_then(|reads| reads.facts()?.head_sha.as_deref()),
         }
     }
 }

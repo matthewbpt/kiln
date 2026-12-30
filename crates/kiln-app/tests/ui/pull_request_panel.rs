@@ -498,19 +498,24 @@ fn an_open_pull_request_is_read_again_at_its_intervals(cx: &mut TestAppContext) 
         let read = panel.only_read();
         assert_eq!(read.methods(), [Checks]);
         assert!(!read.invalidate);
-        panel.checks(&read, checks("open", Some(2_000), answer), cx);
+        panel.checks(&read, checks("open", Some(2_000), answer.clone()), cx);
+        // Checks that changed have the detail read as well.
+        for read in panel.reads() {
+            assert_eq!(read.methods(), [Detail]);
+            panel.detail(&read, detail("open", Some(2_000), answer.clone()), cx);
+        }
     };
     next_checks(45, vec![check("Linux", "pending")], cx);
     next_checks(45, vec![check("Linux", "action-required")], cx);
     next_checks(45, vec![check("Linux", "success")], cx);
     next_checks(60, vec![check("Linux", "failure")], cx);
-    // 195 seconds in. The detail comes round after ten minutes.
-    for _ in 0..6 {
+    // The detail, just read, comes round after ten minutes.
+    for _ in 0..9 {
         next_checks(60, vec![check("Linux", "failure")], cx);
     }
-    panel.wait(45, cx);
+    panel.wait(60, cx);
     let read = panel.only_read();
-    assert_eq!(read.methods(), [Detail]);
+    assert_eq!(read.methods(), [Detail, Checks]);
 }
 
 #[gpui_kit::test]
@@ -525,6 +530,8 @@ fn the_newer_observation_wins(cx: &mut TestAppContext) {
     panel.detail(&read, detail("open", Some(2_000), failing("older")), cx);
     panel.expect("Check newer: Failed", cx);
     assert!(!panel.has("Check older: Failed", cx));
+    // Such a detail is read again, once.
+    assert_eq!(panel.only_read().methods(), [Detail]);
 
     // A detail observed later than the checks wins, whichever answers last.
     panel.click("pull-request-refresh", cx);
@@ -603,6 +610,7 @@ fn an_empty_list_says_whether_it_is_the_final_result(cx: &mut TestAppContext) {
             "a placeholder is no check"
         );
         assert_eq!(panel.tab(cx).as_deref(), Some("Pull request"));
+        panel.reads();
         panel.wait(60, cx);
         read = panel.only_read();
     }
@@ -976,5 +984,69 @@ fn refs_of(cwd: &str) -> Update {
             next_cursor: None,
             total_count: 1,
         }),
+    }
+}
+
+/// The checks' own answer doesn't say which commit it is about, so other checks than the detail's
+/// may be a new commit's.
+#[gpui_kit::test]
+fn checks_unlike_the_details_have_the_detail_read_at_once(cx: &mut TestAppContext) {
+    let panel = Panel::closed(cx);
+    // Only the branch has it, so the server gives no news of it.
+    let mut shell = panel.shell("t-sidebar", cx);
+    shell.pull_requests = ThreadPullRequests {
+        branch: Some(BranchPullRequest {
+            number: 482,
+            host: "github.com".into(),
+            repository: "pingdotgg/t3code".into(),
+            url: "https://github.com/pingdotgg/t3code/pull/482".into(),
+        }),
+        ..Default::default()
+    };
+    panel.push(Update::ThreadUpserted(shell), cx);
+    panel.show(PanelView::PullRequest, cx);
+    let read = panel.only_read();
+    let first = vec![check("Linux", "failure"), check("macOS", "success")];
+    panel.detail(&read, detail("open", Some(1_000), first.clone()), cx);
+    let read = panel.only_read();
+    assert_eq!(read.methods(), [Checks]);
+    // The same in another order is nothing new.
+    let reordered = first.iter().rev().cloned().collect();
+    panel.checks(&read, checks("open", Some(2_000), reordered), cx);
+    assert!(panel.reads().is_empty());
+
+    let mut url = first.clone();
+    url[0]["url"] = json!("https://github.com/pingdotgg/t3code/runs/another");
+    let differing = [
+        url,
+        vec![check("Linux", "failure"), check("macOS", "failure")],
+        vec![check("Linux", "failure")],
+    ];
+    let mut observed = 3_000;
+    for listed in differing {
+        panel.wait(60, cx);
+        let read = panel.only_read();
+        assert_eq!(read.methods(), [Checks]);
+        panel.checks(&read, checks("open", Some(observed), listed.clone()), cx);
+        let read = panel.only_read();
+        assert_eq!(read.methods(), [Detail]);
+        assert!(!read.invalidate);
+        panel.detail(&read, detail("open", Some(observed + 1), listed), cx);
+        assert!(panel.reads().is_empty());
+        observed += 1_000;
+    }
+
+    // A server that goes on giving an older detail is asked once for each answer of the checks.
+    for observed in [10_000, 11_000] {
+        panel.wait(60, cx);
+        let read = panel.only_read();
+        assert_eq!(read.methods(), [Checks]);
+        let listed = vec![check("Windows", "failure")];
+        panel.checks(&read, checks("open", Some(observed), listed), cx);
+        let read = panel.only_read();
+        assert_eq!(read.methods(), [Detail]);
+        panel.detail(&read, detail("open", Some(5_001), first.clone()), cx);
+        assert!(panel.reads().is_empty());
+        panel.expect("Check Windows: Failed", cx);
     }
 }

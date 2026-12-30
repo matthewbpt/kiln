@@ -19,7 +19,7 @@ use kiln_protocol::orchestration::{
     PullRequestKey, PullRequestSnapshot, PullRequestState as WireState,
 };
 use kiln_protocol::pull_request::{
-    self as wire, PullRequestActivity, PullRequestChecks, PullRequestDetail,
+    self as wire, PullRequestActivity, PullRequestChecks, PullRequestDetail, PullRequestFacts,
 };
 use serde_json::Value;
 
@@ -83,6 +83,8 @@ struct PullRequestReads {
     activity: Slot<Arc<CommentSummary>>,
     /// The detail request the user's **Refresh** made.
     refresh: Option<u64>,
+    /// The checks' answer that last had the detail read early.
+    outdated_by: Option<u64>,
     /// The link's snapshot when it was last read.
     snapshot: Option<Box<PullRequestSnapshot>>,
 }
@@ -95,6 +97,11 @@ impl PullRequestReads {
             && self.is_open()
             && self.detail.good().is_some()
             && self.checks.good().is_none_or(|good| good.value.is_some())
+    }
+
+    /// The pull request itself, as the detail last gave it.
+    fn facts(&self) -> Option<&PullRequestFacts> {
+        self.detail.good().map(|good| &good.value.facts)
     }
 
     /// Open, or not known yet.
@@ -235,7 +242,14 @@ impl PullRequestPanel {
         // shares one read of the host among those who ask at the same time.
         let at_once = opened || news;
         let detail_every = reads.is_open().then_some(reads::DETAIL_INTERVAL);
-        if at_once || reads.detail.is_due(detail_every, now) {
+        // Once for each answer of the checks: a server may go on giving an older detail.
+        let outdated_by = checks::outdate_detail(reads)
+            .filter(|_| reads.is_open() && reads.detail.waits_for().is_none());
+        let outdated = outdated_by.is_some() && outdated_by != reads.outdated_by;
+        if outdated {
+            reads.outdated_by = outdated_by;
+        }
+        if at_once || outdated || reads.detail.is_due(detail_every, now) {
             let request = Self::next_request(&mut self.requests);
             reads.detail.ask(request, now);
             wanted.push((PullRequestMethod::Detail, request));

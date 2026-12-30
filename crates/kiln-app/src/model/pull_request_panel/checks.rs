@@ -17,6 +17,8 @@ pub(super) struct Latest<'a> {
     pub checks: &'a [PullRequestCheck],
     pub read_at: DateTime<Utc>,
     pub answer: u64,
+    /// They were read by themselves, after the detail.
+    pub alone: bool,
 }
 
 /// `resolvePullRequestDetailChecks`: the checks read by themselves, unless the detail is newer.
@@ -28,6 +30,7 @@ pub(super) fn latest(reads: &PullRequestReads) -> Option<Latest<'_>> {
         checks: &detail.value.facts.checks,
         read_at: detail.read_at,
         answer: detail.answer,
+        alone: false,
     };
     let Some(good) = reads.checks.good() else {
         return Some(of_detail);
@@ -51,7 +54,27 @@ pub(super) fn latest(reads: &PullRequestReads) -> Option<Latest<'_>> {
         checks: &checks.checks,
         read_at: good.read_at,
         answer: good.answer,
+        alone: true,
     })
+}
+
+/// The number of the checks' answer that shows the detail to be out of date: it is newer and lists
+/// other checks, or other results. The checks don't say which commit they are of, so this is the
+/// first sign of a new one.
+pub(super) fn outdate_detail(reads: &PullRequestReads) -> Option<u64> {
+    let latest = latest(reads).filter(|latest| latest.alone)?;
+    let detail = reads.detail.good()?;
+    (as_a_set(latest.checks) != as_a_set(&detail.value.facts.checks)).then_some(latest.answer)
+}
+
+/// What tells one listing of the checks from another, whatever their order.
+fn as_a_set(checks: &[PullRequestCheck]) -> Vec<(&str, Option<&str>, PullRequestCheckStatus)> {
+    let mut set: Vec<_> = checks
+        .iter()
+        .map(|check| (check.name.as_str(), check.url.as_deref(), check.status))
+        .collect();
+    set.sort_unstable();
+    set
 }
 
 fn state(state: WireState) -> PullRequestState {
@@ -98,7 +121,7 @@ pub struct FailingCheck {
     /// Its page: its own link when that is `https`, else the pull request's list of checks.
     pub url: Option<String>,
     /// Its own link, as the host reported it.
-    reported_url: Option<String>,
+    pub(super) reported_url: Option<String>,
 }
 
 impl FailingCheck {
