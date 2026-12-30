@@ -209,6 +209,7 @@ struct PairedBackend {
 /// Paired with `scopes`, or with a pairing's usual ones.
 async fn paired_backend(scopes: Option<Vec<AuthScope>>) -> PairedBackend {
     let server_home = tempfile::tempdir().unwrap();
+    stub_providers(server_home.path());
     let mut options = ServerOptions::new(server_home.path().to_path_buf());
     options.host = "127.0.0.1".into();
     options.port = 0;
@@ -254,6 +255,16 @@ async fn paired_backend(scopes: Option<Vec<AuthScope>>) -> PairedBackend {
     }
 }
 
+/// The environment that this update, or the first snapshot, says is connected.
+fn connected_in(update: &Update) -> Option<Environment> {
+    let is_connected = |e: &&Environment| e.connection == ConnectionState::Connected;
+    match update {
+        Update::Snapshot(snapshot) => snapshot.environments.iter().find(is_connected).cloned(),
+        Update::EnvironmentUpserted(e) => Some(e).filter(is_connected).cloned(),
+        _ => None,
+    }
+}
+
 /// A read of a pull request goes to the server that owns the thread, each method is answered
 /// under its own number, and the server's refusal arrives in words.
 #[tokio::test]
@@ -263,18 +274,7 @@ async fn a_pull_request_is_read_through_the_server_that_owns_it() {
     };
     let paired = paired_backend(None).await;
     let rx = paired.backend.subscribe();
-    let environment = next(&rx, |update| match update {
-        Update::Snapshot(snapshot) => snapshot
-            .environments
-            .iter()
-            .find(|e| e.connection == ConnectionState::Connected)
-            .cloned(),
-        Update::EnvironmentUpserted(e) if e.connection == ConnectionState::Connected => {
-            Some(e.clone())
-        }
-        _ => None,
-    })
-    .await;
+    let environment = next(&rx, connected_in).await;
     assert!(environment.pull_request_checks, "Kiln's server says so");
 
     let read = |environment_id: &str| {
@@ -329,6 +329,83 @@ async fn a_pull_request_is_read_through_the_server_that_owns_it() {
             ]
         );
     }
+}
+
+/// A watch's wake that started a run on the server reaches the app as what the agent was told.
+#[tokio::test]
+async fn what_a_watch_told_the_agent_comes_with_the_selected_thread() {
+    use kiln_domain::pull_request_watch as watch;
+    let paired = paired_backend(None).await;
+    let rx = paired.backend.subscribe();
+    next(&rx, connected_in).await;
+    let url = "https://github.com/o/r/pull/7";
+    let comment = format!("{url}#discussion_r1");
+    let remark = watch::Remark {
+        id: "c1".into(),
+        author: Some("octo".into()),
+        body: "Pass the clock in.".into(),
+        created_at: "2026-12-01T10:00:00Z".into(),
+        edited_at: None,
+        url: Some(comment.clone()),
+        path: None,
+        review_state: None,
+    };
+    let report = watch::Report {
+        changes: vec![watch::Change::Remarks(vec![remark])],
+        next: serde_json::from_value(serde_json::json!({
+            "startedAt": "2026-12-01T09:00:00Z", "headSha": "abc", "failedChecks": [],
+            "passed": false, "passedChecks": [], "remarksThrough": "2026-12-01T09:00:00Z",
+            "remarkIds": [], "conflicting": false, "wakes": 0,
+        }))
+        .unwrap(),
+        exhausted: false,
+    };
+    let wake = watch::watch_message(7, url, "main", Some("abc"), &report);
+    let mut notification = serde_json::to_value(&wake.notification).unwrap();
+    notification["source"]["pullRequest"] = serde_json::json!({
+        "host": "github.com", "repository": "o/r", "number": 7,
+        "watchStartedAt": "2026-12-01T09:00:00Z", "headSha": null,
+    });
+    let project_id = ProjectId::new("p-watched");
+    let folder = tempfile::tempdir().unwrap();
+    paired.backend.execute(Command::CreateProject {
+        environment_id: EnvironmentId::new(&paired.environment_id),
+        project_id: project_id.clone(),
+        title: "watched".into(),
+        workspace_root: folder.path().display().to_string(),
+    });
+    next(&rx, |update| observed_project(update, &project_id).cloned()).await;
+    for command in [
+        serde_json::json!({
+            "type": "thread.create", "createdBy": "user", "creationSource": "web",
+            "commandId": "c-create", "threadId": "t-watched", "projectId": "p-watched",
+            "title": "Watched",
+            "modelSelection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"},
+            "runtimeMode": "full-access", "interactionMode": "default",
+            "branch": null, "worktreePath": null,
+        }),
+        serde_json::json!({
+            "type": "message.dispatch", "createdBy": "agent", "creationSource": "server",
+            "commandId": "c-wake", "threadId": "t-watched", "messageId": "message:pr-watch:1",
+            "text": wake.text, "notification": notification, "attachments": [],
+            "dispatchMode": {"type": "queue_after_active"},
+        }),
+    ] {
+        let command = serde_json::from_value(command).unwrap();
+        let server = paired.server.orchestrator();
+        server.dispatch(command).await.unwrap();
+    }
+
+    let thread = ThreadId::new("t-watched");
+    paired.backend.select_thread(Some(thread.clone()));
+    next(&rx, |update| match update {
+        Update::WatchTold { thread_id, told } if *thread_id == thread => {
+            told.of_comment(7, url, &comment).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    paired.server.shutdown().await;
 }
 
 /// The switch moves before the server answers, so a refusal has to put it back: the watcher only

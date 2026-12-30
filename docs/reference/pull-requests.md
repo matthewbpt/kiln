@@ -333,6 +333,11 @@ tab only links to them. Comment text is shown as written, less the HTML comments
   check at a new head commit, for a thread at a new reply, for a review when the reviewer writes
   another, and for all of them when the message is refused or removed from the queue. A new head is
   noticed when the detail is next read; the checks' own answer doesn't say which commit it is about.
+  **Agent told**: a watch's wake (§5.1) that reached the thread's agent names it, read back from the
+  wake's text by `pull_request_watch/told.rs`. A check must be named on the current head commit (its
+  first 7 characters; the notification's `headSha` is null when the wake also has comments), with the
+  same outcome and page. A thread is told when any of its comments is. Items past the 10 a wake names
+  stay unmarked, as do those of a wake that is still queued.
 
 ## 8. Scope of this build (GH1, PRW1)
 
