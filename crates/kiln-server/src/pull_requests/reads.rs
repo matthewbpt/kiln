@@ -2,7 +2,7 @@
 //! (`DETAIL_CACHE_TTL`, `CHECKS_CACHE_TTL`).
 //!
 //! GitHub answers details and checks in one read, so both are served from it, each while it is
-//! young enough for them. Callers asking for the same thing at once share one read, and its
+//! young enough for them. The conversation is a read of its own, kept as long as details. Callers asking for the same thing at once share one read, and its
 //! failure. Failures are not kept.
 
 use std::collections::HashMap;
@@ -18,7 +18,7 @@ use futures::future::{BoxFuture, Shared};
 use kiln_protocol::orchestration::{PullRequestKey, PullRequestState};
 use kiln_protocol::pull_request::PullRequestFacts;
 
-use super::source::{SourceControl, SourceError};
+use super::source::{ActivityRead, SourceControl, SourceError};
 
 const DETAIL_TTL: Duration = Duration::from_secs(60);
 const MERGED_DETAIL_TTL: Duration = Duration::from_secs(10 * 60);
@@ -123,6 +123,7 @@ impl<T: Send + Sync + 'static> ReadCache<T> {
 pub struct PullRequestReads {
     source: Arc<dyn SourceControl>,
     facts: ReadCache<PullRequestFacts>,
+    activity: ReadCache<ActivityRead>,
     /// How far ahead of the wall clock the caches read time; tests move it.
     skew_ms: AtomicI64,
 }
@@ -132,6 +133,7 @@ impl PullRequestReads {
         PullRequestReads {
             source,
             facts: ReadCache::new(),
+            activity: ReadCache::new(),
             skew_ms: AtomicI64::new(0),
         }
     }
@@ -180,14 +182,33 @@ impl PullRequestReads {
         self.facts.get(key.id(), self.now_ms(), ttl, read).await
     }
 
+    /// The conversation, no older than a detail read may be.
+    pub async fn activity(
+        &self,
+        cwd: &Path,
+        key: &PullRequestKey,
+    ) -> Result<Observed<ActivityRead>, SourceError> {
+        let (source, cwd, asked) = (self.source.clone(), cwd.to_owned(), key.clone());
+        let read = async move {
+            source
+                .pull_request_activity(&cwd, &asked)
+                .await
+                .map_err(|error| on_host(error, &asked))
+        };
+        let ttl = |read: &ActivityRead| detail_ttl(read.state);
+        self.activity.get(key.id(), self.now_ms(), ttl, read).await
+    }
+
     /// Makes the next read of this pull request ask the host.
     pub fn invalidate(&self, key: &PullRequestKey) {
         self.facts.forget(&key.id());
+        self.activity.forget(&key.id());
     }
 
     /// Makes the next read of every pull request ask the host.
     pub fn invalidate_all(&self) {
         self.facts.forget_all();
+        self.activity.forget_all();
     }
 }
 

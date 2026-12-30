@@ -1,0 +1,650 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "state": "MERGED",
+        "author": {
+          "__typename": "User",
+          "login": "contributor",
+          "avatarUrl": "https://avatars.example/1",
+          "name": "Con Tributor"
+        },
+        "reviewRequests": {
+          "nodes": [
+            {
+              "requestedReviewer": {
+                "__typename": "User",
+                "login": "maintainer",
+                "avatarUrl": "https://avatars.example/2",
+                "name": null
+              }
+            },
+            {
+              "requestedReviewer": {
+                "__typename": "Team",
+                "combinedSlug": "acme/core",
+                "teamName": "Core",
+                "teamAvatarUrl": "https://avatars.example/7"
+              }
+            }
+          ]
+        },
+        "latestReviews": {
+          "nodes": [
+            {
+              "isMinimized": false,
+              "author": {
+                "__typename": "User",
+                "login": "reviewer",
+                "avatarUrl": "https://avatars.example/3",
+                "name": "Re Viewer"
+              }
+            },
+            {
+              "isMinimized": false,
+              "author": {
+                "__typename": "Bot",
+                "login": "review-bot",
+                "avatarUrl": "https://avatars.example/4"
+              }
+            },
+            {
+              "isMinimized": false,
+              "author": {
+                "__typename": "User",
+                "login": "maintainer",
+                "avatarUrl": "https://avatars.example/2",
+                "name": "Main Tainer"
+              }
+            },
+            {
+              "isMinimized": true,
+              "author": {
+                "__typename": "User",
+                "login": "spammer",
+                "avatarUrl": "https://avatars.example/9",
+                "name": null
+              }
+            }
+          ]
+        },
+        "comments": {
+          "pageInfo": {
+            "hasPreviousPage": false
+          },
+          "nodes": [
+            {
+              "id": "IC_1",
+              "body": "Could you have a look?",
+              "createdAt": "2026-12-03T14:59:25Z",
+              "lastEditedAt": "2026-12-03T15:01:31Z",
+              "url": "https://github.com/acme/app/pull/5#issuecomment-1",
+              "isMinimized": false,
+              "author": {
+                "__typename": "User",
+                "login": "contributor",
+                "avatarUrl": "https://avatars.example/1",
+                "name": "Con Tributor"
+              }
+            },
+            {
+              "id": "IC_hidden",
+              "body": "BUY NOW",
+              "createdAt": "2026-12-03T14:59:25Z",
+              "lastEditedAt": "2026-12-03T15:01:31Z",
+              "url": "https://github.com/acme/app/pull/5#issuecomment-1",
+              "isMinimized": true,
+              "author": {
+                "__typename": "User",
+                "login": "spammer",
+                "avatarUrl": "https://avatars.example/9",
+                "name": null
+              }
+            }
+          ]
+        },
+        "reviews": {
+          "pageInfo": {
+            "hasPreviousPage": false
+          },
+          "nodes": [
+            {
+              "id": "PRR_1",
+              "body": "<!-- overview -->\n\n### Overview",
+              "state": "COMMENTED",
+              "submittedAt": "2026-12-03T15:06:03Z",
+              "lastEditedAt": null,
+              "url": "https://github.com/acme/app/pull/5#pullrequestreview-1",
+              "isMinimized": false,
+              "author": {
+                "__typename": "Bot",
+                "login": "review-bot",
+                "avatarUrl": "https://avatars.example/4"
+              }
+            },
+            {
+              "id": "PRR_2",
+              "body": "LGTM!",
+              "state": "COMMENTED",
+              "submittedAt": "2026-12-03T15:24:01Z",
+              "lastEditedAt": null,
+              "url": "https://github.com/acme/app/pull/5#pullrequestreview-2",
+              "isMinimized": false,
+              "author": {
+                "__typename": "User",
+                "login": "reviewer",
+                "avatarUrl": "https://avatars.example/3",
+                "name": "Re Viewer"
+              }
+            },
+            {
+              "id": "PRR_3",
+              "body": "",
+              "state": "COMMENTED",
+              "submittedAt": "2026-12-03T15:25:50Z",
+              "lastEditedAt": null,
+              "url": "https://github.com/acme/app/pull/5#pullrequestreview-3",
+              "isMinimized": false,
+              "author": {
+                "__typename": "User",
+                "login": "contributor",
+                "avatarUrl": "https://avatars.example/1",
+                "name": "Con Tributor"
+              }
+            },
+            {
+              "id": "PRR_4",
+              "body": "",
+              "state": "COMMENTED",
+              "submittedAt": "2026-12-03T15:31:39Z",
+              "lastEditedAt": null,
+              "url": "https://github.com/acme/app/pull/5#pullrequestreview-4",
+              "isMinimized": false,
+              "author": {
+                "__typename": "User",
+                "login": "contributor",
+                "avatarUrl": "https://avatars.example/1",
+                "name": "Con Tributor"
+              }
+            },
+            {
+              "id": "PRR_5",
+              "body": "Also discussed in person.",
+              "state": "COMMENTED",
+              "submittedAt": "2026-12-03T19:28:21Z",
+              "lastEditedAt": null,
+              "url": "https://github.com/acme/app/pull/5#pullrequestreview-5",
+              "isMinimized": false,
+              "author": {
+                "__typename": "User",
+                "login": "maintainer",
+                "avatarUrl": "https://avatars.example/2",
+                "name": "Main Tainer"
+              }
+            },
+            {
+              "id": "PRR_6",
+              "body": "",
+              "state": "COMMENTED",
+              "submittedAt": "2026-12-03T19:41:10Z",
+              "lastEditedAt": null,
+              "url": "https://github.com/acme/app/pull/5#pullrequestreview-6",
+              "isMinimized": false,
+              "author": {
+                "__typename": "User",
+                "login": "maintainer",
+                "avatarUrl": "https://avatars.example/2",
+                "name": "Main Tainer"
+              }
+            },
+            {
+              "id": "PRR_7",
+              "body": "",
+              "state": "COMMENTED",
+              "submittedAt": "2026-12-03T19:41:11Z",
+              "lastEditedAt": null,
+              "url": "https://github.com/acme/app/pull/5#pullrequestreview-7",
+              "isMinimized": false,
+              "author": {
+                "__typename": "User",
+                "login": "maintainer",
+                "avatarUrl": "https://avatars.example/2",
+                "name": "Main Tainer"
+              }
+            },
+            {
+              "id": "PRR_8",
+              "body": "",
+              "state": "COMMENTED",
+              "submittedAt": "2026-12-03T19:41:11Z",
+              "lastEditedAt": null,
+              "url": "https://github.com/acme/app/pull/5#pullrequestreview-8",
+              "isMinimized": false,
+              "author": {
+                "__typename": "User",
+                "login": "maintainer",
+                "avatarUrl": "https://avatars.example/2",
+                "name": "Main Tainer"
+              }
+            },
+            {
+              "id": "PRR_9",
+              "body": "",
+              "state": "APPROVED",
+              "submittedAt": "2026-12-03T19:50:47Z",
+              "lastEditedAt": null,
+              "url": "https://github.com/acme/app/pull/5#pullrequestreview-9",
+              "isMinimized": false,
+              "author": {
+                "__typename": "User",
+                "login": "maintainer",
+                "avatarUrl": "https://avatars.example/2",
+                "name": "Main Tainer"
+              }
+            },
+            {
+              "id": "PRR_hidden",
+              "body": "BUY NOW",
+              "state": "COMMENTED",
+              "submittedAt": "2026-12-03T15:24:01Z",
+              "lastEditedAt": null,
+              "url": "https://github.com/acme/app/pull/5#pullrequestreview-2",
+              "isMinimized": true,
+              "author": {
+                "__typename": "User",
+                "login": "spammer",
+                "avatarUrl": "https://avatars.example/9",
+                "name": null
+              }
+            },
+            {
+              "id": "PRR_dismissed",
+              "body": "<!-- bot -->\n",
+              "state": "DISMISSED",
+              "submittedAt": "2026-12-03T19:45:00Z",
+              "lastEditedAt": null,
+              "url": "https://github.com/acme/app/pull/5#pullrequestreview-20",
+              "isMinimized": false,
+              "author": {
+                "__typename": "User",
+                "login": "reviewer",
+                "avatarUrl": "https://avatars.example/3",
+                "name": "Re Viewer"
+              }
+            }
+          ]
+        },
+        "reviewDismissals": {
+          "nodes": [
+            {
+              "dismissalMessage": "Out of date",
+              "review": {
+                "id": "PRR_dismissed"
+              }
+            }
+          ]
+        },
+        "reviewThreads": {
+          "pageInfo": {
+            "hasPreviousPage": false
+          },
+          "nodes": [
+            {
+              "id": "PRRT_1",
+              "isResolved": false,
+              "isOutdated": true,
+              "path": "src/hint.go",
+              "line": null,
+              "diffSide": "RIGHT",
+              "comments": {
+                "totalCount": 2,
+                "pageInfo": {
+                  "hasNextPage": false
+                },
+                "nodes": [
+                  {
+                    "id": "PRRC_1",
+                    "body": "Remark on src/hint.go",
+                    "createdAt": "2026-12-03T15:06:02Z",
+                    "lastEditedAt": null,
+                    "url": "https://github.com/acme/app/pull/5#discussion_r1",
+                    "isMinimized": false,
+                    "author": {
+                      "__typename": "Bot",
+                      "login": "review-bot",
+                      "avatarUrl": "https://avatars.example/4"
+                    },
+                    "pullRequestReview": {
+                      "url": "https://github.com/acme/app/pull/5#pullrequestreview-1"
+                    }
+                  },
+                  {
+                    "id": "PRRC_2",
+                    "body": "Reply 1 on src/hint.go",
+                    "createdAt": "2026-12-03T15:31:39Z",
+                    "lastEditedAt": null,
+                    "url": "https://github.com/acme/app/pull/5#discussion_r2",
+                    "isMinimized": false,
+                    "author": {
+                      "__typename": "User",
+                      "login": "contributor",
+                      "avatarUrl": "https://avatars.example/1",
+                      "name": "Con Tributor"
+                    },
+                    "pullRequestReview": {
+                      "url": "https://github.com/acme/app/pull/5#pullrequestreview-4"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_2",
+              "isResolved": false,
+              "isOutdated": true,
+              "path": "docs/skill.md",
+              "line": 343,
+              "diffSide": "LEFT",
+              "comments": {
+                "totalCount": 2,
+                "pageInfo": {
+                  "hasNextPage": false
+                },
+                "nodes": [
+                  {
+                    "id": "PRRC_3",
+                    "body": "Remark on docs/skill.md",
+                    "createdAt": "2026-12-03T15:22:58Z",
+                    "lastEditedAt": null,
+                    "url": "https://github.com/acme/app/pull/5#discussion_r3",
+                    "isMinimized": false,
+                    "author": {
+                      "__typename": "User",
+                      "login": "reviewer",
+                      "avatarUrl": "https://avatars.example/3",
+                      "name": "Re Viewer"
+                    },
+                    "pullRequestReview": {
+                      "url": "https://github.com/acme/app/pull/5#pullrequestreview-2"
+                    }
+                  },
+                  {
+                    "id": "PRRC_4",
+                    "body": "Reply 1 on docs/skill.md",
+                    "createdAt": "2026-12-03T15:25:50Z",
+                    "lastEditedAt": null,
+                    "url": "https://github.com/acme/app/pull/5#discussion_r4",
+                    "isMinimized": false,
+                    "author": {
+                      "__typename": "User",
+                      "login": "contributor",
+                      "avatarUrl": "https://avatars.example/1",
+                      "name": "Con Tributor"
+                    },
+                    "pullRequestReview": {
+                      "url": "https://github.com/acme/app/pull/5#pullrequestreview-3"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_3",
+              "isResolved": true,
+              "isOutdated": true,
+              "path": "src/feature.go",
+              "line": null,
+              "diffSide": "RIGHT",
+              "comments": {
+                "totalCount": 2,
+                "pageInfo": {
+                  "hasNextPage": false
+                },
+                "nodes": [
+                  {
+                    "id": "PRRC_5",
+                    "body": "Remark on src/feature.go",
+                    "createdAt": "2026-12-03T18:52:08Z",
+                    "lastEditedAt": null,
+                    "url": "https://github.com/acme/app/pull/5#discussion_r5",
+                    "isMinimized": false,
+                    "author": {
+                      "__typename": "User",
+                      "login": "maintainer",
+                      "avatarUrl": "https://avatars.example/2",
+                      "name": "Main Tainer"
+                    },
+                    "pullRequestReview": {
+                      "url": "https://github.com/acme/app/pull/5#pullrequestreview-5"
+                    }
+                  },
+                  {
+                    "id": "PRRC_6",
+                    "body": "Reply 1 on src/feature.go",
+                    "createdAt": "2026-12-03T19:41:10Z",
+                    "lastEditedAt": null,
+                    "url": "https://github.com/acme/app/pull/5#discussion_r6",
+                    "isMinimized": false,
+                    "author": {
+                      "__typename": "User",
+                      "login": "maintainer",
+                      "avatarUrl": "https://avatars.example/2",
+                      "name": "Main Tainer"
+                    },
+                    "pullRequestReview": {
+                      "url": "https://github.com/acme/app/pull/5#pullrequestreview-6"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_4",
+              "isResolved": true,
+              "isOutdated": true,
+              "path": "docs/preview.md",
+              "line": null,
+              "diffSide": "RIGHT",
+              "comments": {
+                "totalCount": 2,
+                "pageInfo": {
+                  "hasNextPage": false
+                },
+                "nodes": [
+                  {
+                    "id": "PRRC_7",
+                    "body": "Remark on docs/preview.md",
+                    "createdAt": "2026-12-03T18:52:09Z",
+                    "lastEditedAt": null,
+                    "url": "https://github.com/acme/app/pull/5#discussion_r7",
+                    "isMinimized": false,
+                    "author": {
+                      "__typename": "User",
+                      "login": "maintainer",
+                      "avatarUrl": "https://avatars.example/2",
+                      "name": "Main Tainer"
+                    },
+                    "pullRequestReview": {
+                      "url": "https://github.com/acme/app/pull/5#pullrequestreview-5"
+                    }
+                  },
+                  {
+                    "id": "PRRC_8",
+                    "body": "Reply 1 on docs/preview.md",
+                    "createdAt": "2026-12-03T19:41:11Z",
+                    "lastEditedAt": null,
+                    "url": "https://github.com/acme/app/pull/5#discussion_r8",
+                    "isMinimized": false,
+                    "author": {
+                      "__typename": "User",
+                      "login": "maintainer",
+                      "avatarUrl": "https://avatars.example/2",
+                      "name": "Main Tainer"
+                    },
+                    "pullRequestReview": {
+                      "url": "https://github.com/acme/app/pull/5#pullrequestreview-8"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_5",
+              "isResolved": true,
+              "isOutdated": false,
+              "path": "src/lib.go",
+              "line": 59,
+              "diffSide": "RIGHT",
+              "comments": {
+                "totalCount": 3,
+                "pageInfo": {
+                  "hasNextPage": false
+                },
+                "nodes": [
+                  {
+                    "id": "PRRC_9",
+                    "body": "Remark on src/lib.go",
+                    "createdAt": "2026-12-03T19:19:02Z",
+                    "lastEditedAt": null,
+                    "url": "https://github.com/acme/app/pull/5#discussion_r9",
+                    "isMinimized": false,
+                    "author": {
+                      "__typename": "User",
+                      "login": "maintainer",
+                      "avatarUrl": "https://avatars.example/2",
+                      "name": "Main Tainer"
+                    },
+                    "pullRequestReview": {
+                      "url": "https://github.com/acme/app/pull/5#pullrequestreview-5"
+                    }
+                  },
+                  {
+                    "id": "PRRC_10",
+                    "body": "Reply 1 on src/lib.go",
+                    "createdAt": "2026-12-03T19:41:10Z",
+                    "lastEditedAt": null,
+                    "url": "https://github.com/acme/app/pull/5#discussion_r10",
+                    "isMinimized": false,
+                    "author": {
+                      "__typename": "User",
+                      "login": "maintainer",
+                      "avatarUrl": "https://avatars.example/2",
+                      "name": "Main Tainer"
+                    },
+                    "pullRequestReview": {
+                      "url": "https://github.com/acme/app/pull/5#pullrequestreview-7"
+                    }
+                  },
+                  {
+                    "id": "PRRC_hidden",
+                    "body": "BUY NOW",
+                    "createdAt": "2026-12-03T19:19:02Z",
+                    "lastEditedAt": null,
+                    "url": "https://github.com/acme/app/pull/5#discussion_r9",
+                    "isMinimized": true,
+                    "author": {
+                      "__typename": "User",
+                      "login": "spammer",
+                      "avatarUrl": "https://avatars.example/9",
+                      "name": null
+                    },
+                    "pullRequestReview": {
+                      "url": "https://github.com/acme/app/pull/5#pullrequestreview-5"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_hidden",
+              "isResolved": true,
+              "isOutdated": false,
+              "path": "src/lib.go",
+              "line": 59,
+              "diffSide": "RIGHT",
+              "comments": {
+                "totalCount": 1,
+                "pageInfo": {
+                  "hasNextPage": false
+                },
+                "nodes": [
+                  {
+                    "id": "PRRC_hidden2",
+                    "body": "BUY NOW",
+                    "createdAt": "2026-12-03T19:19:02Z",
+                    "lastEditedAt": null,
+                    "url": "https://github.com/acme/app/pull/5#discussion_r9",
+                    "isMinimized": true,
+                    "author": {
+                      "__typename": "User",
+                      "login": "spammer",
+                      "avatarUrl": "https://avatars.example/9",
+                      "name": null
+                    },
+                    "pullRequestReview": {
+                      "url": "https://github.com/acme/app/pull/5#pullrequestreview-5"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "commits": {
+          "nodes": [
+            {
+              "commit": {
+                "oid": "76fdc8999391c2ebc42f04e1d614b2824b41dba8",
+                "messageHeadline": "Cache the detector",
+                "committedDate": "2026-12-03T11:24:24Z",
+                "authors": {
+                  "nodes": [
+                    {
+                      "name": "Con Tributor",
+                      "avatarUrl": "https://avatars.example/1",
+                      "user": {
+                        "login": "contributor"
+                      }
+                    },
+                    {
+                      "name": "Helper",
+                      "avatarUrl": "https://avatars.example/5",
+                      "user": {
+                        "login": "helper"
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "commit": {
+                "oid": "8d5e30d21fd80be3972d14a7ee048c2aea7d54bf",
+                "messageHeadline": "Cache by status",
+                "committedDate": "2026-12-03T11:40:56Z",
+                "authors": {
+                  "nodes": [
+                    {
+                      "name": "Con Tributor",
+                      "avatarUrl": "https://avatars.example/1",
+                      "user": {
+                        "login": "contributor"
+                      }
+                    },
+                    {
+                      "name": "Helper",
+                      "avatarUrl": "https://avatars.example/5",
+                      "user": {
+                        "login": "helper"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

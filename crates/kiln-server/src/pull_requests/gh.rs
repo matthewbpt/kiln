@@ -25,8 +25,9 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 use super::source::{
-    Availability, BranchPullRequest, CreatedIssue, IssueQuery, IssueRead, IssueTarget, NewIssue,
-    NewPullRequest, OpenPullRequest, PullRequestSummary, SourceControl, SourceError,
+    ActivityRead, Availability, BranchPullRequest, CreatedIssue, IssueQuery, IssueRead,
+    IssueTarget, NewIssue, NewPullRequest, OpenPullRequest, PullRequestSummary, SourceControl,
+    SourceError,
 };
 use kiln_protocol::issue::{IssueState, IssueSummary};
 
@@ -217,6 +218,14 @@ impl SourceControl for GhCli {
         key: &PullRequestKey,
     ) -> Result<PullRequestFacts, SourceError> {
         self.read_facts(cwd, key).await
+    }
+
+    async fn pull_request_activity(
+        &self,
+        cwd: &Path,
+        key: &PullRequestKey,
+    ) -> Result<ActivityRead, SourceError> {
+        self.read_activity(cwd, key).await
     }
 
     async fn branch_pull_request(

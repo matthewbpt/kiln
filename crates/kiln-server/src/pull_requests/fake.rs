@@ -9,11 +9,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use kiln_protocol::issue::{IssueComment, IssueState, IssueSummary};
 use kiln_protocol::orchestration::{Mergeability, PullRequestKey, PullRequestState};
-use kiln_protocol::pull_request::PullRequestFacts;
+use kiln_protocol::pull_request::{PullRequestActivity, PullRequestFacts};
 
 use super::source::{
-    Availability, BranchPullRequest, CreatedIssue, IssueQuery, IssueRead, IssueTarget, NewIssue,
-    NewPullRequest, OpenPullRequest, PullRequestSummary, SourceControl, SourceError, WatchDetail,
+    ActivityRead, Availability, BranchPullRequest, CreatedIssue, IssueQuery, IssueRead,
+    IssueTarget, NewIssue, NewPullRequest, OpenPullRequest, PullRequestSummary, SourceControl,
+    SourceError, WatchDetail,
 };
 
 /// What a test did to the issues through the fake, in order. Nothing leaves the process.
@@ -35,6 +36,9 @@ struct State {
     facts: HashMap<String, Result<PullRequestFacts, SourceError>>,
     facts_calls: Vec<String>,
     facts_delay: Duration,
+    activities: HashMap<String, Result<ActivityRead, SourceError>>,
+    activity_calls: Vec<String>,
+    activity_delay: Duration,
     branch_calls: Vec<String>,
     open: HashMap<String, OpenPullRequest>,
     /// What creating a pull request answers: a URL, or why it failed.
@@ -113,6 +117,21 @@ impl FakeSourceControl {
         self.state().facts_calls.clone()
     }
 
+    /// What reading the conversation of `host/repository#number` answers from now on.
+    pub fn set_activity(&self, key_id: &str, answer: Result<ActivityRead, SourceError>) {
+        self.state().activities.insert(key_id.to_owned(), answer);
+    }
+
+    /// How long the host takes to answer a read of a conversation from now on.
+    pub fn set_activity_delay(&self, delay: Duration) {
+        self.state().activity_delay = delay;
+    }
+
+    /// The `host/repository#number` of every read of a conversation, in order.
+    pub fn activity_calls(&self) -> Vec<String> {
+        self.state().activity_calls.clone()
+    }
+
     /// The `host/repository#number` of every summary read, in order.
     pub fn summary_calls(&self) -> Vec<String> {
         self.state().summary_calls.clone()
@@ -189,6 +208,22 @@ impl SourceControl for FakeSourceControl {
             state.facts_calls.push(id.clone());
             let answer = state.facts.get(&id).cloned();
             (answer, state.facts_delay)
+        };
+        tokio::time::sleep(delay).await;
+        answer.unwrap_or(Err(SourceError::NotFound))
+    }
+
+    async fn pull_request_activity(
+        &self,
+        _cwd: &Path,
+        key: &PullRequestKey,
+    ) -> Result<ActivityRead, SourceError> {
+        let id = key.id();
+        let (answer, delay) = {
+            let mut state = self.state();
+            state.activity_calls.push(id.clone());
+            let answer = state.activities.get(&id).cloned();
+            (answer, state.activity_delay)
         };
         tokio::time::sleep(delay).await;
         answer.unwrap_or(Err(SourceError::NotFound))
@@ -433,6 +468,23 @@ pub fn facts(number: u64, state: PullRequestState) -> PullRequestFacts {
         auto_merge_method: None,
         merge_queue_removal: None,
         maintainer_can_modify: Some(true),
+    }
+}
+
+/// A conversation nobody has said anything in, for tests.
+pub fn activity(state: PullRequestState) -> ActivityRead {
+    ActivityRead {
+        state,
+        activity: PullRequestActivity {
+            author: None,
+            reviewers: Some(vec![]),
+            comments: vec![],
+            comment_count: 0,
+            comments_truncated: false,
+            review_threads_truncated: Some(false),
+            review_threads: vec![],
+            commits: vec![],
+        },
     }
 }
 
