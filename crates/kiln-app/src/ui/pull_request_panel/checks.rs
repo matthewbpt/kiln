@@ -28,7 +28,7 @@ impl Workspace {
                     format!("check {}", check.name),
                     {
                         let (results, check) = (results.clone(), check.clone());
-                        move || results.fix_check(&check)
+                        Some(move || results.fix_check(&check))
                     },
                     cx,
                 );

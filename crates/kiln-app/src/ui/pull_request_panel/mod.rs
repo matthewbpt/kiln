@@ -127,7 +127,8 @@ impl Workspace {
                 )
             }
             PullRequestContent::Read(results) => {
-                self.pull_request_results(&shown, results, &machine, &tokens, cx)
+                let held_back = self.fix_held_back(&shown, &content, &tokens);
+                self.pull_request_results(&shown, results, held_back, &machine, &tokens, cx)
             }
             PullRequestContent::CommentsOnly { comments, failure } => {
                 let checks = format!(
@@ -147,7 +148,8 @@ impl Workspace {
                             .text_color(tokens.muted_foreground)
                         }),
                     )
-                    .children(self.render_comments(&shown, comments, &tokens, cx))
+                    .children(self.fix_held_back(&shown, &content, &tokens))
+                    .children(self.render_comments(&shown, comments, None, &tokens, cx))
                     .into_any_element()
             }
         };
@@ -225,6 +227,7 @@ impl Workspace {
         &self,
         shown: &ThreadPullRequest,
         results: &PullRequestResults,
+        fix_held_back: Option<AnyElement>,
         machine: &str,
         tokens: &Tokens,
         cx: &mut Context<Self>,
@@ -259,10 +262,10 @@ impl Workspace {
                 message("pull-request-nothing", Role::Status, text.to_owned())
                     .text_color(tokens.muted_foreground)
             }))
-            .children(self.fix_held_back(results, tokens))
+            .children(fix_held_back)
             .children(self.render_failing_checks(results, tokens, cx))
             .children(checks::notes(&results.checks, tokens))
-            .children(self.render_comments(shown, &results.comments, tokens, cx))
+            .children(self.render_comments(shown, &results.comments, Some(results), tokens, cx))
             .into_any_element()
     }
 }

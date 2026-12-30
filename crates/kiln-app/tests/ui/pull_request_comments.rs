@@ -7,41 +7,41 @@ use kiln_protocol::pull_request::PullRequestActivity;
 const PR: &str = "https://github.com/pingdotgg/t3code/pull/482";
 
 /// A comment as T3's contract writes it, by `author`, said at `at`.
-fn said(id: &str, author: &str, body: &str, at: &str) -> Value {
+pub(super) fn said(id: &str, author: &str, body: &str, at: &str) -> Value {
     json!({"id": id, "author": {"login": author, "name": null, "avatarUrl": null}, "body": body,
            "createdAt": at, "url": format!("{PR}#{id}")})
 }
 
-fn thread(id: &str, path: &str, line: Option<u64>, comments: Vec<Value>) -> Value {
+pub(super) fn thread(id: &str, path: &str, line: Option<u64>, comments: Vec<Value>) -> Value {
     json!({"id": id, "path": path, "line": line, "side": "right", "isResolved": false,
            "isOutdated": false, "comments": comments})
 }
 
-fn review(id: &str, author: &str, state: &str, body: &str, at: &str) -> Value {
+pub(super) fn review(id: &str, author: &str, state: &str, body: &str, at: &str) -> Value {
     with(
         said(id, author, body, at),
         json!({"kind": "review", "path": null, "reviewState": state}),
     )
 }
 
-fn with(mut value: Value, fields: Value) -> Value {
+pub(super) fn with(mut value: Value, fields: Value) -> Value {
     let fields = fields.as_object().unwrap().clone();
     value.as_object_mut().unwrap().extend(fields);
     value
 }
 
-fn activity(threads: Vec<Value>, comments: Vec<Value>) -> Value {
+pub(super) fn activity(threads: Vec<Value>, comments: Vec<Value>) -> Value {
     json!({"comments": comments, "commentCount": 0, "commentsTruncated": false,
            "reviewThreads": threads, "commits": []})
 }
 
 impl Panel {
-    fn activity(&self, read: &Read, activity: Value, cx: &mut TestAppContext) {
+    pub(super) fn activity(&self, read: &Read, activity: Value, cx: &mut TestAppContext) {
         let activity: PullRequestActivity = serde_json::from_value(activity).unwrap();
         self.answer(read, PullRequestAnswer::Activity(Ok(activity.into())), cx);
     }
 
-    fn activity_fails(&self, read: &Read, reason: &str, cx: &mut TestAppContext) {
+    pub(super) fn activity_fails(&self, read: &Read, reason: &str, cx: &mut TestAppContext) {
         let failure = ReadFailure::Other(reason.into());
         self.answer(read, PullRequestAnswer::Activity(Err(failure)), cx);
     }
@@ -52,7 +52,7 @@ impl Panel {
     }
 
     /// Opens the tab and answers every read.
-    fn with_comments(cx: &mut TestAppContext, listed: Vec<Value>, said: Value) -> Self {
+    pub(super) fn with_comments(cx: &mut TestAppContext, listed: Vec<Value>, said: Value) -> Self {
         let panel = Panel::open(cx);
         let read = panel.only_read();
         panel.detail_alone(&read, detail("open", Some(1_000), listed.clone()), cx);
@@ -64,7 +64,7 @@ impl Panel {
     }
 
     #[track_caller]
-    fn expect_none(&self, part: &str, cx: &mut TestAppContext) {
+    pub(super) fn expect_none(&self, part: &str, cx: &mut TestAppContext) {
         let names = self.names(cx);
         let found = names.iter().find(|name| name.contains(part));
         assert_eq!(found, None, "{part:?} is shown");

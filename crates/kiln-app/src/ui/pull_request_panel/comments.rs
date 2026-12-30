@@ -7,27 +7,46 @@ use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::fix::is_finished;
 use super::{Item, alert, clock, failure_text, item_with_body, message, number, open_https};
 use crate::model::pull_request_panel::{
-    CommentsReading, OutstandingComment, ThreadPullRequest, is_https,
+    CommentsReading, OutstandingComment, PullRequestResults, ThreadPullRequest, is_https,
 };
 use crate::theme::Tokens;
 use crate::ui::Workspace;
 
 impl Workspace {
-    /// A row for each comment, then what is missing from them and where the rest is.
+    /// A row for each comment, then what is missing from them and where the rest is. `results` is
+    /// `None` while the pull request itself is unread.
     pub(super) fn render_comments(
         &self,
         shown: &ThreadPullRequest,
         comments: &CommentsReading,
+        results: Option<&PullRequestResults>,
         tokens: &Tokens,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let fixable = results.is_some() || !is_finished(shown);
         let mut rows: Vec<_> = comments
             .items()
             .iter()
             .enumerate()
-            .map(|(ix, comment)| comment_row(ix, comment, shown, tokens))
+            .map(|(ix, comment)| {
+                let fix = fixable
+                    .then(|| {
+                        self.fix_button(
+                            ("pull-request-comment-fix", ix),
+                            comment.name(),
+                            results.map(|results| {
+                                let (results, comment) = (results.clone(), comment.clone());
+                                move || results.fix_comment(&comment)
+                            }),
+                            cx,
+                        )
+                    })
+                    .flatten();
+                comment_row(ix, comment, shown, fix, tokens)
+            })
             .collect();
         let note = |id, text: &str| {
             message(id, Role::Status, text.to_owned())
@@ -72,6 +91,7 @@ fn comment_row(
     ix: usize,
     comment: &OutstandingComment,
     shown: &ThreadPullRequest,
+    fix: Option<AnyElement>,
     tokens: &Tokens,
 ) -> AnyElement {
     let name = comment.name();
@@ -140,7 +160,10 @@ fn comment_row(
                 .unwrap_or_else(|| format!("Review by {}", comment.author())),
             status: comment.status(),
             description: outdated,
-            actions: open_button(ix, comment, &name, shown).into_iter().collect(),
+            actions: open_button(ix, comment, &name, shown)
+                .into_iter()
+                .chain(fix)
+                .collect(),
         },
         body,
         tokens,

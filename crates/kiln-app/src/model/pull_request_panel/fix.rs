@@ -7,7 +7,7 @@ use kiln_protocol::composer_context::Excerpt;
 use kiln_protocol::composer_context::pull_request_fix::{Handoff, PullRequestContext};
 use kiln_protocol::orchestration::PullRequestState as WireState;
 
-use super::{FailingCheck, PullRequestResults};
+use super::{FailingCheck, OutstandingComment, OutstandingKind, PullRequestResults};
 use crate::model::{AppState, PullRequestState, ThreadId};
 
 /// Whether a fix can be asked for in the open thread.
@@ -25,6 +25,15 @@ impl PullRequestResults {
     pub fn fix_check(&self, check: &FailingCheck) -> Handoff {
         self.context()
             .fix_check(&check.name, check.description.as_deref())
+    }
+
+    /// The request to do what one of its review comments asks for.
+    pub fn fix_comment(&self, comment: &OutstandingComment) -> Handoff {
+        let context = self.context();
+        match &comment.kind {
+            OutstandingKind::Thread(thread) => context.fix_thread(thread),
+            OutstandingKind::ChangesRequested(review) => context.fix_review(review),
+        }
     }
 
     /// The pull request as it is now, to go with a request.

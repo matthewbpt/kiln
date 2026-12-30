@@ -13,7 +13,7 @@ const MACOS: &str = "Fix check macOS in this thread";
 const CHIP: &str = "[#482](t3-context://v1/review-comment/";
 
 /// How many times `part` is in `text`.
-fn count(text: &str, part: &str) -> usize {
+pub(super) fn count(text: &str, part: &str) -> usize {
     text.matches(part).count()
 }
 
@@ -26,12 +26,12 @@ impl Panel {
         )
     }
 
-    fn press_named(&self, name: &'static str, cx: &mut TestAppContext) {
+    pub(super) fn press_named(&self, name: &'static str, cx: &mut TestAppContext) {
         step_in(cx, self.window, &|window, cx| click_label(window, name, cx));
         self.settle(cx);
     }
 
-    fn message(&self, cx: &mut TestAppContext) -> String {
+    pub(super) fn message(&self, cx: &mut TestAppContext) -> String {
         self.workspace.read_with(cx, |ws, cx| ws.composer_value(cx))
     }
 
@@ -55,13 +55,13 @@ impl Panel {
         self.settle(cx);
     }
 
-    fn key(&self, key: &'static str, cx: &mut TestAppContext) {
+    pub(super) fn key(&self, key: &'static str, cx: &mut TestAppContext) {
         step_in(cx, self.window, &|window, cx| window.press(key, cx));
         self.settle(cx);
     }
 
     /// The commands sent since the last look, other than reads.
-    fn sent(&self) -> Vec<Command> {
+    pub(super) fn sent(&self) -> Vec<Command> {
         std::mem::take(&mut *self.commands.borrow_mut())
             .into_iter()
             .filter(|c| {
@@ -74,7 +74,7 @@ impl Panel {
     }
 
     /// The agent asks something, or has its answer.
-    fn question(&self, state: QuestionState, cx: &mut TestAppContext) {
+    pub(super) fn question(&self, state: QuestionState, cx: &mut TestAppContext) {
         let option = QuestionOption {
             label: "main".into(),
             description: String::new(),
