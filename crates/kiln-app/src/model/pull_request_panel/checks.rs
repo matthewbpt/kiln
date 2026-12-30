@@ -219,3 +219,19 @@ fn checks_page(detail: &PullRequestDetail) -> Option<String> {
 pub fn is_https(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|url| url.scheme() == "https")
 }
+
+/// The site a link leads to, as its button names it: "GitHub", or the host of any other. A check
+/// can link anywhere. The pull request's own host is GitHub when `detail` says it is.
+pub fn site_name(url: &str, detail: Option<&PullRequestDetail>) -> String {
+    let host = |url: &str| url::Url::parse(url).ok()?.host_str().map(str::to_owned);
+    let Some(site) = host(url) else {
+        return "another site".to_owned();
+    };
+    let company_github = detail
+        .filter(|detail| detail.provider == "github")
+        .and_then(|detail| host(&detail.facts.url));
+    let is_github = site == "github.com"
+        || site.ends_with(".github.com")
+        || Some(&site) == company_github.as_ref();
+    if is_github { "GitHub".to_owned() } else { site }
+}

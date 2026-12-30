@@ -393,6 +393,55 @@ fn a_check_and_the_pull_request_open_on_github_when_pressed(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn a_link_to_another_site_names_that_site(cx: &mut TestAppContext) {
+    let on = |name: &str, url: &str| {
+        let mut check = check(name, "failure");
+        check["url"] = json!(url);
+        check
+    };
+    let panel = Panel::showing(
+        cx,
+        vec![
+            on("Circle", "https://app.circleci.com/jobs/7"),
+            on("Trick", "https://github.com@evil.example/pull/482"),
+            on("Lookalike", "https://notgithub.com/x"),
+            on("Upper", "https://GitHub.com/x"),
+            check("Linux", "failure"),
+        ],
+    );
+    for name in [
+        "Open check Circle on app.circleci.com",
+        "Open check Trick on evil.example",
+        "Open check Lookalike on notgithub.com",
+        "Open check Upper on GitHub",
+        "Open check Linux on GitHub",
+    ] {
+        panel.expect(name, cx);
+    }
+}
+
+/// A GitHub Enterprise server is GitHub too, once the host has said that is what it is.
+#[gpui_kit::test]
+fn a_company_github_is_github(cx: &mut TestAppContext) {
+    let panel = Panel::closed(cx);
+    let mut shell = panel.shell("t-sidebar", cx);
+    let link = &mut shell.pull_requests.links[0];
+    link.host = "git.acme.example".into();
+    link.url = "https://git.acme.example/pingdotgg/t3code/pull/482".into();
+    panel.push(Update::ThreadUpserted(shell), cx);
+    panel.show(PanelView::PullRequest, cx);
+    panel.expect("Open pull request #482 on git.acme.example", cx);
+    let read = panel.only_read();
+    let mut linux = check("Linux", "failure");
+    linux["url"] = json!("https://git.acme.example/runs/1");
+    let mut facts = detail("open", None, vec![linux]);
+    facts.facts.url = "https://git.acme.example/pingdotgg/t3code/pull/482".into();
+    panel.detail(&read, facts, cx);
+    panel.expect("Open pull request #482 on GitHub", cx);
+    panel.expect("Open check Linux on GitHub", cx);
+}
+
+#[gpui_kit::test]
 fn the_controls_work_from_the_keyboard(cx: &mut TestAppContext) {
     let panel = Panel::showing(cx, vec![check("Linux", "failure")]);
     let press = |name: &'static str, cx: &mut TestAppContext| {

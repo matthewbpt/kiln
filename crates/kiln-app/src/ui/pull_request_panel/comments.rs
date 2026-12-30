@@ -6,12 +6,13 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use kiln_protocol::pull_request::PullRequestDetail;
 
 use super::fix::is_finished;
 use super::{Item, alert, clock, failure_text, item_with_body, message, number, open_https};
 use crate::model::pull_request_panel::{
     CommentsReading, ItemProgress, OutstandingComment, PullRequestResults, ThreadPullRequest,
-    is_https,
+    is_https, site_name,
 };
 use crate::theme::Tokens;
 use crate::ui::Workspace;
@@ -27,6 +28,7 @@ impl Workspace {
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let detail = results.map(|results| &*results.detail);
         let fixable = results.is_some() || !is_finished(shown);
         let url = results.map_or(&shown.url, |results| &results.detail.facts.url);
         let progress = self.state.pull_request_progress(shown, url);
@@ -48,7 +50,9 @@ impl Workspace {
                         )
                     })
                     .flatten();
-                comment_row(ix, comment, shown, progress.comment(comment), fix, tokens)
+                let open = open_button(ix, comment, shown, detail);
+                let actions = open.into_iter().chain(fix).collect();
+                comment_row(ix, comment, progress.comment(comment), actions, tokens)
             })
             .collect();
         let note = |id, text: &str| {
@@ -68,7 +72,7 @@ impl Workspace {
                 "Only part of the review could be read. There may be more comments on GitHub.",
             ));
         }
-        rows.extend(open_conversation(shown));
+        rows.extend(open_conversation(shown, detail));
         rows
     }
 }
@@ -93,9 +97,8 @@ pub(super) fn failure(
 fn comment_row(
     ix: usize,
     comment: &OutstandingComment,
-    shown: &ThreadPullRequest,
     progress: Option<ItemProgress>,
-    fix: Option<AnyElement>,
+    actions: Vec<AnyElement>,
     tokens: &Tokens,
 ) -> AnyElement {
     let name = comment.name();
@@ -165,10 +168,7 @@ fn comment_row(
             status: comment.status(),
             description: outdated,
             progress,
-            actions: open_button(ix, comment, &name, shown)
-                .into_iter()
-                .chain(fix)
-                .collect(),
+            actions,
         },
         body,
         tokens,
@@ -179,36 +179,41 @@ fn comment_row(
 fn open_button(
     ix: usize,
     comment: &OutstandingComment,
-    name: &str,
     shown: &ThreadPullRequest,
+    detail: Option<&PullRequestDetail>,
 ) -> Option<AnyElement> {
     let url = [comment.url(), Some(&shown.url)]
         .into_iter()
         .flatten()
         .find(|url| is_https(url))?
         .to_owned();
+    let site = site_name(&url, detail);
     Some(
         Button::new(("pull-request-comment-open", ix))
             .ghost()
             .small()
             .icon(IconName::ExternalLink)
-            .tooltip("Open on GitHub")
-            .accessibility_label(format!("Open {name} on GitHub"))
+            .tooltip(format!("Open on {site}"))
+            .accessibility_label(format!("Open {} on {site}", comment.name()))
             .on_click(move |_, _, cx| open_https(&url, cx))
             .into_any_element(),
     )
 }
 
 /// Where the comments that aren't listed are: GitHub can't say which of them are dealt with.
-fn open_conversation(shown: &ThreadPullRequest) -> Option<AnyElement> {
+fn open_conversation(
+    shown: &ThreadPullRequest,
+    detail: Option<&PullRequestDetail>,
+) -> Option<AnyElement> {
     let url = Some(shown.url.clone()).filter(|url| is_https(url))?;
+    let site = site_name(&url, detail);
     let button = Button::new("pull-request-conversation")
         .ghost()
         .small()
         .icon(IconName::ExternalLink)
-        .label("Open conversation on GitHub")
+        .label(format!("Open conversation on {site}"))
         .accessibility_label(format!(
-            "Open the conversation of pull request #{} on GitHub",
+            "Open the conversation of pull request #{} on {site}",
             number(shown)
         ))
         .on_click(move |_, _, cx| open_https(&url, cx));

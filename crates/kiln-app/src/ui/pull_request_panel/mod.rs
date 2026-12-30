@@ -15,6 +15,7 @@ use chrono::{DateTime, Local, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, spinner::Spinner};
 use gpui_kit::*;
+use kiln_protocol::pull_request::PullRequestDetail;
 
 use super::Workspace;
 use super::diff_panel::centered;
@@ -23,7 +24,7 @@ use super::right_panel::TOOLBAR_HEIGHT;
 use crate::model::PullRequestState;
 use crate::model::pull_request_panel::{
     ItemProgress, PullRequestContent, PullRequestResults, ReadFailure, ResultPart,
-    ThreadPullRequest, is_https,
+    ThreadPullRequest, is_https, site_name,
 };
 use crate::theme::{ActiveTokens as _, Tokens};
 
@@ -192,7 +193,10 @@ impl Workspace {
             .border_b_1()
             .border_color(tokens.border)
             .child(self.pull_request_title(shown, title, state, cx))
-            .children(open_pull_request(shown))
+            .children(open_pull_request(
+                shown,
+                results.map(|results| &*results.detail),
+            ))
             .children(state.map(|state| {
                 div()
                     .id("pull-request-state")
@@ -305,15 +309,19 @@ fn nothing_to_fix(results: &PullRequestResults) -> Option<&'static str> {
 }
 
 /// Opens the pull request itself.
-fn open_pull_request(shown: &ThreadPullRequest) -> Option<Button> {
+fn open_pull_request(
+    shown: &ThreadPullRequest,
+    detail: Option<&PullRequestDetail>,
+) -> Option<Button> {
     let url = Some(shown.url.clone()).filter(|url| is_https(url))?;
+    let site = site_name(&url, detail);
     Some(
         Button::new("pull-request-open")
             .ghost()
             .small()
             .icon(IconName::ExternalLink)
-            .tooltip("Open on GitHub")
-            .accessibility_label(format!("Open pull request #{} on GitHub", number(shown)))
+            .tooltip(format!("Open on {site}"))
+            .accessibility_label(format!("Open pull request #{} on {site}", number(shown)))
             .on_click(move |_, _, cx| open_https(&url, cx)),
     )
 }

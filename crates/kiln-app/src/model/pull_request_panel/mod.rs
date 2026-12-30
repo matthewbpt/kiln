@@ -23,7 +23,7 @@ use kiln_protocol::pull_request::{
 };
 use serde_json::Value;
 
-pub use checks::{CheckOutcome, CheckSummary, FailingCheck, is_https};
+pub use checks::{CheckOutcome, CheckSummary, FailingCheck, is_https, site_name};
 pub use comments::{CommentSummary, OutstandingComment, OutstandingKind, Remark};
 pub use fix::{FixAllExtent, FixAvailability};
 use progress::SentMessages;

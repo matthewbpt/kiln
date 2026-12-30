@@ -3,10 +3,11 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{IconName, Sizable as _};
 use gpui_kit::*;
+use kiln_protocol::pull_request::PullRequestDetail;
 
 use super::{Item, item_row, message, open_https};
 use crate::model::pull_request_panel::{
-    CheckSummary, FailingCheck, PullRequestResults, ThreadPullRequest,
+    CheckSummary, FailingCheck, PullRequestResults, ThreadPullRequest, site_name,
 };
 use crate::theme::Tokens;
 use crate::ui::Workspace;
@@ -46,7 +47,10 @@ impl Workspace {
                         status: check.outcome.label(),
                         description: check.description.clone(),
                         progress: progress.check(check),
-                        actions: open_button(ix, check).into_iter().chain(fix).collect(),
+                        actions: open_button(ix, check, &results.detail)
+                            .into_iter()
+                            .chain(fix)
+                            .collect(),
                     },
                     tokens,
                 )
@@ -55,15 +59,16 @@ impl Workspace {
     }
 }
 
-fn open_button(ix: usize, check: &FailingCheck) -> Option<AnyElement> {
+fn open_button(ix: usize, check: &FailingCheck, detail: &PullRequestDetail) -> Option<AnyElement> {
     let url = check.url.clone()?;
+    let site = site_name(&url, Some(detail));
     Some(
         Button::new(("pull-request-check-open", ix))
             .ghost()
             .small()
             .icon(IconName::ExternalLink)
-            .tooltip("Open on GitHub")
-            .accessibility_label(format!("Open check {} on GitHub", check.name))
+            .tooltip(format!("Open on {site}"))
+            .accessibility_label(format!("Open check {} on {site}", check.name))
             .on_click(move |_, _, cx| open_https(&url, cx))
             .into_any_element(),
     )
