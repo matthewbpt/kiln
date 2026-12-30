@@ -10,7 +10,7 @@ use crate::ids::ProjectId;
 use crate::orchestration::{Mergeability, PullRequestActor, PullRequestState};
 
 /// `PullRequestRef`: names one pull request, read through a project's server.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestRef {
     pub project_id: ProjectId,

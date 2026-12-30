@@ -17,6 +17,8 @@ use kiln_app::model::{Command, LimitRecoverySetting, LimitRecoverySettings, Thre
 use kiln_app::terminal::remote::{RemoteCommand, RemoteEvent, RemoteLink};
 use kiln_app::ui::Workspace;
 
+#[path = "ui/pull_request_panel.rs"]
+mod pull_request_panel;
 #[path = "ui/quit.rs"]
 mod quit;
 #[path = "ui/server.rs"]
@@ -1845,6 +1847,7 @@ fn environment(id: &str, kind: kiln_app::model::EnvironmentKind) -> kiln_app::mo
         connection: kiln_app::model::ConnectionState::Connected,
         scratch_root: None,
         pull_request_watch: false,
+        pull_request_checks: false,
         telegram: false,
         terminal_threads: None,
     }
@@ -4020,11 +4023,13 @@ fn the_badge_follows_the_pull_request_and_clicking_it_does_not_select_the_row(
     shell.pull_requests = ThreadPullRequests {
         links: vec![PullRequestRef {
             number: 12,
+            host: "github.com".into(),
             repository: "acme/app".into(),
             url: "https://github.com/acme/app/pull/12".into(),
             title: Some("Add things".into()),
             state: Some(PullRequestState::Merged),
             watching: false,
+            snapshot: None,
         }],
         current: Some(0),
         badge: Some(PullRequestBadge {
@@ -8787,6 +8792,7 @@ mod usage_page {
                 connection,
                 scratch_root: None,
                 pull_request_watch: false,
+                pull_request_checks: false,
                 telegram: false,
                 terminal_threads: None,
             })

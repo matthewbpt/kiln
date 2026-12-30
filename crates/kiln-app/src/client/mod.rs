@@ -12,6 +12,7 @@ mod import;
 pub mod map;
 pub mod network;
 mod provider_updates;
+mod pull_requests;
 mod retained;
 mod usage;
 
@@ -616,6 +617,14 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
                     .capabilities
                     .other
                     .get("threadPullRequestWatch")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            }),
+            pull_request_checks: client.config().read().as_ref().is_some_and(|c| {
+                c.environment
+                    .capabilities
+                    .other
+                    .get("pullRequestChecks")
                     .and_then(serde_json::Value::as_bool)
                     == Some(true)
             }),
@@ -2511,6 +2520,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::LoadSurface { .. }
         | Command::ResumeCli { .. }
         | Command::LoadIssue { .. }
+        | Command::ReadPullRequest { .. }
         | Command::SaveScheduledTask { .. }
         | Command::SetScheduledTaskEnabled { .. }
         | Command::RunScheduledTask { .. }
@@ -2932,6 +2942,11 @@ impl Backend for ClientBackend {
                 environment_id,
                 link,
             } => self.load_issue(environment_id, link),
+            Command::ReadPullRequest {
+                target,
+                reads,
+                invalidate,
+            } => self.read_pull_request(target, reads, invalidate),
             Command::SaveScheduledTask {
                 environment_id,
                 input,

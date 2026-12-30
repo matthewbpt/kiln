@@ -42,6 +42,7 @@ pub mod path_links;
 pub mod prefs;
 pub mod projects;
 pub mod providers;
+pub mod pull_request_panel;
 pub mod pull_requests;
 pub mod question;
 pub mod queue;
@@ -109,7 +110,8 @@ pub use prefs::{
 };
 pub use projects::AddProject;
 pub use pull_requests::{
-    BadgeKind, PullRequestBadge, PullRequestRef, PullRequestState, ThreadPullRequests,
+    BadgeKind, BranchPullRequest, PullRequestBadge, PullRequestRef, PullRequestState,
+    ThreadPullRequests,
 };
 pub use queue::{EditingQueued, FollowUp, QueuedMessage, SendMode, ThreadQueue};
 pub use scheduled::{
@@ -217,6 +219,13 @@ pub enum Update {
         /// The issue's identity ([`IssueRef::id`]).
         id: String,
         result: Result<IssueStatus, String>,
+    },
+    /// What one method of a [`Command::ReadPullRequest`] answered.
+    PullRequestRead {
+        target: pull_request_panel::PullRequestTarget,
+        /// The number the command gave that method.
+        request: u64,
+        answer: pull_request_panel::PullRequestAnswer,
     },
     /// A thread's checkpoints: the turns that have diffs and where it can be rewound to.
     Checkpoints {
@@ -674,6 +683,14 @@ pub enum Command {
     LoadIssue {
         environment_id: EnvironmentId,
         link: IssueRef,
+    },
+    /// Read a pull request (`pullRequests.detail`, `pullRequests.checks`), each method under the
+    /// request number beside it and answered by its own [`Update::PullRequestRead`].
+    /// `invalidate` first drops what the server has cached of it (`pullRequests.invalidate`).
+    ReadPullRequest {
+        target: pull_request_panel::PullRequestTarget,
+        reads: Vec<(pull_request_panel::PullRequestMethod, u64)>,
+        invalidate: bool,
     },
     /// `thread.issue.unlink`: stop showing this issue beside the thread. The issue is untouched.
     UnlinkIssue {
@@ -1198,6 +1215,8 @@ pub struct AppState {
     image_viewer: Option<image_viewer::OpenImage>,
     /// What each linked issue looked like when last read.
     issue_states: issues::IssueStates,
+    /// The right panel's Pull request tab.
+    pull_request_panel: pull_request_panel::PullRequestPanel,
     /// Fetches the model wants made; the view hands them to the backend.
     pending_loads: Vec<Command>,
     composer_overrides: HashMap<ThreadId, (ModelSelection, RuntimeMode)>,
@@ -1483,6 +1502,14 @@ impl AppState {
             Update::IssueLoaded { id, result } => {
                 self.issue_states
                     .finish(&id, result, std::time::Instant::now());
+            }
+            Update::PullRequestRead {
+                target,
+                request,
+                answer,
+            } => {
+                self.pull_request_panel
+                    .answered(&target, request, answer, Utc::now());
             }
             Update::DraftWorktreesRead { request_id, result } => {
                 out.follow_ups

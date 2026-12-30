@@ -379,6 +379,7 @@ fn classify(update: &Update) -> Class<'_> {
         | Update::UsageRead { .. }
         | Update::LimitsRead { .. }
         | Update::IssueLoaded { .. }
+        | Update::PullRequestRead { .. }
         | Update::DiffLoaded { .. }
         | Update::Import(_)
         | Update::AddEnvironmentFinished { .. }

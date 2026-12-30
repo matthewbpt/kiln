@@ -79,6 +79,7 @@ fn state_where(threads: Vec<ThreadShell>, pull_request_watch: bool) -> AppState 
             connection: ConnectionState::Connected,
             scratch_root: None,
             pull_request_watch,
+            pull_request_checks: false,
             telegram: false,
             terminal_threads: None,
         }],
@@ -432,11 +433,13 @@ fn only_a_linked_pull_request_of_a_live_thread_can_be_unlinked() {
         t.pull_requests = ThreadPullRequests {
             links: vec![PullRequestRef {
                 number: 7,
+                host: "github.com".into(),
                 repository: "acme/app".into(),
                 url: url.into(),
                 title: None,
                 state: None,
                 watching: false,
+                snapshot: None,
             }],
             ..ThreadPullRequests::default()
         };
@@ -490,11 +493,13 @@ fn watched_pull_request(
     t.pull_requests = ThreadPullRequests {
         links: vec![PullRequestRef {
             number: 7,
+            host: "github.com".into(),
             repository: "acme/app".into(),
             url: "https://github.com/acme/app/pull/7".into(),
             title: None,
             state,
             watching,
+            snapshot: None,
         }],
         ..ThreadPullRequests::default()
     };

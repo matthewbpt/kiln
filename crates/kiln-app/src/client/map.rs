@@ -15,11 +15,11 @@ use crate::model::diff::DiffRequest;
 use crate::model::projects::comparable;
 use crate::model::question::answers_to_json;
 use crate::model::{
-    ApprovalDecision, ApprovalOption, ApprovalState, ArchivedSnapshot, BadgeKind, ChangedFile,
-    Command, ConnectionState, DefaultWorkspace, DirectoryEntry, DirectoryListing, EntryKind,
-    Environment, EnvironmentId, EnvironmentKind, FileBody, FileEntry, GitRef, Handoff,
-    HandoffEndpoint, ItemId, ItemKind, ModelSelection, NoticeTone, PendingRequest, PlanStep,
-    PlanStepStatus, Project, ProjectChange, ProjectId, ProjectScript, ProjectSettings,
+    ApprovalDecision, ApprovalOption, ApprovalState, ArchivedSnapshot, BadgeKind,
+    BranchPullRequest, ChangedFile, Command, ConnectionState, DefaultWorkspace, DirectoryEntry,
+    DirectoryListing, EntryKind, Environment, EnvironmentId, EnvironmentKind, FileBody, FileEntry,
+    GitRef, Handoff, HandoffEndpoint, ItemId, ItemKind, ModelSelection, NoticeTone, PendingRequest,
+    PlanStep, PlanStepStatus, Project, ProjectChange, ProjectId, ProjectScript, ProjectSettings,
     ProviderKind, PullRequestBadge, PullRequestRef, PullRequestState, Question, QuestionOption,
     QuestionState, RefList, RequestId, RevertPoint, RuntimeMode, SecretAnswer, SecretCard,
     SecretCardField, SecretCardStatus, SessionStatus, SubagentStatus, TaskCard, ThreadActivity,
@@ -58,6 +58,7 @@ pub fn environment(
         connection: connection(state),
         scratch_root: None,
         pull_request_watch: false,
+        pull_request_checks: false,
         telegram: false,
         terminal_threads: None,
     }
@@ -587,11 +588,13 @@ fn pull_requests(shell: &wire::ThreadShell) -> ThreadPullRequests {
     };
     let reference = |link: &wire::PullRequestLink| PullRequestRef {
         number: link.number,
+        host: link.host.clone(),
         repository: link.repository.clone(),
         url: link.url.clone(),
         title: link.snapshot.as_ref().map(|s| s.title.clone()),
         state: state_of(link),
         watching: link.watch.is_some(),
+        snapshot: link.snapshot.clone().map(Box::new),
     };
     // One stack after another, the most recently updated first.
     let updated = |link: &wire::PullRequestLink| {
@@ -626,11 +629,15 @@ fn pull_requests(shell: &wire::ThreadShell) -> ThreadPullRequests {
                 wire::BadgeKind::PullRequest { others } => BadgeKind::PullRequest { others },
             },
         }),
-        branch: shell
-            .branch_pull_request
-            .clone()
-            .flatten()
-            .map(|branch| (branch.number, branch.url)),
+        branch: shell.branch_pull_request.clone().flatten().map(|branch| {
+            let key = wire::legacy_key(&branch);
+            BranchPullRequest {
+                number: branch.number,
+                host: key.host,
+                repository: key.repository,
+                url: branch.url,
+            }
+        }),
     }
 }
 
@@ -2375,6 +2382,7 @@ pub fn dispatch_command(command: &Command, facts: &ThreadFacts) -> Option<wire::
         | Command::ResumeCli { .. }
         | Command::LoadAttachment { .. }
         | Command::LoadIssue { .. }
+        | Command::ReadPullRequest { .. }
         | Command::SaveScheduledTask { .. }
         | Command::SetScheduledTaskEnabled { .. }
         | Command::RunScheduledTask { .. }

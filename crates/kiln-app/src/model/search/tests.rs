@@ -10,6 +10,7 @@ fn env(id: &str) -> Environment {
         connection: ConnectionState::Connected,
         scratch_root: None,
         pull_request_watch: false,
+        pull_request_checks: false,
         telegram: false,
         terminal_threads: None,
     }

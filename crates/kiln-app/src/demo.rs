@@ -10,6 +10,9 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
 use crate::backend::Backend;
+use kiln_protocol::pull_request as wire;
+
+use crate::model::pull_request_panel::{PullRequestAnswer, PullRequestMethod, PullRequestTarget};
 use crate::model::*;
 
 #[path = "demo/usage.rs"]
@@ -1017,6 +1020,16 @@ impl Backend for DemoBackend {
                     result: Ok(status),
                 });
             }
+            Command::ReadPullRequest { target, reads, .. } => {
+                let mut inner = self.inner.lock().unwrap();
+                for (method, request) in reads {
+                    inner.broadcast(Update::PullRequestRead {
+                        answer: demo_pull_request_answer(&target, method),
+                        target: target.clone(),
+                        request,
+                    });
+                }
+            }
             Command::UnlinkIssue { thread_id, link } => {
                 let mut inner = self.inner.lock().unwrap();
                 if let Some(mut shell) = inner.shell(&thread_id) {
@@ -1812,11 +1825,13 @@ fn demo_pull_requests(prs: &[(u64, PullRequestState)]) -> ThreadPullRequests {
         .iter()
         .map(|(number, state)| PullRequestRef {
             number: *number,
+            host: "github.com".into(),
             repository: "pingdotgg/t3code".into(),
             url: format!("https://github.com/pingdotgg/t3code/pull/{number}"),
             title: Some(format!("Pull request {number}")),
             state: Some(*state),
             watching: false,
+            snapshot: None,
         })
         .collect();
     ThreadPullRequests {
@@ -1829,6 +1844,90 @@ fn demo_pull_requests(prs: &[(u64, PullRequestState)]) -> ThreadPullRequests {
         }),
         links,
         branch: None,
+    }
+}
+
+/// What reading a demo pull request says: two failing checks, one running and one waiting.
+fn demo_pull_request_answer(
+    target: &PullRequestTarget,
+    method: PullRequestMethod,
+) -> PullRequestAnswer {
+    let wire::PullRequestRef {
+        repository, number, ..
+    } = &target.reference;
+    let check = |name: &str, status, description: Option<&str>| wire::PullRequestCheck {
+        name: name.into(),
+        status,
+        description: description.map(str::to_owned),
+        url: Some(format!("https://github.com/{repository}/actions")),
+        required: None,
+        placeholder: None,
+    };
+    use wire::PullRequestCheckStatus as S;
+    let checks = vec![
+        check("Test (Linux)", S::Failure, Some("Failed after 4m 12s")),
+        check("Lint", S::Cancelled, None),
+        check("Test (macOS)", S::Pending, None),
+        check("Deploy preview", S::ActionRequired, None),
+        check("Format", S::Success, None),
+    ];
+    let state = kiln_protocol::orchestration::PullRequestState::Open;
+    let observed_at = Some(Utc::now().timestamp_millis());
+    match method {
+        PullRequestMethod::Checks => PullRequestAnswer::Checks(Ok(Some(wire::PullRequestChecks {
+            observed_at,
+            state,
+            checks,
+            workflow_approvals_required: None,
+        }))),
+        PullRequestMethod::Detail => {
+            let now = Utc::now().to_rfc3339();
+            PullRequestAnswer::Detail(Ok(Box::new(wire::PullRequestDetail {
+                provider: "github".into(),
+                capabilities: Default::default(),
+                viewer_permissions: wire::PullRequestViewerPermissions::none(),
+                merge_capabilities: Default::default(),
+                project_id: target.reference.project_id.clone(),
+                project_title: repository.clone(),
+                workspace_root: "~/projects".into(),
+                repository: repository.clone(),
+                number: *number,
+                observed_at,
+                workflow_approvals_required: None,
+                facts: wire::PullRequestFacts {
+                    title: format!("Pull request {number}"),
+                    body: String::new(),
+                    url: format!("https://github.com/{repository}/pull/{number}"),
+                    author: None,
+                    state,
+                    is_draft: false,
+                    mergeability: kiln_protocol::orchestration::Mergeability::Unknown,
+                    additions: 12,
+                    deletions: 3,
+                    changed_files: 2,
+                    head_branch: "feature".into(),
+                    head_repository_name_with_owner: None,
+                    head_sha: None,
+                    base_branch: "main".into(),
+                    created_at: now.clone(),
+                    updated_at: now,
+                    merged_at: None,
+                    merge_commit_sha: None,
+                    merged_by: None,
+                    closed_at: None,
+                    reviewers: vec![],
+                    labels: vec![],
+                    checks,
+                    viewer: None,
+                    base_comparison: None,
+                    behind_by: None,
+                    auto_merge_enabled: None,
+                    auto_merge_method: None,
+                    merge_queue_removal: None,
+                    maintainer_can_modify: None,
+                },
+            })))
+        }
     }
 }
 
@@ -2562,6 +2661,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 connection: ConnectionState::Connected,
                 scratch_root: None,
                 pull_request_watch: true,
+                pull_request_checks: true,
                 telegram: false,
                 terminal_threads: None,
             },
@@ -2572,6 +2672,7 @@ pub fn demo_snapshot(now: DateTime<Utc>) -> Snapshot {
                 connection: ConnectionState::Connected,
                 scratch_root: None,
                 pull_request_watch: false,
+                pull_request_checks: true,
                 telegram: false,
                 terminal_threads: None,
             },

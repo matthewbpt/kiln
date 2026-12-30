@@ -1,0 +1,795 @@
+//! The right panel's Pull request tab: the failing checks of the thread's pull request, read
+//! through the [`Backend`](kiln_app::backend::Backend) seam while the tab is on screen.
+
+use std::time::Duration;
+
+use gpui_kit::test::TestQueryExt as _;
+use kiln_app::model::pull_request_panel::{
+    PullRequestAnswer, PullRequestMethod, PullRequestTarget, ReadFailure,
+};
+use kiln_app::model::{
+    BranchPullRequest, EnvironmentId, PanelView, PullRequestState, ThreadPullRequests, ThreadShell,
+};
+use kiln_protocol::pull_request::{PullRequestChecks, PullRequestDetail};
+use serde_json::{Value, json};
+
+use super::*;
+
+const TAB: &str = "right-panel-pull-request";
+
+/// A check as T3's contract writes it.
+fn check(name: &str, status: &str) -> Value {
+    json!({"name": name, "status": status, "description": null,
+           "url": format!("https://github.com/pingdotgg/t3code/runs/{name}")})
+}
+
+/// `PullRequestDetail` with these checks, read by the server at `observed_at`.
+fn detail(state: &str, observed_at: Option<i64>, checks: Vec<Value>) -> PullRequestDetail {
+    let mut detail = json!({
+        "provider": "github",
+        "capabilities": {
+            "diff": false, "comment": false, "actions": [], "mergeMethods": [], "search": false,
+            "review": {"inlineComment": false, "reply": false, "resolve": false, "verdicts": []},
+            "reviewers": {"request": false, "listCandidates": false},
+        },
+        "viewerPermissions": {
+            "actions": [], "comment": false, "resolve": false, "verdicts": [],
+            "requestReviewers": false,
+        },
+        "mergeCapabilities": {"merge": false, "squash": false, "rebase": false},
+        "projectId": "p-t3code", "projectTitle": "t3code", "workspaceRoot": "/w",
+        "repository": "pingdotgg/t3code", "number": 482, "title": "Fix the sidebar", "body": "",
+        "url": "https://github.com/pingdotgg/t3code/pull/482", "author": null, "state": state,
+        "isDraft": false, "mergeability": "unknown", "additions": 1, "deletions": 1,
+        "changedFiles": 1, "headBranch": "fix", "headSha": "abc", "baseBranch": "main",
+        "createdAt": "2026-12-01T10:00:00Z", "updatedAt": "2026-12-01T10:00:00Z",
+        "mergedAt": null, "closedAt": null, "reviewers": [], "labels": [], "checks": checks,
+    });
+    if let Some(at) = observed_at {
+        detail["observedAt"] = json!(at);
+    }
+    serde_json::from_value(detail).unwrap()
+}
+
+fn checks(state: &str, observed_at: Option<i64>, checks: Vec<Value>) -> PullRequestChecks {
+    let mut value = json!({"state": state, "checks": checks});
+    if let Some(at) = observed_at {
+        value["observedAt"] = json!(at);
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+/// One `Command::ReadPullRequest` the app sent.
+#[derive(Clone, Debug)]
+struct Read {
+    target: PullRequestTarget,
+    reads: Vec<(PullRequestMethod, u64)>,
+    invalidate: bool,
+}
+
+impl Read {
+    fn number(&self) -> u64 {
+        self.target.reference.number
+    }
+
+    fn methods(&self) -> Vec<PullRequestMethod> {
+        self.reads.iter().map(|(method, _)| *method).collect()
+    }
+
+    fn request(&self, method: PullRequestMethod) -> u64 {
+        self.reads.iter().find(|(m, _)| *m == method).unwrap().1
+    }
+}
+
+struct Panel {
+    window: WindowHandle<Root>,
+    workspace: Entity<Workspace>,
+    commands: Rc<RefCell<Vec<Command>>>,
+    pushed: Pushed,
+}
+
+use PullRequestMethod::{Checks, Detail};
+
+impl Panel {
+    /// The app on the demo's thread with the open pull request #482, the panel closed.
+    fn closed(cx: &mut TestAppContext) -> Self {
+        let (window, workspace, commands, _, pushed) = open_with_hooks(cx);
+        let panel = Panel {
+            window,
+            workspace,
+            commands,
+            pushed,
+        };
+        frame(cx, window);
+        panel
+    }
+
+    /// The same with the tab open: the first read has been asked for.
+    fn open(cx: &mut TestAppContext) -> Self {
+        let panel = Self::closed(cx);
+        panel.show(PanelView::PullRequest, cx);
+        panel
+    }
+
+    fn show(&self, view: PanelView, cx: &mut TestAppContext) {
+        self.workspace
+            .update(cx, |ws, cx| ws.show_right_panel(view, cx));
+        self.settle(cx);
+    }
+
+    fn settle(&self, cx: &mut TestAppContext) {
+        cx.run_until_parked();
+        frame(cx, self.window);
+    }
+
+    fn click(&self, id: &'static str, cx: &mut TestAppContext) {
+        step_in(cx, self.window, &|window, cx| window.click(id, cx));
+        self.settle(cx);
+    }
+
+    /// The reads asked for since the last look.
+    fn reads(&self) -> Vec<Read> {
+        std::mem::take(&mut *self.commands.borrow_mut())
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::ReadPullRequest {
+                    target,
+                    reads,
+                    invalidate,
+                } => Some(Read {
+                    target,
+                    reads,
+                    invalidate,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn only_read(&self) -> Read {
+        let reads = self.reads();
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        reads[0].clone()
+    }
+
+    fn push(&self, update: Update, cx: &mut TestAppContext) {
+        push(&self.pushed, update);
+        self.settle(cx);
+    }
+
+    fn answer(&self, read: &Read, answer: PullRequestAnswer, cx: &mut TestAppContext) {
+        let method = match &answer {
+            PullRequestAnswer::Detail(_) => Detail,
+            PullRequestAnswer::Checks(_) => Checks,
+        };
+        self.push(
+            Update::PullRequestRead {
+                target: read.target.clone(),
+                request: read.request(method),
+                answer,
+            },
+            cx,
+        );
+    }
+
+    fn detail(&self, read: &Read, detail: PullRequestDetail, cx: &mut TestAppContext) {
+        self.answer(read, PullRequestAnswer::Detail(Ok(Box::new(detail))), cx);
+    }
+
+    fn checks(&self, read: &Read, checks: PullRequestChecks, cx: &mut TestAppContext) {
+        self.answer(read, PullRequestAnswer::Checks(Ok(Some(checks))), cx);
+    }
+
+    fn fail(&self, read: &Read, failure: ReadFailure, cx: &mut TestAppContext) {
+        self.answer(read, PullRequestAnswer::Detail(Err(failure)), cx);
+    }
+
+    /// Opens the tab and answers its detail read, and the checks read that follows.
+    fn showing(cx: &mut TestAppContext, listed: Vec<Value>) -> Self {
+        let panel = Self::open(cx);
+        let read = panel.only_read();
+        panel.detail(&read, detail("open", Some(1_000), listed.clone()), cx);
+        let read = panel.only_read();
+        panel.checks(&read, checks("open", Some(1_000), listed), cx);
+        assert!(panel.reads().is_empty());
+        panel
+    }
+
+    fn wait(&self, seconds: u64, cx: &mut TestAppContext) {
+        cx.executor().advance_clock(Duration::from_secs(seconds));
+        self.settle(cx);
+    }
+
+    /// The accessible names on screen.
+    fn names(&self, cx: &mut TestAppContext) -> Vec<String> {
+        let mut names = Vec::new();
+        cx.update_window(self.window.into(), |_, window, _| {
+            names = window
+                .elements()
+                .iter()
+                .filter_map(|e| e.label().map(|label| label.to_string()))
+                .collect();
+        })
+        .unwrap();
+        names
+    }
+
+    fn has(&self, name: &str, cx: &mut TestAppContext) -> bool {
+        self.names(cx).iter().any(|n| n == name)
+    }
+
+    #[track_caller]
+    fn expect(&self, name: &str, cx: &mut TestAppContext) {
+        let names = self.names(cx);
+        assert!(names.iter().any(|n| n == name), "no {name:?} in {names:#?}");
+    }
+
+    /// The tab's text, if there is a tab.
+    fn tab(&self, cx: &mut TestAppContext) -> Option<String> {
+        let mut label = None;
+        cx.update_window(self.window.into(), |_, window, _| {
+            label = window
+                .try_find(TAB)
+                .and_then(|tab| tab.label().map(|l| l.to_string()));
+        })
+        .unwrap();
+        label
+    }
+
+    fn shell(&self, thread: &str, cx: &mut TestAppContext) -> ThreadShell {
+        self.workspace.read_with(cx, |ws, _| {
+            ws.state().thread(&ThreadId::new(thread)).unwrap().clone()
+        })
+    }
+}
+
+#[gpui_kit::test]
+fn the_tab_is_there_only_for_a_thread_with_a_pull_request(cx: &mut TestAppContext) {
+    let panel = Panel::closed(cx);
+    panel.show(PanelView::Changes, cx);
+    assert_eq!(panel.tab(cx).as_deref(), Some("Pull request"));
+    panel.click(TAB, cx);
+    assert_eq!(panel.only_read().number(), 482);
+
+    // A thread without one shows its changes instead, and nothing is read.
+    panel.click("thread-t-relay", cx);
+    assert_eq!(panel.tab(cx), None);
+    assert!(
+        panel
+            .workspace
+            .read_with(cx, |ws, _| ws.state().right_panel().shows_changes())
+    );
+    assert!(
+        !panel
+            .commands
+            .borrow()
+            .iter()
+            .any(|c| matches!(c, Command::ReadPullRequest { .. }))
+    );
+    assert!(
+        panel
+            .commands
+            .borrow()
+            .iter()
+            .any(|c| matches!(c, Command::LoadDiff { .. })),
+        "the changes it falls back to are read"
+    );
+
+    // Its branch's pull request is enough, though nobody linked it.
+    let mut shell = panel.shell("t-relay", cx);
+    shell.pull_requests = ThreadPullRequests {
+        branch: Some(BranchPullRequest {
+            number: 12,
+            host: "github.com".into(),
+            repository: "acme/app".into(),
+            url: "https://github.com/acme/app/pull/12".into(),
+        }),
+        ..Default::default()
+    };
+    panel.reads();
+    panel.push(Update::ThreadUpserted(shell), cx);
+    assert_eq!(panel.tab(cx).as_deref(), Some("Pull request"));
+    let read = panel.only_read();
+    assert_eq!(read.number(), 12);
+    assert_eq!(read.target.reference.repository, "acme/app");
+    assert_eq!(read.target.reference.host.as_deref(), Some("github.com"));
+}
+
+#[gpui_kit::test]
+fn failing_checks_are_listed_and_the_others_counted(cx: &mut TestAppContext) {
+    let mut lint = check("Lint", "cancelled");
+    lint["description"] = json!("Cancelled after 3m");
+    let panel = Panel::showing(
+        cx,
+        vec![
+            check("Linux", "failure"),
+            lint,
+            check("macOS", "pending"),
+            check("Windows", "pending"),
+            check("Deploy", "action-required"),
+            check("Format", "success"),
+            check("Docs", "skipped"),
+            check("Size", "neutral"),
+        ],
+    );
+    assert_eq!(panel.tab(cx).as_deref(), Some("Pull request · 2"));
+    panel.expect("Check Linux: Failed", cx);
+    panel.expect("Check Lint: Cancelled. Cancelled after 3m", cx);
+    panel.expect("2 checks running", cx);
+    panel.expect("1 check awaiting action", cx);
+    let names = panel.names(cx);
+    for quiet in ["macOS", "Windows", "Deploy", "Format", "Docs", "Size"] {
+        assert!(
+            !names.iter().any(|n| n.contains(quiet)),
+            "{quiet} is listed"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_check_and_the_pull_request_open_on_github_when_pressed(cx: &mut TestAppContext) {
+    let mut plain_http = check("Old CI", "failure");
+    plain_http["url"] = json!("http://ci.example.com/1");
+    let mut script = check("Script", "failure");
+    script["url"] = json!("javascript:alert(1)");
+    let panel = Panel::showing(cx, vec![check("Linux", "failure"), plain_http, script]);
+    assert_eq!(cx.opened_url(), None, "nothing opens by itself");
+
+    let press = |name: &'static str, cx: &mut TestAppContext| {
+        step_in(cx, panel.window, &|window, cx| {
+            assert_eq!(
+                window.find_by_label(name).role(),
+                Some(gpui::Role::Button),
+                "{name}"
+            );
+            click_label(window, name, cx);
+        });
+        cx.opened_url()
+    };
+    assert_eq!(
+        press("Open check Linux on GitHub", cx).as_deref(),
+        Some("https://github.com/pingdotgg/t3code/runs/Linux")
+    );
+    assert_eq!(
+        press("Open pull request #482 on GitHub", cx).as_deref(),
+        Some("https://github.com/pingdotgg/t3code/pull/482")
+    );
+    // A link that isn't https is never followed: the pull request's own checks page stands in.
+    for name in ["Open check Old CI on GitHub", "Open check Script on GitHub"] {
+        press("Open pull request #482 on GitHub", cx);
+        assert_eq!(
+            press(name, cx).as_deref(),
+            Some("https://github.com/pingdotgg/t3code/pull/482/checks"),
+            "{name}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn the_controls_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let panel = Panel::showing(cx, vec![check("Linux", "failure")]);
+    // Tab reaches each control; Enter presses it.
+    let mut opened = Vec::new();
+    for _ in 0..80 {
+        step_in(cx, panel.window, &|window, cx| {
+            window.press("tab", cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        opened.extend(cx.opened_url());
+        let refreshed = panel.reads().iter().any(|read| read.invalidate);
+        if refreshed {
+            opened.push("refreshed".into());
+        }
+        // Whatever else Enter pressed on the way (another tab, a thread) is undone.
+        panel.show(PanelView::PullRequest, cx);
+    }
+    for want in [
+        "https://github.com/pingdotgg/t3code/pull/482",
+        "https://github.com/pingdotgg/t3code/runs/Linux",
+        "refreshed",
+    ] {
+        assert!(opened.iter().any(|o| o == want), "{want} not in {opened:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_finished_pull_request_shows_its_state_and_a_link(cx: &mut TestAppContext) {
+    for (state, text) in [
+        ("merged", "This pull request is merged."),
+        ("closed", "This pull request is closed."),
+    ] {
+        let panel = Panel::open(cx);
+        let read = panel.only_read();
+        panel.detail(
+            &read,
+            detail(state, Some(1_000), vec![check("Linux", "failure")]),
+            cx,
+        );
+        panel.expect(text, cx);
+        panel.expect("Open pull request #482 on GitHub", cx);
+        assert!(!panel.has("Check Linux: Failed", cx));
+        assert_eq!(panel.tab(cx).as_deref(), Some("Pull request"));
+        // It has nothing more to say, so it isn't read again.
+        panel.wait(3_600, cx);
+        assert!(panel.reads().is_empty(), "{state}");
+    }
+}
+
+#[gpui_kit::test]
+fn nothing_is_read_while_the_tab_is_off_screen(cx: &mut TestAppContext) {
+    let panel = Panel::closed(cx);
+    panel.wait(3_600, cx);
+    for view in [PanelView::Changes, PanelView::Files, PanelView::Tasks] {
+        panel.show(view, cx);
+        panel.wait(3_600, cx);
+    }
+    assert!(panel.reads().is_empty());
+
+    // Opening it reads at once, and opening it again does too, however soon.
+    panel.show(PanelView::PullRequest, cx);
+    let read = panel.only_read();
+    assert!(!read.invalidate);
+    let listed = vec![check("Linux", "failure")];
+    panel.detail(&read, detail("open", Some(1_000), listed.clone()), cx);
+    let read = panel.only_read();
+    panel.checks(&read, checks("open", Some(1_000), listed), cx);
+    panel.show(PanelView::Changes, cx);
+    panel.wait(3_600, cx);
+    assert!(panel.reads().is_empty());
+    assert_eq!(panel.tab(cx).as_deref(), Some("Pull request · 1"));
+    panel.show(PanelView::PullRequest, cx);
+    assert_eq!(panel.only_read().methods(), [Detail, Checks]);
+
+    // Closing the panel stops the reads, and so does Settings on top of it.
+    panel.click("right-panel-close", cx);
+    panel.wait(3_600, cx);
+    assert!(panel.reads().is_empty());
+}
+
+#[gpui_kit::test]
+fn an_open_pull_request_is_read_again_at_its_intervals(cx: &mut TestAppContext) {
+    // Not one check has reported yet: 45 seconds.
+    let panel = Panel::showing(cx, vec![]);
+    let next_checks = |after: u64, answer: Vec<Value>, cx: &mut TestAppContext| {
+        panel.wait(after - 1, cx);
+        assert!(panel.reads().is_empty(), "before {after} seconds");
+        panel.wait(1, cx);
+        let read = panel.only_read();
+        assert_eq!(read.methods(), [Checks]);
+        assert!(!read.invalidate);
+        panel.checks(&read, checks("open", Some(2_000), answer), cx);
+    };
+    next_checks(45, vec![check("Linux", "pending")], cx);
+    next_checks(45, vec![check("Linux", "action-required")], cx);
+    next_checks(45, vec![check("Linux", "success")], cx);
+    next_checks(60, vec![check("Linux", "failure")], cx);
+    // 195 seconds in. The detail comes round after ten minutes.
+    for _ in 0..6 {
+        next_checks(60, vec![check("Linux", "failure")], cx);
+    }
+    panel.wait(45, cx);
+    let read = panel.only_read();
+    assert_eq!(read.methods(), [Detail]);
+}
+
+#[gpui_kit::test]
+fn the_newer_observation_wins(cx: &mut TestAppContext) {
+    let failing = |name: &str| vec![check(name, "failure")];
+    // The checks were observed after the detail, though the detail answers last.
+    let panel = Panel::showing(cx, failing("first"));
+    panel.click("pull-request-refresh", cx);
+    let read = panel.only_read();
+    assert_eq!(read.methods(), [Detail, Checks]);
+    panel.checks(&read, checks("open", Some(3_000), failing("newer")), cx);
+    panel.detail(&read, detail("open", Some(2_000), failing("older")), cx);
+    panel.expect("Check newer: Failed", cx);
+    assert!(!panel.has("Check older: Failed", cx));
+
+    // A detail observed later than the checks wins, whichever answers last.
+    panel.click("pull-request-refresh", cx);
+    let read = panel.only_read();
+    panel.detail(&read, detail("open", Some(5_000), failing("detail")), cx);
+    panel.checks(&read, checks("closed", Some(4_000), failing("stale")), cx);
+    panel.expect("Check detail: Failed", cx);
+
+    // Without both times, the answer that arrived last does.
+    panel.click("pull-request-refresh", cx);
+    let read = panel.only_read();
+    panel.checks(&read, checks("open", None, failing("early")), cx);
+    panel.detail(&read, detail("open", Some(6_000), failing("late")), cx);
+    panel.expect("Check late: Failed", cx);
+    assert!(!panel.has("Check early: Failed", cx));
+
+    // Merged is final, whatever the checks say of the state.
+    panel.click("pull-request-refresh", cx);
+    let read = panel.only_read();
+    panel.detail(&read, detail("merged", Some(7_000), vec![]), cx);
+    panel.checks(&read, checks("open", Some(8_000), vec![]), cx);
+    panel.expect("This pull request is merged.", cx);
+}
+
+#[gpui_kit::test]
+fn refresh_reads_past_the_servers_cache(cx: &mut TestAppContext) {
+    let panel = Panel::showing(cx, vec![check("Linux", "failure")]);
+    step_in(cx, panel.window, &|window, cx| {
+        click_label(window, "Refresh pull request #482", cx)
+    });
+    panel.settle(cx);
+    let read = panel.only_read();
+    assert!(read.invalidate);
+    assert_eq!(read.number(), 482);
+    assert_eq!(read.methods(), [Detail, Checks]);
+    panel.detail(&read, detail("open", Some(2_000), vec![]), cx);
+    panel.checks(
+        &read,
+        checks("open", Some(2_000), vec![check("Linux", "success")]),
+        cx,
+    );
+    panel.expect("Nothing to fix.", cx);
+}
+
+#[gpui_kit::test]
+fn an_empty_list_says_whether_it_is_the_final_result(cx: &mut TestAppContext) {
+    let panel = Panel::open(cx);
+    panel.expect("Reading pull request #482", cx);
+    let read = panel.only_read();
+    panel.detail(&read, detail("open", None, vec![]), cx);
+    let mut read = panel.only_read();
+    assert!(!panel.has("Reading pull request #482", cx));
+    let mut placeholder = check("More checks", "action-required");
+    placeholder["placeholder"] = json!(true);
+    for (listed, says) in [
+        (vec![], vec!["No checks have reported yet."]),
+        (vec![check("a", "success")], vec!["Nothing to fix."]),
+        (
+            vec![check("a", "pending")],
+            vec!["Nothing to fix so far.", "1 check running"],
+        ),
+        (
+            vec![check("a", "success"), placeholder],
+            vec![
+                "Nothing to fix so far.",
+                "Only some of the checks could be read.",
+            ],
+        ),
+    ] {
+        panel.checks(&read, checks("open", None, listed), cx);
+        for text in says {
+            panel.expect(text, cx);
+        }
+        assert!(
+            !panel.has("1 check awaiting action", cx),
+            "a placeholder is no check"
+        );
+        assert_eq!(panel.tab(cx).as_deref(), Some("Pull request"));
+        panel.wait(60, cx);
+        read = panel.only_read();
+    }
+}
+
+#[gpui_kit::test]
+fn a_failed_first_read_says_why_and_what_to_do(cx: &mut TestAppContext) {
+    let panel = Panel::open(cx);
+    let mut read = panel.only_read();
+    for (failure, says) in [
+        (
+            ReadFailure::Setup("Run `gh auth login --hostname github.com`.".into()),
+            "This Mac can't read this pull request. Run `gh auth login --hostname github.com`.",
+        ),
+        (
+            ReadFailure::Other("GitHub API rate limit exceeded.".into()),
+            "GitHub API rate limit exceeded.",
+        ),
+        (ReadFailure::NotConnected, "This Mac is not connected."),
+        (
+            ReadFailure::Unsupported,
+            "This server can't show pull request checks and comments",
+        ),
+    ] {
+        let unsupported = failure == ReadFailure::Unsupported;
+        panel.fail(&read, failure, cx);
+        panel.expect(says, cx);
+        for clean in ["Nothing to fix.", "No checks have reported yet."] {
+            assert!(!panel.has(clean, cx), "{says}");
+        }
+        assert_eq!(panel.tab(cx).as_deref(), Some("Pull request"));
+        if unsupported {
+            assert!(!panel.has("Retry reading pull request #482", cx));
+            panel.wait(3_600, cx);
+            assert!(panel.reads().is_empty(), "asking again would not help");
+        } else {
+            panel.click("pull-request-retry", cx);
+            read = panel.only_read();
+            assert!(read.invalidate);
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_failed_read_is_tried_again_by_itself(cx: &mut TestAppContext) {
+    let panel = Panel::open(cx);
+    let read = panel.only_read();
+    panel.fail(&read, ReadFailure::NotConnected, cx);
+    panel.wait(10, cx);
+    let read = panel.only_read();
+    panel.expect("This Mac is not connected.", cx);
+    panel.detail(
+        &read,
+        detail("open", None, vec![check("Linux", "failure")]),
+        cx,
+    );
+    panel.expect("Check Linux: Failed", cx);
+}
+
+#[gpui_kit::test]
+fn a_failed_read_keeps_the_last_results(cx: &mut TestAppContext) {
+    // Read on 1 January 1970: any day but today is named.
+    let panel = Panel::showing(cx, vec![check("Linux", "failure")]);
+    let read_at = chrono::DateTime::from_timestamp_millis(1_000)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%b %-d, %H:%M");
+    panel.expect(&format!("Read {read_at}"), cx);
+    panel.wait(60, cx);
+    let read = panel.only_read();
+    panel.answer(
+        &read,
+        PullRequestAnswer::Checks(Err(ReadFailure::Other(
+            "GitHub API rate limit exceeded.".into(),
+        ))),
+        cx,
+    );
+    let stale = format!(
+        "Couldn't refresh. GitHub API rate limit exceeded. These results were read at {read_at}."
+    );
+    panel.expect(&stale, cx);
+    panel.expect("Check Linux: Failed", cx);
+    assert_eq!(panel.tab(cx).as_deref(), Some("Pull request · 1"));
+
+    // The next good answer clears it.
+    panel.wait(60, cx);
+    let read = panel.only_read();
+    panel.checks(&read, checks("open", Some(2_000), vec![]), cx);
+    assert!(
+        !panel
+            .names(cx)
+            .iter()
+            .any(|n| n.starts_with("Couldn't refresh"))
+    );
+}
+
+#[gpui_kit::test]
+fn a_server_without_checks_alone_is_read_through_its_detail(cx: &mut TestAppContext) {
+    let panel = Panel::closed(cx);
+    let mut environment = panel.workspace.read_with(cx, |ws, _| {
+        let environments = ws.state().environments();
+        let local = environments.iter().find(|e| e.id.as_str() == "env-local");
+        local.unwrap().clone()
+    });
+    environment.pull_request_checks = false;
+    panel.push(Update::EnvironmentUpserted(environment), cx);
+    panel.show(PanelView::PullRequest, cx);
+    let read = panel.only_read();
+    assert_eq!(read.target.environment_id, EnvironmentId::new("env-local"));
+    panel.detail(
+        &read,
+        detail("open", None, vec![check("Linux", "failure")]),
+        cx,
+    );
+    panel.expect("Check Linux: Failed", cx);
+    panel.wait(599, cx);
+    assert!(panel.reads().is_empty());
+    panel.wait(1, cx);
+    assert_eq!(panel.only_read().methods(), [Detail]);
+}
+
+/// The link of `t-sidebar`, as another number.
+fn with_number(shell: &mut ThreadShell, number: u64) {
+    let link = &mut shell.pull_requests.links[0];
+    link.number = number;
+    link.url = format!("https://github.com/pingdotgg/t3code/pull/{number}");
+    link.title = None;
+    link.state = Some(PullRequestState::Open);
+}
+
+#[gpui_kit::test]
+fn a_late_answer_never_replaces_what_is_on_screen(cx: &mut TestAppContext) {
+    let panel = Panel::open(cx);
+    let first = panel.only_read();
+    // The thread's pull request changes: the new one is read at once.
+    let mut shell = panel.shell("t-sidebar", cx);
+    with_number(&mut shell, 500);
+    panel.push(Update::ThreadUpserted(shell), cx);
+    let second = panel.only_read();
+    assert_eq!(second.number(), 500);
+    panel.detail(
+        &first,
+        detail("open", None, vec![check("Late", "failure")]),
+        cx,
+    );
+    panel.expect("Reading pull request #500", cx);
+    assert!(!panel.has("Check Late: Failed", cx));
+    panel.detail(
+        &second,
+        detail("open", None, vec![check("Mine", "failure")]),
+        cx,
+    );
+    panel.expect("Check Mine: Failed", cx);
+
+    // Another thread's answer comes in while this one is shown.
+    panel.reads();
+    let mut shell = panel.shell("t-relay", cx);
+    shell.pull_requests = panel.shell("t-sidebar", cx).pull_requests;
+    with_number(&mut shell, 501);
+    panel.push(Update::ThreadUpserted(shell), cx);
+    panel.click("thread-t-relay", cx);
+    let other = panel.only_read();
+    assert_eq!(other.number(), 501);
+    panel.click("thread-t-sidebar", cx);
+    panel.detail(
+        &other,
+        detail("open", None, vec![check("Theirs", "failure")]),
+        cx,
+    );
+    panel.expect("Check Mine: Failed", cx);
+    assert!(!panel.has("Check Theirs: Failed", cx));
+
+    // And an answer to a request that Refresh has replaced.
+    panel.reads();
+    panel.click("pull-request-refresh", cx);
+    let replaced = panel.only_read();
+    let mut shell = panel.shell("t-sidebar", cx);
+    shell.pull_requests.links[0].snapshot = Some(snapshot("open"));
+    panel.push(Update::ThreadUpserted(shell), cx);
+    let latest = panel.only_read();
+    panel.detail(
+        &latest,
+        detail("open", None, vec![check("New", "failure")]),
+        cx,
+    );
+    panel.detail(
+        &replaced,
+        detail("open", None, vec![check("Old", "failure")]),
+        cx,
+    );
+    panel.expect("Check New: Failed", cx);
+}
+
+/// What the server last read of a link.
+fn snapshot(state: &str) -> Box<kiln_protocol::orchestration::PullRequestSnapshot> {
+    serde_json::from_value(json!({
+        "state": state, "title": "Fix the sidebar", "headBranch": "fix", "baseBranch": "main",
+        "isDraft": false, "updatedAt": null, "syncedAt": "2026-12-01T10:00:00Z",
+    }))
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn the_servers_news_of_the_pull_request_is_read_at_once(cx: &mut TestAppContext) {
+    let panel = Panel::closed(cx);
+    let linked = |state: &str, synced: &str, cx: &mut TestAppContext| {
+        let mut shell = panel.shell("t-sidebar", cx);
+        let mut snapshot = snapshot(state);
+        snapshot.synced_at = synced.into();
+        shell.pull_requests.links[0].snapshot = Some(snapshot);
+        panel.push(Update::ThreadUpserted(shell), cx);
+    };
+    linked("open", "2026-12-01T10:00:00Z", cx);
+    assert!(panel.reads().is_empty());
+    panel.show(PanelView::PullRequest, cx);
+    let read = panel.only_read();
+    panel.detail(&read, detail("open", Some(1_000), vec![]), cx);
+    let read = panel.only_read();
+    panel.checks(&read, checks("open", Some(1_000), vec![]), cx);
+    // Synced again with nothing new: no read.
+    linked("open", "2026-12-01T10:01:00Z", cx);
+    assert!(panel.reads().is_empty());
+    linked("merged", "2026-12-01T10:02:00Z", cx);
+    let read = panel.only_read();
+    assert_eq!(read.methods(), [Detail, Checks]);
+    panel.detail(&read, detail("merged", Some(2_000), vec![]), cx);
+    panel.expect("This pull request is merged.", cx);
+}

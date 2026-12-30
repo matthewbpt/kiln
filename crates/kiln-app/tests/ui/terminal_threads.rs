@@ -23,6 +23,7 @@ fn local(drivers: Option<&[&str]>) -> Environment {
         connection: ConnectionState::Connected,
         scratch_root: None,
         pull_request_watch: true,
+        pull_request_checks: false,
         telegram: false,
         terminal_threads: drivers.map(|drivers| Support {
             drivers: drivers.iter().map(|d| (*d).to_owned()).collect(),
