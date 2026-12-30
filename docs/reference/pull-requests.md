@@ -273,7 +273,8 @@ Here (`gh_activity.rs`):
 - `nextCommentsCursor` is never sent, since `pullRequests.threadComments` isn't served. A thread
   with more has a `commentCount` above the length of `comments`.
 - Reactions and the line counts of commits are not read, and those optional fields are left out.
-- A failed read fails the call. T3 answers with the conversation alone when only the threads fail.
+- A failed read fails the call, deliberately (§7.1). T3 answers with the conversation alone when only
+  the threads fail.
 
 ## 7. Web UI
 
@@ -312,8 +313,20 @@ tab only links to them. Comment text is shown as written, less the HTML comments
   (`pullRequestChecksRefreshIntervalMs`) and the detail every 10 minutes (T3's client: 5) while the
   pull request is open. Checks are read by themselves only from a server with `pullRequestChecks`,
   once the detail is there.
+- The checks' answer doesn't say which commit it is about. When a newer one differs from the detail's
+  own checks (names, URLs and statuses, in any order), the detail and the comments are read early, at
+  most once for each answer about the checks, so a push or a rerun shows within one checks read.
+- "On screen" includes the window: nothing is read while GPUI says it can't be seen, and it is read
+  at once when it can. macOS says so for a minimised or fully covered window, another Space and a
+  sleeping display; Windows only for a minimised one; X11 and Wayland as far as the window manager or
+  compositor tells. A window that is covered without the system saying so goes on reading.
+- When a later read of the detail fails while the checks' succeeds, the tab says so with the reason
+  and the time its title, branches and commit were read; likewise the other way round.
+- A link to a check or a comment is named for its site: *GitHub* for `github.com` and for the pull
+  request's own host when the detail's `provider` is `github`, else the host (`app.circleci.com`).
 - `activity` is read whenever the detail is, and by itself only to retry a failure. It fails apart
-  from the rest: what was read is shown, with the reason for what wasn't. Its answer has no
+  from the rest: what was read is shown, with the reason for what wasn't. That it fails as a whole
+  (§6.2) is deliberate: half an answer would hide comments without a word. Its answer has no
   `observedAt`, so the time shown for it is when it arrived.
 - Detail and checks are settled by `resolvePullRequestDetailChecks`: the later `observedAt` wins.
 - An unknown method arrives as the defect `Unknown request tag: …`, which is how a server too old
@@ -330,9 +343,11 @@ tab only links to them. Comment text is shown as written, less the HTML comments
   asks for it, read back from the text and attachments (`composer_context/pull_request_requested.rs`,
   which knows T3's requests for one finding and for all of them), so an edited quote loses it.
   **Sent**: a message sent or queued from this app asks for it. That is kept in memory, and ends for a
-  check at a new head commit, for a thread at a new reply, for a review when the reviewer writes
+  check at a new head commit (unless the check's page was first seen in the new commit's detail and
+  not in the old one's, so the request was about the new commit; one without a page always ends),
+  for a thread at a new reply, for a review when the reviewer writes
   another, and for all of them when the message is refused or removed from the queue. A new head is
-  noticed when the detail is next read; the checks' own answer doesn't say which commit it is about.
+  noticed when the detail is next read, which differing checks bring forward.
   **Agent told**: a watch's wake (§5.1) that reached the thread's agent names it, read back from the
   wake's text by `pull_request_watch/told.rs`. A check must be named on the current head commit (its
   first 7 characters; the notification's `headSha` is null when the wake also has comments), with the
@@ -366,6 +381,12 @@ Differences, by design:
 - Stacks (`stack`, native layers) are stored and shown if they arrive from another server but are
   not discovered here (`gh` has no stack read).
 
+Checked on macOS with `agent-desktop`: the Pull request tab's roles, names, status text and Tab
+order; Click on *Fix*, *Fix all*, *Refresh*, the picker and its items; the labels *In your message*,
+*Sent* and *Agent told*; the notice of a failed detail read; a check's link named for another host;
+disabled Fix buttons and the status line with their reason; and *Show checks and comments* reached
+from a sidebar row's *Thread actions* button. The "Open …" links were not pressed.
+
 Deferred:
 
 - Watches (PRW1): host change feeds (T3 reacts to webhooks and its own PR mutations at once) and
@@ -375,8 +396,8 @@ Deferred:
   kind, so an edit to an older one is missed. Rebuilding a queued wake that went stale before its
   turn started (`currentPullRequestWatchWake`) and `thread.pull-request-watch.checks-reopen`. Thread
   handoff does not exist here, so T3's "moved" end never happens. GitHub only.
-- The `agent-desktop` accessibility check of the watch actions (macOS Accessibility permission
-  denied); `kiln-app/tests/ui.rs` drives them by accessible name instead.
+- The `agent-desktop` accessibility check of the watch actions (not run);
+  `kiln-app/tests/ui.rs` drives them by accessible name instead.
 - `thread.pull-request.sync`'s `snapshotSequence` check and replacing a merged legacy
   `linkedPullRequest` by a newly detected one (discovery never sends `linkedPullRequest`); the
   "user checked it out" exception to dropping historical branch PRs; the boot backfill and the
@@ -387,8 +408,6 @@ Deferred:
 - Workflow runs with no check yet: T3 asks the Actions REST API for those awaiting approval or not
   finished and adds a check for each, with `workflowApprovalsRequired`. `detail` and `checks` leave
   that field out.
-- The `agent-desktop` check of the Pull request tab, its Fix buttons included, for the same missing
-  permission.
 - `pullRequests.threadComments|diff|…` (the rest of the detail panel), `pull_request_read|list|create|update|
   respond|review|merge`, review guides, `ci_logs`, `ci_rerun`, the legacy
   `thread.metadata.update {linkedPullRequest}`.
