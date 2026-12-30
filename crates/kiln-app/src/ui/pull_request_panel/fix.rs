@@ -36,6 +36,20 @@ impl Workspace {
         handoff: Option<impl Fn() -> Handoff + 'static>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let name = format!("Fix {item} in this thread");
+        self.handoff_button(id, "Fix in this thread", name, handoff, cx)
+    }
+
+    /// A button that puts a request in the thread's message: [`Self::fix_button`] with words of
+    /// its own.
+    pub(super) fn handoff_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: &'static str,
+        accessible_name: String,
+        handoff: Option<impl Fn() -> Handoff + 'static>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let availability = self.state.fix_availability();
         if availability == FixAvailability::Never {
             return None;
@@ -45,8 +59,8 @@ impl Workspace {
             Button::new(id)
                 .outline()
                 .small()
-                .label("Fix in this thread")
-                .accessibility_label(format!("Fix {item} in this thread"))
+                .label(label)
+                .accessibility_label(accessible_name)
                 .disabled(availability != FixAvailability::Ready || handoff.is_none())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(handoff) = &handoff {

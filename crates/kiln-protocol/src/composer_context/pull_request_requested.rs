@@ -8,16 +8,11 @@
 use std::collections::HashSet;
 
 use super::pull_request_fix::{
-    FIX_CHECK, FIX_REVIEW, bounded_field, check_line, pull_request_context_id, review_line,
-    thread_context_id,
+    FAILING_CHECKS, FIX_ALL_ON, FIX_CHECK, FIX_REVIEW, REVIEW_REMARKS, bounded_field, check_line,
+    pull_request_context_id, review_line, thread_context_id,
 };
 use super::{Excerpt, collect_references};
 use crate::pull_request::PullRequestComment;
-
-/// Where the request for all findings lists the checks.
-const FAILING_CHECKS: &str = "Failing checks:";
-/// Where it lists the reviews.
-const REVIEW_REMARKS: &str = "Review remarks with no line to attach them to:";
 
 /// Which pull request a finding is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,7 +167,8 @@ fn quotes(text: &str) -> Vec<Quote> {
 /// it "PR" or "MR", as its host does.
 fn all_findings_on(line: &str) -> Option<&str> {
     let (term, rest) = line
-        .strip_prefix("Fix the actionable findings on ")?
+        .strip_prefix(FIX_ALL_ON)?
+        .strip_prefix(' ')?
         .split_once(' ')?;
     (!term.is_empty() && rest.starts_with('#')).then_some(rest)
 }

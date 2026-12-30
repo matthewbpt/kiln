@@ -54,7 +54,56 @@ fn queued(sent: &Command) -> QueuedMessage {
     }
 }
 
+/// 23 findings, and the request T3 writes for them, which holds 20.
+fn t3_fix_all() -> Value {
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../kiln-protocol/tests/fixtures/pull_request_requested.json"
+    ))
+    .unwrap();
+    cases[0].clone()
+}
+
+/// The item of the nth thread in [`t3_fix_all`].
+fn nth_thread(n: usize) -> String {
+    format!("Comment by octo on src/file{n}.rs line {n}: Unresolved")
+}
+
 impl Panel {
+    /// The tab with the findings of [`t3_fix_all`], and the names of the 20 items a request for
+    /// all of them holds: every check and review, and the last three threads.
+    fn over_the_limit(cx: &mut TestAppContext) -> (Self, Vec<String>) {
+        let case = t3_fix_all();
+        let list = |key: &str| case[key].as_array().unwrap().clone();
+        let panel = Self::with_comments(
+            cx,
+            list("checks"),
+            activity(list("reviewThreads"), list("comments")),
+        );
+        assert_eq!(panel.tab(cx).as_deref(), Some("Pull request · 23"));
+        let named = ["Check job 1: Failed. Failing after 3m".to_owned()]
+            .into_iter()
+            .chain((2..=12).map(|n| format!("Check job {n}: Failed")))
+            .chain((1..=5).map(|n| format!("Review by reviewer{n}: Changes requested")))
+            .chain((4..=6).map(nth_thread))
+            .collect();
+        (panel, named)
+    }
+
+    #[track_caller]
+    fn expect_over_the_limit(
+        &self,
+        named: &[String],
+        label: Option<&str>,
+        cx: &mut TestAppContext,
+    ) {
+        for item in named {
+            assert_eq!(self.label_of(item, cx).as_deref(), label, "{item}");
+        }
+        for item in (1..=3).map(nth_thread) {
+            assert_eq!(self.label_of(&item, cx), None, "{item} was left out");
+        }
+    }
+
     /// The tab with Linux and macOS failing, a review thread and a review.
     fn reviewed(cx: &mut TestAppContext) -> Self {
         Self::with_comments(
@@ -313,38 +362,36 @@ fn editing_a_queued_message_changes_what_was_sent(cx: &mut TestAppContext) {
     panel.expect_labels([None, SENT, IN_MESSAGE], cx);
 }
 
+/// **Fix all in this thread**, with 23 items listed: three threads are over its limit.
+#[gpui_kit::test]
+fn fix_all_labels_what_it_added_and_not_what_was_over_its_limit(cx: &mut TestAppContext) {
+    let (panel, named) = Panel::over_the_limit(cx);
+    // Tall enough to press the last item's button.
+    cx.simulate_window_resize(panel.window.into(), size(px(1200.), px(3000.)));
+    panel.settle(cx);
+    panel.press_named("Fix all items of pull request #482 in this thread", cx);
+    panel.expect_over_the_limit(&named, IN_MESSAGE, cx);
+    // One that was left out has its own button.
+    panel.press_named(
+        "Fix comment by octo on src/file1.rs line 1 in this thread",
+        cx,
+    );
+    let first = "Comment by octo on src/file1.rs line 1: Unresolved";
+    assert_eq!(panel.label_of(first, cx).as_deref(), IN_MESSAGE);
+    panel.clear_message(cx);
+    panel.expect_over_the_limit(&named, None, cx);
+
+    panel.press_named("Fix all items of pull request #482 in this thread", cx);
+    panel.send(cx);
+    panel.expect_over_the_limit(&named, SENT, cx);
+}
+
 /// T3's own request for all findings, which reaches the composer when such a message is edited in
 /// the queue. It holds 20 of the 23 findings listed.
 #[gpui_kit::test]
 fn only_what_a_request_for_all_findings_names_is_labelled(cx: &mut TestAppContext) {
-    let t3: Value = serde_json::from_str(include_str!(
-        "../../../kiln-protocol/tests/fixtures/pull_request_requested.json"
-    ))
-    .unwrap();
-    let case = &t3[0];
-    let list = |key: &str| case[key].as_array().unwrap().clone();
-    let panel = Panel::with_comments(
-        cx,
-        list("checks"),
-        activity(list("reviewThreads"), list("comments")),
-    );
-    assert_eq!(panel.tab(cx).as_deref(), Some("Pull request · 23"));
-    let thread = |n: usize| format!("Comment by octo on src/file{n}.rs line {n}: Unresolved");
-    let named: Vec<String> = ["Check job 1: Failed. Failing after 3m".to_owned()]
-        .into_iter()
-        .chain((2..=12).map(|n| format!("Check job {n}: Failed")))
-        .chain((1..=5).map(|n| format!("Review by reviewer{n}: Changes requested")))
-        .chain((4..=6).map(thread))
-        .collect();
-    let expect = |label: Option<&str>, cx: &mut TestAppContext| {
-        for item in &named {
-            assert_eq!(panel.label_of(item, cx).as_deref(), label, "{item}");
-        }
-        for item in (1..=3).map(thread) {
-            assert_eq!(panel.label_of(&item, cx), None, "{item} was left out");
-        }
-    };
-    expect(None, cx);
+    let case = &t3_fix_all();
+    let (panel, named) = Panel::over_the_limit(cx);
     let theirs = QueuedMessage {
         run_id: "r1".into(),
         message_id: ItemId::new("theirs"),
@@ -353,10 +400,10 @@ fn only_what_a_request_for_all_findings_names_is_labelled(cx: &mut TestAppContex
         context: Some(json!({"version": 1, "records": case["records"]})),
     };
     panel.queue(vec![theirs.clone()], cx);
-    expect(None, cx);
+    panel.expect_over_the_limit(&named, None, cx);
     panel.click("queued-edit-r1", cx);
-    expect(IN_MESSAGE, cx);
+    panel.expect_over_the_limit(&named, IN_MESSAGE, cx);
     panel.key("enter", cx);
     panel.queue(vec![theirs], cx);
-    expect(SENT, cx);
+    panel.expect_over_the_limit(&named, SENT, cx);
 }

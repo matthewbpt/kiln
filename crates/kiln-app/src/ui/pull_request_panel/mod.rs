@@ -1,10 +1,12 @@
 //! The Pull request tab of the right panel: what is left to fix on the selected thread's pull
 //! request, with links to GitHub. Each kind of item has a file of its own ([`checks`],
-//! [`comments`]); they share [`item_row`] and the button that asks for a fix ([`fix`]).
+//! [`comments`]); they share [`item_row`] and the button that asks for a fix ([`fix`]);
+//! [`fix_all`] asks for all of them at once.
 
 mod checks;
 mod comments;
 mod fix;
+mod fix_all;
 mod picker;
 
 use std::time::Instant;
@@ -149,6 +151,11 @@ impl Workspace {
                         }),
                     )
                     .children(self.fix_held_back(&shown, &content, &tokens))
+                    .children(
+                        (!comments.items().is_empty() && !fix::is_finished(&shown))
+                            .then(|| self.render_fix_all(&shown, None, &tokens, cx))
+                            .flatten(),
+                    )
                     .children(self.render_comments(&shown, comments, None, &tokens, cx))
                     .into_any_element()
             }
@@ -263,6 +270,7 @@ impl Workspace {
                     .text_color(tokens.muted_foreground)
             }))
             .children(fix_held_back)
+            .children(self.render_fix_all(shown, Some(results), tokens, cx))
             .children(self.render_failing_checks(shown, results, tokens, cx))
             .children(checks::notes(&results.checks, tokens))
             .children(self.render_comments(shown, &results.comments, Some(results), tokens, cx))

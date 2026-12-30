@@ -24,7 +24,7 @@ use serde_json::Value;
 
 pub use checks::{CheckOutcome, CheckSummary, FailingCheck, is_https};
 pub use comments::{CommentSummary, OutstandingComment, OutstandingKind, Remark};
-pub use fix::FixAvailability;
+pub use fix::{FixAllExtent, FixAvailability};
 use progress::SentMessages;
 pub use progress::{ItemProgress, PullRequestProgress};
 pub use reads::ReadFailure;

@@ -62,7 +62,7 @@ impl Panel {
     }
 
     /// The records the draft holds.
-    fn records(&self, cx: &mut TestAppContext) -> Vec<Value> {
+    pub(super) fn records(&self, cx: &mut TestAppContext) -> Vec<Value> {
         self.workspace.read_with(cx, |ws, _| {
             let excerpts = ws.state().composer_excerpts().iter();
             excerpts.map(|excerpt| excerpt.record()).collect()
@@ -70,7 +70,7 @@ impl Panel {
     }
 
     #[track_caller]
-    fn expect_disabled(&self, names: &[&'static str], cx: &mut TestAppContext) {
+    pub(super) fn expect_disabled(&self, names: &[&'static str], cx: &mut TestAppContext) {
         for name in names {
             step_in(cx, self.window, &|window, _| {
                 assert_eq!(window.find_by_label(name).disabled(), Some(true), "{name}");

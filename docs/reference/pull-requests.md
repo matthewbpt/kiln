@@ -323,6 +323,9 @@ tab only links to them. Comment text is shown as written, less the HTML comments
   composer (`selection-quotes.md`, "Pull requests to fix"). The buttons are disabled while the agent
   waits for an answer, and for comments shown while the pull request itself (so its branch) could
   not be read. They are absent on a finished pull request and in a thread without a composer.
+- **Fix all in this thread** does so for all the items at once, in the same cases. It waits for the
+  first answer about the comments, as T3's button does. The tab says how many items are over the
+  limit of 20, and how many comments have no visible text and so are not findings to T3.
 - An item has at most one label, also in its accessible name. **In your message**: the thread's draft
   asks for it, read back from the text and attachments (`composer_context/pull_request_requested.rs`,
   which knows T3's requests for one finding and for all of them), so an edited quote loses it.

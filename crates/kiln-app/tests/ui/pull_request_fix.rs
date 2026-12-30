@@ -45,7 +45,7 @@ impl Panel {
         })
     }
 
-    fn type_in_composer(&self, text: &'static str, cx: &mut TestAppContext) {
+    pub(super) fn type_in_composer(&self, text: &'static str, cx: &mut TestAppContext) {
         let workspace = self.workspace.clone();
         step_in(cx, self.window, &|window, cx| {
             let composer = workspace.read(cx).composer_focus_handle(cx);

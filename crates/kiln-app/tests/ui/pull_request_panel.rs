@@ -17,6 +17,8 @@ use super::*;
 
 #[path = "pull_request_fix.rs"]
 mod fix;
+#[path = "pull_request_fix_all.rs"]
+mod fix_all;
 #[path = "pull_request_fix_comments.rs"]
 mod fix_comments;
 #[path = "pull_request_picker.rs"]
