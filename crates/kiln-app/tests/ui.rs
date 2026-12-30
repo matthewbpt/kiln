@@ -1077,27 +1077,32 @@ fn a_snapshot_without_the_open_thread_shows_the_next_threads_own_draft(cx: &mut 
 }
 
 #[gpui_kit::test]
-fn next_thread_reports_the_visit_and_points_the_backend_at_it(cx: &mut TestAppContext) {
+fn next_and_previous_thread_report_visits_and_point_the_backend_at_each_thread(
+    cx: &mut TestAppContext,
+) {
     let (window, workspace, _, selections, _) = open_with_hooks(cx);
-    VISITS.with(|v| v.borrow_mut().clear());
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window.press("secondary-alt-down", cx);
-    })
-    .unwrap();
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        let next = workspace.read(cx).state().selected().cloned().unwrap();
-        assert_ne!(next, ThreadId::new("t-sidebar"), "moved on");
-        assert_eq!(selections.borrow().last(), Some(&Some(next.clone())));
-        let visited = VISITS.with(|v| {
-            v.borrow().iter().any(|c| {
-                matches!(c, Command::VisitThread { thread_id, opened: true, .. } if *thread_id == next)
-            })
-        });
-        assert!(visited);
-    })
-    .unwrap();
+    let first = ThreadId::new("t-sidebar");
+    for (shortcut, returning) in [("secondary-alt-down", false), ("secondary-alt-up", true)] {
+        VISITS.with(|v| v.borrow_mut().clear());
+        selections.borrow_mut().clear();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press(shortcut, cx);
+        })
+        .unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let selected = workspace.read(cx).state().selected().cloned().unwrap();
+            assert_eq!(selected == first, returning, "{shortcut}");
+            assert_eq!(selections.borrow().last(), Some(&Some(selected.clone())));
+            VISITS.with(|v| {
+                assert!(matches!(v.borrow().as_slice(),
+                    [Command::VisitThread { thread_id, opened: true, .. }] if *thread_id == selected
+                ), "{shortcut}");
+            });
+        })
+        .unwrap();
+    }
 }
 
 #[gpui_kit::test]
@@ -1107,7 +1112,7 @@ fn the_palette_asks_before_archiving_when_the_setting_is_on(cx: &mut TestAppCont
         cx.update_window(window.into(), |_, window, cx| f(window, cx))
             .unwrap();
     };
-    step(cx, &|window, cx| {
+    step(cx, &|_, cx| {
         workspace.update(cx, |ws, cx| {
             ws.edit_workspaces(
                 |state| {
@@ -1118,19 +1123,38 @@ fn the_palette_asks_before_archiving_when_the_setting_is_on(cx: &mut TestAppCont
                 cx,
             )
         });
-        window.render_frame(cx);
-        window.press("secondary-k", cx);
-        window.render_frame(cx);
-        window.input("archive thread:", cx);
     });
+    let request_archive = |cx: &mut TestAppContext| {
+        step(cx, &|window, cx| {
+            window.render_frame(cx);
+            window.press("secondary-k", cx);
+            window.render_frame(cx);
+            window.input("archive thread:", cx);
+        });
+        step(cx, &|window, cx| {
+            window.render_frame(cx);
+            window.press("enter", cx);
+        });
+        step(cx, &|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("confirm-accept").is_some(), "asked first");
+            assert!(commands.borrow().is_empty());
+        });
+    };
+    request_archive(cx);
+    step(cx, &|window, cx| window.click("confirm-cancel", cx));
     step(cx, &|window, cx| {
         window.render_frame(cx);
-        window.press("enter", cx);
-    });
-    step(cx, &|window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find("confirm-accept").is_some(), "asked first");
+        assert!(window.try_find("confirm-accept").is_none());
+        assert_eq!(
+            workspace.read(cx).state().selected(),
+            Some(&ThreadId::new("t-sidebar"))
+        );
         assert!(commands.borrow().is_empty());
+    });
+
+    request_archive(cx);
+    step(cx, &|window, cx| {
         window.click("confirm-accept", cx);
     });
     assert_eq!(
