@@ -874,12 +874,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.citations.arriving = None;
-        self.state.open_citation(citation);
+        let outcome = self.state.open_citation(citation, chrono::Utc::now());
         if self.state.citation_notice().is_none() {
             self.activate_file_tab(&TabId::Chat, cx);
         }
-        self.selection_changed(window, cx);
-        cx.notify();
+        self.follow_selection(outcome, window, cx);
     }
 
     /// Takes the quote being opened as far as it can go now.

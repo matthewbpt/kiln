@@ -434,11 +434,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let question = self
-            .render_question_card(window, cx)
-            .map(IntoElement::into_any_element);
+        let children = self.render_child_requests(tokens, window, cx);
+        let question = self.render_question_card(window, cx);
         let approval = self.render_approval_card(tokens, window, cx);
-        let cards: Vec<_> = question.into_iter().chain(approval).collect();
+        let cards: Vec<_> = children
+            .into_iter()
+            .chain(question)
+            .chain(approval)
+            .collect();
         let asked = (!cards.is_empty()).then(|| {
             div()
                 .flex()

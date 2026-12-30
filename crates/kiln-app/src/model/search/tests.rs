@@ -13,6 +13,7 @@ fn env(id: &str) -> Environment {
         pull_request_checks: false,
         telegram: false,
         terminal_threads: None,
+        scheduled_tasks: Default::default(),
     }
 }
 
@@ -194,17 +195,16 @@ fn opening_a_row_selects_the_thread_targets_the_message_and_sends_the_pick_with_
         vec![hit("mac", "t-mac", "m1", "please Fix  Sidebar now")],
     );
     let rows = s.message_rows("fix sidebar", Utc::now());
-    s.open_message_hit(&rows[0]);
+    let moved = s.open_message_hit(&rows[0], Utc::now());
     assert_eq!(s.selected(), Some(&ThreadId::new("t-mac")));
     let target = s.find_target().expect("a target");
     assert_eq!(target.message_id.as_deref(), Some("m1"));
     assert_eq!(target.query, "Fix  Sidebar");
-    let visit = s.pending_visit(Utc::now());
     assert!(matches!(
-        visit,
-        Some(Command::VisitThread { opened: true, search_query: Some(ref q), .. }) if q == "fix sidebar"
+        moved.follow_ups.first(),
+        Some(Command::VisitThread { opened: true, search_query: Some(q), .. }) if q == "fix sidebar"
     ));
     // Another thread drops the target.
-    s.select(&ThreadId::new("t-yoga"));
+    s.go_to(&ThreadId::new("t-yoga"));
     assert_eq!(s.find_target(), None);
 }

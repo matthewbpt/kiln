@@ -82,6 +82,7 @@ fn state_where(threads: Vec<ThreadShell>, pull_request_watch: bool) -> AppState 
             pull_request_checks: false,
             telegram: false,
             terminal_threads: None,
+            scheduled_tasks: Default::default(),
         }],
         projects: vec![project("p", "mac")],
         threads,
@@ -244,13 +245,13 @@ fn confirming_an_archive_or_unpin_does_it() {
     pinned.activity.pinned_at = Some(t(2));
     let mut s = state(vec![thread("a", "p"), pinned]);
     assert_eq!(
-        s.confirmed(&ConfirmedAction::ArchiveThread(tid("a"))),
+        s.confirm(&ConfirmedAction::ArchiveThread(tid("a"))),
         Some(Command::ArchiveThread {
             thread_id: tid("a")
         })
     );
     assert_eq!(
-        s.confirmed(&ConfirmedAction::UnpinThread(tid("pinned"))),
+        s.confirm(&ConfirmedAction::UnpinThread(tid("pinned"))),
         Some(Command::SetThreadPinned {
             thread_id: tid("pinned"),
             pinned: false
@@ -391,7 +392,7 @@ fn deleting_from_the_browser_asks_first_then_removes_the_row() {
     let prompt = s.archived_deletion_prompt(&tid("recent")).unwrap();
     assert_eq!(prompt.title, "Delete thread \"Title of recent\"?");
     assert_eq!(
-        s.confirmed(&prompt.action),
+        s.confirm(&prompt.action),
         Some(Command::DeleteThread {
             thread_id: tid("recent")
         })
@@ -400,7 +401,7 @@ fn deleting_from_the_browser_asks_first_then_removes_the_row() {
     assert_eq!(list.groups[0].threads.len(), 1);
     // The last thread of a project takes the group with it.
     let prompt = s.archived_deletion_prompt(&tid("old")).unwrap();
-    s.confirmed(&prompt.action);
+    s.confirm(&prompt.action);
     assert!(s.archived_list().groups.is_empty());
 }
 

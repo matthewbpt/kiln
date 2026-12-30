@@ -846,3 +846,135 @@ fn a_long_title_leaves_the_controls_in_view(cx: &mut TestAppContext) {
         }
     });
 }
+
+#[gpui_kit::test]
+fn however_the_open_thread_changes_the_tab_follows_it(cx: &mut TestAppContext) {
+    let panel = Panel::closed(cx);
+    // Every thread with a pull request of its own.
+    let ids: Vec<String> = demo_snapshot(chrono::Utc::now())
+        .threads
+        .iter()
+        .map(|thread| thread.id.0.clone())
+        .collect();
+    let number = |id: &str| 600 + ids.iter().position(|other| other == id).unwrap() as u64;
+    let with_its_own = |mut shell: ThreadShell, number: u64| {
+        shell.pull_requests = ThreadPullRequests {
+            branch: Some(BranchPullRequest {
+                number,
+                host: "github.com".into(),
+                repository: "acme/app".into(),
+                url: format!("https://github.com/acme/app/pull/{number}"),
+            }),
+            ..Default::default()
+        };
+        shell
+    };
+    for id in &ids {
+        let shell = with_its_own(panel.shell(id, cx), number(id));
+        panel.push(Update::ThreadUpserted(shell), cx);
+    }
+    panel.show(PanelView::PullRequest, cx);
+    let open = |cx: &mut TestAppContext| {
+        let selected = panel
+            .workspace
+            .read_with(cx, |ws, _| ws.state().selected().cloned());
+        selected.map(|id| id.0)
+    };
+    let mut last = open(cx).unwrap();
+    assert_eq!(panel.only_read().number(), number(&last));
+    let key = |keys: &'static str, cx: &mut TestAppContext| {
+        step_in(cx, panel.window, &|window, cx| window.press(keys, cx));
+        panel.settle(cx);
+    };
+    let mut moved = |route: &str, cx: &mut TestAppContext| {
+        let now = open(cx).unwrap();
+        assert_ne!(now, last, "{route}");
+        let reads: Vec<_> = panel.reads().iter().map(Read::number).collect();
+        assert_eq!(reads, [number(&now)], "{route}");
+        panel.expect(&format!("Reading pull request #{}", number(&now)), cx);
+        last = now;
+    };
+    key("secondary-alt-down", cx);
+    moved("the next thread", cx);
+    key("secondary-alt-down", cx);
+    moved("the one after", cx);
+    panel.push(Update::ThreadRemoved(ThreadId::new(open(cx).unwrap())), cx);
+    // No thread is open, or another one is.
+    assert_eq!(panel.tab(cx).is_some(), open(cx).is_some());
+    assert_eq!(panel.reads().len(), usize::from(open(cx).is_some()));
+    panel.click("thread-t-relay", cx);
+    moved("a click", cx);
+    let mut snapshot = demo_snapshot(chrono::Utc::now());
+    snapshot.threads.retain(|t| t.id.as_str() != "t-relay");
+    snapshot.threads = snapshot
+        .threads
+        .into_iter()
+        .map(|thread| {
+            let number = number(thread.id.as_str());
+            with_its_own(thread, number)
+        })
+        .collect();
+    panel.push(Update::Snapshot(snapshot), cx);
+    moved("a snapshot without it", cx);
+}
+
+#[gpui_kit::test]
+fn a_new_thread_page_has_no_tab_and_the_launched_thread_has_its_own(cx: &mut TestAppContext) {
+    let panel = Panel::open(cx);
+    panel.reads();
+    step_in(cx, panel.window, &|window, cx| {
+        window.press("secondary-shift-n", cx)
+    });
+    panel.settle(cx);
+    assert_eq!(panel.tab(cx), None);
+    panel.wait(3_600, cx);
+    assert!(panel.reads().is_empty());
+
+    panel.workspace.update(cx, |ws, _| {
+        assert!(ws.state().is_drafting());
+    });
+    step_in(cx, panel.window, &|window, cx| {
+        let composer = panel.workspace.read(cx).composer_focus_handle(cx);
+        composer.focus(window, cx);
+    });
+    push(&panel.pushed, refs_of("~/projects/kiln"));
+    panel.settle(cx);
+    step_in(cx, panel.window, &|window, cx| {
+        window.input("fix the checks", cx)
+    });
+    step_in(cx, panel.window, &|window, cx| window.press("enter", cx));
+    let launched = panel.commands.borrow().iter().find_map(|c| match c {
+        Command::LaunchThread { thread_id, .. } => Some(thread_id.clone()),
+        _ => None,
+    });
+    let mut shell = panel.shell("t-sidebar", cx);
+    shell.id = launched.expect("Enter launches the thread");
+    with_number(&mut shell, 700);
+    panel.push(Update::ThreadUpserted(shell), cx);
+    assert_eq!(panel.only_read().number(), 700);
+    assert_eq!(panel.tab(cx).as_deref(), Some("Pull request"));
+}
+
+/// The answer that lets a new thread start in the project's folder.
+fn refs_of(cwd: &str) -> Update {
+    use kiln_app::model::{GitRef, RefList};
+    Update::RefsLoaded {
+        environment_id: EnvironmentId::new("env-local"),
+        cwd: cwd.into(),
+        query: String::new(),
+        cursor: 0,
+        result: Ok(RefList {
+            is_repo: true,
+            has_primary_remote: true,
+            refs: vec![GitRef {
+                name: "main".into(),
+                is_remote: false,
+                current: true,
+                is_default: true,
+                worktree_path: None,
+            }],
+            next_cursor: None,
+            total_count: 1,
+        }),
+    }
+}

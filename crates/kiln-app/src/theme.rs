@@ -137,6 +137,16 @@ impl Tokens {
         }
     }
 
+    /// The opaque equivalent of a sidebar row's hover or selected colour, to back controls laid
+    /// over the row's text. The row's own colour is translucent in the dark theme.
+    pub fn sidebar_row_backing(&self, selected: bool) -> Hsla {
+        self.sidebar.blend(if selected {
+            self.sidebar_row_selected
+        } else {
+            self.sidebar_row_hover
+        })
+    }
+
     /// Sidebar dot color; `None` means no dot (idle).
     pub fn status_color(&self, status: ThreadStatus) -> Option<Hsla> {
         match status {
@@ -399,6 +409,25 @@ mod tests {
         assert!(l.foreground.l < d.foreground.l);
         assert_eq!(l.status_color(ThreadStatus::Idle), None);
         assert_eq!(l.status_color(ThreadStatus::Error), Some(l.error));
+    }
+
+    #[test]
+    fn the_backing_of_a_rows_controls_is_opaque_and_matches_the_row() {
+        // (theme, selected, the row as seen on the sidebar)
+        for (tokens, selected, seen) in [
+            (Tokens::light(), false, [0xf4_u8, 0xf4, 0xf5]),
+            (Tokens::light(), true, [0xff; 3]),
+            // White at 0x0a/0xff and 0x12/0xff over #111111.
+            (Tokens::dark(), false, [0x1a; 3]),
+            (Tokens::dark(), true, [0x22; 3]),
+        ] {
+            let backing = tokens.sidebar_row_backing(selected);
+            let case = format!("{:?}, selected: {selected}", tokens.appearance);
+            assert_eq!(backing.a, 1., "{case}");
+            let rgb = backing.to_rgb();
+            let channels = [rgb.r, rgb.g, rgb.b].map(|c| (c * 255.).round() as u8);
+            assert_eq!(channels, seen, "{case}");
+        }
     }
 }
 

@@ -52,6 +52,7 @@ fn state() -> AppState {
             pull_request_checks: false,
             telegram: false,
             terminal_threads: None,
+            scheduled_tasks: Default::default(),
         }],
         projects: vec![Project {
             id: ProjectId::new("p"),
@@ -88,7 +89,7 @@ fn state() -> AppState {
         catalogs: vec![(local, claude_catalog())],
         ..Default::default()
     }));
-    s.select(&ThreadId::new("t1"));
+    s.go_to(&ThreadId::new("t1"));
     s
 }
 

@@ -118,9 +118,7 @@ impl AppState {
         handoff: &Handoff,
         text: &str,
     ) -> Option<String> {
-        if self.selected.as_ref() != Some(thread)
-            || self.fix_availability() != FixAvailability::Ready
-        {
+        if self.selected() != Some(thread) || self.fix_availability() != FixAvailability::Ready {
             return None;
         }
         for attachment in &handoff.attachments {

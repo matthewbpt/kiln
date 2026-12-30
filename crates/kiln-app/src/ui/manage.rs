@@ -602,9 +602,8 @@ impl Workspace {
     }
 
     pub fn archive_thread(&mut self, id: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        let command = self.state.archive_thread(id);
-        self.execute(command);
-        self.selection_changed(window, cx);
+        let outcome = self.state.archive_thread(id, chrono::Utc::now());
+        self.follow_selection(outcome, window, cx);
     }
 
     /// Moves a thread to Settled, or back. It moves when the server says so (it refuses a
@@ -705,9 +704,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let command = self.state.set_project_archived(id, archived);
-        self.execute(command);
-        self.selection_changed(window, cx);
+        let outcome = self
+            .state
+            .set_project_archived(id, archived, chrono::Utc::now());
+        self.follow_selection(outcome, window, cx);
     }
 
     // ---- rename ----------------------------------------------------------------------
@@ -1087,9 +1087,8 @@ impl Workspace {
         if self.state.requires_confirmation(&prompt.action) {
             self.show_confirm(Some(prompt), cx);
         } else {
-            let command = self.state.confirmed(&prompt.action);
-            self.execute(command);
-            self.selection_changed(window, cx);
+            let outcome = self.state.confirmed(&prompt.action, chrono::Utc::now());
+            self.follow_selection(outcome, window, cx);
         }
     }
 
@@ -1106,12 +1105,15 @@ impl Workspace {
             prompt.action,
             crate::model::ConfirmedAction::DeleteWorkspace(_)
         ) {
-            self.edit_workspaces(|state| state.confirmed(&prompt.action), cx);
+            let outcome = self.edit_workspaces(
+                |state| state.confirmed(&prompt.action, chrono::Utc::now()),
+                cx,
+            );
+            self.follow_selection(outcome, window, cx);
             return;
         }
-        let command = self.state.confirmed(&prompt.action);
-        self.execute(command);
-        self.selection_changed(window, cx);
+        let outcome = self.state.confirmed(&prompt.action, chrono::Utc::now());
+        self.follow_selection(outcome, window, cx);
     }
 
     pub(super) fn render_confirm(

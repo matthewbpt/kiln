@@ -891,11 +891,7 @@ impl Workspace {
         let controls = row_controls(
             row,
             menu.clone(),
-            if is_selected {
-                tokens.sidebar_row_selected
-            } else {
-                tokens.sidebar_row_hover
-            },
+            tokens.sidebar_row_backing(is_selected),
             cx,
         );
         let title = match renaming {

@@ -292,6 +292,8 @@ struct Shared {
     local_environment_id: Option<String>,
     identity: ClientIdentity,
     hub: Mutex<Hub>,
+    /// The reads of the open thread's waiting children, by thread.
+    request_watches: Mutex<HashMap<ThreadId, tokio::task::JoinHandle<()>>>,
     selection: Mutex<Selection>,
     /// The stand-in threads the UI shows reads of linked threads under.
     linked_targets: Mutex<HashMap<ThreadId, LinkedTarget>>,
@@ -346,6 +348,60 @@ impl Shared {
     fn environment_of(&self, thread_id: &ThreadId) -> Option<Arc<EnvironmentClient>> {
         let env = self.hub.lock().unwrap().thread_env.get(thread_id)?.clone();
         self.registry.get(env.as_str())
+    }
+
+    /// A child's answer that failed: says so where the user is (the child's transcript is not on
+    /// screen), and reads its requests afresh, so the card the answer removed comes back.
+    fn reassert_requests(self: &Arc<Self>, thread_id: &ThreadId, message: String) {
+        let mut watched = self.request_watches.lock().unwrap();
+        let Some(task) = watched.remove(thread_id) else {
+            return;
+        };
+        task.abort();
+        self.broadcast(Update::ActionFailed { message });
+        if let Some(task) = self.watch_thread_requests(thread_id) {
+            watched.insert(thread_id.clone(), task);
+        }
+    }
+
+    fn watch_thread_requests(
+        self: &Arc<Self>,
+        thread_id: &ThreadId,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        // `subscribe_thread` spawns on the ambient runtime.
+        let _runtime = self.handle.enter();
+        let client = self.environment_of(thread_id)?;
+        let subscription = client.subscribe_thread(&wire_ids::ThreadId::new(thread_id.as_str()));
+        Some(self.handle.spawn(mirror_requests(
+            self.clone(),
+            thread_id.clone(),
+            subscription,
+        )))
+    }
+
+    /// Reads the pending requests of exactly these threads, the open thread's waiting children.
+    fn watch_requests(self: &Arc<Self>, threads: Vec<ThreadId>) {
+        let mut watched = self.request_watches.lock().unwrap();
+        watched.retain(|id, task| {
+            let keep = threads.contains(id);
+            if !keep {
+                task.abort();
+                self.broadcast(Update::RequestsLoaded {
+                    thread_id: id.clone(),
+                    items: Vec::new(),
+                });
+            }
+            keep
+        });
+        for thread_id in threads {
+            if watched.contains_key(&thread_id) {
+                continue;
+            }
+            // Not known yet: asked again when the set next changes.
+            if let Some(task) = self.watch_thread_requests(&thread_id) {
+                watched.insert(thread_id, task);
+            }
+        }
     }
 
     /// Starts the subscription for the wanted thread once its environment's shell knows it.
@@ -493,7 +549,12 @@ impl Shared {
         }
     }
 
-    fn report_failure(&self, thread_id: &ThreadId, what: &str, error: impl std::fmt::Display) {
+    fn report_failure(
+        self: &Arc<Self>,
+        thread_id: &ThreadId,
+        what: &str,
+        error: impl std::fmt::Display,
+    ) {
         tracing::warn!(thread = thread_id.as_str(), "{what}: {error}");
         self.broadcast(Update::ItemUpserted {
             thread_id: thread_id.clone(),
@@ -508,6 +569,7 @@ impl Shared {
             }),
         });
         self.reassert_thread(thread_id);
+        self.reassert_requests(thread_id, format!("{what}: {error}"));
     }
 
     /// The server would not take a message: says why beside the composer.
@@ -634,6 +696,12 @@ async fn watch_environment(shared: Arc<Shared>, client: Arc<EnvironmentClient>) 
                 .read()
                 .as_ref()
                 .and_then(|c| map::terminal_threads(&c.environment.capabilities.other)),
+            scheduled_tasks: client
+                .config()
+                .read()
+                .as_ref()
+                .map(|c| map::task_support(&c.environment.capabilities.other))
+                .unwrap_or_default(),
             ..map::environment(&id, &label, kind, &client.connection_state().get())
         };
         let updates = {
@@ -1003,6 +1071,39 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
     }
 }
 
+async fn mirror_requests(
+    shared: Arc<Shared>,
+    thread_id: ThreadId,
+    subscription: ThreadSubscription,
+) {
+    let mut changes = subscription.state().subscribe();
+    let mut prev: Option<Vec<Arc<TranscriptItem>>> = None;
+    loop {
+        let next = subscription
+            .state()
+            .read()
+            .projection
+            .as_ref()
+            .map(|projection| {
+                let mut items = map::shared_transcript(projection);
+                items.retain(|item| crate::model::child_requests::needs_the_user(item));
+                items
+            });
+        if let Some(next) = next
+            && prev.as_ref() != Some(&next)
+        {
+            prev = Some(next.clone());
+            shared.broadcast(Update::RequestsLoaded {
+                thread_id: thread_id.clone(),
+                items: next,
+            });
+        }
+        if !changes.changed().await {
+            break;
+        }
+    }
+}
+
 /// Keeps the UI's stand-in for a linked environment's thread current: its transcript, and how
 /// the read is going.
 async fn mirror_linked(
@@ -1063,6 +1164,7 @@ impl ClientBackend {
             identity: ClientIdentity::default(),
             hub: Mutex::default(),
             selection: Mutex::default(),
+            request_watches: Mutex::default(),
             linked_targets: Mutex::default(),
             watchers: Mutex::default(),
             host: std::sync::OnceLock::new(),
@@ -2961,10 +3063,11 @@ impl Backend for ClientBackend {
             } => self.read_pull_request(target, reads, invalidate),
             Command::SaveScheduledTask {
                 environment_id,
+                request,
                 input,
             } => self.scheduled_call(
                 environment_id,
-                TaskAction::Save,
+                TaskAction::Save(request),
                 "scheduledTasks.upsert",
                 input,
             ),
@@ -3094,6 +3197,10 @@ impl Backend for ClientBackend {
     fn select_thread(&self, thread: Option<ThreadId>) {
         self.shared.selection.lock().unwrap().wanted = thread;
         self.shared.ensure_subscription();
+    }
+
+    fn watch_requests(&self, threads: Vec<ThreadId>) {
+        self.shared.watch_requests(threads);
     }
 
     fn open_terminal(&self, request: TerminalRequest) -> Option<RemoteLink> {
@@ -3229,6 +3336,10 @@ impl Backend for Arc<ClientBackend> {
 
     fn select_thread(&self, thread: Option<ThreadId>) {
         (**self).select_thread(thread)
+    }
+
+    fn watch_requests(&self, threads: Vec<ThreadId>) {
+        (**self).watch_requests(threads)
     }
 
     fn open_terminal(&self, request: TerminalRequest) -> Option<RemoteLink> {

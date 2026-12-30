@@ -25,6 +25,7 @@ fn local(drivers: Option<&[&str]>) -> Environment {
         pull_request_watch: true,
         pull_request_checks: false,
         telegram: false,
+        scheduled_tasks: Default::default(),
         terminal_threads: drivers.map(|drivers| Support {
             drivers: drivers.iter().map(|d| (*d).to_owned()).collect(),
             except: Vec::new(),

@@ -9,6 +9,7 @@ use kiln_search::{
     message_search_tokens, rank_message_matches,
 };
 
+use super::selection::{Cause, Destination, OpenDraft, SelectionOutcome};
 use super::{AppState, Command, EnvironmentId, ThreadId, ThreadShell};
 
 /// How many message rows the palette shows (`PALETTE_MESSAGE_LIMIT`).
@@ -199,24 +200,33 @@ impl AppState {
 
     /// Opening a message hit: the thread opens on the message, and (as T3 does for a pick) the
     /// server learns the query that led there.
-    pub fn open_message_hit(&mut self, row: &MessageRow) {
-        // The thread already on screen is no pick (T3 skips it too), so nothing is left waiting.
-        let already_open = self.selected.as_ref() == Some(&row.thread_id);
-        self.select(&row.thread_id);
+    pub fn open_message_hit(&mut self, row: &MessageRow, now: DateTime<Utc>) -> SelectionOutcome {
+        // The thread already on screen is no pick (T3 skips it too).
+        let pick = (self.selected() != Some(&row.thread_id)).then(|| row.query.clone());
+        let outcome = if self.threads.contains_key(&row.thread_id) {
+            let to = Destination::Thread {
+                id: row.thread_id.clone(),
+                pick,
+                now,
+            };
+            self.move_selection(to, OpenDraft::SetAside, Cause::User)
+        } else {
+            SelectionOutcome::default()
+        };
         self.show_conversation(&row.thread_id, true);
         self.find_target = Some(FindTarget {
             thread_id: row.thread_id.clone(),
             message_id: row.find.message_id.clone(),
             query: row.find.query.clone(),
         });
-        self.pending_pick = (!already_open).then(|| (row.thread_id.clone(), row.query.clone()));
+        outcome
     }
 
     /// The match to scroll to and light up in the open thread, if any.
     pub fn find_target(&self) -> Option<&FindTarget> {
         self.find_target
             .as_ref()
-            .filter(|target| self.selected.as_ref() == Some(&target.thread_id))
+            .filter(|target| self.selected() == Some(&target.thread_id))
     }
 
     /// Forgets a target whose thread is no longer the open one.
@@ -228,14 +238,6 @@ impl AppState {
 
     pub fn clear_find_target(&mut self) {
         self.find_target = None;
-    }
-
-    /// The query a thread was opened from, taken once for its `thread.visit`.
-    pub(super) fn take_pick_for(&mut self, thread: &ThreadId) -> Option<String> {
-        match self.pending_pick.take() {
-            Some((id, query)) if &id == thread => Some(query),
-            _ => None,
-        }
     }
 }
 

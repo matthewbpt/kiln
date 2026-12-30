@@ -17,6 +17,7 @@ fn env(id: &str, kind: EnvironmentKind) -> Environment {
         pull_request_checks: false,
         telegram: false,
         terminal_threads: None,
+        scheduled_tasks: Default::default(),
     }
 }
 
@@ -173,27 +174,27 @@ fn collapsed_machine_hides_its_threads_from_list_and_navigation() {
 fn select_next_and_previous_walk_the_visible_order_and_clamp() {
     let mut s = state();
     // Nothing selected: down picks the first row, up the last.
-    s.select_next();
+    s.go_next();
     assert_eq!(s.selected(), Some(&ThreadId::new("a2")));
-    s.select_next();
-    s.select_next();
-    s.select_next();
+    s.go_next();
+    s.go_next();
+    s.go_next();
     assert_eq!(s.selected(), Some(&ThreadId::new("a1")));
-    s.select_next();
+    s.go_next();
     assert_eq!(s.selected(), Some(&ThreadId::new("a1")));
-    s.select_previous();
+    s.go_previous();
     assert_eq!(s.selected(), Some(&ThreadId::new("r1")));
 
     let mut s = state();
-    s.select_previous();
+    s.go_previous();
     assert_eq!(s.selected(), Some(&ThreadId::new("a1")));
 }
 
 #[test]
 fn selecting_unknown_thread_is_ignored() {
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
-    s.select(&ThreadId::new("nope"));
+    s.go_to(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("nope"));
     assert_eq!(s.selected(), Some(&ThreadId::new("a1")));
     assert_eq!(s.selected_thread().unwrap().title, "a1");
 }
@@ -202,7 +203,7 @@ fn selecting_unknown_thread_is_ignored() {
 fn snapshot_without_a_selection_keeps_nothing_selected_and_drops_vanished_selection() {
     let mut s = state();
     assert_eq!(s.selected(), None);
-    s.select(&ThreadId::new("b1"));
+    s.go_to(&ThreadId::new("b1"));
     s.apply(Update::Snapshot(Snapshot {
         environments: vec![env("local", EnvironmentKind::Local)],
         projects: vec![project("a", "local")],
@@ -256,7 +257,7 @@ fn thread_status_matrix() {
             });
         }
         if sending {
-            s.select(&a1);
+            s.go_to(&a1);
             s.set_draft("hi");
             s.submit_composer(t(10)).unwrap();
         }
@@ -355,7 +356,7 @@ fn thread_status_matrix() {
 #[test]
 fn optimistic_send_shows_running_until_backend_reports_the_thread() {
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     s.set_draft("hi");
     s.submit_composer(t(10)).unwrap();
     assert_eq!(
@@ -471,7 +472,7 @@ fn toggling_item_expansion() {
 fn pending_approval_marks_thread_waiting_and_resolves_once() {
     let mut s = state();
     let a1 = ThreadId::new("a1");
-    s.select(&a1);
+    s.go_to(&a1);
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
         item: Arc::new(approval("ap", "req-1")),
@@ -520,7 +521,7 @@ fn backend_resolution_of_approval_clears_waiting() {
 fn shell_update_does_not_resurrect_a_locally_resolved_approval_in_loaded_transcript() {
     let mut s = state();
     let a1 = ThreadId::new("a1");
-    s.select(&a1);
+    s.go_to(&a1);
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
         item: Arc::new(approval("ap", "req-1")),
@@ -543,7 +544,7 @@ fn composer_send_requires_selection_and_non_blank_draft() {
     // No thread selected → nothing to send to.
     assert_eq!(s.submit_composer(t(10)), None);
 
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     s.set_draft("   \n ");
     assert_eq!(s.composer_action(), ComposerAction::Send { enabled: false });
     assert_eq!(s.submit_composer(t(10)), None);
@@ -553,7 +554,7 @@ fn composer_send_requires_selection_and_non_blank_draft() {
 fn composer_submit_emits_send_appends_user_message_clears_draft_and_bumps_thread() {
     let mut s = state();
     let a1 = ThreadId::new("a1");
-    s.select(&a1);
+    s.go_to(&a1);
     s.set_draft("  fix the bug \n");
     assert_eq!(s.composer_action(), ComposerAction::Send { enabled: true });
 
@@ -614,7 +615,7 @@ fn composer_submit_emits_send_appends_user_message_clears_draft_and_bumps_thread
 fn stop_only_when_running() {
     let mut s = state();
     let a1 = ThreadId::new("a1");
-    s.select(&a1);
+    s.go_to(&a1);
     assert_eq!(s.stop(), None);
     let mut running = thread("a1", "a", 3);
     running.session = Some(SessionStatus::Running);
@@ -626,19 +627,19 @@ fn stop_only_when_running() {
 #[test]
 fn drafts_are_kept_per_thread() {
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     s.set_draft("one");
-    s.select(&ThreadId::new("b1"));
+    s.go_to(&ThreadId::new("b1"));
     assert_eq!(s.draft(), "");
     s.set_draft("two");
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     assert_eq!(s.draft(), "one");
 }
 
 #[test]
 fn composer_model_and_mode_pickers_apply_to_the_next_send() {
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     let claude = ModelSelection::new(ProviderKind::ClaudeAgent, "claude-opus-5-5");
     s.set_composer_model(claude.clone());
     s.set_composer_runtime_mode(RuntimeMode::ApprovalRequired);
@@ -664,10 +665,10 @@ fn composer_model_and_mode_pickers_apply_to_the_next_send() {
 #[test]
 fn a_new_thread_opens_a_draft_in_the_selected_threads_project_and_creates_nothing_yet() {
     let mut s = state();
-    s.select(&ThreadId::new("b1"));
+    s.go_to(&ThreadId::new("b1"));
     let target = s.current_target().expect("a thread is open");
     assert_eq!(target, DraftTarget::Project(ProjectId::new("b")));
-    s.start_draft(target);
+    s.draft_for(target);
     let draft = s.new_thread_draft().expect("the draft is up");
     assert_eq!(draft.project_id, Some(ProjectId::new("b")));
     assert_eq!(draft.environment_id, EnvironmentId::new("local"));
@@ -684,13 +685,13 @@ fn starting_a_draft_expands_a_collapsed_group_and_ignores_unknown_projects() {
     let mut s = state();
     s.set_list_mode(SidebarListMode::ByMachine);
     s.toggle_group_collapsed(&GroupKey::Machine(EnvironmentId::new("local")));
-    s.start_draft(DraftTarget::Project(ProjectId::new("a")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("a")));
     assert!(!s.sidebar_list().groups[0].collapsed);
 
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     assert_eq!(
-        s.start_draft(DraftTarget::Project(ProjectId::new("nope"))),
+        s.draft_for(DraftTarget::Project(ProjectId::new("nope"))),
         None
     );
     assert!(!s.is_drafting());
@@ -704,11 +705,11 @@ fn starting_a_draft_expands_a_collapsed_group_and_ignores_unknown_projects() {
 #[test]
 fn opening_a_thread_closes_the_draft() {
     let mut s = state();
-    s.start_draft(DraftTarget::Project(ProjectId::new("a")));
-    s.select(&ThreadId::new("a1"));
+    s.draft_for(DraftTarget::Project(ProjectId::new("a")));
+    s.go_to(&ThreadId::new("a1"));
     assert!(!s.is_drafting());
-    s.start_draft(DraftTarget::Project(ProjectId::new("a")));
-    s.select_next();
+    s.draft_for(DraftTarget::Project(ProjectId::new("a")));
+    s.go_next();
     assert!(!s.is_drafting());
 }
 
@@ -717,7 +718,7 @@ fn opening_a_thread_closes_the_draft() {
 #[test]
 fn removing_an_environment_drops_its_projects_threads_and_selection() {
     let mut s = state();
-    s.select(&ThreadId::new("r1"));
+    s.go_to(&ThreadId::new("r1"));
     s.apply(Update::EnvironmentRemoved(EnvironmentId::new("remote")));
     assert_eq!(s.environments().len(), 1);
     assert!(s.thread(&ThreadId::new("r1")).is_none());
@@ -728,7 +729,7 @@ fn removing_an_environment_drops_its_projects_threads_and_selection() {
 #[test]
 fn removing_a_thread_or_project_clears_selection_and_cascades() {
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     s.apply(Update::ThreadRemoved(ThreadId::new("a1")));
     assert_eq!(s.selected(), None);
     assert!(s.thread(&ThreadId::new("a1")).is_none());
@@ -815,7 +816,7 @@ fn server_catalog() -> Catalog {
 #[test]
 fn the_composer_offers_the_selected_threads_environment_catalog() {
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     // No catalog reported yet: the built-in list.
     assert_eq!(s.composer_catalog().picker(None).len(), 4);
     s.apply(Update::ProvidersUpdated {
@@ -826,7 +827,7 @@ fn the_composer_offers_the_selected_threads_environment_catalog() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].label, "Claude");
     // A thread in another environment still sees its own (fallback) list.
-    s.select(&ThreadId::new("r1"));
+    s.go_to(&ThreadId::new("r1"));
     assert_eq!(s.composer_catalog().picker(None).len(), 4);
 }
 
@@ -837,7 +838,7 @@ fn picking_a_server_model_and_option_applies_to_the_next_send() {
         environment_id: EnvironmentId::new("local"),
         catalog: server_catalog(),
     });
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     s.select_composer_model("claudeAgent", "claude-opus-5-5");
     s.set_composer_option("effort", OptionValue::Choice("low".into()));
     s.set_draft("go");
@@ -859,20 +860,20 @@ fn a_new_thread_starts_with_the_projects_last_pick_then_the_default_model() {
         environment_id: EnvironmentId::new("local"),
         catalog: server_catalog(),
     });
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     s.select_composer_model("claudeAgent", "claude-haiku-5-5");
 
     // Project `a` remembers the pick; project `b` has none, so the default applies.
     s.set_default_model(Some(ModelSelection::new(ProviderKind::Codex, "gpt-5.5")));
-    s.start_draft(DraftTarget::Project(ProjectId::new("a")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("a")));
     assert_eq!(s.composer_model().unwrap().model, "claude-haiku-5-5");
-    s.start_draft(DraftTarget::Project(ProjectId::new("b")));
+    s.draft_for(DraftTarget::Project(ProjectId::new("b")));
     assert_eq!(s.composer_model().unwrap().model, "gpt-5.5");
 
     // Without either, the thread inherits the selected thread's choice (previous behaviour).
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
-    s.start_draft(DraftTarget::Project(ProjectId::new("b")));
+    s.go_to(&ThreadId::new("a1"));
+    s.draft_for(DraftTarget::Project(ProjectId::new("b")));
     assert_eq!(s.composer_model().unwrap().model, "gpt-5.5-codex");
 }
 
@@ -924,7 +925,7 @@ fn message_question(count: usize) -> Arc<TranscriptItem> {
 
 fn with_message_question(count: usize) -> AppState {
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     s.apply(Update::TranscriptLoaded {
         thread_id: ThreadId::new("a1"),
         items: vec![message_question(count)],
@@ -968,7 +969,7 @@ fn picking_one_of_several_questions_waits_for_submit() {
 #[test]
 fn a_pending_question_makes_the_thread_waiting_until_answered_then_sends_the_answers() {
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     s.apply(Update::TranscriptLoaded {
         thread_id: ThreadId::new("a1"),
         items: [question_item("q", "req")]
@@ -1021,7 +1022,7 @@ fn a_pending_question_makes_the_thread_waiting_until_answered_then_sends_the_ans
 #[test]
 fn dismissing_a_question_resolves_it_without_answers() {
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     s.apply(Update::TranscriptLoaded {
         thread_id: ThreadId::new("a1"),
         items: [question_item("q", "req")]
@@ -1076,7 +1077,7 @@ fn the_palette_lists_actions_then_threads_newest_first_then_projects() {
         palette::PaletteTarget::NewThreadIn(ProjectId::new("r"))
     );
 
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     let titles: Vec<_> = s
         .palette_items(&plain_shortcut)
         .into_iter()
@@ -1091,7 +1092,7 @@ fn the_palette_lists_actions_then_threads_newest_first_then_projects() {
 #[test]
 fn the_palette_settles_and_unsettles_the_open_thread() {
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     let settle = s
         .palette_items(&plain_shortcut)
         .into_iter()
@@ -1147,25 +1148,21 @@ fn archived_threads_sort_last_in_the_palette_and_say_so() {
 fn archiving_the_selected_thread_selects_a_neighbour_and_sends_the_command() {
     let mut s = state();
     // List order (newest first, every machine): a2, b1, r1, a1.
-    s.select(&ThreadId::new("a2"));
+    s.go_to(&ThreadId::new("a2"));
     assert_eq!(
-        s.archive_thread(&ThreadId::new("a2")),
+        s.archive(&ThreadId::new("a2")),
         Some(Command::ArchiveThread {
             thread_id: ThreadId::new("a2")
         })
     );
     assert!(s.thread(&ThreadId::new("a2")).unwrap().archived);
     assert_eq!(s.selected(), Some(&ThreadId::new("b1")));
-    assert_eq!(
-        s.archive_thread(&ThreadId::new("a2")),
-        None,
-        "already archived"
-    );
-    assert_eq!(s.archive_thread(&ThreadId::new("nope")), None);
+    assert_eq!(s.archive(&ThreadId::new("a2")), None, "already archived");
+    assert_eq!(s.archive(&ThreadId::new("nope")), None);
 
     // The last thread falls back to the previous one.
-    s.select(&ThreadId::new("a1"));
-    s.archive_thread(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
+    s.archive(&ThreadId::new("a1"));
     assert_eq!(s.selected(), Some(&ThreadId::new("r1")));
 }
 
@@ -1409,11 +1406,11 @@ fn local_creates_keep_their_workspace_while_external_creates_use_the_active_one(
     let work = s.create_workspace("Work").unwrap();
     let personal = s.create_workspace("Personal").unwrap();
     s.set_active_workspace(Some(&work));
-    let (project_id, ..) = creating(s.add_project(&local(), "~/projects/app"));
+    let (project_id, ..) = creating(s.add_folder(&local(), "~/projects/app"));
     s.forget_pending_project();
 
     s.set_active_workspace(Some(&personal));
-    let (next_id, ..) = creating(s.add_project(&local(), "/src/notes"));
+    let (next_id, ..) = creating(s.add_folder(&local(), "/src/notes"));
     let external = Project {
         workspace_root: "/home/me/projects/app".into(),
         ..project("external", "local")
@@ -1466,7 +1463,7 @@ fn workspace_membership_follows_repository_identity_reported_after_create() {
     let repo = "repo:example.org/team/app";
     s.assign_project_workspace(repo, Some(&personal));
     s.set_active_workspace(Some(&work));
-    let (project_id, ..) = creating(s.add_project(&local(), "/src/app"));
+    let (project_id, ..) = creating(s.add_folder(&local(), "/src/app"));
     let app = Project {
         id: project_id,
         ..project("app", "local")
@@ -1501,7 +1498,7 @@ fn renaming_a_project_with_a_title_key_keeps_its_workspace() {
 #[test]
 fn adding_a_folder_names_the_project_after_it_and_opens_it_with_a_new_thread_once_it_arrives() {
     let mut s = fresh();
-    let (project_id, title, root) = creating(s.add_project(&local(), "/Users/me/code/kiln/"));
+    let (project_id, title, root) = creating(s.add_folder(&local(), "/Users/me/code/kiln/"));
     assert_eq!(
         (title.as_str(), root.as_str()),
         ("kiln", "/Users/me/code/kiln")
@@ -1529,7 +1526,7 @@ fn adding_a_folder_names_the_project_after_it_and_opens_it_with_a_new_thread_onc
         settings: Default::default(),
     }));
     assert_eq!(out.added_project, Some(project_id.clone()));
-    s.start_draft(DraftTarget::Project(project_id.clone()));
+    s.draft_for(DraftTarget::Project(project_id.clone()));
     assert_eq!(
         s.new_thread_draft().and_then(|d| d.project_id.clone()),
         Some(project_id.clone()),
@@ -1545,21 +1542,16 @@ fn adding_a_folder_names_the_project_after_it_and_opens_it_with_a_new_thread_onc
 fn a_folder_that_already_is_a_project_opens_its_latest_thread_instead_of_adding_it_again() {
     let mut s = state();
     // `a` is /src/a, with threads a1 (older) and a2 (newer); a trailing slash is the same folder.
-    let added = s.add_project(&local(), "/src/a/").unwrap();
-    assert_eq!(
-        added,
-        AddProject::Existing {
-            unarchive: None,
-            command: None
-        }
-    );
+    let (added, moved) = s.add_project(&local(), "/src/a/", Utc::now());
+    assert_eq!(added, Ok(AddProject::Existing));
+    assert_eq!(moved.commands, [], "nothing to unarchive or load");
     assert_eq!(s.selected(), Some(&ThreadId::new("a2")));
 
     // Archived threads do not count; with none left, a new thread starts.
-    s.archive_thread(&ThreadId::new("a1"));
-    s.archive_thread(&ThreadId::new("a2"));
-    let added = s.add_project(&local(), "/src/a").unwrap();
-    assert!(matches!(added, AddProject::Existing { .. }));
+    s.archive(&ThreadId::new("a1"));
+    s.archive(&ThreadId::new("a2"));
+    let added = s.add_folder(&local(), "/src/a").unwrap();
+    assert!(matches!(added, AddProject::Existing));
     assert_eq!(
         s.new_thread_draft().and_then(|d| d.project_id.clone()),
         Some(ProjectId::new("a")),
@@ -1568,7 +1560,7 @@ fn a_folder_that_already_is_a_project_opens_its_latest_thread_instead_of_adding_
 
     // The same folder on another machine is another project.
     let added = s
-        .add_project(&EnvironmentId::new("remote"), "/src/a")
+        .add_folder(&EnvironmentId::new("remote"), "/src/a")
         .unwrap();
     assert!(matches!(added, AddProject::Creating(_)));
 }
@@ -1577,7 +1569,7 @@ fn a_folder_that_already_is_a_project_opens_its_latest_thread_instead_of_adding_
 fn adding_a_project_says_what_is_wrong_with_the_request() {
     let mut s = state();
     let error = |s: &mut AppState, env: &str, path: &str| {
-        s.add_project(&EnvironmentId::new(env), path).unwrap_err()
+        s.add_folder(&EnvironmentId::new(env), path).unwrap_err()
     };
     assert_eq!(error(&mut s, "local", "   "), "Enter the path of a folder.");
     assert_eq!(
@@ -1602,25 +1594,25 @@ fn adding_a_project_says_what_is_wrong_with_the_request() {
 #[test]
 fn a_relative_path_resolves_against_the_selected_threads_project() {
     let mut s = state();
-    s.select(&ThreadId::new("a1")); // project a: /src/a
-    let (_, title, root) = creating(s.add_project(&local(), "../b2/./app"));
+    s.go_to(&ThreadId::new("a1")); // project a: /src/a
+    let (_, title, root) = creating(s.add_folder(&local(), "../b2/./app"));
     assert_eq!((title.as_str(), root.as_str()), ("app", "/src/b2/app"));
     // The remote machine's project cannot anchor a path on this one.
-    s.select(&ThreadId::new("r1"));
-    assert!(s.add_project(&local(), "./x").is_err());
+    s.go_to(&ThreadId::new("r1"));
+    assert!(s.add_folder(&local(), "./x").is_err());
 }
 
 #[test]
 fn a_home_relative_path_is_sent_as_typed_for_the_server_to_expand() {
     let mut s = fresh();
-    let (_, title, root) = creating(s.add_project(&local(), " ~/code/app "));
+    let (_, title, root) = creating(s.add_folder(&local(), " ~/code/app "));
     assert_eq!((title.as_str(), root.as_str()), ("app", "~/code/app"));
 }
 
 #[test]
 fn a_refused_create_reports_the_error_and_stops_waiting_for_the_project() {
     let mut s = fresh();
-    let (project_id, ..) = creating(s.add_project(&local(), "/nope"));
+    let (project_id, ..) = creating(s.add_folder(&local(), "/nope"));
     let out = s.apply(Update::ProjectCreateFailed {
         project_id: project_id.clone(),
         message: "Workspace root /nope is not a directory.".into(),
@@ -1732,7 +1724,7 @@ fn folder_names_and_paths_follow_t3s_rules() {
 #[test]
 fn closing_the_dialog_stops_the_project_from_opening_itself_and_hides_its_stale_failure() {
     let mut s = fresh();
-    let (cancelled, ..) = creating(s.add_project(&local(), "/a"));
+    let (cancelled, ..) = creating(s.add_folder(&local(), "/a"));
     s.forget_pending_project();
     let out = s.apply(Update::ProjectCreateFailed {
         project_id: cancelled.clone(),
@@ -1805,8 +1797,8 @@ fn renaming_a_thread_trims_the_title_and_refuses_an_empty_one() {
 fn an_archived_project_leaves_the_sidebar_until_archived_items_are_shown() {
     let mut s = state();
     // Selecting a thread of the project, then archiving it, moves the selection away.
-    s.select(&tid("a2"));
-    let command = s.set_project_archived(&pid("a"), true);
+    s.go_to(&tid("a2"));
+    let command = s.archive_project(&pid("a"), true);
     assert_eq!(
         command,
         Some(Command::SetProjectArchived {
@@ -1856,9 +1848,9 @@ fn an_archived_project_leaves_the_sidebar_until_archived_items_are_shown() {
 
     s.toggle_show_archived();
     assert_eq!(local_group(&s), (vec!["a".to_string(), "b".to_string()], 0));
-    assert_eq!(s.set_project_archived(&pid("a"), true), None, "already so");
+    assert_eq!(s.archive_project(&pid("a"), true), None, "already so");
     assert_eq!(
-        s.set_project_archived(&pid("a"), false),
+        s.archive_project(&pid("a"), false),
         Some(Command::SetProjectArchived {
             project_id: pid("a"),
             archived: false
@@ -1893,7 +1885,7 @@ fn a_new_thread_never_lands_in_an_archived_project() {
 #[test]
 fn removing_a_project_asks_first_and_names_what_goes() {
     let mut s = state();
-    s.archive_thread(&tid("a1"));
+    s.archive(&tid("a1"));
     let prompt = s.project_removal_prompt(&pid("a")).unwrap();
     // The archived thread is not counted; the live one is.
     assert_eq!(
@@ -1927,9 +1919,9 @@ fn removing_a_project_asks_first_and_names_what_goes() {
 #[test]
 fn confirming_a_project_removal_moves_the_selection_and_sends_the_delete() {
     let mut s = state();
-    s.select(&tid("a2"));
+    s.go_to(&tid("a2"));
     let prompt = s.project_removal_prompt(&pid("a")).unwrap();
-    let command = s.confirmed(&prompt.action);
+    let command = s.confirm(&prompt.action);
     assert_eq!(
         command,
         Some(Command::DeleteProject {
@@ -1950,14 +1942,14 @@ fn confirming_a_project_removal_moves_the_selection_and_sends_the_delete() {
 #[test]
 fn deleting_a_thread_asks_first_then_selects_a_neighbour() {
     let mut s = state();
-    s.select(&tid("a2"));
+    s.go_to(&tid("a2"));
     let prompt = s.thread_deletion_prompt(&tid("a2")).unwrap();
     assert_eq!(prompt.title, "Delete thread \"a2\"?");
     assert_eq!(
         prompt.detail,
         vec!["This permanently clears conversation history for this thread."]
     );
-    let command = s.confirmed(&prompt.action);
+    let command = s.confirm(&prompt.action);
     assert_eq!(
         command,
         Some(Command::DeleteThread {
@@ -1969,7 +1961,7 @@ fn deleting_a_thread_asks_first_then_selects_a_neighbour() {
     assert!(s.thread(&tid("a2")).is_none());
 
     // Deleting a thread that is not selected leaves the selection alone.
-    let command = s.confirmed(&ConfirmedAction::DeleteThread(tid("a1")));
+    let command = s.confirm(&ConfirmedAction::DeleteThread(tid("a1")));
     assert!(command.is_some());
     assert_eq!(s.selected(), Some(&tid("b1")));
 }
@@ -1977,7 +1969,7 @@ fn deleting_a_thread_asks_first_then_selects_a_neighbour() {
 #[test]
 fn unarchiving_a_thread_shows_it_at_once() {
     let mut s = state();
-    s.archive_thread(&tid("a1"));
+    s.archive(&tid("a1"));
     assert_eq!(
         s.unarchive_thread(&tid("a1")),
         Some(Command::UnarchiveThread {
@@ -1998,20 +1990,24 @@ fn adding_the_folder_of_an_archived_project_without_threads_unarchives_it_and_op
     let mut shell = project("c", "local");
     shell.archived = true;
     s.apply(Update::ProjectUpserted(shell));
-    let added = s.add_project(&local(), "/src/c").unwrap();
-    let AddProject::Existing { unarchive, command } = added else {
-        panic!("the folder is a project already");
+    let (added, moved) = s.add_project(&local(), "/src/c", Utc::now());
+    assert_eq!(added, Ok(AddProject::Existing));
+    let [unarchive, refs] = moved.commands.as_slice() else {
+        panic!(
+            "unarchive, then load the draft's refs: {:?}",
+            moved.commands
+        );
     };
     assert_eq!(
         unarchive,
-        Some(Command::SetProjectArchived {
+        &Command::SetProjectArchived {
             project_id: pid("c"),
             archived: false
-        })
+        }
     );
     assert!(
-        matches!(command, Some(Command::LoadRefs { ref cwd, .. }) if cwd == "/src/c"),
-        "{command:?}"
+        matches!(refs, Command::LoadRefs { cwd, .. } if cwd == "/src/c"),
+        "{refs:?}"
     );
     assert!(!s.project(&pid("c")).unwrap().archived);
     assert_eq!(
@@ -2026,16 +2022,14 @@ fn adding_the_folder_of_an_archived_project_brings_it_back_and_opens_it() {
     let mut shell = project("b", "local");
     shell.archived = true;
     s.apply(Update::ProjectUpserted(shell));
-    let added = s.add_project(&local(), "/src/b").unwrap();
+    let (added, moved) = s.add_project(&local(), "/src/b", Utc::now());
+    assert_eq!(added, Ok(AddProject::Existing));
     assert_eq!(
-        added,
-        AddProject::Existing {
-            unarchive: Some(Command::SetProjectArchived {
-                project_id: pid("b"),
-                archived: false
-            }),
-            command: None
-        }
+        moved.commands,
+        [Command::SetProjectArchived {
+            project_id: pid("b"),
+            archived: false
+        }]
     );
     assert!(!s.project(&pid("b")).unwrap().archived);
     assert_eq!(s.selected(), Some(&tid("b1")));
@@ -2061,7 +2055,7 @@ fn removing_an_environment_asks_first() {
         .unwrap();
     assert_eq!(prompt.title, "Remove environment \"remote\"?");
     assert_eq!(
-        s.confirmed(&prompt.action),
+        s.confirm(&prompt.action),
         Some(Command::RemoveEnvironment {
             environment_id: EnvironmentId::new("remote")
         })
@@ -2075,7 +2069,7 @@ fn removing_an_environment_asks_first() {
 #[test]
 fn a_thread_archived_here_stays_when_the_server_drops_it_from_the_live_stream() {
     let mut s = state();
-    s.archive_thread(&tid("a1"));
+    s.archive(&tid("a1"));
     // Real servers answer an archive with a removal from the live shell stream.
     s.apply(Update::ThreadRemoved(tid("a1")));
     assert!(
@@ -2088,19 +2082,19 @@ fn a_thread_archived_here_stays_when_the_server_drops_it_from_the_live_stream() 
     assert!(!s.thread(&tid("a1")).unwrap().archived);
 
     // Deleting an archived thread does remove it.
-    s.archive_thread(&tid("a1"));
-    s.confirmed(&ConfirmedAction::DeleteThread(tid("a1")));
+    s.archive(&tid("a1"));
+    s.confirm(&ConfirmedAction::DeleteThread(tid("a1")));
     assert!(
         s.thread(&tid("a1")).is_none(),
         "gone at once: the live stream will not report an archived thread"
     );
 
     // A refused delete does not make a later archive-removal count as a deletion.
-    s.confirmed(&ConfirmedAction::DeleteThread(tid("b1")));
+    s.confirm(&ConfirmedAction::DeleteThread(tid("b1")));
     s.apply(Update::ActionFailed {
         message: "no".into(),
     });
-    s.archive_thread(&tid("b1"));
+    s.archive(&tid("b1"));
     s.apply(Update::ThreadRemoved(tid("b1")));
     assert!(s.thread(&tid("b1")).unwrap().archived);
     s.unarchive_thread(&tid("b1"));
@@ -2119,7 +2113,7 @@ fn png() -> std::sync::Arc<[u8]> {
 fn an_image_pasted_into_a_thread_composer_is_sent_with_the_message_and_shown_at_once() {
     let mut s = state();
     let a1 = ThreadId::new("a1");
-    s.select(&a1);
+    s.go_to(&a1);
     s.add_composer_attachment("shot.png", "image/png", png())
         .unwrap();
     s.add_composer_attachment("notes.txt", "text/plain", std::sync::Arc::from(&b"hi"[..]))
@@ -2169,7 +2163,7 @@ fn an_image_pasted_into_a_thread_composer_is_sent_with_the_message_and_shown_at_
 #[test]
 fn a_message_with_only_attachments_is_sendable_and_one_with_nothing_is_not() {
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     assert_eq!(s.composer_action(), ComposerAction::Send { enabled: false });
     s.add_composer_attachment("n.txt", "text/plain", std::sync::Arc::from(&b"hi"[..]))
         .unwrap();
@@ -2185,19 +2179,19 @@ fn a_message_with_only_attachments_is_sendable_and_one_with_nothing_is_not() {
 #[test]
 fn attachments_stay_with_the_thread_they_were_added_to() {
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     s.add_composer_attachment("a.png", "image/png", png())
         .unwrap();
-    s.select(&ThreadId::new("a2"));
+    s.go_to(&ThreadId::new("a2"));
     assert!(s.composer_attachments().is_empty());
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     assert_eq!(s.composer_attachments().len(), 1);
 }
 
 #[test]
 fn a_file_that_cannot_be_attached_is_refused_with_a_message() {
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     let error = s
         .add_composer_attachment("x.bmp", "image/bmp", std::sync::Arc::from(&b"bmp"[..]))
         .unwrap_err();
@@ -2209,7 +2203,7 @@ fn a_file_that_cannot_be_attached_is_refused_with_a_message() {
 fn images_the_server_has_are_fetched_once_and_a_sent_message_keeps_its_own_bytes() {
     let mut s = state();
     let a1 = ThreadId::new("a1");
-    s.select(&a1);
+    s.go_to(&a1);
     let from_server = MessageAttachment {
         id: "a1-0001".into(),
         name: "shot.png".into(),
@@ -2306,7 +2300,7 @@ fn attachment_ids_are_unique_across_composers_so_thumbnails_never_swap() {
     let (a1, a2) = (ThreadId::new("a1"), ThreadId::new("a2"));
     let mut ids = Vec::new();
     for thread in [&a1, &a2] {
-        s.select(thread);
+        s.go_to(thread);
         s.add_composer_attachment("x.png", "image/png", png())
             .unwrap();
         let Some(Command::SendMessage { .. }) = s.submit_composer(t(10)) else {
@@ -2328,16 +2322,16 @@ fn attachment_ids_are_unique_across_composers_so_thumbnails_never_swap() {
 fn a_file_read_after_the_user_moved_on_goes_to_the_composer_it_was_added_to() {
     let mut s = state();
     let (a1, a2) = (ThreadId::new("a1"), ThreadId::new("a2"));
-    s.select(&a1);
+    s.go_to(&a1);
     let target = s.composer_target();
-    s.select(&a2);
+    s.go_to(&a2);
     s.add_composer_attachment_to(&target, "late.png", "image/png", png())
         .unwrap();
     assert!(
         s.composer_attachments().is_empty(),
         "a2's composer is untouched"
     );
-    s.select(&a1);
+    s.go_to(&a1);
     assert_eq!(s.composer_attachments().len(), 1);
 }
 
@@ -2399,7 +2393,7 @@ fn a_thread_that_links_an_issue_asks_for_its_state_once_in_its_projects_environm
     // The same shell again, and selecting it, do not ask while the read is in flight or fresh.
     let shell = s.thread(&ThreadId::new("r1")).unwrap().clone();
     s.apply(Update::ThreadUpserted(shell));
-    s.select(&ThreadId::new("r1"));
+    s.go_to(&ThreadId::new("r1"));
     assert_eq!(issue_loads(&mut s), []);
 }
 
@@ -2537,7 +2531,7 @@ fn secret_card(id: &str, status: SecretCardStatus) -> TranscriptItem {
 fn a_pending_secret_card_is_answered_once_and_closes_at_once() {
     let mut s = state();
     let a1 = ThreadId::new("a1");
-    s.select(&a1);
+    s.go_to(&a1);
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
         item: Arc::new(secret_card("card-1", SecretCardStatus::Pending)),
@@ -2633,7 +2627,7 @@ fn link_card(id: &str, status: LinkCardStatus) -> TranscriptItem {
 fn a_pending_link_card_is_answered_once_and_closes_at_once() {
     let mut s = state();
     let a1 = ThreadId::new("a1");
-    s.select(&a1);
+    s.go_to(&a1);
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
         item: Arc::new(link_card("card-1", LinkCardStatus::Pending)),
@@ -2841,7 +2835,7 @@ fn machines_merge_saved_environments_links_either_way_and_found_ones_by_environm
     // Turning the reverse off asks first, then forgets it there.
     let prompt = s.turn_off_prompt("remote", MachinePart::UsedByIt).unwrap();
     assert_eq!(
-        s.confirmed(&prompt.action),
+        s.confirm(&prompt.action),
         Some(Command::UnlinkMachine {
             environment_id: "remote".into()
         })
@@ -3042,7 +3036,7 @@ fn no_active_workspace_leaves_new_projects_unassigned() {
     let mut s = fresh();
     let workspace = s.create_workspace("Work").unwrap();
     s.set_active_workspace(None);
-    let (own, ..) = creating(s.add_project(&local(), "/src/own"));
+    let (own, ..) = creating(s.add_folder(&local(), "/src/own"));
     s.forget_pending_project();
     let out = s.apply(Update::ProjectUpserted(project("external", "local")));
     assert!(!out.workspace_membership_changed);
@@ -3168,7 +3162,7 @@ fn editor_control_resolves_the_thread_folder_and_keeps_the_saved_editor() {
 fn sign_in_state() -> (AppState, ThreadId) {
     let mut s = state();
     let a1 = ThreadId::new("a1");
-    s.select(&a1);
+    s.go_to(&a1);
     s.apply(Update::ItemUpserted {
         thread_id: a1.clone(),
         item: Arc::new(item(
@@ -3302,7 +3296,7 @@ fn cancelling_the_dialog_puts_the_card_back() {
 fn sign_in_progress_is_kept_per_thread() {
     let (mut s, _) = sign_in_state();
     s.start_mcp_sign_in("linear");
-    s.select(&ThreadId::new("b1"));
+    s.go_to(&ThreadId::new("b1"));
     assert_eq!(s.mcp_sign_in_phase("linear"), McpSignInPhase::Needed);
 }
 
@@ -3335,7 +3329,7 @@ fn user_message(id: &str, attachments: Vec<MessageAttachment>) -> Arc<Transcript
 /// Thread a1 selected, showing message m1 with three images and a file.
 fn viewer_state() -> AppState {
     let mut s = state();
-    s.select(&ThreadId::new("a1"));
+    s.go_to(&ThreadId::new("a1"));
     let file = MessageAttachment {
         id: "a1-file-txt".into(),
         name: "n.txt".into(),
@@ -3418,7 +3412,7 @@ fn the_viewer_shows_what_the_thumbnail_has_and_retry_asks_again_only_after_a_fai
 fn the_viewer_stays_on_the_same_image_when_the_servers_copy_replaces_a_just_sent_message() {
     let mut s = state();
     let a1 = ThreadId::new("a1");
-    s.select(&a1);
+    s.go_to(&a1);
     s.add_composer_attachment("a.png", "image/png", png())
         .unwrap();
     s.add_composer_attachment(
@@ -3481,6 +3475,6 @@ fn the_viewer_closes_when_its_message_goes_away_or_another_thread_opens() {
     });
     s.open_image(&ItemId::new("m1"), 0);
     assert!(s.image_view().is_some());
-    s.select(&ThreadId::new("a2"));
+    s.go_to(&ThreadId::new("a2"));
     assert!(s.image_view().is_none());
 }

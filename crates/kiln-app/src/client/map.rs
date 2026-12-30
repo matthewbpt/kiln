@@ -62,6 +62,7 @@ pub fn environment(
         pull_request_checks: false,
         telegram: false,
         terminal_threads: None,
+        scheduled_tasks: Default::default(),
     }
 }
 
@@ -71,6 +72,17 @@ pub fn terminal_threads(
     capabilities: &std::collections::BTreeMap<String, Value>,
 ) -> Option<terminal_thread::Support> {
     serde_json::from_value(capabilities.get(terminal_thread::CAPABILITY)?.clone()).ok()
+}
+
+/// What a server's descriptor says of its scheduled tasks. Absent means unsupported.
+pub fn task_support(
+    capabilities: &std::collections::BTreeMap<String, Value>,
+) -> crate::model::TaskSupport {
+    let on = |flag: &str| capabilities.get(flag).and_then(Value::as_bool) == Some(true);
+    crate::model::TaskSupport {
+        once: on("oneTimeSchedules"),
+        thread_modes: on("scheduledTaskThreadModes"),
+    }
 }
 
 pub fn project(environment_id: &EnvironmentId, shell: &wire::ProjectShell) -> Project {

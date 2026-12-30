@@ -1,5 +1,7 @@
 use chrono::{DateTime, TimeZone, Utc};
 
+use std::sync::Arc;
+
 use crate::model::*;
 
 fn t(min: i64) -> DateTime<Utc> {
@@ -17,6 +19,7 @@ fn env(id: &str, label: &str, kind: EnvironmentKind) -> Environment {
         pull_request_checks: false,
         telegram: false,
         terminal_threads: None,
+        scheduled_tasks: Default::default(),
     }
 }
 
@@ -323,8 +326,8 @@ fn a_new_snapshot_forgets_the_tasks_of_threads_that_are_gone() {
 #[test]
 fn archiving_a_task_you_are_in_leaves_you_on_the_thread_that_started_it() {
     let mut s = world(vec![thread("p", "app"), child("c", "app", "p")]);
-    s.select(&ThreadId::new("c"));
-    s.archive_thread(&ThreadId::new("c"));
+    s.go_to(&ThreadId::new("c"));
+    s.archive(&ThreadId::new("c"));
     assert_eq!(s.selected(), Some(&ThreadId::new("p")));
 }
 
@@ -342,7 +345,7 @@ fn opening_a_project_again_opens_its_latest_listed_thread_not_a_task() {
     let mut newer_task = child("c", "app", "p");
     newer_task.updated_at = t(50);
     let mut s = world(vec![thread("p", "app"), newer_task]);
-    s.add_project(&EnvironmentId::new("mac"), "/src/app")
+    s.add_folder(&EnvironmentId::new("mac"), "/src/app")
         .unwrap();
     assert_eq!(s.selected(), Some(&ThreadId::new("p")));
 }
@@ -395,7 +398,7 @@ fn a_task_on_a_machine_this_client_is_not_connected_to_opens_as_a_read_through_t
 
     // It can be selected like a thread: a child of the one that delegated it, never listed, and
     // the task's row is still the only one for it.
-    s.select(&id);
+    s.go_to(&id);
     assert_eq!(s.selected(), Some(&id));
     let shell = s.thread(&id).unwrap();
     assert_eq!(shell.title, "Run the benchmarks");
@@ -586,7 +589,7 @@ fn earlier_turns_load_one_page_at_a_time() {
 fn a_new_snapshot_keeps_the_reads_and_losing_the_machine_drops_them() {
     let mut s = world(vec![thread("p", "app")]);
     let id = opened_read(&mut s);
-    s.select(&id);
+    s.go_to(&id);
     s.apply(Update::Snapshot(Snapshot {
         environments: s.environments().to_vec(),
         projects: vec![project("app", "mac")],
@@ -914,4 +917,241 @@ fn counts_leave_out_linked_reads() {
     });
     // The read is a working subagent shell of `p`, yet not one of its tasks.
     assert_eq!(assert_counts_match(&s, "p"), counts(0, 0));
+}
+
+#[test]
+fn going_to_a_linked_thread_and_back_reports_the_first_thread_as_opened_again() {
+    let mut s = world(vec![thread("p", "app")]);
+    let row = remote_task("r1", "yoga", "far-thread");
+    load(&mut s, "p", vec![row.clone()]);
+    let Some(RemoteOpening::Linked(id)) = open_remote(&mut s, "p", &row) else {
+        panic!("read over the link");
+    };
+    assert!(s.visit_of(&ThreadId::new("p"), t(1)).is_some());
+    assert_eq!(s.visit_of(&id, t(2)), None);
+    assert!(matches!(
+        s.visit_of(&ThreadId::new("p"), t(3)),
+        Some(Command::VisitThread { opened: true, .. })
+    ));
+}
+
+// ---- child requests (#169) ----
+
+/// A delegated child that is running and waits on the user.
+fn asking(id: &str, parent: &str, is_question: bool) -> ThreadShell {
+    let mut shell = child(id, "app", parent);
+    shell.activity.run_active = true;
+    shell.activity.pending_request = Some(PendingRequest {
+        is_question,
+        created_at: t(1),
+    });
+    shell
+}
+
+fn selected_world(threads: Vec<ThreadShell>) -> AppState {
+    let mut s = world(threads);
+    let _ = s.select(&ThreadId::new("parent"), t(0));
+    s
+}
+
+fn approval(request: &str, min: i64) -> Arc<TranscriptItem> {
+    Arc::new(TranscriptItem {
+        id: ItemId::new(format!("item-{request}")),
+        created_at: t(min),
+        turn: TurnRef::default(),
+        kind: ItemKind::Approval {
+            request_id: RequestId::new(request),
+            summary: "Run a command".into(),
+            detail: "rm -rf build".into(),
+            app_name: None,
+            options: Vec::new(),
+            state: ApprovalState::Pending,
+            unanswerable: None,
+            by_subagent: false,
+        },
+    })
+}
+
+fn blocking_question(request: &str, by_message: bool) -> Arc<TranscriptItem> {
+    Arc::new(TranscriptItem {
+        id: ItemId::new(format!("item-{request}")),
+        created_at: t(2),
+        turn: TurnRef::default(),
+        kind: ItemKind::Question {
+            request_id: RequestId::new(request),
+            questions: vec![Question {
+                id: "q".into(),
+                header: "Colour".into(),
+                question: "Which colour?".into(),
+                options: vec![QuestionOption {
+                    label: "Red".into(),
+                    description: String::new(),
+                    value: None,
+                }],
+                multi_select: false,
+                allow_custom_answer: Some(true),
+                initial_answer: None,
+                required: None,
+            }],
+            state: QuestionState::Pending,
+            answers: Vec::new(),
+            by_message,
+            unanswerable: None,
+            by_subagent: false,
+        },
+    })
+}
+
+fn requests_of(s: &mut AppState, thread: &str, items: Vec<Arc<TranscriptItem>>) {
+    s.apply(Update::RequestsLoaded {
+        thread_id: ThreadId::new(thread),
+        items,
+    });
+}
+
+fn shown(s: &AppState) -> Vec<(String, String)> {
+    s.child_requests()
+        .iter()
+        .map(|r| (r.title.clone(), r.item.id.as_str().to_owned()))
+        .collect()
+}
+
+fn watched(s: &AppState) -> Vec<String> {
+    let mut ids: Vec<_> = s
+        .child_request_threads()
+        .iter()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn only_waiting_descendants_of_the_open_thread_are_watched() {
+    let mut idle = child("idle", "app", "parent");
+    idle.activity.run_active = true;
+    let mut over = asking("over", "parent", false);
+    over.activity.run_active = false;
+    let mut native = asking("native", "parent", false);
+    native.lineage.provider_created = true;
+    let mut side = asking("side", "parent", true);
+    side.lineage.subagent = false;
+    side.lineage.side_chat = true;
+    side.activity.run_active = false;
+    let s = selected_world(vec![
+        thread("parent", "app"),
+        thread("other", "app"),
+        asking("kid", "parent", false),
+        asking("grandkid", "kid", true),
+        asking("elsewhere", "other", false),
+        idle,
+        over,
+        native,
+        side,
+    ]);
+    assert_eq!(watched(&s), ["grandkid", "kid", "side"]);
+}
+
+#[test]
+fn a_task_delegated_to_a_linked_machine_is_watched() {
+    let mut remote = asking("remote", "parent", false);
+    remote.project_id = ProjectId::new("far");
+    remote.lineage = Lineage {
+        delegated_from: Some(DelegatedFrom {
+            environment_id: EnvironmentId::new("mac"),
+            thread_id: ThreadId::new("parent"),
+            title: String::new(),
+        }),
+        ..Default::default()
+    };
+    let s = selected_world(vec![thread("parent", "app"), remote]);
+    assert_eq!(watched(&s), ["remote"]);
+}
+
+#[test]
+fn a_childs_approval_is_answered_on_the_child() {
+    let mut s = selected_world(vec![
+        thread("parent", "app"),
+        asking("kid", "parent", false),
+    ]);
+    requests_of(&mut s, "kid", vec![approval("r1", 1)]);
+    assert_eq!(shown(&s), [("kid".to_owned(), "item-r1".to_owned())]);
+    assert!(s.pending_approval().is_none(), "it is not the parent's own");
+
+    let command = s.respond_to_approval(&RequestId::new("r1"), ApprovalDecision::Approve);
+    assert_eq!(
+        command,
+        Some(Command::RespondToApproval {
+            thread_id: ThreadId::new("kid"),
+            request_id: RequestId::new("r1"),
+            decision: ApprovalDecision::Approve,
+        })
+    );
+    assert!(shown(&s).is_empty());
+}
+
+#[test]
+fn a_childs_question_is_answered_on_the_child() {
+    let mut s = selected_world(vec![thread("parent", "app"), asking("kid", "parent", true)]);
+    requests_of(
+        &mut s,
+        "kid",
+        vec![
+            blocking_question("chat", true),
+            blocking_question("r2", false),
+        ],
+    );
+    // A question answered by an ordinary message stays in the child's transcript.
+    assert_eq!(shown(&s), [("kid".to_owned(), "item-r2".to_owned())]);
+    assert!(
+        s.pending_question().is_none(),
+        "the composer stays the user's"
+    );
+
+    let request = RequestId::new("r2");
+    s.toggle_question_option(&request, "q", "Red");
+    assert!(s.question_ready(&request));
+    let Some(Command::RespondToQuestion {
+        thread_id,
+        request_id,
+        answers,
+    }) = s.submit_question(&request)
+    else {
+        panic!("no answer");
+    };
+    assert_eq!((thread_id.as_str(), request_id.as_str()), ("kid", "r2"));
+    assert_eq!(answers.len(), 1);
+    assert!(shown(&s).is_empty());
+}
+
+#[test]
+fn a_childs_request_goes_when_it_resolves_or_expires() {
+    let mut s = selected_world(vec![
+        thread("parent", "app"),
+        asking("kid", "parent", false),
+    ]);
+    requests_of(&mut s, "kid", vec![approval("r1", 1)]);
+    let mut done = child("kid", "app", "parent");
+    done.activity.run_active = true;
+    s.apply(Update::ThreadUpserted(done));
+    assert!(watched(&s).is_empty());
+    assert!(shown(&s).is_empty());
+}
+
+#[test]
+fn child_requests_are_oldest_first_and_named_for_their_child() {
+    let mut s = selected_world(vec![
+        thread("parent", "app"),
+        asking("a", "parent", false),
+        asking("b", "parent", false),
+    ]);
+    requests_of(&mut s, "a", vec![approval("late", 5)]);
+    requests_of(&mut s, "b", vec![approval("early", 3)]);
+    assert_eq!(
+        shown(&s),
+        [
+            ("b".to_owned(), "item-early".to_owned()),
+            ("a".to_owned(), "item-late".to_owned())
+        ]
+    );
 }

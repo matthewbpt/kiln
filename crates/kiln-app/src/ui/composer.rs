@@ -10,7 +10,7 @@ use gpui_kit::*;
 
 use super::Workspace;
 use super::thread_view::{CONTENT_MAX_WIDTH, code_block};
-use crate::model::{ApprovalDecision, ComposerAction, ItemKind, RuntimeMode};
+use crate::model::{ApprovalDecision, ComposerAction, ItemKind, RuntimeMode, TranscriptItem};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 /// The tallest the approval card gets, or half the window if that is less.
@@ -201,6 +201,9 @@ impl Workspace {
             .gap_2()
             .px_6()
             .pb_4()
+            .when_some(self.render_child_requests(&tokens, window, cx), |d, c| {
+                d.child(c)
+            })
             .when_some(self.render_question_card(window, cx), |d, c| d.child(c))
             .when_some(self.render_secret_card(window, cx), |d, c| d.child(c))
             .when_some(self.render_link_card(window, cx), |d, c| d.child(c))
@@ -287,12 +290,25 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let item = self.state.pending_approval()?;
+        self.approval_card(item, None, tokens, window, cx)
+    }
+
+    /// An approval of the open thread, or with `from`, the title of the child thread asking.
+    pub(super) fn approval_card(
+        &self,
+        item: &TranscriptItem,
+        from: Option<&str>,
+        tokens: &Tokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let ItemKind::Approval {
             request_id,
             summary,
             detail,
             app_name,
             options,
+            unanswerable,
             ..
         } = &item.kind
         else {
@@ -313,9 +329,22 @@ impl Workspace {
             .enumerate()
             .map(|(index, (label, decision))| {
                 let request = request_id.clone();
-                Button::new(("approval-choice", index))
+                // Cards are told apart by their request: a child can ask several times over.
+                let id: ElementId = match from {
+                    None => ("approval-choice", index).into(),
+                    Some(_) => SharedString::from(format!(
+                        "child-approval-choice-{}-{index}",
+                        request_id.as_str()
+                    ))
+                    .into(),
+                };
+                Button::new(id)
                     .small()
                     .label(label.to_owned())
+                    .when_some(from, |button, from| {
+                        button.accessibility_label(format!("{label} {from}: {summary}"))
+                    })
+                    .disabled(unanswerable.is_some())
                     .when(decision == ApprovalDecision::Approve, |button| {
                         button.primary()
                     })
@@ -354,10 +383,24 @@ impl Workspace {
                 d.child(code_block(detail, tokens).flex_none())
             });
         let max_height = px(APPROVAL_MAX_HEIGHT).min(window.viewport_size().height * 0.5);
+        let card_id: ElementId = match from {
+            None => "approval-card".into(),
+            Some(_) => {
+                SharedString::from(format!("child-approval-card-{}", request_id.as_str())).into()
+            }
+        };
+        let title = match from {
+            Some(from) => format!("Approval needed from {from}"),
+            None => app_name
+                .clone()
+                .unwrap_or_else(|| "Approval required".into()),
+        };
         Some(
             div()
-                .id("approval-card")
+                .id(card_id)
                 .test_support()
+                .flex_none()
+                .when_some(from, |d, _| d.role(Role::Group).aria_label(title.clone()))
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -378,13 +421,31 @@ impl Workspace {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(tokens.warning_foreground)
                         .child(Icon::new(IconName::TriangleAlert).small())
-                        .child(
-                            app_name
-                                .clone()
-                                .unwrap_or_else(|| "Approval required".into()),
-                        ),
+                        .child(title),
                 )
                 .child(body)
+                // The child's card is headed by its name, so the app asking follows.
+                .when_some(from.and(app_name.clone()), |d, app| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(tokens.muted_foreground)
+                            .child(app),
+                    )
+                })
+                .when(unanswerable.is_some(), |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(tokens.warning_foreground)
+                            .child(
+                                "Provider process is gone. Interrupt or restart the child \
+                                 thread to respond.",
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .flex()

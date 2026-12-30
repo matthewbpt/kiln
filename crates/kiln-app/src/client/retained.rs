@@ -369,6 +369,7 @@ fn classify(update: &Update) -> Class<'_> {
         | Update::AssistantDelta { .. }
         | Update::TasksLoaded { .. }
         | Update::SubagentRunLoaded { .. }
+        | Update::RequestsLoaded { .. }
         | Update::ContextLoaded { .. }
         | Update::BackgroundWorkLoaded { .. }
         | Update::Checkpoints { .. }

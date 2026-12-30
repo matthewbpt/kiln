@@ -9,7 +9,7 @@ use gpui_kit::*;
 use super::Workspace;
 use super::thread_view::CONTENT_MAX_WIDTH;
 use crate::model::question::{Question, answered_by_one_pick, is_option_selected};
-use crate::model::{ItemKind, QuestionState, RequestId};
+use crate::model::{ItemKind, QuestionState, RequestId, TranscriptItem};
 use crate::theme::{ActiveTokens as _, Tokens};
 
 impl Workspace {
@@ -46,6 +46,22 @@ impl Workspace {
         self.question_inputs
             .insert(key, (input.clone(), subscription));
         input
+    }
+
+    /// Drops the inputs of questions that have been answered, dismissed or left.
+    fn prune_question_inputs(&mut self) {
+        let asked: Vec<_> = self
+            .state
+            .pending_question()
+            .into_iter()
+            .chain(self.state.child_requests().iter().map(|r| r.item))
+            .filter_map(|item| match &item.kind {
+                ItemKind::Question { request_id, .. } => Some(request_id.clone()),
+                _ => None,
+            })
+            .collect();
+        self.question_inputs
+            .retain(|(request, _), _| asked.contains(request));
     }
 
     /// A question nothing waits on, in the timeline: its choices as buttons. The composer
@@ -143,9 +159,62 @@ impl Workspace {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let tokens = *cx.tokens();
+    ) -> Option<AnyElement> {
         let item = self.state.pending_question()?.clone();
+        self.question_card(&item, None, window, cx)
+    }
+
+    /// What the open thread's children wait on the user for, above the composer as in T3.
+    pub(super) fn render_child_requests(
+        &mut self,
+        tokens: &Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let requests: Vec<_> = self
+            .state
+            .child_requests()
+            .into_iter()
+            .map(|request| (request.title, request.item.clone()))
+            .collect();
+        if requests.is_empty() {
+            return None;
+        }
+        let cards: Vec<_> = requests
+            .iter()
+            .filter_map(|(title, item)| match item.kind {
+                ItemKind::Approval { .. } => {
+                    self.approval_card(item, Some(title), tokens, window, cx)
+                }
+                _ => self.question_card(item, Some(title), window, cx),
+            })
+            .collect();
+        let max_height = px(440.).min(window.viewport_size().height * 0.5);
+        Some(
+            div()
+                .id("child-requests")
+                .test_support()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .max_h(max_height)
+                .overflow_y_scroll()
+                .children(cards)
+                .into_any_element(),
+        )
+    }
+
+    /// A question of the open thread, or with `from`, the title of the child thread asking.
+    fn question_card(
+        &mut self,
+        item: &TranscriptItem,
+        from: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let tokens = *cx.tokens();
         let ItemKind::Question {
             request_id,
             questions,
@@ -157,13 +226,26 @@ impl Workspace {
         };
         let ready = self.state.question_ready(request_id);
         // A CLI takes answers alone; its question is left unanswered by stopping the turn.
-        let dismissable = (self.state.selected()).is_none_or(|id| !self.state.runs_in_terminal(id));
-        // Inputs of answered or dismissed questions are not needed any more.
-        self.question_inputs
-            .retain(|(request, _), _| request == request_id);
+        let asker = match from {
+            None => self.state.selected().cloned(),
+            Some(_) => self.state.question_thread(request_id),
+        };
+        let dismissable = asker.is_none_or(|id| !self.state.runs_in_terminal(&id));
+        self.prune_question_inputs();
+        // Cards are told apart by their request, as two can ask questions of the same id.
+        let scope = match from {
+            None => String::new(),
+            Some(_) => format!("child-{}-", request_id.as_str()),
+        };
+        let title = match (from, questions.len()) {
+            (None, 1) => "The agent has a question".to_owned(),
+            (None, _) => "The agent has some questions".to_owned(),
+            (Some(from), 1) => format!("{from} has a question"),
+            (Some(from), _) => format!("{from} has some questions"),
+        };
 
         let mut body = div()
-            .id("question-body")
+            .id(SharedString::from(format!("{scope}question-body")))
             .flex()
             .flex_col()
             .gap_3()
@@ -180,11 +262,7 @@ impl Workspace {
                     .small()
                     .text_color(tokens.primary),
             )
-            .child(if questions.len() == 1 {
-                "The agent has a question"
-            } else {
-                "The agent has some questions"
-            });
+            .child(title.clone());
 
         for question in questions {
             let input = self.question_input(request_id, question, window, cx);
@@ -206,10 +284,32 @@ impl Workspace {
                 let selected = is_option_selected(question, draft.as_ref(), &value);
                 let (rid, qid) = (request_id.clone(), question.id.clone());
                 let input = input.clone();
+                let id = SharedString::from(format!("{scope}q-{}-opt-{ix}", question.id));
+                let focus = window
+                    .use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle().tab_stop(true))
+                    .read(cx)
+                    .clone();
                 block = block.child(
                     div()
-                        .id(SharedString::from(format!("q-{}-opt-{ix}", question.id)))
+                        .id(id)
                         .test_support()
+                        .track_focus(&focus)
+                        .tab_stop(true)
+                        .role(if question.multi_select {
+                            Role::CheckBox
+                        } else {
+                            Role::RadioButton
+                        })
+                        .aria_label(match from {
+                            None => option.label.clone(),
+                            Some(from) => format!("{from}: {}", option.label),
+                        })
+                        .aria_toggled(if selected {
+                            Toggled::True
+                        } else {
+                            Toggled::False
+                        })
+                        .focus_visible(|s| s.border_2().border_color(tokens.primary))
                         .flex()
                         .items_start()
                         .gap_2()
@@ -287,9 +387,15 @@ impl Workspace {
         }
 
         let (submit_id, dismiss_id) = (request_id.clone(), request_id.clone());
+        let card_id = match from {
+            None => "question-card".to_owned(),
+            Some(_) => format!("child-question-card-{}", request_id.as_str()),
+        };
         let card = div()
-            .id("question-card")
+            .id(SharedString::from(card_id))
             .test_support()
+            .flex_none()
+            .when_some(from, |d, _| d.role(Role::Group).aria_label(title.clone()))
             .flex()
             .flex_col()
             .gap_3()
@@ -311,10 +417,13 @@ impl Workspace {
                     .justify_end()
                     .gap_2()
                     .children(dismissable.then(|| {
-                        Button::new("question-dismiss")
+                        Button::new(SharedString::from(format!("{scope}question-dismiss")))
                             .outline()
                             .small()
                             .label("Dismiss")
+                            .when_some(from, |button, from| {
+                                button.accessibility_label(format!("Dismiss {from}'s question"))
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let command = this.state.dismiss_question(&dismiss_id);
                                 this.after_local_transcript_edit();
@@ -323,10 +432,13 @@ impl Workspace {
                             }))
                     }))
                     .child(
-                        Button::new("question-submit")
+                        Button::new(SharedString::from(format!("{scope}question-submit")))
                             .primary()
                             .small()
                             .label("Submit")
+                            .when_some(from, |button, from| {
+                                button.accessibility_label(format!("Submit answer to {from}"))
+                            })
                             .disabled(!ready)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let command = this.state.submit_question(&submit_id);
@@ -335,7 +447,8 @@ impl Workspace {
                                 cx.notify();
                             })),
                     ),
-            ),
+            )
+            .into_any_element(),
         )
     }
 }
