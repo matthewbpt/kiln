@@ -15,6 +15,7 @@ pub(super) const KIND: &str = "review-comment";
 const TEXT_MAX_UTF16: usize = 16_000;
 const DIFF_MAX_UTF16: usize = 32_000;
 const SHORT_STRING_MAX_UTF16: usize = 2_048;
+const FENCE_LANGUAGE_MAX_UTF16: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineChange {
@@ -116,7 +117,7 @@ static PULL_REQUEST_SECTION: LazyLock<Regex> =
 
 /// "app.ts L3 to L4", or "app.ts L3 (before)" for removed lines. A comment from a pull request
 /// starts with its number: "#42 app.ts L3" (`reviewCommentContextLabel`).
-fn chip_label(section_id: &str, file_path: &str, range_label: &str) -> String {
+pub(super) fn chip_label(section_id: &str, file_path: &str, range_label: &str) -> String {
     let file = file_path.rsplit(['/', '\\']).next().unwrap_or(file_path);
     let range = DIFF_RANGE
         .captures(range_label)
@@ -137,6 +138,24 @@ fn chip_label(section_id: &str, file_path: &str, range_label: &str) -> String {
         .map(|c| format!("#{} ", &c[1]))
         .unwrap_or_default();
     sanitize_label(&format!("{pull_request}{file} {range}"), KIND)
+}
+
+/// The language a file is quoted in, by its name (`inferReviewCommentFenceLanguage`).
+pub(super) fn fence_language(path: &str) -> String {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_lowercase();
+    let language = match name.rsplit_once('.') {
+        Some((_, extension)) if !extension.is_empty() => extension,
+        _ => "text",
+    };
+    // T3 has no such check, and a server refuses the whole message for a longer one.
+    if utf16_len(language) > FENCE_LANGUAGE_MAX_UTF16 {
+        return "text".to_owned();
+    }
+    language.to_owned()
 }
 
 /// A person's comment on lines of a diff, with the lines as they were.
@@ -283,7 +302,8 @@ pub(super) fn valid_fields(record: &Map<String, Value>) -> bool {
         && field("rangeLabel", SHORT_STRING_MAX_UTF16)
         && field("text", TEXT_MAX_UTF16)
         && field("diff", DIFF_MAX_UTF16)
-        && (!record.contains_key("fenceLanguage") || field("fenceLanguage", 64))
+        && (!record.contains_key("fenceLanguage")
+            || field("fenceLanguage", FENCE_LANGUAGE_MAX_UTF16))
         && record.get("pullRequest").is_none_or(pull_request)
 }
 

@@ -6,7 +6,6 @@
 mod checks;
 mod comments;
 mod fix;
-mod readable;
 mod reads;
 
 use std::collections::HashMap;

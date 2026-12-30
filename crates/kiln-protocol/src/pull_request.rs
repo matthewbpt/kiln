@@ -5,6 +5,10 @@
 //! Lists T3 may extend (actions, merge methods, verdicts) are plain strings, so a newer server's
 //! answer still decodes.
 
+mod readable;
+
+pub use readable::readable_body;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ids::ProjectId;

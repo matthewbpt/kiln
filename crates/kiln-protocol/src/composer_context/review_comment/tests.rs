@@ -266,3 +266,9 @@ fn a_chip_from_a_pull_request_starts_with_its_number() {
     assert_eq!(on("pull-request:42"), "#42 app.ts L2 (before)");
     assert_eq!(on("pull-request:x"), "app.ts L2 (before)");
 }
+
+#[test]
+fn a_file_extension_too_long_for_the_contract_is_no_language() {
+    assert_eq!(fence_language(&format!("a.{}", "x".repeat(64))).len(), 64);
+    assert_eq!(fence_language(&format!("a.{}", "x".repeat(65))), "text");
+}

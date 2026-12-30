@@ -4456,7 +4456,6 @@ dependencies = [
  "kiln-tailnet",
  "kiln-terminal",
  "libc",
- "markdown",
  "notify-rust",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -4601,6 +4600,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "jsonschema",
+ "markdown",
  "regex",
  "serde",
  "serde_json",

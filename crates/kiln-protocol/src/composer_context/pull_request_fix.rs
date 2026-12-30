@@ -8,10 +8,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::review_comment::{KIND, ReviewComment};
+use super::review_comment::{KIND, ReviewComment, chip_label, fence_language};
 use super::{collect_references, kind_scoped_id};
 use crate::assistant_citation::{collapse_spaces, is_space, splits_pair};
-use crate::orchestration::PullRequestState;
+use crate::orchestration::{PullRequestActor, PullRequestState};
+use crate::pull_request::{
+    PullRequestComment, PullRequestDiffSide, PullRequestReviewThread, readable_body,
+};
 
 /// `FINDING_BODY_MAX_LENGTH`, in UTF-16 code units.
 const FINDING_MAX_UTF16: usize = 1_000;
@@ -53,6 +56,67 @@ impl PullRequestContext {
         }
     }
 
+    /// Asks for what a review thread says to be done. The thread is attached to its file and line,
+    /// with its replies; the prompt is the same for every thread.
+    pub fn fix_thread(&self, thread: &PullRequestReviewThread) -> Handoff {
+        Handoff {
+            prompt: format!(
+                "Fix the review finding attached to this message. It is attached on the line it was written against.\n{PREAMBLE}"
+            ),
+            attachments: vec![self.attachment(), self.thread_attachment(thread)],
+        }
+    }
+
+    /// Asks for what a review says to be done. A review names no line, so the prompt quotes it.
+    pub fn fix_review(&self, review: &PullRequestComment) -> Handoff {
+        let place = review
+            .path
+            .as_deref()
+            .map(|path| format!(" on `{}`", bounded_field(path)))
+            .unwrap_or_default();
+        Handoff {
+            prompt: format!(
+                "Fix the review remark quoted below. It names no line, so find what it refers to before changing anything.\n{PREAMBLE}\n> {}{place}: {}",
+                bounded_field(login(review.author.as_ref())),
+                bounded_field(&readable_body(&review.body).unwrap_or_default())
+            ),
+            attachments: vec![self.attachment()],
+        }
+    }
+
+    /// `reviewThreadContext`.
+    fn thread_attachment(&self, thread: &PullRequestReviewThread) -> ReviewComment {
+        let section_id = format!("pull-request:{}", self.number);
+        let range_label = match (thread.line, thread.side) {
+            (None, _) => "file".to_owned(),
+            (Some(line), PullRequestDiffSide::Left) => format!("L{line} (before)"),
+            (Some(line), PullRequestDiffSide::Right) => format!("L{line}"),
+        };
+        let index = thread.line.unwrap_or(1).saturating_sub(1);
+        let said: Vec<String> = thread
+            .comments
+            .iter()
+            .filter_map(|comment| {
+                let body = readable_body(&comment.body)?;
+                Some(format!("{}: {body}", login(comment.author.as_ref())))
+            })
+            .collect();
+        ReviewComment {
+            context_id: kind_scoped_id(KIND, &format!("pull-request-finding:{}", thread.id)),
+            label: chip_label(&section_id, &thread.path, &range_label),
+            section_id,
+            section_title: format!("PR #{} review", self.number),
+            file_path: thread.path.clone(),
+            start_index: index,
+            end_index: index,
+            range_label,
+            text: bounded(&said.join("\n")),
+            diff: String::new(),
+            fence_language: Some(fence_language(&thread.path)),
+            pull_request: None,
+        }
+    }
+
     /// The pull request itself, as every request about it attaches it.
     fn attachment(&self) -> ReviewComment {
         let number = self.number;
@@ -82,6 +146,11 @@ impl PullRequestContext {
             pull_request: Some(json!(quoted)),
         }
     }
+}
+
+/// GitHub shows a deleted account as "ghost".
+fn login(author: Option<&PullRequestActor>) -> &str {
+    author.map_or("ghost", |author| &author.login)
 }
 
 /// What T3 says of every single finding (`handoffPreamble`, in an existing thread).

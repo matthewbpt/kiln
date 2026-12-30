@@ -13,6 +13,7 @@ thiserror.workspace = true
 url.workspace = true
 sha2.workspace = true
 regex.workspace = true
+markdown.workspace = true
 unicode-segmentation.workspace = true
 
 [dev-dependencies]

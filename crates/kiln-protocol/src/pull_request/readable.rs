@@ -6,6 +6,8 @@ use std::ops::Range;
 use markdown::ParseOptions;
 use markdown::mdast::Node;
 
+use crate::assistant_citation::is_space;
+
 /// `readableBody` (T3's `pullRequestDetail.logic.ts`): the text without its HTML comments, which
 /// bots keep their records in. Comments in code are what the remark is showing, so they stay.
 /// `None` when no words are left.
@@ -31,14 +33,14 @@ pub fn readable_body(raw: &str) -> Option<String> {
         }
     }
     readable.push_str(&body[from..]);
-    Some(readable.trim().to_owned()).filter(|text| !text.is_empty())
+    Some(readable.trim_matches(is_space).to_owned()).filter(|text| !text.is_empty())
 }
 
 /// `visibleBody`: whether anything is left without whatever looks like a comment.
 fn has_visible_text(raw: &str) -> bool {
     let mut rest = raw;
     while let Some(start) = rest.find("<!--") {
-        if !rest[..start].trim().is_empty() {
+        if !rest[..start].trim_matches(is_space).is_empty() {
             return true;
         }
         match rest[start + 4..].find("-->") {
@@ -46,7 +48,7 @@ fn has_visible_text(raw: &str) -> bool {
             None => return true,
         }
     }
-    !rest.trim().is_empty()
+    !rest.trim_matches(is_space).is_empty()
 }
 
 /// `markdownHtmlComments`: the comments that Markdown reads as HTML, in order. One that is never
@@ -131,6 +133,13 @@ mod tests {
         reads("Text\n\n<!-- never closed\n\nhidden", "Text");
         reads("- item\n\n  <!-- x -->\n- next", "- item\n\n- next");
         reads("a \\<!-- shown -->", "a \\<!-- shown -->");
+    }
+
+    /// T3 sends this one: its renderer drops a footnote that nothing cites before it looks for
+    /// comments. The reader on GitHub doesn't see it either way.
+    #[test]
+    fn a_comment_in_an_uncited_footnote_goes_too() {
+        reads("Hm.\n\n[^1]: a <!-- hidden -->", "Hm.\n\n[^1]: a");
     }
 
     #[test]

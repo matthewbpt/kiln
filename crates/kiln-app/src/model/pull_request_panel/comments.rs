@@ -7,10 +7,8 @@ use chrono::{DateTime, Utc};
 use kiln_protocol::orchestration::PullRequestActor;
 use kiln_protocol::pull_request::{
     PullRequestActivity, PullRequestComment, PullRequestCommentKind, PullRequestDiffSide,
-    PullRequestReviewThread,
+    PullRequestReviewThread, readable_body,
 };
-
-use super::readable::readable_body;
 
 /// The review comments as the tab lists and counts them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
