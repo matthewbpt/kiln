@@ -4379,6 +4379,15 @@ fn the_subagents_view_opens_a_grandchild_with_a_way_back_to_its_parent(cx: &mut 
                 "{task} is not listed"
             );
         }
+        // Models go by the name in their server's list.
+        for (id, name) in [
+            ("thread-model", "Claude · Claude Opus 5.5"),
+            ("task-model-native-explore", "Claude Opus 5.5"),
+            // The build box is not connected, so there is no list to look in.
+            ("task-model-remote-offline", "Claude Sonnet 5.5"),
+        ] {
+            assert_eq!(window.find(id).label(), Some(name), "{id}");
+        }
         let list = window.find_all_by_label("Subagents");
         assert!(
             list.iter()
@@ -4467,7 +4476,9 @@ fn a_follow_up_keeps_the_child_threads_single_row(cx: &mut TestAppContext) {
         title: "HTML1: html preview".into(),
         child: Some(ThreadId::new("t-task-layout")),
         provider: None,
+        instance_id: Some("claudeAgent".into()),
         model: Some("claude-sonnet-5-5".into()),
+        model_label: None,
         status,
         native: false,
         machine: None,
@@ -6698,7 +6709,7 @@ fn a_provider_native_subagent_shows_the_subagent_bar_instead_of_the_composer(
         assert!(window.try_find("composer-card").is_none(), "no composer");
         assert!(window.try_find("subagent-bar").is_some());
         assert!(window.try_find("back-to-parent").is_some());
-        let status = window.find_by_label("claude-haiku-4-5 subagent: Working");
+        let status = window.find_by_label("Claude Haiku 4.5 subagent: Working");
         assert_eq!(status.role(), Some(gpui::Role::Status));
         let open_parent = window.find_by_label("Open parent");
         assert_eq!(open_parent.role(), Some(gpui::Role::Button));
@@ -6726,7 +6737,7 @@ fn a_provider_native_subagent_shows_the_subagent_bar_instead_of_the_composer(
         window.render_frame(cx);
         assert!(
             window
-                .try_find_by_label("claude-haiku-4-5 subagent: Completed")
+                .try_find_by_label("Claude Haiku 4.5 subagent: Completed")
                 .is_some()
         );
         window.click("subagent-open-parent", cx);

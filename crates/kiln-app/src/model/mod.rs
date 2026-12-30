@@ -2544,6 +2544,12 @@ impl AppState {
         }
     }
 
+    /// The thread's model as the server it runs on names it.
+    pub fn thread_model_label(&self, thread: &ThreadShell) -> String {
+        self.catalog_of_project(&thread.project_id)
+            .model_label(&thread.model)
+    }
+
     /// The models a project's machine offers (its settings' default-model picker).
     pub fn project_catalog(&self, project: &ProjectId) -> &Catalog {
         self.catalog_of_project(project)

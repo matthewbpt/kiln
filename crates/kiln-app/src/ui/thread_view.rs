@@ -138,6 +138,11 @@ impl Workspace {
             .map(|p| p.name.clone())
             .unwrap_or_default();
 
+        let model = format!(
+            "{} · {}",
+            thread.model.provider.label(),
+            self.state.thread_model_label(&thread)
+        );
         let header = div()
             .flex()
             .flex_none()
@@ -199,11 +204,13 @@ impl Workspace {
                     .when_some(thread.worktree_path.clone(), |d, w| {
                         d.child(chip(IconName::FolderOpen, w, &tokens))
                     })
-                    .child(chip(
-                        IconName::Bot,
-                        format!("{} · {}", thread.model.provider.label(), thread.model.model),
-                        &tokens,
-                    )),
+                    .child(
+                        chip(IconName::Bot, model.clone(), &tokens)
+                            .id("thread-model")
+                            .test_support()
+                            .role(gpui::Role::Label)
+                            .aria_label(model),
+                    ),
             )
             .child(
                 claim_press(div().flex().flex_none().items_center().gap_3())

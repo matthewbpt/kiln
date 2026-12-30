@@ -15,7 +15,8 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 
 use super::{
-    AppState, Environment, ProviderKind, SessionStatus, ThreadId, ThreadShell, ThreadStatus,
+    AppState, Environment, EnvironmentId, ProviderKind, SessionStatus, ThreadId, ThreadShell,
+    ThreadStatus,
 };
 
 #[cfg(test)]
@@ -85,7 +86,11 @@ pub struct Task {
     /// The thread the task runs in, when it has one here (what clicking the row opens).
     pub child: Option<ThreadId>,
     pub provider: Option<ProviderKind>,
+    /// The provider instance `model` belongs to.
+    pub instance_id: Option<String>,
     pub model: Option<String>,
+    /// The model's display name; filled in by [`AppState::tasks`].
+    pub model_label: Option<String>,
     pub status: TaskStatus,
     /// Started by the provider itself (Claude's Task tool, say) rather than by `delegate_task`.
     pub native: bool,
@@ -183,7 +188,9 @@ impl Task {
             title: shell.title.clone(),
             child: Some(shell.id.clone()),
             provider: Some(shell.model.provider),
+            instance_id: Some(shell.model.instance_id.clone()),
             model: Some(shell.model.model.clone()),
+            model_label: None,
             status: TaskStatus::of_shell(shell, status),
             native: shell.lineage.provider_created,
             machine: None,
@@ -420,6 +427,7 @@ impl AppState {
             }
             task.provider = task.provider.or(Some(shell.model.provider));
             if task.model.is_none() {
+                task.instance_id = Some(shell.model.instance_id.clone());
                 task.model = Some(shell.model.model.clone());
             }
             let own_branch = self
@@ -475,6 +483,7 @@ impl AppState {
             task.title = "Subagent".into();
         }
         task.machine = self.task_machine(&task);
+        task.model_label = self.task_model_label(&task, owner);
         TreeEntry {
             task,
             parent: owner.clone(),
@@ -568,6 +577,25 @@ impl AppState {
             .as_ref()
             .and_then(|child| self.environment_of(child))
             .map(|env| env.label.clone())
+    }
+
+    /// The task's model as the machine it runs on names it. A linked machine this client is not
+    /// connected to has no list here, so its models get T3's readable form of the ID.
+    fn task_model_label(&self, task: &Task, owner: &ThreadId) -> Option<String> {
+        let model = task.model.as_deref().filter(|m| !m.trim().is_empty())?;
+        let instance = task.instance_id.as_deref().unwrap_or_default();
+        let environment = match &task.remote {
+            Some(remote) => Some(EnvironmentId::new(&remote.environment_id)),
+            None => (task.child.as_ref())
+                .and_then(|child| self.environment_of(child))
+                .or_else(|| self.environment_of(owner))
+                .map(|env| env.id.clone()),
+        };
+        let catalog = match &environment {
+            Some(environment) => self.catalog_for(environment),
+            None => super::fallback_catalog(),
+        };
+        Some(catalog.model_name(instance, model))
     }
 
     /// The thread that started this one, when this is a task or subagent and the parent is

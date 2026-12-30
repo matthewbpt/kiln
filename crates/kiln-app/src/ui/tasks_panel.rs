@@ -29,13 +29,13 @@ fn status_color(status: TaskStatus, tokens: &Tokens) -> Hsla {
     }
 }
 
-/// "Claude · claude-opus-5-5 · Mac": what runs the task and where.
+/// "Claude · Opus 5.5 · Mac": what runs the task and where.
 fn task_detail(task: &Task) -> String {
     let mut parts = Vec::new();
     if let Some(provider) = task.provider {
         parts.push(provider.label().to_owned());
     }
-    if let Some(model) = &task.model {
+    if let Some(model) = &task.model_label {
         parts.push(model.clone());
     }
     if let Some(machine) = &task.machine {
@@ -354,8 +354,16 @@ impl Workspace {
                             .gap_1()
                             .text_xs()
                             .text_color(tokens.muted_foreground)
-                            .children(task.model.clone().map(|model| {
-                                div().flex_none().max_w(px(140.)).truncate().child(model)
+                            .children(task.model_label.clone().map(|model| {
+                                div()
+                                    .id(SharedString::from(format!("task-model-{row_id}")))
+                                    .test_support()
+                                    .role(gpui::Role::Label)
+                                    .aria_label(model.clone())
+                                    .flex_none()
+                                    .max_w(px(140.))
+                                    .truncate()
+                                    .child(model)
                             }))
                             .children(task.tree.branch.clone().map(|branch| {
                                 div()
@@ -377,7 +385,7 @@ impl Workspace {
                             }))
                             .child(div().flex_1().min_w_0().truncate().children(preview.map(
                                 |preview| {
-                                    if task.model.is_some()
+                                    if task.model_label.is_some()
                                         || task.tree.branch.is_some()
                                         || task.remote.is_some()
                                     {

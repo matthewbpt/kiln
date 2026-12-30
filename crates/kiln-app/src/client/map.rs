@@ -492,6 +492,11 @@ pub fn tasks(projection: &wire::ThreadProjection) -> Vec<Task> {
                         .map(|m| m.provider)
                         .unwrap_or_else(|| provider_kind(subagent.driver.as_str())),
                 ),
+                instance_id: Some(model.as_ref().map_or_else(
+                    || subagent.provider_instance_id.as_str().to_owned(),
+                    |m| m.instance_id.clone(),
+                )),
+                model_label: None,
                 model: model.map(|m| m.model).or_else(|| subagent.model.clone()),
                 status: task_status(subagent.status),
                 native: subagent.origin == wire::SubagentOrigin::ProviderNative,
