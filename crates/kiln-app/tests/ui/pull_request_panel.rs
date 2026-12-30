@@ -946,6 +946,26 @@ fn the_servers_news_of_the_pull_request_is_read_at_once(cx: &mut TestAppContext)
     panel.expect("This pull request is merged.", cx);
 }
 
+/// The link knows of the merge, but the reads that follow fail.
+#[gpui_kit::test]
+fn a_merged_link_ends_the_fixes_though_the_refresh_fails(cx: &mut TestAppContext) {
+    let panel = Panel::showing(cx, vec![check("Linux", "failure")]);
+    panel.expect("Fix check Linux in this thread", cx);
+    let mut shell = panel.shell("t-sidebar", cx);
+    shell.pull_requests.links[0].snapshot = Some(snapshot("merged"));
+    panel.push(Update::ThreadUpserted(shell), cx);
+    let read = panel.only_read();
+    let failure = || ReadFailure::Other("Boom.".into());
+    panel.fail(&read, failure(), cx);
+    if read.methods().contains(&Checks) {
+        panel.answer(&read, PullRequestAnswer::Checks(Err(failure())), cx);
+    }
+    panel.expect("This pull request is merged.", cx);
+    panel.expect("Pull request #482 is Merged", cx);
+    panel.expect_none("Fix check Linux", cx);
+    panel.expect_none("Fix all", cx);
+}
+
 #[gpui_kit::test]
 fn a_long_title_leaves_the_controls_in_view(cx: &mut TestAppContext) {
     let panel = Panel::open(cx);

@@ -37,6 +37,30 @@ struct ReportStateInput {
     state: PullRequestState,
 }
 
+/// A read of one pull request, which a client can pin to the account it expects `gh` to use.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadInput {
+    #[serde(flatten)]
+    reference: PullRequestRef,
+    #[serde(default)]
+    expected_account_id: Option<String>,
+}
+
+impl ReadInput {
+    /// `withRoutingCredential` for a host whose signed-in account can't be verified, as ours can't
+    /// yet: a pinned read is refused, even one the cache could answer.
+    fn unpinned(self) -> Result<PullRequestRef, RpcError> {
+        match self.expected_account_id {
+            None => Ok(self.reference),
+            Some(_) => Err(operation_error(
+                "routeIdentity",
+                "The signed-in account could not be verified before starting the operation.",
+            )),
+        }
+    }
+}
+
 /// The pull request's identity: the reference's host, else the project's own.
 async fn key_of(orchestrator: &Orchestrator, reference: &PullRequestRef) -> Option<PullRequestKey> {
     let host = match &reference.host {
@@ -270,9 +294,10 @@ pub(crate) fn register(
     registry.register_unary(
         "pullRequests.preview",
         AuthScope::OrchestrationRead,
-        move |_, reference: PullRequestRef| {
+        move |_, input: ReadInput| {
             let (o, s) = (o.clone(), s.clone());
             async move {
+                let reference = input.unpinned()?;
                 let root = o
                     .workspace_root_of(reference.project_id.as_str())
                     .await
@@ -310,9 +335,10 @@ pub(crate) fn register(
     registry.register_unary(
         "pullRequests.detail",
         AuthScope::OrchestrationRead,
-        move |_, reference: PullRequestRef| {
+        move |_, input: ReadInput| {
             let (o, s) = (o.clone(), s.clone());
             async move {
+                let reference = input.unpinned()?;
                 let Routed { key, project } = route(&o, &reference).await?;
                 let read = s
                     .reads()
@@ -345,9 +371,10 @@ pub(crate) fn register(
     registry.register_unary(
         "pullRequests.checks",
         AuthScope::OrchestrationRead,
-        move |_, reference: PullRequestRef| {
+        move |_, input: ReadInput| {
             let (o, s) = (o.clone(), s.clone());
             async move {
+                let reference = input.unpinned()?;
                 let Routed { key, project } = route(&o, &reference).await?;
                 let read = s
                     .reads()
@@ -368,9 +395,10 @@ pub(crate) fn register(
     registry.register_unary(
         "pullRequests.activity",
         AuthScope::OrchestrationRead,
-        move |_, reference: PullRequestRef| {
+        move |_, input: ReadInput| {
             let (o, s) = (o.clone(), s.clone());
             async move {
+                let reference = input.unpinned()?;
                 let Routed { key, project } = route(&o, &reference).await?;
                 let read = s
                     .reads()

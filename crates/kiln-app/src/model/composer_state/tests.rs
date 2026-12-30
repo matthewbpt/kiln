@@ -687,9 +687,9 @@ fn editing_a_queued_message_keeps_its_excerpt_and_the_stashed_drafts() {
         },
     );
     s.begin_edit_queued("r1").unwrap();
-    // The stashed draft's excerpt survives the text changing.
+    // The composer holds the message's own; the stashed draft's survives the text changing.
     s.set_draft(format!("again, edited {first}"));
-    assert_eq!(s.composer_excerpts().len(), 2);
+    assert_eq!(s.composer_excerpts(), [excerpt("q")]);
     let Some(Command::EditQueuedRun { text, context, .. }) = s.submit_composer(t(2)) else {
         panic!("saved")
     };

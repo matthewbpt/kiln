@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use kiln_domain::pull_request_watch::Told;
+use kiln_protocol::composer_context::pull_request_requested::FindingOrigins;
 use kiln_protocol::orchestration::{
     PullRequestKey, PullRequestSnapshot, PullRequestState as WireState, UNKNOWN_HOST,
 };
@@ -379,15 +380,26 @@ impl PullRequestPanel {
         id: &ItemId,
         text: &str,
         context: Option<&Value>,
+        origins: FindingOrigins,
     ) {
-        self.sent.sent(thread, id, text, context, &self.reads);
+        self.sent
+            .sent(thread, id, text, context, origins, &self.reads);
     }
 
-    /// The user changed a message in the queue, which still says this there.
-    pub(super) fn queued_message_edited(&mut self, thread: &ThreadId, queued: &QueuedMessage) {
-        let (id, context) = (&queued.message_id, queued.context.as_ref());
-        self.sent
-            .edited(thread, id, &queued.text, context, &self.reads);
+    /// The user changed a message in the queue, which still says this there. `origins`: of the
+    /// findings it asks for now.
+    pub(super) fn queued_message_edited(
+        &mut self,
+        thread: &ThreadId,
+        queued: &QueuedMessage,
+        origins: FindingOrigins,
+    ) {
+        self.sent.edited(thread, queued, origins, &self.reads);
+    }
+
+    /// Where the findings of a message sent from this app came from.
+    pub(super) fn origins_of(&self, thread: &ThreadId, id: &ItemId) -> FindingOrigins {
+        self.sent.origins_of(thread, id)
     }
 
     pub(super) fn message_refused(&mut self, thread: &ThreadId, id: &ItemId) {

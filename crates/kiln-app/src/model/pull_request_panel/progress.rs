@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 use kiln_domain::pull_request_watch::Told;
 use kiln_protocol::composer_context::Excerpt;
-use kiln_protocol::composer_context::pull_request_requested::{PullRequestName, RequestedFixes};
+use kiln_protocol::composer_context::pull_request_requested::{
+    FindingOrigins, PullRequestName, RequestedFixes,
+};
 use kiln_protocol::pull_request::{PullRequestCheck, PullRequestReviewThread};
 use serde_json::Value;
 
@@ -14,7 +16,7 @@ use super::{
     FailingCheck, OutstandingComment, OutstandingKind, PullRequestReads, PullRequestTarget,
     ThreadPullRequest, checks,
 };
-use crate::model::queue::ThreadQueue;
+use crate::model::queue::{QueuedMessage, ThreadQueue};
 use crate::model::{AppState, ItemId, ThreadId};
 
 /// The one label of an item. The first that applies wins.
@@ -45,9 +47,28 @@ struct SentMessage {
     id: ItemId,
     text: String,
     attached: Vec<Excerpt>,
+    origins: FindingOrigins,
     asks: RequestedFixes,
     delivery: Delivery,
+    /// What it has asked for since it was sent or last edited, the oldest first. Never empty.
+    asked: Vec<Asked>,
+}
+
+/// Findings a message still asks for, and how the pull requests were when it first did.
+#[derive(Debug)]
+struct Asked {
+    findings: RequestedFixes,
     since: HashMap<PullRequestTarget, Since>,
+}
+
+impl Asked {
+    fn now(findings: RequestedFixes, reads: &Reads) -> Self {
+        let since = reads
+            .iter()
+            .map(|(target, reads)| (target.clone(), Since::when_sent(reads)))
+            .collect();
+        Asked { findings, since }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,25 +186,57 @@ impl Since {
 type Reads = HashMap<PullRequestTarget, PullRequestReads>;
 
 impl SentMessage {
-    fn new(id: ItemId, text: &str, context: Option<&Value>, reads: &Reads) -> Self {
+    fn new(
+        id: ItemId,
+        text: &str,
+        context: Option<&Value>,
+        origins: FindingOrigins,
+        reads: &Reads,
+    ) -> Self {
         let attached = Excerpt::in_context(context);
-        let mut message = SentMessage {
+        let asks = RequestedFixes::of(text, &attached).asked_on(&origins);
+        SentMessage {
             id,
-            asks: RequestedFixes::of(text, &attached),
             text: text.to_owned(),
             attached,
+            origins,
+            asked: vec![Asked::now(asks.clone(), reads)],
+            asks,
             delivery: Delivery::Sent,
-            since: HashMap::new(),
-        };
-        message.since = reads
-            .iter()
-            .map(|(target, reads)| (target.clone(), Since::when_sent(reads)))
-            .collect();
-        message
+        }
+    }
+
+    /// It says this now. A finding it already asked for keeps its history: only one that is new to
+    /// it is asked for as things are now.
+    fn change(&mut self, text: &str, attached: Vec<Excerpt>, reads: &Reads) {
+        self.asks = RequestedFixes::of(text, &attached).asked_on(&self.origins);
+        self.text = text.to_owned();
+        self.attached = attached;
+        for asked in &mut self.asked {
+            asked.findings.keep_those_in(&self.asks);
+        }
+        self.asked.retain(|asked| !asked.findings.is_empty());
+        self.asked.push(Asked::now(self.asks.clone(), reads));
     }
 
     fn follow(&mut self, target: &PullRequestTarget, reads: &PullRequestReads) {
-        self.since.entry(target.clone()).or_default().follow(reads);
+        for asked in &mut self.asked {
+            asked.since.entry(target.clone()).or_default().follow(reads);
+        }
+    }
+
+    /// Whether it asks for what `holds` finds, and nothing has happened since that makes that old.
+    fn asks_for(
+        &self,
+        target: &PullRequestTarget,
+        holds: impl Fn(&RequestedFixes) -> bool,
+        is_current: impl Fn(&Since) -> bool,
+    ) -> bool {
+        let first = self.asked.iter().find(|asked| holds(&asked.findings));
+        holds(&self.asks)
+            && first
+                .and_then(|asked| asked.since.get(target))
+                .is_none_or(is_current)
     }
 
     fn asks_for_check(
@@ -192,12 +245,11 @@ impl SentMessage {
         on: &PullRequestName<'_>,
         check: &FailingCheck,
     ) -> bool {
-        self.asks
-            .holds_check(on, &check.name, check.description.as_deref())
-            && self
-                .since
-                .get(target)
-                .is_none_or(|since| since.same_commit(check))
+        self.asks_for(
+            target,
+            |asks| asks.holds_check(on, &check.name, check.description.as_deref()),
+            |since| since.same_commit(check),
+        )
     }
 
     fn asks_for_comment(
@@ -206,9 +258,10 @@ impl SentMessage {
         on: &PullRequestName<'_>,
         comment: &OutstandingComment,
     ) -> bool {
-        let since = self.since.get(target);
-        holds_comment(&self.asks, on, comment)
-            && since.is_none_or(|since| match &comment.kind {
+        self.asks_for(
+            target,
+            |asks| holds_comment(asks, on, comment),
+            |since| match &comment.kind {
                 OutstandingKind::Thread(thread) => {
                     since.threads.get(&thread.id).is_none_or(|seen| !seen.new)
                 }
@@ -216,7 +269,8 @@ impl SentMessage {
                     .reviews
                     .as_ref()
                     .is_none_or(|seen| seen.contains(&review.id)),
-            })
+            },
+        )
     }
 }
 
@@ -249,9 +303,10 @@ impl SentMessages {
         id: &ItemId,
         text: &str,
         context: Option<&Value>,
+        origins: FindingOrigins,
         reads: &Reads,
     ) {
-        let message = SentMessage::new(id.clone(), text, context, reads);
+        let message = SentMessage::new(id.clone(), text, context, origins, reads);
         if !message.asks.is_empty() {
             self.0.entry(thread.clone()).or_default().push(message);
         }
@@ -261,15 +316,32 @@ impl SentMessages {
     pub(super) fn edited(
         &mut self,
         thread: &ThreadId,
-        id: &ItemId,
-        text: &str,
-        context: Option<&Value>,
+        queued: &QueuedMessage,
+        origins: FindingOrigins,
         reads: &Reads,
     ) {
         let messages = self.0.entry(thread.clone()).or_default();
-        if !messages.iter().any(|message| message.id == *id) {
-            messages.push(SentMessage::new(id.clone(), text, context, reads));
+        let id = &queued.message_id;
+        if let Some(message) = messages.iter_mut().find(|message| message.id == *id) {
+            message.origins = origins;
+        } else {
+            let context = queued.context.as_ref();
+            messages.push(SentMessage::new(
+                id.clone(),
+                &queued.text,
+                context,
+                origins,
+                reads,
+            ));
         }
+    }
+
+    pub(super) fn origins_of(&self, thread: &ThreadId, id: &ItemId) -> FindingOrigins {
+        let mut messages = self.0.get(thread).into_iter().flatten();
+        let message = messages.find(|message| message.id == *id);
+        message
+            .map(|message| message.origins.clone())
+            .unwrap_or_default()
     }
 
     /// The thread's messages, but for those removed from the queue.
@@ -294,8 +366,7 @@ impl SentMessages {
             if let Some(waiting) = waiting {
                 let attached = Excerpt::in_context(waiting.context.as_ref());
                 if waiting.text != message.text || attached != message.attached {
-                    let id = message.id.clone();
-                    *message = SentMessage::new(id, &waiting.text, waiting.context.as_ref(), reads);
+                    message.change(&waiting.text, attached, reads);
                 }
                 message.delivery = Delivery::Queued;
             } else if message.delivery == Delivery::Queued {
@@ -388,8 +459,13 @@ impl AppState {
         let id = thread.map(|thread| &thread.id);
         // The draft set aside while a queued message is edited is still unsent.
         let drafts = id.into_iter().flat_map(|id| {
-            let aside = self.editing_queued.get(id).map(|editing| &editing.stashed);
-            self.drafts.get(id).into_iter().chain(aside)
+            let editing = self.editing_queued.get(id);
+            let aside = editing.map(|editing| (&editing.stashed, Some(&editing.stashed_quotes)));
+            let draft = self.drafts.get(id);
+            draft
+                .map(|text| (text, self.draft_quotes.get(id)))
+                .into_iter()
+                .chain(aside)
         });
         let panel = &self.pull_request_panel;
         PullRequestProgress {
@@ -400,7 +476,12 @@ impl AppState {
                 only_one: thread.is_some_and(|thread| self.thread_pull_requests(thread).len() == 1),
             },
             unsent: drafts
-                .map(|text| RequestedFixes::of(text, self.composer_excerpts()))
+                .map(|(text, quotes)| match quotes {
+                    Some(quotes) => {
+                        RequestedFixes::of(text, &quotes.excerpts).asked_on(&quotes.origins)
+                    }
+                    None => RequestedFixes::of(text, &[]),
+                })
                 .collect(),
             sent: id
                 .map(|id| panel.sent.still_sent(id).collect())

@@ -23,7 +23,18 @@ pub(super) struct Latest<'a> {
 
 /// `resolvePullRequestDetailChecks`: the checks read by themselves, unless the detail is newer.
 /// The servers' own times decide when both gave one, else whichever answered last.
+///
+/// Merged is final, so it counts whoever says it: the thread's link can know before a read does.
 pub(super) fn latest(reads: &PullRequestReads) -> Option<Latest<'_>> {
+    let mut latest = latest_read(reads)?;
+    let link = reads.snapshot.as_ref();
+    if link.is_some_and(|link| link.state == WireState::Merged) {
+        latest.state = PullRequestState::Merged;
+    }
+    Some(latest)
+}
+
+fn latest_read(reads: &PullRequestReads) -> Option<Latest<'_>> {
     let detail = reads.detail.good()?;
     let of_detail = Latest {
         state: state(detail.value.facts.state),

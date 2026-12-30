@@ -5,11 +5,11 @@
 //! A review thread is attached to the message. A check or a review is only quoted on a line of
 //! its own, so it is found by that line, under the sentence that asks for it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::pull_request_fix::{
-    FAILING_CHECKS, FIX_ALL_ON, FIX_CHECK, FIX_REVIEW, REVIEW_REMARKS, bounded_field, check_line,
-    pull_request_context_id, review_line, thread_context_id,
+    FAILING_CHECKS, FIX_ALL_ON, FIX_CHECK, FIX_REVIEW, Handoff, REVIEW_REMARKS, bounded_field,
+    check_line, pull_request_context_id, review_line, thread_context_id,
 };
 use super::{Excerpt, collect_references};
 use crate::pull_request::PullRequestComment;
@@ -35,15 +35,83 @@ struct Quote {
     kind: Quoted,
     /// How the request for all findings begins, which names the pull request.
     all_of: Option<String>,
-    text: String,
+    /// What it can have been before links were added to its end: the line as it is, then the line
+    /// up to its first link.
+    readings: Vec<String>,
+}
+
+impl Quote {
+    /// The finding alone, without the links after it.
+    fn finding(&self) -> &str {
+        self.readings.last().map_or("", String::as_str)
+    }
+
+    fn is_same(&self, other: &Quote) -> bool {
+        (self.kind, &self.all_of, self.finding()) == (other.kind, &other.all_of, other.finding())
+    }
+}
+
+/// Which pull request each single finding in a message was asked for on. T3's request for one
+/// doesn't say, and a message can attach several pull requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FindingOrigins(Vec<Origin>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Origin {
+    quote: Quote,
+    /// The id of the pull request's attachment.
+    pull_request: String,
+}
+
+impl FindingOrigins {
+    /// Notes that this request was added.
+    pub fn note(&mut self, request: &Handoff) {
+        let mut attached = request.attachments.iter();
+        let Some(pull_request) = attached.find(|record| record.pull_request.is_some()) else {
+            return;
+        };
+        for quote in quotes(&request.prompt) {
+            let origin = Origin {
+                quote,
+                pull_request: pull_request.context_id.clone(),
+            };
+            if origin.quote.all_of.is_none() && !self.0.contains(&origin) {
+                self.0.push(origin);
+            }
+        }
+    }
+
+    /// Forgets the findings `text` no longer quotes, and those whose pull request it no longer
+    /// links.
+    pub fn keep_those_in(&mut self, text: &str) {
+        if self.0.is_empty() {
+            return;
+        }
+        let quotes = quotes(text);
+        let links = collect_references(text);
+        self.0.retain(|origin| {
+            quotes.iter().any(|quote| quote.is_same(&origin.quote))
+                && links
+                    .iter()
+                    .any(|link| link.context_id == origin.pull_request)
+        });
+    }
+
+    /// Whether this quote can be about that pull request. One whose origin isn't known, because
+    /// T3 wrote it, can be about any.
+    fn allow(&self, quote: &Quote, pull_request: &str) -> bool {
+        let mut known = self.0.iter().filter(|o| o.quote.is_same(quote)).peekable();
+        known.peek().is_none() || known.any(|origin| origin.pull_request == pull_request)
+    }
 }
 
 /// The findings a message asks for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestedFixes {
     quotes: Vec<Quote>,
-    /// The ids of what is attached and linked.
-    attached: HashSet<String>,
+    origins: FindingOrigins,
+    /// What is attached and linked, by id.
+    attached: HashMap<String, Excerpt>,
     /// Whether any of it is a pull request.
     names_one: bool,
 }
@@ -61,14 +129,32 @@ impl RequestedFixes {
             .collect();
         RequestedFixes {
             quotes: quotes(text),
-            names_one: attached.iter().any(
-                |excerpt| matches!(excerpt, Excerpt::Review(record) if record.pull_request.is_some()),
-            ),
+            origins: FindingOrigins::default(),
+            names_one: attached.iter().any(|excerpt| is_pull_request(excerpt)),
             attached: attached
-                .iter()
-                .map(|excerpt| excerpt.context_id().to_owned())
+                .into_iter()
+                .map(|excerpt| (excerpt.context_id().to_owned(), excerpt.clone()))
                 .collect(),
         }
+    }
+
+    /// The same, knowing where its findings came from.
+    pub fn asked_on(self, origins: &FindingOrigins) -> Self {
+        RequestedFixes {
+            origins: origins.clone(),
+            ..self
+        }
+    }
+
+    /// Leaves only the findings that `later`, the same message after an edit, still asks for. A
+    /// review thread attached anew, with what was said since, is not one of them.
+    pub fn keep_those_in(&mut self, later: &RequestedFixes) {
+        self.quotes
+            .retain(|quote| later.quotes.iter().any(|other| other.is_same(quote)));
+        self.attached.retain(|id, excerpt| {
+            let other = later.attached.get(id);
+            other.is_some_and(|other| other == excerpt || is_pull_request(other))
+        });
     }
 
     pub fn is_empty(&self) -> bool {
@@ -98,12 +184,13 @@ impl RequestedFixes {
 
     /// `thread`: a review thread's id, which is its own on the whole host.
     pub fn holds_thread(&self, thread: &str) -> bool {
-        self.attached.contains(&thread_context_id(thread))
+        self.attached.contains_key(&thread_context_id(thread))
     }
 
     fn quotes_on(&self, on: &PullRequestName<'_>, kind: Quoted) -> impl Iterator<Item = &str> {
+        let id = pull_request_context_id(on.url);
         let attached = if self.names_one {
-            self.attached.contains(&pull_request_context_id(on.url))
+            self.attached.contains_key(&id)
         } else {
             on.only_one
         };
@@ -116,10 +203,14 @@ impl RequestedFixes {
             .filter(move |quote| quote.kind == kind)
             .filter(move |quote| match &quote.all_of {
                 Some(named) => named.starts_with(&begins) && named.ends_with(&ends),
-                None => attached,
+                None => attached && self.origins.allow(quote, &id),
             })
-            .map(|quote| quote.text.as_str())
+            .flat_map(|quote| quote.readings.iter().map(String::as_str))
     }
+}
+
+fn is_pull_request(excerpt: &Excerpt) -> bool {
+    matches!(excerpt, Excerpt::Review(record) if record.pull_request.is_some())
 }
 
 /// The findings quoted in `text`.
@@ -144,11 +235,11 @@ fn quotes(text: &str) -> Vec<Quote> {
             next = None;
         } else if let Some(quote) = line.strip_prefix("> ") {
             let Some(kind) = next else { continue };
-            quotes.extend(without_links(quote).into_iter().map(|text| Quote {
+            quotes.push(Quote {
                 kind,
                 all_of: all_of.clone(),
-                text,
-            }));
+                readings: without_links(quote),
+            });
             if all_of.is_none() {
                 next = None;
             }

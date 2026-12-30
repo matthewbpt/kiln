@@ -413,6 +413,140 @@ fn editing_a_queued_message_changes_what_was_sent(cx: &mut TestAppContext) {
     panel.expect_labels([None, SENT, IN_MESSAGE], cx);
 }
 
+impl Panel {
+    /// The queue now holds the message as the edit just saved leaves it.
+    fn save_edit(&self, waiting: QueuedMessage, cx: &mut TestAppContext) -> QueuedMessage {
+        self.key("enter", cx);
+        let sent = self.sent();
+        let [Command::EditQueuedRun { text, context, .. }] = &sent[..] else {
+            panic!("{sent:?}");
+        };
+        let edited = QueuedMessage {
+            text: text.clone(),
+            context: context.clone(),
+            ..waiting
+        };
+        self.queue(vec![edited.clone()], cx);
+        edited
+    }
+}
+
+/// A reply came after the message was sent, then only the words around the request are changed.
+#[gpui_kit::test]
+fn editing_the_words_of_a_queued_message_keeps_what_is_news_to_it(cx: &mut TestAppContext) {
+    let panel = Panel::reviewed(cx);
+    panel.press_named(FIX_THREAD, cx);
+    let waiting = queued(&panel.send(cx));
+    panel.queue(vec![waiting.clone()], cx);
+    panel.expect_labels([None, SENT, None], cx);
+    panel.read_again(Some("abc"), conversation(&["c1", "c2"], "r1"), cx);
+    panel.expect_labels([None; 3], cx);
+
+    // A finding added by the edit is asked for as it is now.
+    panel.click("queued-edit-r1", cx);
+    panel.type_in_composer("Be quick.", cx);
+    panel.press_named(FIX_REVIEW, cx);
+    let waiting = panel.save_edit(waiting, cx);
+    panel.expect_labels([None, None, SENT], cx);
+
+    // Asked for again, with the reply.
+    panel.click("queued-edit-r1", cx);
+    panel.press_named(FIX_THREAD, cx);
+    panel.save_edit(waiting, cx);
+    panel.expect_labels([None, SENT, SENT], cx);
+}
+
+/// The queued message and the draft set aside hold the same review thread, before and after a reply.
+#[gpui_kit::test]
+fn a_queued_message_keeps_its_attachment_when_the_draft_has_a_newer_one(cx: &mut TestAppContext) {
+    let panel = Panel::reviewed(cx);
+    panel.press_named(FIX_THREAD, cx);
+    let waiting = queued(&panel.send(cx));
+    panel.queue(vec![waiting.clone()], cx);
+    panel.read_again(Some("abc"), conversation(&["c1", "c2"], "r1"), cx);
+    panel.press_named(FIX_THREAD, cx);
+
+    panel.click("queued-edit-r1", cx);
+    panel.type_in_composer("Be quick.", cx);
+    let edited = panel.save_edit(waiting.clone(), cx);
+    assert!(edited.text.contains("Be quick."), "{}", edited.text);
+    assert_eq!(edited.context, waiting.context);
+
+    // The draft is back, with the reply.
+    let drafted = queued(&panel.send(cx));
+    let said = |message: &QueuedMessage| {
+        let context = message.context.as_ref().unwrap();
+        let records = context["records"].as_array().unwrap().iter();
+        let texts = records.filter(|record| record["filePath"] == "src/lib.rs");
+        let texts: Vec<_> = texts.map(|r| r["text"].as_str().unwrap()).collect();
+        assert_eq!(texts.len(), 1);
+        texts[0].matches("octo: ").count()
+    };
+    assert_eq!((said(&edited), said(&drafted)), (1, 2));
+}
+
+/// Two pull requests with a failing Linux each: a request says which check, not which one's.
+#[gpui_kit::test]
+fn a_check_of_one_pull_request_is_not_taken_for_the_others(cx: &mut TestAppContext) {
+    const OTHER: &str = "https://github.com/pingdotgg/t3code/pull/485";
+    const WINDOWS: &str = "Check Windows: Failed";
+    let panel = Panel::reviewed(cx);
+    let mut shell = panel.shell("t-sidebar", cx);
+    shell.pull_requests.links[0].title = Some("Fix the sidebar".into());
+    let mut other = shell.pull_requests.links[0].clone();
+    other.number = 485;
+    other.url = OTHER.into();
+    other.title = Some("Speed up search".into());
+    shell.pull_requests.links.push(other);
+    shell.session = Some(SessionStatus::Running);
+    panel.push(Update::ThreadUpserted(shell), cx);
+    panel.press_named(FIX_LINUX, cx);
+
+    let choose = |from: &'static str, item: &'static str, cx: &mut TestAppContext| {
+        panel.press_named(from, cx);
+        step_in(cx, panel.window, &|window, cx| {
+            click_workspace_menu_item(window, item, cx)
+        });
+        panel.settle(cx);
+    };
+    const TO_OTHER: (&str, &str) = (
+        "#482 Fix the sidebar, choose a pull request",
+        "#485 Speed up search · Open",
+    );
+    const BACK: (&str, &str) = (
+        "#485 Speed up search, choose a pull request",
+        "#482 Fix the sidebar · Open",
+    );
+    panel.reads();
+    choose(TO_OTHER.0, TO_OTHER.1, cx);
+    let read = panel.only_read();
+    let listed = vec![check("Linux", "failure"), check("Windows", "failure")];
+    let mut theirs = detail("open", Some(1_000), listed);
+    theirs.number = 485;
+    theirs.facts.url = OTHER.into();
+    theirs.facts.title = "Speed up search".into();
+    panel.detail(&read, theirs, cx);
+    panel.press_named("Fix check Windows in this thread", cx);
+    let both = |cx: &mut TestAppContext| {
+        [LINUX, WINDOWS].map(|item| panel.label_of(item, cx).unwrap_or_default())
+    };
+    assert_eq!(both(cx), ["", "In your message"]);
+
+    let waiting = queued(&panel.send(cx));
+    assert_eq!(both(cx), ["", "Sent"]);
+    panel.queue(vec![waiting.clone()], cx);
+    assert_eq!(both(cx), ["", "Sent"]);
+    // Also while the message is edited, and after.
+    panel.click("queued-edit-r1", cx);
+    assert_eq!(both(cx), ["", "In your message"]);
+    panel.type_in_composer("Be quick.", cx);
+    panel.save_edit(waiting, cx);
+    assert_eq!(both(cx), ["", "Sent"]);
+
+    choose(BACK.0, BACK.1, cx);
+    assert_eq!(panel.label_of(LINUX, cx).as_deref(), SENT);
+}
+
 /// **Fix all in this thread**, with 23 items listed: three threads are over its limit.
 #[gpui_kit::test]
 fn fix_all_labels_what_it_added_and_not_what_was_over_its_limit(cx: &mut TestAppContext) {

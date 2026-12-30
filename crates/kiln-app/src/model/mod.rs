@@ -1218,7 +1218,7 @@ pub struct AppState {
     /// The files waiting in each thread's composer.
     composer_attachments: HashMap<ThreadId, ComposerAttachments>,
     /// The terminal output and diff comments in each thread's draft (see `composer_context`).
-    composer_excerpts: HashMap<ThreadId, Vec<Excerpt>>,
+    draft_quotes: HashMap<ThreadId, composer_context::DraftQuotes>,
     /// What Enter does while the agent runs.
     follow_up: FollowUp,
     /// The messages waiting behind each thread's running agent.
@@ -1881,7 +1881,7 @@ impl AppState {
             self.background_details = None;
         }
         self.drafts.remove(id);
-        self.composer_excerpts.remove(id);
+        self.draft_quotes.remove(id);
         self.composer_overrides.remove(id);
         self.pending_send.remove(id);
         self.queues.remove(id);
@@ -2692,14 +2692,18 @@ impl AppState {
             }
             let editing = self.editing_queued.remove(&thread_id).expect("checked");
             self.drafts.insert(thread_id.clone(), editing.stashed);
+            let edited = self
+                .draft_quotes
+                .insert(thread_id.clone(), editing.stashed_quotes);
             self.prune_excerpts(&thread_id);
             let queued = self
                 .queues
                 .get(&thread_id)
                 .and_then(|queue| queue.message(&editing.run_id));
             if let Some(queued) = queued {
+                let origins = edited.unwrap_or_default().origins;
                 self.pull_request_panel
-                    .queued_message_edited(&thread_id, queued);
+                    .queued_message_edited(&thread_id, queued, origins);
             }
             return Some(Command::EditQueuedRun {
                 thread_id,
@@ -2727,7 +2731,7 @@ impl AppState {
             .unwrap_or_default();
 
         self.drafts.remove(&thread_id);
-        self.composer_excerpts.remove(&thread_id);
+        let quotes = self.draft_quotes.remove(&thread_id).unwrap_or_default();
         // A queued message is not part of the conversation yet: it waits above the composer
         // until its run starts.
         if mode != SendMode::Queue {
@@ -2749,8 +2753,13 @@ impl AppState {
             }
             self.pending_send.insert(thread_id.clone());
         }
-        self.pull_request_panel
-            .message_sent(&thread_id, &message_id, &text, context.as_ref());
+        self.pull_request_panel.message_sent(
+            &thread_id,
+            &message_id,
+            &text,
+            context.as_ref(),
+            quotes.origins,
+        );
         Some(Command::SendMessage {
             thread_id,
             message_id,

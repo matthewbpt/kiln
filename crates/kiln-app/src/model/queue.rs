@@ -10,6 +10,7 @@
 //! (`queued-run.start`).
 
 use super::attachments::MessageAttachment;
+use super::composer_context::DraftQuotes;
 use super::types::{HandoffEndpoint, ItemId};
 
 /// What Enter does while the agent is running (the *Follow-up behavior* setting).
@@ -138,6 +139,8 @@ pub struct EditingQueued {
     pub original: String,
     /// The draft that was in the composer, restored when editing ends.
     pub stashed: String,
+    /// What that draft quotes.
+    pub(super) stashed_quotes: DraftQuotes,
     /// The `context` the message had when editing began.
     pub original_context: Option<serde_json::Value>,
 }

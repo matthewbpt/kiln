@@ -747,3 +747,31 @@ async fn clients_asking_for_activity_at_once_share_one_read_and_no_failure_is_ke
     assert_eq!(s.activity_reads(), 2);
     s.harness.stop().await;
 }
+
+#[tokio::test]
+async fn a_read_pinned_to_an_account_is_refused_even_when_the_answer_is_kept() {
+    let mut s = Setup::start().await;
+    s.source
+        .set_summary(PR7, Ok(fake_summary(7, PullRequestState::Open)));
+    for method in READS {
+        s.rpc.ok(method, pr(7)).await;
+    }
+    let kept = (s.reads(), s.activity_reads());
+    let mut pinned = pr(7);
+    pinned["expectedAccountId"] = json!("1234");
+    for method in READS.into_iter().chain(["pullRequests.preview"]) {
+        assert_eq!(
+            s.failure(method, pinned.clone()).await,
+            json!({
+                "_tag": "PullRequestOperationError", "operation": "routeIdentity",
+                "detail": "The signed-in account could not be verified before starting the operation.",
+            }),
+            "{method}"
+        );
+    }
+    // Others go on having the kept answers.
+    for method in READS {
+        s.rpc.ok(method, pr(7)).await;
+    }
+    assert_eq!((s.reads(), s.activity_reads()), kept);
+}

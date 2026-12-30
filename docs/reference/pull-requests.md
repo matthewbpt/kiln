@@ -233,7 +233,11 @@ Both take a `PullRequestRef` `{projectId, host?, repository, number}` and need `
   `host/repository#number` (`reads.rs`): a detail may be 60 seconds old, or 10 minutes once merged;
   checks 15 seconds. So a read for either refreshes both. Callers asking at once share the read and
   its failure; failures are not kept. T3 may answer `detail` with a held older copy while it reads
-  again (`allowStale`); ours never does, and ignores the field and `expectedAccountId`.
+  again (`allowStale`); ours never does, and ignores the field.
+- A read pinned to an account (`expectedAccountId`; `preview` and `activity` take it too) fails with
+  `PullRequestOperationError` `routeIdentity` before the cache is looked at. T3 answers so when it
+  can't verify the account (`withRoutingCredential`), and we can't yet: `pullRequests.routing` and
+  `routingIdentity`, which T3's client asks before it pins a read, aren't served either.
 - `pullRequests.invalidate` and `reportState` clear the pull request's entry (`invalidate` with no
   reference clears all of them, with `filesViewedOnly` none). So does a refresh sweep that finds the
   link's snapshot changed, before clients see the new snapshot.

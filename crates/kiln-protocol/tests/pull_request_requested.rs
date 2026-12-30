@@ -4,7 +4,9 @@
 
 use kiln_protocol::composer_context::Excerpt;
 use kiln_protocol::composer_context::pull_request_fix::{Handoff, PullRequestContext};
-use kiln_protocol::composer_context::pull_request_requested::{PullRequestName, RequestedFixes};
+use kiln_protocol::composer_context::pull_request_requested::{
+    FindingOrigins, PullRequestName, RequestedFixes,
+};
 use kiln_protocol::pull_request::{PullRequestComment, PullRequestReviewThread};
 use serde_json::{Value, json};
 
@@ -200,4 +202,44 @@ fn a_check_belongs_to_the_pull_request_that_is_attached() {
         ..THIS
     };
     assert!(asked.holds_check(&only, "Linux", None));
+}
+
+#[test]
+fn a_finding_asked_for_on_one_of_two_pull_requests_is_not_the_others() {
+    let (ours, theirs) = (pull_request(482), pull_request(43));
+    let linux = ours.fix_check("Linux", Some("Failing after 3m"));
+    let windows = theirs.fix_check("Windows", None);
+    let mut origins = FindingOrigins::default();
+    origins.note(&linux);
+    origins.note(&windows);
+    let (text, attached) = message("", &[linux.clone(), windows]);
+    let other = PullRequestName {
+        number: 43,
+        url: "https://github.com/pingdotgg/t3code/pull/43",
+        only_one: false,
+    };
+    let held = |origins: &FindingOrigins| {
+        let asked = RequestedFixes::of(&text, &attached).asked_on(origins);
+        [THIS, other].map(|on| {
+            (
+                asked.holds_check(&on, "Linux", Some("Failing after 3m")),
+                asked.holds_check(&on, "Windows", None),
+            )
+        })
+    };
+    assert_eq!(held(&origins), [(true, false), (false, true)]);
+    // T3's own message doesn't say.
+    assert_eq!(held(&FindingOrigins::default()), [(true, true); 2]);
+
+    // Asked for on both, the text has it once.
+    let again = theirs.fix_check("Linux", Some("Failing after 3m"));
+    assert_eq!(again.add_to(&text), text);
+    origins.note(&again);
+    assert_eq!(held(&origins), [(true, false), (true, true)]);
+
+    // One that was removed is forgotten.
+    origins.keep_those_in(&text.replace("> Linux", ""));
+    let mut windows_alone = FindingOrigins::default();
+    windows_alone.note(&theirs.fix_check("Windows", None));
+    assert_eq!(origins, windows_alone);
 }

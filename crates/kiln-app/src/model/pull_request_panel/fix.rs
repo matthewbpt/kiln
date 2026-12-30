@@ -124,6 +124,8 @@ impl AppState {
         for attachment in &handoff.attachments {
             self.add_excerpt(thread, Excerpt::Review(attachment.clone()))?;
         }
+        let quotes = self.draft_quotes.entry(thread.clone()).or_default();
+        quotes.origins.note(handoff);
         let text = handoff.add_to(text);
         // At once: an attachment the draft doesn't link is dropped.
         self.set_draft(text.clone());

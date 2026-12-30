@@ -6,6 +6,7 @@
 //! as a chip. The text and the excerpts stay together: removing the chip drops its
 //! excerpt, and sending carries the excerpts the text still names as the message's `context`.
 
+use kiln_protocol::composer_context::pull_request_requested::FindingOrigins;
 use kiln_protocol::composer_context::{self as wire, Excerpt, TerminalExcerpt};
 use serde_json::Value;
 
@@ -33,6 +34,15 @@ pub fn excerpt_links(text: &str) -> Vec<ExcerptLink> {
             label: o.label,
         })
         .collect()
+}
+
+/// What goes with the text of a draft. A queued message being edited has its own, apart from those
+/// of the draft set aside meanwhile: both can hold the same review thread as it was at two times.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DraftQuotes {
+    pub(super) excerpts: Vec<Excerpt>,
+    /// The pull requests its findings were asked for on.
+    pub(super) origins: FindingOrigins,
 }
 
 /// The lines of an excerpt with their terminal row numbers, as the agent reads them
@@ -74,8 +84,8 @@ impl AppState {
     /// What the selected thread's draft quotes.
     pub fn composer_excerpts(&self) -> &[Excerpt] {
         self.selected()
-            .and_then(|id| self.composer_excerpts.get(id))
-            .map_or(&[], Vec::as_slice)
+            .and_then(|id| self.draft_quotes.get(id))
+            .map_or(&[], |quotes| &quotes.excerpts)
     }
 
     /// Whether the open thread has a field to write a message in: not one read from another
@@ -103,25 +113,30 @@ impl AppState {
             return None;
         }
         let reference = excerpt.reference();
-        let pool = self.composer_excerpts.entry(thread.clone()).or_default();
+        let pool = &mut self
+            .draft_quotes
+            .entry(thread.clone())
+            .or_default()
+            .excerpts;
         pool.retain(|e| e.context_id() != excerpt.context_id());
         pool.push(excerpt);
         Some(reference)
     }
 
-    /// Drops the excerpts nothing links to any more: the draft's text, or the draft set aside
-    /// while a queued message is edited.
+    /// Drops the excerpts the draft's text links to no more, and the origins of findings it no
+    /// longer asks for.
     pub(super) fn prune_excerpts(&mut self, thread: &ThreadId) {
-        let Some(pool) = self.composer_excerpts.get_mut(thread) else {
+        let Some(quotes) = self.draft_quotes.get_mut(thread) else {
             return;
         };
-        let mut keep = referenced(self.drafts.get(thread).map_or("", String::as_str));
-        if let Some(editing) = self.editing_queued.get(thread) {
-            keep.extend(referenced(&editing.stashed));
-        }
-        pool.retain(|e| keep.iter().any(|id| id == e.context_id()));
-        if pool.is_empty() {
-            self.composer_excerpts.remove(thread);
+        let text = self.drafts.get(thread).map_or("", String::as_str);
+        let keep = referenced(text);
+        quotes
+            .excerpts
+            .retain(|e| keep.iter().any(|id| id == e.context_id()));
+        quotes.origins.keep_those_in(text);
+        if *quotes == DraftQuotes::default() {
+            self.draft_quotes.remove(thread);
         }
     }
 
@@ -135,9 +150,9 @@ impl AppState {
         original: Option<&Value>,
     ) -> (String, Option<Value>) {
         let pool = self
-            .composer_excerpts
+            .draft_quotes
             .get(thread)
-            .map_or(&[][..], Vec::as_slice);
+            .map_or(&[][..], |quotes| &quotes.excerpts);
         let mut records = other_records(original);
         let mut seen: Vec<&str> = Vec::new();
         let mut sent = String::new();
@@ -162,15 +177,5 @@ impl AppState {
         let context =
             (!records.is_empty() || original.is_some()).then(|| wire::message_context(records));
         (sent.trim().to_owned(), context)
-    }
-
-    /// The excerpts a message being edited quoted, back in the draft's pool.
-    pub(super) fn restore_excerpts(&mut self, thread: &ThreadId, context: Option<&Value>) {
-        let pool = self.composer_excerpts.entry(thread.clone()).or_default();
-        for excerpt in Excerpt::in_context(context) {
-            if !pool.iter().any(|e| e.context_id() == excerpt.context_id()) {
-                pool.push(excerpt);
-            }
-        }
     }
 }
