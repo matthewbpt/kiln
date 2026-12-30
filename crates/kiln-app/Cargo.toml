@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 iana-time-zone.workspace = true
 regex.workspace = true
+markdown.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 kiln-build = { path = "../kiln-build" }
 kiln-protocol = { path = "../kiln-protocol" }

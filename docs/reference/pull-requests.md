@@ -297,7 +297,11 @@ Here (`gh_activity.rs`):
 
 A view of the right panel (`model/pull_request_panel`, `ui/pull_request_panel`), there for a thread
 with a linked or branch pull request. It shows failing and cancelled checks as items, running and
-awaiting ones as counts.
+awaiting ones as counts, then the review comments left to deal with, oldest first: unresolved
+threads, and each reviewer's latest verdict when it asks for changes and has text
+(`latestPullRequestReviewOutcomes`). Conversation comments have no resolved state on GitHub, so the
+tab only links to them. Comment text is shown as written, less the HTML comments that T3's
+`readableBody` removes; nothing in it is rendered or loaded.
 
 - It starts on the current link (§1), else the branch's pull request. With several links the
   toolbar's title is a picker, and *Show checks and comments for #N* in the thread menu's *Pull
@@ -308,6 +312,9 @@ awaiting ones as counts.
   (`pullRequestChecksRefreshIntervalMs`) and the detail every 10 minutes (T3's client: 5) while the
   pull request is open. Checks are read by themselves only from a server with `pullRequestChecks`,
   once the detail is there.
+- `activity` is read whenever the detail is, and by itself only to retry a failure. It fails apart
+  from the rest: what was read is shown, with the reason for what wasn't. Its answer has no
+  `observedAt`, so the time shown for it is when it arrived.
 - Detail and checks are settled by `resolvePullRequestDetailChecks`: the later `observedAt` wins.
 - An unknown method arrives as the defect `Unknown request tag: …`, which is how a server too old
   for the tab is told from a failure. T3's error `message`s are not on the wire; the words come from

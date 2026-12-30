@@ -1,8 +1,9 @@
 //! The Pull request tab of the right panel: what is left to fix on the selected thread's pull
-//! request, with links to GitHub. Each kind of item has a file of its own ([`checks`]); they
-//! share [`item_row`] and the button that asks for a fix ([`fix`]).
+//! request, with links to GitHub. Each kind of item has a file of its own ([`checks`],
+//! [`comments`]); they share [`item_row`] and the button that asks for a fix ([`fix`]).
 
 mod checks;
+mod comments;
 mod fix;
 mod picker;
 
@@ -126,7 +127,28 @@ impl Workspace {
                 )
             }
             PullRequestContent::Read(results) => {
-                self.pull_request_results(results, &machine, &tokens, cx)
+                self.pull_request_results(&shown, results, &machine, &tokens, cx)
+            }
+            PullRequestContent::CommentsOnly { comments, failure } => {
+                let checks = format!(
+                    "Couldn't read the checks. {}",
+                    failure_text(failure, &machine)
+                );
+                items_list()
+                    .child(alert("pull-request-stale", checks, &tokens))
+                    .children(comments::failure(comments, &machine, &tokens))
+                    .children(
+                        (comments.is_complete() && comments.items().is_empty()).then(|| {
+                            message(
+                                "pull-request-nothing",
+                                Role::Status,
+                                "No unresolved review comments.".to_owned(),
+                            )
+                            .text_color(tokens.muted_foreground)
+                        }),
+                    )
+                    .children(self.render_comments(&shown, comments, &tokens, cx))
+                    .into_any_element()
             }
         };
         (Some(toolbar), body)
@@ -201,41 +223,29 @@ impl Workspace {
 
     fn pull_request_results(
         &self,
+        shown: &ThreadPullRequest,
         results: &PullRequestResults,
         machine: &str,
         tokens: &Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let stale = results.failure.as_ref().map(|failure| {
-            message(
+            alert(
                 "pull-request-stale",
-                Role::Alert,
                 format!(
                     "Couldn't refresh. {} These results were read at {}.",
                     failure_text(failure, machine),
                     clock(results.read_at, Utc::now())
                 ),
+                tokens,
             )
-            .p_2()
-            .rounded_md()
-            .bg(tokens.warning_surface)
-            .text_color(tokens.warning_foreground)
         });
         let finished = match results.state {
             PullRequestState::Merged => Some("This pull request is merged."),
             PullRequestState::Closed => Some("This pull request is closed."),
             PullRequestState::Open | PullRequestState::Draft => None,
         };
-        let body = div()
-            .id("pull-request-items")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_3()
-            .gap_3()
-            .children(stale);
+        let body = items_list().children(stale);
         if let Some(finished) = finished {
             return body
                 .child(
@@ -244,25 +254,31 @@ impl Workspace {
                 )
                 .into_any_element();
         }
-        body.children(nothing_to_fix(results).map(|text| {
-            message("pull-request-nothing", Role::Status, text.to_owned())
-                .text_color(tokens.muted_foreground)
-        }))
-        .children(self.fix_held_back(results, tokens))
-        .children(self.render_failing_checks(results, tokens, cx))
-        .children(checks::notes(&results.checks, tokens))
-        .into_any_element()
+        body.children(comments::failure(&results.comments, machine, tokens))
+            .children(nothing_to_fix(results).map(|text| {
+                message("pull-request-nothing", Role::Status, text.to_owned())
+                    .text_color(tokens.muted_foreground)
+            }))
+            .children(self.fix_held_back(results, tokens))
+            .children(self.render_failing_checks(results, tokens, cx))
+            .children(checks::notes(&results.checks, tokens))
+            .children(self.render_comments(shown, &results.comments, tokens, cx))
+            .into_any_element()
     }
 }
 
 /// What to say in place of an empty list: whether that is the final result.
 fn nothing_to_fix(results: &PullRequestResults) -> Option<&'static str> {
     let checks = &results.checks;
-    if results.outstanding() > 0 {
-        None
-    } else if checks.unreported {
+    let comments = &results.comments;
+    if checks.unreported {
         Some("No checks have reported yet.")
-    } else if checks.running > 0 || checks.waiting > 0 || checks.partial {
+    } else if results.outstanding() > 0 {
+        None
+    } else if comments.last.is_none() {
+        Some("No checks are failing.")
+    } else if checks.running > 0 || checks.waiting > 0 || checks.partial || !comments.is_complete()
+    {
         Some("Nothing to fix so far.")
     } else {
         Some("Nothing to fix.")
@@ -306,19 +322,15 @@ struct Item {
 }
 
 fn item_row(item: Item, tokens: &Tokens) -> AnyElement {
-    div()
-        .id(item.id)
-        .test_support()
-        .role(Role::Group)
-        .aria_label(item.accessible_name)
+    item_with_body(item, vec![], tokens)
+}
+
+/// An [`Item`] with more below it, over the row's whole width.
+fn item_with_body(item: Item, body: Vec<AnyElement>, tokens: &Tokens) -> AnyElement {
+    let heading = div()
         .flex()
         .items_center()
         .gap_2()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .border_1()
-        .border_color(tokens.border)
         .child(
             div()
                 .flex()
@@ -340,8 +352,46 @@ fn item_row(item: Item, tokens: &Tokens) -> AnyElement {
                         ),
                 ),
         )
-        .children(item.actions)
+        .children(item.actions);
+    div()
+        .id(item.id)
+        .test_support()
+        .role(Role::Group)
+        .aria_label(item.accessible_name)
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .border_1()
+        .border_color(tokens.border)
+        .child(heading)
+        .children(body)
         .into_any_element()
+}
+
+/// Where the items go: a column that scrolls.
+fn items_list() -> Stateful<Div> {
+    div()
+        .id("pull-request-items")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_3()
+        .gap_3()
+}
+
+/// A read that failed, above what is still shown.
+fn alert(id: &'static str, text: String, tokens: &Tokens) -> impl IntoElement + use<> {
+    message(id, Role::Alert, text)
+        .p_2()
+        .rounded_md()
+        .bg(tokens.warning_surface)
+        .text_color(tokens.warning_foreground)
 }
 
 /// A line of text that is in the accessibility tree.

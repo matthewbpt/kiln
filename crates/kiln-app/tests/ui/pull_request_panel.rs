@@ -19,6 +19,8 @@ use super::*;
 mod fix;
 #[path = "pull_request_picker.rs"]
 mod picker;
+#[path = "pull_request_comments.rs"]
+mod pull_request_comments;
 
 const TAB: &str = "right-panel-pull-request";
 
@@ -77,8 +79,14 @@ impl Read {
         self.target.reference.number
     }
 
+    /// What it reads of the checks. The review comments have tests of their own
+    /// ([`pull_request_comments`]).
     fn methods(&self) -> Vec<PullRequestMethod> {
-        self.reads.iter().map(|(method, _)| *method).collect()
+        self.reads
+            .iter()
+            .map(|(method, _)| *method)
+            .filter(|method| *method != PullRequestMethod::Activity)
+            .collect()
     }
 
     fn request(&self, method: PullRequestMethod) -> u64 {
@@ -166,6 +174,7 @@ impl Panel {
         let method = match &answer {
             PullRequestAnswer::Detail(_) => Detail,
             PullRequestAnswer::Checks(_) => Checks,
+            PullRequestAnswer::Activity(_) => PullRequestMethod::Activity,
         };
         self.push(
             Update::PullRequestRead {
@@ -177,8 +186,15 @@ impl Panel {
         );
     }
 
+    /// Answers the detail, and that there are no review comments.
     fn detail(&self, read: &Read, detail: PullRequestDetail, cx: &mut TestAppContext) {
         self.answer(read, PullRequestAnswer::Detail(Ok(Box::new(detail))), cx);
+        let nothing_said = json!({
+            "comments": [], "commentCount": 0, "commentsTruncated": false, "reviewThreads": [],
+            "commits": [],
+        });
+        let nothing_said = serde_json::from_value(nothing_said).unwrap();
+        self.answer(read, PullRequestAnswer::Activity(Ok(nothing_said)), cx);
     }
 
     fn checks(&self, read: &Read, checks: PullRequestChecks, cx: &mut TestAppContext) {

@@ -50,7 +50,7 @@ impl Workspace {
         results: &PullRequestResults,
         tokens: &Tokens,
     ) -> Option<AnyElement> {
-        let held_back = results.outstanding() > 0
+        let held_back = !results.checks.failing.is_empty()
             && self.state.fix_availability() == FixAvailability::QuestionPending;
         held_back.then(|| {
             message(

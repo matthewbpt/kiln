@@ -60,6 +60,9 @@ async fn answer(
         PullRequestMethod::Checks => {
             PullRequestAnswer::Checks(call("pullRequests.checks", input, client, ready).await)
         }
+        PullRequestMethod::Activity => {
+            PullRequestAnswer::Activity(call("pullRequests.activity", input, client, ready).await)
+        }
     }
 }
 

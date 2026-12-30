@@ -140,6 +140,13 @@ impl Observed for std::sync::Arc<kiln_protocol::pull_request::PullRequestDetail>
     }
 }
 
+/// `PullRequestActivity` doesn't say, so its answer counts as read when it arrives.
+impl Observed for std::sync::Arc<super::CommentSummary> {
+    fn observed_at(&self) -> Option<i64> {
+        None
+    }
+}
+
 impl Observed for Option<kiln_protocol::pull_request::PullRequestChecks> {
     fn observed_at(&self) -> Option<i64> {
         self.as_ref()?.observed_at
