@@ -319,9 +319,10 @@ tab only links to them. Comment text is shown as written, less the HTML comments
 - An unknown method arrives as the defect `Unknown request tag: …`, which is how a server too old
   for the tab is told from a failure. T3's error `message`s are not on the wire; the words come from
   `requirement` or `detail`.
-- **Fix in this thread** on a failing check adds T3's request to the thread's composer
-  (`selection-quotes.md`, "Pull requests to fix"). The buttons are disabled while the agent waits
-  for an answer, and absent on a finished pull request and in a thread without a composer.
+- **Fix in this thread** on a failing check or a review comment adds T3's request to the thread's
+  composer (`selection-quotes.md`, "Pull requests to fix"). The buttons are disabled while the agent
+  waits for an answer, and for comments shown while the pull request itself (so its branch) could
+  not be read. They are absent on a finished pull request and in a thread without a composer.
 
 ## 8. Scope of this build (GH1, PRW1)
 

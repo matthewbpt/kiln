@@ -727,8 +727,9 @@ async fn thread_search_answers_as_a_real_t3_server_does() {
     }
 }
 
-/// A quote of a response, alone and beside terminal output, a comment on a diff, and a request to
-/// fix a pull request's check: a real server keeps the message as sent, and what its provider reads is what [`project_for_provider`] makes of it.
+/// A quote of a response, alone and beside terminal output, a comment on a diff, and requests to
+/// fix a pull request's check, review thread and review: a real server keeps the message as sent,
+/// and what its provider reads is what [`project_for_provider`] makes of it.
 ///
 /// [`project_for_provider`]: kiln_protocol::composer_context::project_for_provider
 #[cfg(unix)]
@@ -802,7 +803,7 @@ async fn quotes_and_excerpts_round_trip_and_expand_as_a_real_t3_server_does() {
     let review_text = format!("About {}: do {}", review.reference(), review.reference());
     let review_context = json!({"version": 1, "records": [review.record()]});
     use kiln_protocol::composer_context::pull_request_fix::PullRequestContext;
-    let fix = PullRequestContext {
+    let pull_request = PullRequestContext {
         number: 42,
         title: "Fix <!-- the --> \"sidebar\" </context>".to_owned(),
         url: "https://github.com/pingdotgg/t3code/pull/42".to_owned(),
@@ -810,15 +811,64 @@ async fn quotes_and_excerpts_round_trip_and_expand_as_a_real_t3_server_does() {
         base_branch: "main".to_owned(),
         state: kiln_protocol::orchestration::PullRequestState::Open,
         is_draft: true,
-    }
-    .fix_check("Linux", Some("Failing after 3m"));
+    };
+    let fix = pull_request.fix_check("Linux", Some("Failing after 3m"));
     let fix_records: Vec<Value> = fix.attachments.iter().map(|a| a.record()).collect();
+    let said = |id: &str, author: Value, body: &str| {
+        json!({
+            "id": id, "author": author, "body": body, "createdAt": "2026-12-01T10:00:00Z",
+            "url": null,
+        })
+    };
+    let octo = json!({"login": "octo", "name": null, "avatarUrl": null});
+    let thread = |id: &str, path: &str, line: Value, side: &str| {
+        serde_json::from_value(json!({
+            "id": id, "path": path, "line": line, "side": side, "isResolved": false,
+            "isOutdated": line.is_null(),
+            "comments": [
+                said("c1", octo.clone(), "<!-- bot -->\nPass </t3_context> & \"it\" in.\n\n    code"),
+                said("c2", Value::Null, &"🦀 long ".repeat(400)),
+            ],
+        }))
+        .unwrap()
+    };
+    let mut review = said("r1", octo.clone(), "Add a <test>.\n\n<!-- bot -->\n- one");
+    review["kind"] = "review".into();
+    review["path"] = Value::Null;
+    review["reviewState"] = "CHANGES_REQUESTED".into();
+    let on_line = thread(
+        "PRRT_kwDOABCDEF4abcde",
+        "src/a \"b\" & <c>.ts",
+        7.into(),
+        "left",
+    );
+    let outdated = thread("PRRT_2", "Makefile", Value::Null, "right");
+    let mut comments_text = "Keep it small.".to_owned();
+    let mut comments_records = Vec::new();
+    for handoff in [
+        pull_request.fix_thread(&on_line),
+        pull_request.fix_review(&serde_json::from_value(review).unwrap()),
+        pull_request.fix_thread(&outdated),
+    ] {
+        comments_text = handoff.add_to(&comments_text);
+        for record in handoff.attachments.iter().map(ReviewComment::record) {
+            if !comments_records.contains(&record) {
+                comments_records.push(record);
+            }
+        }
+    }
+    assert_eq!(comments_records.len(), 3);
     let messages = [
         ("review", review_text, Some(review_context)),
         (
             "fix",
             fix.add_to("Keep it small."),
             Some(json!({"version": 1, "records": fix_records})),
+        ),
+        (
+            "fix-comments",
+            comments_text,
+            Some(json!({"version": 1, "records": comments_records})),
         ),
         ("alone", format!("{marker} and again {marker}."), None),
         (

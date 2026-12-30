@@ -35,9 +35,11 @@ Terminal output ([#22](https://github.com/matthewbpt/kiln/issues/22)) and commen
 
 ### Pull requests to fix
 
-As built for [#142](https://github.com/matthewbpt/kiln/issues/142): **Fix in this thread** on a failing check in the Pull request tab.
+As built for [#142](https://github.com/matthewbpt/kiln/issues/142) and [#143](https://github.com/matthewbpt/kiln/issues/143): **Fix in this thread** on a failing check, an unresolved review thread or a review that asks for changes, in the Pull request tab.
 
 - **The text** is `composer_context::pull_request_fix`: T3's prompt for one finding in an existing thread (`buildFixFindingHandoff` in `pullRequestDetail.logic.ts`), with the check's name and description in at most 1,000 UTF-16 units on one line. It has no CI log. T3 says "merge request" for a GitLab URL; Kiln reads GitHub only, so it always says "pull request".
+- **A review thread** is attached as a `review-comment` record on its file and line, with an empty `diff`; its `text` is each comment as `login: words`, together at most 1,000 units. The prompt is the same for every thread, so a second one adds only its attachment. Nothing tells the agent that a thread is outdated (T3 doesn't either); one without a line has the range `file`. **A review** names no line, so the prompt quotes it.
+- **HTML comments** are left out by `pull_request::readable_body`, a port of T3's `readableBody`, and GitHub's hidden (minimised) comments never reach the app. On 9,725 generated bodies the port differed from T3 only for a comment inside a footnote that nothing cites: T3 sends it, Kiln doesn't. A file extension over the contract's 64 units is sent as the language `text`, where T3 would send a record that servers refuse.
 - **The pull request** is a `review-comment` record too, with an empty `diff`, the label `#42` and `pullRequest: {number, title, url, headBranch, baseBranch, state, isDraft}`. Its id comes from the URL, so one message holds one copy. The provider reads the record's `text`, not `pullRequest`.
 - **The draft** is extended by T3's rule (`appendHandoff`): text stays, a request that is there as whole paragraphs is not repeated, and an attachment with the same id is replaced by the newer one. A request the user edited no longer matches, so pressing again adds it again. New chips go at the end of the text.
 - **Checked against T3**: `kiln-protocol/tests/fixtures/pull_request_fixes.json` holds what T3's own functions made of the same input, and `kiln-client/tests/real_t3.rs` sends a request through an isolated `t3 serve`.
