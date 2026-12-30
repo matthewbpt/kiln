@@ -17,6 +17,8 @@ use super::*;
 
 #[path = "pull_request_fix.rs"]
 mod fix;
+#[path = "pull_request_picker.rs"]
+mod picker;
 
 const TAB: &str = "right-panel-pull-request";
 

@@ -296,9 +296,13 @@ Here (`gh_activity.rs`):
 ### 7.1 Kiln's Pull request tab
 
 A view of the right panel (`model/pull_request_panel`, `ui/pull_request_panel`), there for a thread
-with a linked or branch pull request. It shows the current one (§1), else the branch's: failing and
-cancelled checks as items, running and awaiting ones as counts.
+with a linked or branch pull request. It shows failing and cancelled checks as items, running and
+awaiting ones as counts.
 
+- It starts on the current link (§1), else the branch's pull request. With several links the
+  toolbar's title is a picker, and *Show checks and comments for #N* in the thread menu's *Pull
+  requests* submenu opens the tab at one (also at a branch's, which has no other item there). The
+  choice is per thread, kept in memory until that link is removed; the header chip ignores it.
 - It reads only while on screen: at once when it opens, its pull request changes or the link's
   snapshot changes, then checks every 45 or 60 seconds by T3's rule
   (`pullRequestChecksRefreshIntervalMs`) and the detail every 10 minutes (T3's client: 5) while the

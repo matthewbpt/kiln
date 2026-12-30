@@ -13,6 +13,7 @@ use gpui_kit::*;
 
 use super::Workspace;
 use super::backdrop::backdrop;
+use crate::model::pull_request_panel::ThreadPullRequest;
 use crate::model::{Confirmation, ProjectId, ThreadId, snooze};
 use crate::theme::ActiveTokens as _;
 
@@ -76,6 +77,8 @@ pub(super) struct ThreadMenu {
     pub show_project_actions: bool,
     /// The thread's linked pull requests, for the Pull requests submenu.
     pub pull_requests: Vec<PullRequestMenuItem>,
+    /// Those the Pull request tab can show: the same, else the one the thread's branch has.
+    pub shown_pull_requests: Vec<ThreadPullRequest>,
     /// The thread's linked issues, for the Issues submenu.
     pub issues: Vec<IssueMenuItem>,
 }
@@ -336,18 +339,37 @@ pub(super) fn thread_menu(workspace: Entity<Workspace>, info: Rc<ThreadMenu>) ->
                     .item(choice("Never", false))
             });
         }
-        // Pull requests ▸ Open #7, Unlink #7: what the sidebar badge and header chip name.
-        if !info.pull_requests.is_empty() {
+        // Pull requests ▸ Open #7, Show checks and comments for #7, Unlink #7: what the sidebar
+        // badge and header chip name.
+        if !info.pull_requests.is_empty() || !info.shown_pull_requests.is_empty() {
             let (workspace_for_prs, prs_info) = (workspace.clone(), info.clone());
             menu = menu
                 .separator()
-                .submenu("Pull requests", window, cx, move |mut menu, _, _| {
+                .submenu("Pull requests", window, cx, move |menu, _, _| {
+                    let mut menu = menu.scrollable(true);
                     for pr in prs_info.pull_requests.iter().take(8) {
                         let url = pr.url.clone();
                         menu = menu.item(
                             PopupMenuItem::new(format!("Open #{} · {}", pr.number, pr.state))
                                 .on_click(move |_, _, cx| cx.open_url(&url)),
                         );
+                    }
+                    if !prs_info.pull_requests.is_empty() {
+                        menu = menu.separator();
+                    }
+                    for pr in &prs_info.shown_pull_requests {
+                        let (workspace, id, key) = (
+                            workspace_for_prs.clone(),
+                            prs_info.id.clone(),
+                            pr.key.clone(),
+                        );
+                        let label = format!("Show checks and comments for {}", pr.name);
+                        menu =
+                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                workspace.update(cx, |this, cx| {
+                                    this.show_pull_request(&id, &key, window, cx)
+                                });
+                            }));
                     }
                     // Watch for changes #7 / Stop watching #7 (T3's pull request panel): the
                     // agent wakes when checks finish, someone comments, or the branch conflicts.
@@ -535,6 +557,7 @@ impl Workspace {
             // By-project mode has the project's own header menu.
             show_project_actions: self.state.list_mode()
                 != crate::model::SidebarListMode::ByProject,
+            shown_pull_requests: self.state.thread_pull_requests(thread),
             pull_requests: thread
                 .pull_requests
                 .links
