@@ -1490,6 +1490,7 @@ impl AppState {
                 let id = shell.id.clone();
                 self.removed_task_threads.remove(&id);
                 self.threads.insert(id.clone(), shell);
+                self.keep_linked_choice(&id);
                 self.want_issues(&id);
             }
             Update::ScheduledTasksChanged {
@@ -1819,6 +1820,7 @@ impl AppState {
         self.linked.remove(id);
         self.task_details.remove(id);
         self.threads.remove(id);
+        self.keep_linked_choice(id);
         self.diffs.forget(id);
         self.checkpoints.remove(id);
         self.files.forget_thread(id);

@@ -3,6 +3,7 @@
 //! share [`item_row`].
 
 mod checks;
+mod picker;
 
 use std::time::Instant;
 
@@ -157,18 +158,7 @@ impl Workspace {
             .px_3()
             .border_b_1()
             .border_color(tokens.border)
-            .child(
-                message(
-                    "pull-request-title",
-                    Role::Label,
-                    match title {
-                        Some(title) => format!("#{number} {title}"),
-                        None => format!("#{number}"),
-                    },
-                )
-                .min_w_0()
-                .truncate(),
-            )
+            .child(self.pull_request_title(shown, title, state, cx))
             .children(open_pull_request(shown))
             .children(state.map(|state| {
                 div()
