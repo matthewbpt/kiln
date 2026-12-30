@@ -4,6 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use kiln_client::supervisor::ConnectionState as Supervised;
+use kiln_domain::pull_request_watch::Told;
 use kiln_protocol::ids as wire_ids;
 use kiln_protocol::orchestration as wire;
 use kiln_protocol::project as wire_project;
@@ -1131,6 +1132,27 @@ fn transcript_items(
             !was_removed && !queued.contains(message.message_id.as_str())
         })
         .filter_map(move |item| transcript_item(item, projection))
+}
+
+/// What pull request watches have told the agent. A wake still in the queue hasn't reached it, nor
+/// did one that was removed from there, and a rewound thread no longer has it.
+pub(super) fn watch_told(projection: &wire::ThreadProjection) -> Told {
+    let reached = |message: &wire::ConversationMessage| {
+        // One steered into another run is that run's message.
+        let run = message.run_id.as_ref();
+        let run = run.and_then(|id| projection.runs.iter().find(|run| run.id == *id));
+        run.is_some_and(|run| match run.status {
+            wire::RunStatus::Queued | wire::RunStatus::RolledBack => false,
+            wire::RunStatus::Cancelled => run.started_at.is_some(),
+            _ => true,
+        })
+    };
+    let wakes = projection.messages.iter().filter(|message| {
+        let source = message.notification.as_ref().map(|n| &n.source);
+        source.is_some_and(|s| s["kind"] == "monitor" && s["pullRequest"].is_object())
+            && reached(message)
+    });
+    Told::in_wakes(wakes.map(|message| message.text.as_str()))
 }
 
 // ---- the queue ---------------------------------------------------------------------------------

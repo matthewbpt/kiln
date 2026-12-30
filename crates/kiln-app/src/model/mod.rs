@@ -68,6 +68,7 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use kiln_domain::pull_request_watch::Told;
 
 pub use kiln_protocol::terminal_thread::Surface;
 
@@ -435,6 +436,11 @@ pub enum Update {
     QueueLoaded {
         thread_id: ThreadId,
         queue: ThreadQueue,
+    },
+    /// What pull request watches have told a thread's agent, from its projection.
+    WatchTold {
+        thread_id: ThreadId,
+        told: Told,
     },
     /// A [`Command::LaunchThread`] the server refused (or could not be asked): the thread was
     /// never created.
@@ -1455,6 +1461,9 @@ impl AppState {
                 result,
             } => self.apply_thread_search(query, environment_id, result),
             Update::QueueLoaded { thread_id, queue } => self.set_queue(thread_id, queue),
+            Update::WatchTold { thread_id, told } => {
+                self.pull_request_panel.watch_told(thread_id, told);
+            }
             Update::LinkedRead { thread_id, read } => {
                 self.set_linked_read(&thread_id, read);
                 self.citation_read_changed(&thread_id);

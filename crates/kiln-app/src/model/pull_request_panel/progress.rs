@@ -1,8 +1,10 @@
-//! Whether an item of the tab is already in the user's unsent message, or was sent. The message
-//! itself says so ([`RequestedFixes`]). What was sent is kept in memory only.
+//! Whether an item of the tab is already in the user's unsent message, or was sent, or
+//! named in a watch's wake. The message itself says so ([`RequestedFixes`]), and so does the wake
+//! ([`Told`]). What was sent is kept in memory only.
 
 use std::collections::{HashMap, HashSet};
 
+use kiln_domain::pull_request_watch::Told;
 use kiln_protocol::composer_context::Excerpt;
 use kiln_protocol::composer_context::pull_request_requested::{PullRequestName, RequestedFixes};
 use kiln_protocol::pull_request::PullRequestReviewThread;
@@ -20,6 +22,8 @@ use crate::model::{AppState, ItemId, ThreadId};
 pub enum ItemProgress {
     InMessage,
     Sent,
+    /// A watch woke the agent with it.
+    AgentTold,
 }
 
 impl ItemProgress {
@@ -27,6 +31,7 @@ impl ItemProgress {
         match self {
             Self::InMessage => "In your message",
             Self::Sent => "Sent",
+            Self::AgentTold => "Agent told",
         }
     }
 }
@@ -182,6 +187,17 @@ fn holds_comment(
     }
 }
 
+/// The URLs of what was said: a wake names one comment of a thread.
+fn urls(comment: &OutstandingComment) -> Vec<&str> {
+    match &comment.kind {
+        OutstandingKind::Thread(thread) => {
+            let said = thread.comments.iter();
+            said.filter_map(|comment| comment.url.as_deref()).collect()
+        }
+        OutstandingKind::ChangesRequested(review) => review.url.as_deref().into_iter().collect(),
+    }
+}
+
 impl SentMessages {
     pub(super) fn sent(
         &mut self,
@@ -265,6 +281,10 @@ pub struct PullRequestProgress<'a> {
     on: PullRequestName<'a>,
     unsent: Vec<RequestedFixes>,
     sent: Vec<&'a SentMessage>,
+    told: Option<&'a Told>,
+    /// The URL its watch knows it by.
+    linked_url: &'a str,
+    head: Option<&'a str>,
 }
 
 impl PullRequestProgress<'_> {
@@ -273,6 +293,7 @@ impl PullRequestProgress<'_> {
         self.label(
             |asks| asks.holds_check(&self.on, &check.name, description),
             |message| message.asks_for_check(self.target, &self.on, check),
+            |told| told.of_check(self.on.number, self.linked_url, self.head, &check.watched()),
         )
     }
 
@@ -280,6 +301,11 @@ impl PullRequestProgress<'_> {
         self.label(
             |asks| holds_comment(asks, &self.on, comment),
             |message| message.asks_for_comment(self.target, &self.on, comment),
+            |told| {
+                urls(comment)
+                    .iter()
+                    .any(|url| told.of_comment(self.on.number, self.linked_url, url))
+            },
         )
     }
 
@@ -287,11 +313,14 @@ impl PullRequestProgress<'_> {
         &self,
         unsent: impl Fn(&RequestedFixes) -> bool,
         sent: impl Fn(&SentMessage) -> bool,
+        told: impl Fn(&Told) -> bool,
     ) -> Option<ItemProgress> {
         if self.unsent.iter().any(unsent) {
             Some(ItemProgress::InMessage)
         } else if self.sent.iter().any(|message| sent(message)) {
             Some(ItemProgress::Sent)
+        } else if self.told.is_some_and(told) {
+            Some(ItemProgress::AgentTold)
         } else {
             None
         }
@@ -328,6 +357,14 @@ impl AppState {
                 .flatten()
                 .filter(|message| message.delivery != Delivery::LeftQueue)
                 .collect(),
+            told: id.and_then(|id| self.pull_request_panel.told.get(id)),
+            linked_url: &shown.url,
+            head: self
+                .pull_request_panel
+                .reads
+                .get(&shown.target)
+                .and_then(|reads| reads.detail.good())
+                .and_then(|good| good.value.facts.head_sha.as_deref()),
         }
     }
 }

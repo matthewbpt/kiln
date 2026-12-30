@@ -2847,6 +2847,71 @@ fn automatic_wake_ups_are_not_the_persons_queue() {
 }
 
 #[test]
+fn a_wake_is_told_once_its_run_starts() {
+    use kiln_domain::pull_request_watch as watch;
+    let url = "https://github.com/o/r/pull/7";
+    let lint = watch::Check {
+        name: "lint".into(),
+        status: watch::CheckStatus::Failure,
+        url: None,
+        required: None,
+        placeholder: false,
+    };
+    let report = watch::Report {
+        changes: vec![watch::Change::ChecksFailed(vec![lint.clone()])],
+        next: serde_json::from_value(json!({
+            "startedAt": "2026-12-01T09:00:00Z", "headSha": "abc", "failedChecks": [],
+            "passed": false, "passedChecks": [], "remarksThrough": "2026-12-01T09:00:00Z",
+            "remarkIds": [], "conflicting": false, "wakes": 0,
+        }))
+        .unwrap(),
+        exhausted: false,
+    };
+    let text = watch::watch_message(7, url, "main", Some("abc"), &report).text;
+    let plain = projections().remove(0);
+    let own_run = plain.runs[0].id.clone();
+    let other_run = plain.runs[1].id.clone();
+    let told = |source: Value, run: &wire::Run, status: &str, started: bool, in_run: &str| {
+        let mut value = serde_json::to_value(&plain).unwrap();
+        value["runs"][0]["status"] = json!(status);
+        if !started {
+            value["runs"][0]["startedAt"] = json!(null);
+        }
+        let messages = value["messages"].as_array_mut().unwrap();
+        let message = messages
+            .iter_mut()
+            .find(|message| message["id"] == json!(run.user_message_id))
+            .unwrap();
+        message["text"] = json!(text);
+        message["runId"] = json!(in_run);
+        message["notification"] = source;
+        watch_told(&serde_json::from_value(value).unwrap()).of_check(7, url, Some("abc"), &lint)
+    };
+    let monitor = json!({
+        "source": {"kind": "monitor", "pullRequest": {
+            "host": "github.com", "repository": "o/r", "number": 7,
+            "watchStartedAt": "2026-12-01T09:00:00Z", "headSha": null,
+        }},
+        "outcome": "failed", "summary": "#7: checks failed",
+    });
+    let (run, own) = (&plain.runs[0], own_run.as_str());
+    let state = |status, started, in_run| told(monitor.clone(), run, status, started, in_run);
+    assert!(state("running", true, own));
+    assert!(state("completed", true, own));
+    assert!(state("cancelled", true, own), "stopped once it had started");
+    assert!(!state("queued", false, own), "still waiting");
+    assert!(!state("cancelled", false, own), "removed from the queue");
+    assert!(!state("rolled_back", true, own), "the thread was rewound");
+    // Steered into another run, which leaves its own behind.
+    assert!(state("cancelled", false, other_run.as_str()));
+
+    // Someone quoting a wake, and a monitor that isn't a pull request's.
+    assert!(!told(json!(null), run, "running", true, own));
+    let other = json!({"source": {"kind": "monitor"}, "outcome": "failed", "summary": "x"});
+    assert!(!told(other, run, "running", true, own));
+}
+
+#[test]
 fn steering_is_refused_by_a_provider_that_cannot_take_it() {
     let mut value = serde_json::to_value(projection_with_a_queue()).unwrap();
     let turns = &mut value["providerSessions"][0]["capabilities"]["turns"];

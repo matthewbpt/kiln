@@ -5,6 +5,7 @@ use kiln_app::model::{ItemId, ItemKind, QueuedMessage, SessionStatus, ThreadQueu
 
 use super::pull_request_comments::{activity, review, said, thread};
 use super::*;
+use kiln_domain::pull_request_watch as watch;
 
 const LINUX: &str = "Check Linux: Failed";
 const THREAD: &str = "Comment by octo on src/lib.rs line 12: Unresolved";
@@ -14,6 +15,44 @@ const FIX_THREAD: &str = "Fix comment by octo on src/lib.rs line 12 in this thre
 const FIX_REVIEW: &str = "Fix review by sam in this thread";
 const IN_MESSAGE: Option<&str> = Some("In your message");
 const SENT: Option<&str> = Some("Sent");
+const TOLD: Option<&str> = Some("Agent told");
+const PR: &str = "https://github.com/pingdotgg/t3code/pull/482";
+
+/// The wake of a watch that found Linux failing at the head commit `abc`, and a comment and a
+/// review with these ids.
+fn wake(comments: &[&str]) -> watch::Wake {
+    let failed = watch::Check {
+        name: "Linux".into(),
+        status: watch::CheckStatus::Failure,
+        url: Some("https://github.com/pingdotgg/t3code/runs/Linux".into()),
+        required: None,
+        placeholder: false,
+    };
+    let remarks = comments.iter().map(|id| watch::Remark {
+        id: (*id).to_owned(),
+        author: Some("octo".into()),
+        body: "Pass the clock in.".into(),
+        created_at: "2026-12-01T10:00:00Z".into(),
+        edited_at: None,
+        url: Some(format!("{PR}#{id}")),
+        path: None,
+        review_state: None,
+    });
+    let report = watch::Report {
+        changes: vec![
+            watch::Change::ChecksFailed(vec![failed]),
+            watch::Change::Remarks(remarks.collect()),
+        ],
+        next: serde_json::from_value(json!({
+            "startedAt": "2026-12-01T09:00:00Z", "headSha": "abc", "failedChecks": ["Linux"],
+            "passed": false, "passedChecks": [], "remarksThrough": "2026-12-01T10:00:00Z",
+            "remarkIds": [], "conflicting": false, "wakes": 0,
+        }))
+        .unwrap(),
+        exhausted: false,
+    };
+    watch::watch_message(482, PR, "main", Some("abc"), &report)
+}
 
 /// A review thread with these comments, and a review with this id.
 fn conversation(comments: &[&str], review_id: &str) -> Value {
@@ -162,6 +201,18 @@ impl Panel {
             Update::QueueLoaded {
                 thread_id: ThreadId::new("t-sidebar"),
                 queue,
+            },
+            cx,
+        );
+    }
+
+    /// The agent of this thread has had these wakes.
+    fn tell(&self, thread: &str, wakes: &[watch::Wake], cx: &mut TestAppContext) {
+        let told = watch::Told::in_wakes(wakes.iter().map(|wake| wake.text.as_str()));
+        self.push(
+            Update::WatchTold {
+                thread_id: ThreadId::new(thread),
+                told,
             },
             cx,
         );
@@ -406,4 +457,54 @@ fn only_what_a_request_for_all_findings_names_is_labelled(cx: &mut TestAppContex
     panel.key("enter", cx);
     panel.queue(vec![theirs], cx);
     panel.expect_over_the_limit(&named, SENT, cx);
+}
+
+#[gpui_kit::test]
+fn items_a_watch_named_say_that_the_agent_was_told(cx: &mut TestAppContext) {
+    let panel = Panel::reviewed(cx);
+    panel.tell("t-relay", &[wake(&["c1", "r1"])], cx);
+    panel.expect_labels([None; 3], cx);
+    // The thread's second comment is the one the wake names.
+    panel.tell("t-sidebar", &[wake(&["c2"])], cx);
+    panel.expect_labels([TOLD, None, None], cx);
+    panel.read_again(Some("abc"), conversation(&["c1", "c2"], "r1"), cx);
+    panel.expect_labels([TOLD, TOLD, None], cx);
+    panel.tell("t-sidebar", &[wake(&["c2"]), wake(&["r1"])], cx);
+    panel.expect_labels([TOLD; 3], cx);
+    assert_eq!(panel.label_of("Check macOS: Failed", cx), None);
+
+    // Fix is still there. What the user does about an item says more than the wake.
+    panel.ask_for_all_three(cx);
+    panel.expect_labels([IN_MESSAGE; 3], cx);
+    panel.clear_message(cx);
+    panel.expect_labels([TOLD; 3], cx);
+    panel.press_named(FIX_LINUX, cx);
+    panel.send(cx);
+    panel.expect_labels([SENT, TOLD, TOLD], cx);
+}
+
+#[gpui_kit::test]
+fn a_wake_about_an_older_commit_marks_no_check(cx: &mut TestAppContext) {
+    let panel = Panel::reviewed(cx);
+    panel.tell("t-sidebar", &[wake(&["c1", "r1"])], cx);
+    panel.expect_labels([TOLD; 3], cx);
+    panel.read_again(Some("def"), conversation(&["c1"], "r1"), cx);
+    panel.expect_labels([None, TOLD, TOLD], cx);
+    // Nor when the server doesn't say which commit it is.
+    panel.read_again(None, conversation(&["c1"], "r1"), cx);
+    panel.expect_labels([None, TOLD, TOLD], cx);
+    panel.read_again(Some("abc"), conversation(&["c1"], "r1"), cx);
+    panel.expect_labels([TOLD; 3], cx);
+}
+
+#[gpui_kit::test]
+fn a_check_without_a_page_of_its_own_is_told_too(cx: &mut TestAppContext) {
+    let mut linux = check("Linux", "failure");
+    linux["url"] = json!(null);
+    let panel = Panel::with_comments(cx, vec![linux], conversation(&["c1"], "r1"));
+    let page = " https://github.com/pingdotgg/t3code/runs/Linux";
+    let mut wake = wake(&[]);
+    wake.text = wake.text.replace(page, "");
+    panel.tell("t-sidebar", &[wake], cx);
+    panel.expect_labels([TOLD, None, None], cx);
 }

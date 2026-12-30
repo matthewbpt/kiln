@@ -373,6 +373,7 @@ fn classify(update: &Update) -> Class<'_> {
         | Update::BackgroundWorkLoaded { .. }
         | Update::Checkpoints { .. }
         | Update::QueueLoaded { .. }
+        | Update::WatchTold { .. }
         | Update::LinkedRead { .. }
         // Answers, errors, notices and progress.
         | Update::EditorOpened { .. }

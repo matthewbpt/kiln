@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use kiln_domain::pull_request_watch as watch;
 use kiln_protocol::orchestration::PullRequestState as WireState;
 use kiln_protocol::pull_request::{PullRequestCheck, PullRequestCheckStatus, PullRequestDetail};
 
@@ -96,9 +97,25 @@ pub struct FailingCheck {
     pub description: Option<String>,
     /// Its page: its own link when that is `https`, else the pull request's list of checks.
     pub url: Option<String>,
+    /// Its own link, as the host reported it.
+    reported_url: Option<String>,
 }
 
 impl FailingCheck {
+    /// The check as a watch describes it.
+    pub(super) fn watched(&self) -> watch::Check {
+        watch::Check {
+            name: self.name.clone(),
+            status: match self.outcome {
+                CheckOutcome::Failed => watch::CheckStatus::Failure,
+                CheckOutcome::Cancelled => watch::CheckStatus::Cancelled,
+            },
+            url: self.reported_url.clone(),
+            required: None,
+            placeholder: false,
+        }
+    }
+
     /// The item in words, for the accessibility tree.
     pub fn accessible_name(&self) -> String {
         let mut name = format!("Check {}: {}", self.name, self.outcome.label());
@@ -162,6 +179,7 @@ impl CheckSummary {
                     .clone()
                     .filter(|url| is_https(url))
                     .or_else(|| checks_page(detail)),
+                reported_url: check.url.clone(),
             });
         }
         summary

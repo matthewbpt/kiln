@@ -25,6 +25,7 @@ use kiln_client::pairing::{ClientIdentity, PairingTarget};
 use kiln_client::registry::EnvironmentRegistry;
 use kiln_client::shell::ShellState;
 use kiln_client::terminal::{LaunchOptions, TerminalClientError, TerminalRef};
+use kiln_domain::pull_request_watch::Told;
 use kiln_protocol::ids as wire_ids;
 use kiln_protocol::terminal::{
     AGENT_TERMINAL_ID, TerminalAttachStreamEvent as TerminalEvent, TerminalError,
@@ -899,6 +900,7 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
     let mut tasks: Option<Vec<Task>> = None;
     let mut subagent_run: Option<Option<crate::model::subagent_bar::SubagentRun>> = None;
     let mut queue: Option<crate::model::ThreadQueue> = None;
+    let mut watch_told: Option<Told> = None;
     let mut context: Option<Option<crate::model::usage::ContextWindow>> = None;
     let mut background: Option<Vec<crate::model::background::BackgroundTask>> = None;
     loop {
@@ -976,6 +978,16 @@ async fn mirror_thread(shared: Arc<Shared>, thread_id: ThreadId, subscription: T
             shared.broadcast(Update::QueueLoaded {
                 thread_id: thread_id.clone(),
                 queue: next_queue,
+            });
+        }
+        let next_told = state.read().projection.as_ref().map(map::watch_told);
+        if let Some(next_told) = next_told
+            && watch_told.as_ref() != Some(&next_told)
+        {
+            watch_told = Some(next_told.clone());
+            shared.broadcast(Update::WatchTold {
+                thread_id: thread_id.clone(),
+                told: next_told,
             });
         }
         let next = state.read().projection.as_ref().map(map::shared_transcript);

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
+use kiln_domain::pull_request_watch::Told;
 use kiln_protocol::orchestration::{
     PullRequestKey, PullRequestSnapshot, PullRequestState as WireState,
 };
@@ -119,6 +120,8 @@ pub struct PullRequestPanel {
     chosen: HashMap<ThreadId, PullRequestKey>,
     reads: HashMap<PullRequestTarget, PullRequestReads>,
     sent: SentMessages,
+    /// What watches have told each thread's agent.
+    told: HashMap<ThreadId, Told>,
     /// The pull request on screen when reads were last considered.
     shown: Option<PullRequestTarget>,
     /// The last request and answer numbers given out.
@@ -369,8 +372,13 @@ impl PullRequestPanel {
         self.sent.in_conversation(thread, items);
     }
 
+    pub(super) fn watch_told(&mut self, thread: ThreadId, told: Told) {
+        self.told.insert(thread, told);
+    }
+
     pub(super) fn forget_thread(&mut self, thread: &ThreadId) {
         self.sent.forget(thread);
+        self.told.remove(thread);
     }
 
     fn content(&self, target: &PullRequestTarget) -> PullRequestContent {
