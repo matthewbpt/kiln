@@ -152,7 +152,7 @@ fn read_jsonl(path: &Path, provider: UsageProviderKind) -> Option<Transcript> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     Some(match provider {
-        UsageProviderKind::Codex => codex(&text, session),
+        UsageProviderKind::Codex => super::codex::read(&text, session),
         _ => claude(&text, &session),
     })
 }
@@ -168,7 +168,7 @@ fn count(value: &Value) -> u64 {
 }
 
 /// A last line with no newline may still be being written.
-fn being_written(text: &str, line: &str) -> bool {
+pub(super) fn being_written(text: &str, line: &str) -> bool {
     !text.ends_with('\n') && text.ends_with(line)
 }
 
@@ -215,69 +215,6 @@ fn claude(text: &str, file: &str) -> Transcript {
             dedupe_key: (id.is_some() || request.is_some())
                 .then(|| format!("{}:{}", id.unwrap_or_default(), request.unwrap_or_default())),
         });
-    }
-    transcript
-}
-
-/// `turn_context` names the model; each `token_count` event reports a request's
-/// `last_token_usage` (input includes the cached part; reasoning is part of output).
-fn codex(text: &str, mut session: String) -> Transcript {
-    let mut transcript = Transcript::default();
-    let mut model = String::new();
-    let mut named = false;
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
-            transcript.malformed = transcript
-                .malformed
-                .saturating_add(u64::from(!being_written(text, line)));
-            continue;
-        };
-        let payload = &entry["payload"];
-        match entry["type"].as_str() {
-            Some("session_meta") if !named => {
-                if let Some(id) = payload["id"].as_str() {
-                    session = id.to_owned();
-                    named = true;
-                }
-            }
-            Some("turn_context") => {
-                if let Some(name) = payload["model"].as_str() {
-                    model = name.to_owned();
-                }
-            }
-            Some("event_msg") if payload["type"] == "token_count" => {
-                let last = &payload["info"]["last_token_usage"];
-                let (Some(at), true) = (instant(&entry["timestamp"]), last.is_object()) else {
-                    continue;
-                };
-                let input = count(&last["input_tokens"]);
-                let cached = count(&last["cached_input_tokens"]);
-                let written = count(&last["cache_write_input_tokens"]);
-                transcript.records.push(Record {
-                    at,
-                    model: if model.is_empty() {
-                        "unknown".into()
-                    } else {
-                        model.clone()
-                    },
-                    totals: UsageTokenTotals {
-                        uncached_input_tokens: input.saturating_sub(cached.saturating_add(written)),
-                        cached_input_tokens: cached,
-                        cache_creation_tokens: written,
-                        output_tokens: count(&last["output_tokens"]),
-                        reasoning_tokens: count(&last["reasoning_output_tokens"]),
-                    },
-                    cache_write_1h: 0,
-                    session: session.clone(),
-                    aliases: Vec::new(),
-                    timestamp_quality: TimestampQuality::File,
-                    model_quality: ModelQuality::Unknown,
-                    antigravity_model_id: 0,
-                    dedupe_key: None,
-                });
-            }
-            _ => {}
-        }
     }
     transcript
 }
