@@ -34,6 +34,14 @@ impl RpcError {
         RpcError::Die(json!({"name": "Error", "message": message.to_string()}))
     }
 
+    /// The `EnvironmentAuthorizationError` for a session without `scope`.
+    pub fn missing_scope(scope: AuthScope) -> Self {
+        RpcError::Fail(
+            serde_json::to_value(EnvironmentAuthorizationError::missing(scope))
+                .expect("an authorization error encodes"),
+        )
+    }
+
     pub fn into_exit(self) -> Exit {
         match self {
             RpcError::Fail(error) => Exit::fail(error),
@@ -60,10 +68,7 @@ impl RpcContext {
     pub fn require_scopes(&self, scopes: &[AuthScope]) -> RpcResult<()> {
         match scopes.iter().find(|scope| !self.session.has_scope(**scope)) {
             None => Ok(()),
-            Some(scope) => Err(RpcError::Fail(
-                serde_json::to_value(EnvironmentAuthorizationError::missing(*scope))
-                    .expect("an authorization error encodes"),
-            )),
+            Some(scope) => Err(RpcError::missing_scope(*scope)),
         }
     }
 }

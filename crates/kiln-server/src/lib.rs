@@ -59,6 +59,7 @@ pub mod providers;
 pub mod pull_requests;
 mod repository_identity;
 pub mod rpc;
+mod rpc_scopes;
 pub mod runtime_state;
 pub mod scheduled_tasks;
 mod secrets;
