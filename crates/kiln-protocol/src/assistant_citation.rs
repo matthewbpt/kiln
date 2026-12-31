@@ -62,7 +62,7 @@ pub fn comment_too_long(comment: &str) -> bool {
 }
 
 /// JavaScript's `\s`, which `trim` uses too.
-pub(crate) fn is_space(c: char) -> bool {
+pub fn is_space(c: char) -> bool {
     (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 

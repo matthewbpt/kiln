@@ -4,14 +4,18 @@
 use kiln_protocol::auth::AuthScope;
 use kiln_protocol::ids::ThreadId;
 use kiln_protocol::orchestration::{
-    Actor, Command, DispatchCommandResult, SubscribeShellInput, SubscribeThreadInput,
+    Actor, Command, DispatchCommandResult, RunStatus, SubscribeShellInput, SubscribeThreadInput,
 };
 use kiln_protocol::rpc::StreamItem;
+use kiln_store::{AggregateKind, CommandReceipt, StoreError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::orchestrator::{DispatchError, Orchestrator, shell_stream, thread_stream};
 use crate::rpc::{Registry, RpcError};
+use crate::rpc_scopes::{
+    command_scopes, is_sign_out_prompt, launch_scopes, project_mutation_scopes,
+};
 
 pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
     register_project_flows(registry, orchestrator);
@@ -19,7 +23,7 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
     registry.register_unary(
         "orchestration.dispatchCommand",
         AuthScope::OrchestrationOperate,
-        move |_, command: Command| {
+        move |ctx, mut command: Command| {
             let o = o.clone();
             async move {
                 // Server-only: a client cannot mark a secret card saved (T3 does not decode it).
@@ -35,6 +39,10 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
                     return Err(RpcError::defect(
                         "unknown variant `thread.pull-request-watch.sync`",
                     ));
+                }
+                ctx.require_scopes(&command_scopes(&command))?;
+                if !ctx.session.has_scope(AuthScope::ProvidersManage) {
+                    keep_queued_attachments(&o, &mut command).await?;
                 }
                 let wire = serde_json::to_value(&command).unwrap_or(Value::Null);
                 let command_type = command.command_type();
@@ -73,9 +81,10 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
     registry.register_unary(
         "orchestration.launchThread",
         AuthScope::OrchestrationOperate,
-        move |_, input: crate::orchestrator::LaunchInput| {
+        move |ctx, input: crate::orchestrator::LaunchInput| {
             let o = o.clone();
             async move {
+                ctx.require_scopes(&launch_scopes(&input))?;
                 let mut launched = o.launch(input, Actor::User).await.map_err(|error| {
                     RpcError::Fail(json!({
                         "_tag": "OrchestrationV2ThreadLaunchError",
@@ -227,9 +236,10 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
     registry.register_unary(
         "projects.mutate",
         AuthScope::OrchestrationOperate,
-        move |_, mutation: Value| {
+        move |ctx, mutation: Value| {
             let o = o.clone();
             async move {
+                ctx.require_scopes(&project_mutation_scopes(&mutation))?;
                 o.mutate_project(mutation).await.map_err(|error| {
                     RpcError::Fail(json!({
                         "_tag": "ProjectMutationError",
@@ -240,6 +250,70 @@ pub(crate) fn register(registry: &mut Registry, orchestrator: &Orchestrator) {
             }
         },
     );
+}
+
+/// `withQueuedAttachmentsOnSignOutText`, for a caller without `providers:manage`: a queued edit
+/// that omits `attachments` keeps the queued ones, so `/logout` signs out only when the queued
+/// message has none. The edit goes on with the files read here, so an edit racing this one cannot
+/// strip them afterwards.
+async fn keep_queued_attachments(
+    orchestrator: &Orchestrator,
+    command: &mut Command,
+) -> Result<(), RpcError> {
+    let Command::QueuedRunEdit {
+        command_id,
+        thread_id,
+        run_id,
+        text,
+        attachments: attachments @ None,
+        ..
+    } = command
+    else {
+        return Ok(());
+    };
+    if !is_sign_out_prompt(text, &[]) {
+        return Ok(());
+    }
+    // A retry of an accepted edit replays its receipt, even after its run left the queue.
+    let receipt = CommandReceipt {
+        command_id: command_id.clone(),
+        aggregate_kind: AggregateKind::Thread,
+        aggregate_id: thread_id.to_string(),
+        command_type: "queued-run.edit".into(),
+    };
+    // A lookup that fails says nothing about a receipt, so the edit is still checked.
+    let accepted_or_refused = orchestrator
+        .blocking(move |store| {
+            Ok(matches!(
+                store.replay_command(&receipt),
+                Ok(Some(_))
+                    | Err(StoreError::CommandPreviouslyRejected { .. }
+                        | StoreError::CommandIdConflict { .. })
+            ))
+        })
+        .await
+        .unwrap_or(false);
+    if accepted_or_refused {
+        return Ok(());
+    }
+    let projection = orchestrator
+        .projection(thread_id)
+        .await
+        .map_err(RpcError::defect)?;
+    let kept = projection.as_ref().and_then(|projection| {
+        let run = projection
+            .runs
+            .iter()
+            .find(|run| run.id == *run_id && run.status == RunStatus::Queued)?;
+        kiln_domain::run_message(projection, run).map(|message| message.attachments.clone())
+    });
+    match kept {
+        Some(kept) if !kept.is_empty() => {
+            *attachments = Some(kept);
+            Ok(())
+        }
+        _ => Err(RpcError::missing_scope(AuthScope::ProvidersManage)),
+    }
 }
 
 /// The three managed-folder methods mobile's project flows call.

@@ -605,8 +605,11 @@ Payload `{}`. Success `{"serverTime"?: string}`.
 
   Which mode the client picks depends on whether a run is active
   (`packages/client-runtime/src/state/composer-dispatch*`, **UNVERIFIED** in detail).
-- **Extra scopes depending on the payload:** a prompt that looks like a provider sign-out also needs
-  `providers:manage` (`apps/server/src/auth/RpcAuthorization.ts:297-317`, `:362-364`).
+- **Extra scopes depending on the payload:** a provider sign-out prompt (trimmed, lowercased
+  `/logout` with no attachments) also needs `providers:manage`
+  (`apps/server/src/auth/RpcAuthorization.ts`, `sendsProviderSignOutPrompt`). A `queued-run.edit`
+  that omits `attachments` keeps the queued ones, so `orchestration-v2/ThreadMessageIntake.ts`
+  decides that case: denied when the queued message has none.
 
 #### `orchestration.launchThread` (unary, `orchestration:operate`*, new thread)
 
@@ -884,7 +887,7 @@ reproduced per method in `rpc-catalogue.md`.
 | method | condition | required scopes |
 |---|---|---|
 | `server.updateSettings` | always | computed from the patch |
-| `projects.mutate` | always | computed from the mutation |
+| `projects.mutate` | `project.create` / `project.update` with `scripts` (also `[]`) | + `settings:write` |
 | `assets.createUrl` | file resources | `filesystem:read` |
 | `secrets.answerRequest` | `answer.type:"reference"` | + `providers:manage` |
 | `server.retryResourceTelemetry` | always | `environment:maintain` + `diagnostics:read` |
