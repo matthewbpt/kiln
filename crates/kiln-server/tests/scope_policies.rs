@@ -256,6 +256,22 @@ async fn launching_with_a_sign_out_prompt_needs_providers_manage() {
         .wait(thread, |p| p["runs"][0]["status"] != "queued")
         .await;
     assert_eq!(projection["messages"][0]["text"], " /LogOut ");
+    // It reaches the provider like any other prompt.
+    for _ in 0..200 {
+        if scene
+            .fake
+            .turns()
+            .iter()
+            .any(|turn| turn.text.contains("/LogOut"))
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "the provider never got the prompt: {:?}",
+        scene.fake.turns()
+    );
 }
 
 #[tokio::test]
@@ -328,6 +344,23 @@ async fn dispatched_sign_out_prompts_need_providers_manage() {
     assert_eq!(text_of("send"), "/logout");
     assert_eq!(text_of("q1"), "/logout");
     assert_eq!(after["subagents"].as_array().unwrap().len(), 1);
+    // The queue drains, and the authorized sign-outs reach the provider.
+    scene.fake.release("first");
+    for _ in 0..200 {
+        if scene
+            .fake
+            .turns()
+            .iter()
+            .any(|turn| turn.text.trim() == "/logout")
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "the provider never got a sign-out: {:?}",
+        scene.fake.turns()
+    );
 }
 
 #[tokio::test]

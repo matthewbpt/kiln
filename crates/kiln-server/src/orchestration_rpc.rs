@@ -7,7 +7,7 @@ use kiln_protocol::orchestration::{
     Actor, Command, DispatchCommandResult, RunStatus, SubscribeShellInput, SubscribeThreadInput,
 };
 use kiln_protocol::rpc::StreamItem;
-use kiln_store::{AggregateKind, CommandReceipt};
+use kiln_store::{AggregateKind, CommandReceipt, StoreError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -281,10 +281,19 @@ async fn keep_queued_attachments(
         aggregate_id: thread_id.to_string(),
         command_type: "queued-run.edit".into(),
     };
-    let replayed = orchestrator
-        .blocking(move |store| store.replay_command(&receipt))
-        .await;
-    if !matches!(replayed, Ok(None)) {
+    // A lookup that fails says nothing about a receipt, so the edit is still checked.
+    let accepted_or_refused = orchestrator
+        .blocking(move |store| {
+            Ok(matches!(
+                store.replay_command(&receipt),
+                Ok(Some(_))
+                    | Err(StoreError::CommandPreviouslyRejected { .. }
+                        | StoreError::CommandIdConflict { .. })
+            ))
+        })
+        .await
+        .unwrap_or(false);
+    if accepted_or_refused {
         return Ok(());
     }
     let projection = orchestrator

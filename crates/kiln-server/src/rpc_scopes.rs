@@ -2,6 +2,7 @@
 //! (`apps/server/src/auth/RpcAuthorization.ts`). Each list is checked in order, so it starts with
 //! the method's own `orchestration:operate`.
 
+use kiln_protocol::assistant_citation::is_space;
 use kiln_protocol::auth::AuthScope;
 use kiln_protocol::orchestration::{ChatAttachment, Command};
 use serde_json::Value;
@@ -12,15 +13,13 @@ use crate::orchestrator::LaunchInput;
 /// `settings:write` too. An empty list clears them, which counts; `null` keeps them.
 pub(crate) fn project_mutation_scopes(mutation: &Value) -> Vec<AuthScope> {
     let saves_scripts = mutation["type"] != "project.delete" && !mutation["scripts"].is_null();
-    base_and(saves_scripts.then_some(AuthScope::SettingsWrite))
+    operate_and(saves_scripts.then_some(AuthScope::SettingsWrite))
 }
 
 /// `isProviderSignOutPrompt`: a message that signs a provider account out at turn start. With
 /// attachments the same text is an ordinary prompt.
 pub(crate) fn is_sign_out_prompt(text: &str, attachments: &[ChatAttachment]) -> bool {
-    // JavaScript's `trim`: unlike Rust's it takes U+FEFF and leaves U+0085.
-    let text = text.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'));
-    attachments.is_empty() && text.to_lowercase() == "/logout"
+    attachments.is_empty() && text.trim_matches(is_space).to_lowercase() == "/logout"
 }
 
 /// What `orchestration.dispatchCommand` needs for `command`. A queued edit that omits
@@ -39,7 +38,7 @@ pub(crate) fn command_scopes(command: &Command) -> Vec<AuthScope> {
         Command::DelegatedTaskRequest { task, .. } => is_sign_out_prompt(task, &[]),
         _ => false,
     };
-    base_and(signs_out.then_some(AuthScope::ProvidersManage))
+    operate_and(signs_out.then_some(AuthScope::ProvidersManage))
 }
 
 /// What `orchestration.launchThread` needs for `input`.
@@ -48,10 +47,10 @@ pub(crate) fn launch_scopes(input: &LaunchInput) -> Vec<AuthScope> {
         .initial_message
         .as_ref()
         .is_some_and(|message| is_sign_out_prompt(&message.text, &message.attachments));
-    base_and(signs_out.then_some(AuthScope::ProvidersManage))
+    operate_and(signs_out.then_some(AuthScope::ProvidersManage))
 }
 
-fn base_and(more: Option<AuthScope>) -> Vec<AuthScope> {
+fn operate_and(more: Option<AuthScope>) -> Vec<AuthScope> {
     std::iter::once(AuthScope::OrchestrationOperate)
         .chain(more)
         .collect()
