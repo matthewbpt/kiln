@@ -1,6 +1,6 @@
 //! Codex rollouts contain request ledger entries and legacy context snapshots.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use kiln_protocol::usage::UsageTokenTotals;
@@ -57,11 +57,13 @@ impl Counters {
     }
 
     fn has_tokens(self) -> bool {
-        self.0[0] != 0 || self.0[3] != 0
+        let [input, _, _, output, _, _] = self.0;
+        input != 0 || output != 0
     }
 
     fn is_request(self) -> bool {
-        self.0[0] + self.0[3] == self.0[5]
+        let [input, _, _, output, _, total] = self.0;
+        input.checked_add(output) == Some(total)
     }
 
     fn lowered_from(self, previous: Self) -> bool {
@@ -74,7 +76,7 @@ impl Counters {
     fn totals(self) -> UsageTokenTotals {
         let [input, cached, written, output, reasoning, _] = self.0;
         UsageTokenTotals {
-            uncached_input_tokens: input - cached - written,
+            uncached_input_tokens: input.saturating_sub(cached).saturating_sub(written),
             cached_input_tokens: cached,
             cache_creation_tokens: written,
             output_tokens: output,
@@ -173,7 +175,7 @@ impl Rollout {
         let Some(anchor) = self.copy_anchor else {
             return false;
         };
-        if (at - anchor) < chrono::TimeDelta::milliseconds(1000) {
+        if at.signed_duration_since(anchor) < chrono::TimeDelta::milliseconds(1000) {
             self.copy_anchor = Some(at);
             return true;
         }
@@ -214,11 +216,12 @@ impl Rollout {
         };
         let key = json!(["codex", self.session, response]).to_string();
         self.ledger_active = true;
+        for pending in std::mem::take(&mut self.pending) {
+            self.cumulative = self.cumulative.unwrap_or_default().add(pending.usage);
+            self.date_baseline(pending.at);
+            transcript.records.push(pending.record(&self.session, None));
+        }
         if self.responses.insert(response.to_owned()) {
-            for pending in std::mem::take(&mut self.pending) {
-                self.cumulative = self.cumulative.unwrap_or_default().add(pending.usage);
-                transcript.records.push(pending.record(&self.session, None));
-            }
             self.cumulative = self.cumulative.unwrap_or_default().add(usage);
             self.date_baseline(at);
         }
@@ -263,7 +266,7 @@ impl Rollout {
         }
 
         let Some(last) = last.filter(|_| raw_total.is_null() || cumulative.is_some()) else {
-            transcript.malformed += 1;
+            transcript.malformed = transcript.malformed.saturating_add(1);
             return;
         };
         // Context estimates have no input or output components.
@@ -275,7 +278,7 @@ impl Rollout {
             return;
         }
         if !last.is_request() {
-            transcript.malformed += 1;
+            transcript.malformed = transcript.malformed.saturating_add(1);
             return;
         }
 
@@ -325,12 +328,23 @@ impl Rollout {
                         self.cumulative = previous;
                         self.pending = pending;
                     }
-                    transcript.malformed += 1;
+                    transcript.malformed = transcript.malformed.saturating_add(1);
                     return;
                 }
-            } else if !restarted && rewound {
-                let matched = pending.last().is_some_and(|request| request.usage == last);
-                transcript.malformed += (pending.len() - usize::from(matched)) as u64;
+            } else {
+                let original = pending.last().filter(|request| request.usage == last);
+                if let Some(original) = original {
+                    request.at = original.at;
+                    request.model.clone_from(&original.model);
+                }
+                if !restarted && rewound {
+                    transcript.malformed = transcript.malformed.saturating_add(
+                        pending
+                            .len()
+                            .saturating_sub(usize::from(original.is_some()))
+                            as u64,
+                    );
+                }
             }
             if restarted {
                 self.sequence_start = Some((at, last));
@@ -340,7 +354,7 @@ impl Rollout {
                 return;
             }
             let Some(advanced) = previous.unwrap_or_default().add(last) else {
-                transcript.malformed += 1;
+                transcript.malformed = transcript.malformed.saturating_add(1);
                 return;
             };
             self.cumulative = Some(advanced);
@@ -361,8 +375,28 @@ pub(super) fn read(text: &str, session: String) -> Transcript {
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         match serde_json::from_str::<Value>(line) {
             Ok(entry) => rollout.read(&entry, &mut transcript),
-            Err(_) if !being_written(text, line) => transcript.malformed += 1,
+            Err(_) if !being_written(text, line) => {
+                transcript.malformed = transcript.malformed.saturating_add(1)
+            }
             Err(_) => {}
+        }
+    }
+    // Moved rollouts can be scanned from multiple directories. Number equal events within
+    // each file so a pair of genuine requests with identical counts still contributes twice.
+    let mut occurrences = HashMap::<String, u64>::new();
+    for record in &mut transcript.records {
+        if record.dedupe_key.is_none() {
+            let key = json!([
+                "codex-snapshot",
+                record.session,
+                record.at.timestamp_millis(),
+                record.model,
+                record.totals,
+            ])
+            .to_string();
+            let occurrence = occurrences.entry(key.clone()).or_default();
+            *occurrence = occurrence.saturating_add(1);
+            record.dedupe_key = Some(format!("{key}:{occurrence}"));
         }
     }
     transcript

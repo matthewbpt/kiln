@@ -321,16 +321,18 @@ async fn ledger_response_ids_are_deduplicated_within_a_session() {
     let mut first = head();
     first.extend([
         record.clone(),
+        turn(AT),
+        request(AT, "", c(10, 1)),
         record.clone(),
         turn(AT),
-        cc(c(20, 2), c(100, 12)),
+        cc(c(20, 2), c(110, 13)),
     ]);
     let mut copy = head();
     copy.push(record.clone());
     let other = [meta("other", AT, json!({})), turn(AT), record];
     let actual = buckets(&[&first, &copy, &other]).await;
     assert_eq!(actual.len(), 1);
-    assert_eq!(tokens(&actual[0]), (180, 22));
+    assert_eq!(tokens(&actual[0]), (190, 23));
 }
 
 #[tokio::test]
@@ -366,4 +368,56 @@ async fn reconciles_interrupted_requests_under_their_original_model_and_day() {
     assert_eq!(bucket_tokens("2026-08-01", "gpt-5.6-sol"), (250, 30));
     assert_eq!(bucket_tokens("2026-08-02", "gpt-5.6-sol"), (250, 35));
     assert_eq!(bucket_tokens("2026-08-02", "gpt-6-astra"), (80, 10));
+}
+
+#[tokio::test]
+async fn attributes_a_matching_snapshot_to_the_anonymous_request() {
+    let before = "2026-08-01T23:59:50Z";
+    let after = "2026-08-02T00:00:02Z";
+    let mut changed_model = turn(after);
+    changed_model["payload"]["model"] = json!("gpt-6-astra");
+    let lines = [
+        meta("session-a", before, json!({})),
+        turn(before),
+        request(before, "first", c(100, 20)),
+        turn(before),
+        request("2026-08-01T23:59:59Z", "", c(20, 2)),
+        changed_model,
+        stamped(after, cc(c(20, 2), c(120, 22))),
+    ];
+    let actual = buckets(&[&lines]).await;
+    assert_eq!(actual.len(), 1);
+    assert_eq!(actual[0]["day"], "2026-08-01");
+    assert_eq!(actual[0]["model"], "gpt-5.6-sol");
+    assert_eq!(tokens(&actual[0]), (120, 22));
+}
+
+#[tokio::test]
+async fn bills_subagent_requests_after_the_rolling_copy_gap() {
+    let spawn = "2026-08-01T05:00:00.000Z";
+    let first = "2026-08-01T05:00:00.900Z";
+    let second = "2026-08-01T05:00:01.800Z";
+    let real = "2026-08-01T05:00:02.800Z";
+    let lines = [
+        meta(
+            "child",
+            spawn,
+            json!({"source": {"subagent": {"thread_spawn": {"parent_thread_id": "parent"}}}}),
+        ),
+        turn(spawn),
+        stamped(first, cc(c(100, 10), c(100, 10))),
+        stamped(second, cc(c(200, 20), c(300, 30))),
+        stamped(real, cc(c(20, 2), c(320, 32))),
+        stamped("2026-08-01T05:00:02.900Z", cc(c(10, 1), c(330, 33))),
+    ];
+    assert_eq!(billed(&lines).await, (30, 3));
+}
+
+#[tokio::test]
+async fn copied_rollouts_keep_distinct_equal_snapshot_requests() {
+    let mut lines = head();
+    lines.extend([cc(c(100, 20), c(100, 20)), cc(c(100, 20), c(200, 40))]);
+    let actual = buckets(&[&lines, &lines]).await;
+    assert_eq!(actual.len(), 1);
+    assert_eq!(tokens(&actual[0]), (200, 40));
 }
