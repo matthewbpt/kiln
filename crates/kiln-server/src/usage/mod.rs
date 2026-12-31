@@ -10,6 +10,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 mod antigravity;
+mod codex;
 mod pricing;
 mod transcripts;
 mod vibe;

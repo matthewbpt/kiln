@@ -1,9 +1,4 @@
-//! Codex usage de-duplication (ticket USE2, GitHub issue #16). Every expectation is an assertion of T3's own
-//! `codexUsage.test.ts` (parseCodexLine), replayed as one Codex rollout through
-//! `server.getUsageSummary`; the cases are named after T3's. The ignored ones are USE2: remove the
-//! `ignore` as each passes. `guard_*` pass today and catch a fix that drops real requests.
-//! Not covered here: de-duplication across files must keep T3's response-id keys (7 of 9 eval
-//! attempts overwrote them).
+//! T3's codexUsage.test.ts cases replayed through server.getUsageSummary.
 
 mod support;
 
@@ -65,18 +60,22 @@ fn cc(last: Value, total: Value) -> Value {
     counted(AT, last, Some(total), json!({}))
 }
 
-/// Codex (uncached input, output) summed over every bucket of the day.
-async fn billed(lines: &[Value]) -> (u64, u64) {
+async fn buckets(rollouts: &[&[Value]]) -> Vec<Value> {
     let home = tempfile::tempdir().unwrap();
     let harness = Harness::start_fake_in_with(home, &FakeProvider::new(), |options| {
         options.usage_prices = Arc::new(NoPrices);
     })
     .await;
-    let path = harness
+    let sessions = harness
         .home
         .path()
-        .join("agents/.codex/sessions/2026/08/01/rollout-probe.jsonl");
-    write(&path, lines);
+        .join("agents/.codex/sessions/2026/08/01");
+    for (index, lines) in rollouts.iter().enumerate() {
+        write(
+            &sessions.join(format!("rollout-probe-{index}.jsonl")),
+            lines,
+        );
+    }
     let mut rpc = harness.rpc().await;
     let summary = rpc
         .ok(
@@ -84,14 +83,28 @@ async fn billed(lines: &[Value]) -> (u64, u64) {
             json!({"sinceDay": "2026-07-31", "untilDay": "2026-08-02", "timeZone": "UTC"}),
         )
         .await;
-    let mut sums = (0, 0);
-    for bucket in summary["buckets"].as_array().unwrap() {
-        if bucket["provider"] == "codex" {
-            sums.0 += bucket["totals"]["uncachedInputTokens"].as_u64().unwrap();
-            sums.1 += bucket["totals"]["outputTokens"].as_u64().unwrap();
-        }
-    }
-    sums
+    summary["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|bucket| bucket["provider"] == "codex")
+        .cloned()
+        .collect()
+}
+
+fn tokens(bucket: &Value) -> (u64, u64) {
+    (
+        bucket["totals"]["uncachedInputTokens"].as_u64().unwrap(),
+        bucket["totals"]["outputTokens"].as_u64().unwrap(),
+    )
+}
+
+async fn billed(lines: &[Value]) -> (u64, u64) {
+    buckets(&[lines])
+        .await
+        .iter()
+        .map(tokens)
+        .fold((0, 0), |(input, output), (i, o)| (input + i, output + o))
 }
 
 fn write(path: &Path, lines: &[Value]) {
@@ -112,7 +125,6 @@ fn head() -> Vec<Value> {
 }
 
 #[tokio::test]
-#[ignore = "USE2: not de-duplicated yet"]
 async fn skips_a_repeated_token_count() {
     let mut lines = head();
     lines.extend([legacy(AT, 100, 0, 10), legacy(AT, 100, 0, 10)]);
@@ -120,7 +132,6 @@ async fn skips_a_repeated_token_count() {
 }
 
 #[tokio::test]
-#[ignore = "USE2: not de-duplicated yet"]
 async fn does_not_consume_counters_before_the_model_is_known() {
     let lines = vec![
         legacy(AT, 100, 0, 10),
@@ -131,7 +142,6 @@ async fn does_not_consume_counters_before_the_model_is_known() {
 }
 
 #[tokio::test]
-#[ignore = "USE2: not de-duplicated yet"]
 async fn ignores_stale_snapshots_and_context_estimates() {
     let request = c(100, 20);
     let mut lines = head();
@@ -151,7 +161,6 @@ async fn ignores_stale_snapshots_and_context_estimates() {
 }
 
 #[tokio::test]
-#[ignore = "USE2: not de-duplicated yet"]
 async fn does_not_rebill_legacy_requests_or_drop_the_next_delta() {
     let first = c(100, 20);
     let mut lines = head();
@@ -166,7 +175,6 @@ async fn does_not_rebill_legacy_requests_or_drop_the_next_delta() {
 }
 
 #[tokio::test]
-#[ignore = "USE2: not de-duplicated yet"]
 async fn ignores_a_replay_of_the_sequences_first_request() {
     let request = c(100, 20);
     let mut lines = head();
@@ -185,7 +193,6 @@ fn stamped(at: &str, mut line: Value) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "USE2: not de-duplicated yet"]
 async fn drops_a_forks_copied_burst_and_keeps_its_real_requests() {
     let fork = "2026-08-01T05:00:00.000Z";
     let lines = vec![
@@ -201,7 +208,6 @@ async fn drops_a_forks_copied_burst_and_keeps_its_real_requests() {
 }
 
 #[tokio::test]
-#[ignore = "USE2: not de-duplicated yet"]
 async fn recognises_subagent_spawns_as_forks() {
     let spawn = "2026-08-01T05:00:00.000Z";
     let lines = vec![
@@ -270,4 +276,94 @@ async fn guard_a_context_window_estimate_does_not_lose_the_next_request() {
         cc(c(10, 2), next_total),
     ]);
     assert_eq!(billed(&lines).await, (110, 22));
+}
+
+fn request(at: &str, id: &str, usage: Value) -> Value {
+    json!({"type": "token_usage_record", "timestamp": at, "payload": {
+        "response_id": id, "usage": usage
+    }})
+}
+
+#[tokio::test]
+async fn ledger_bills_compaction_and_interruption_across_resumed_snapshots() {
+    let mut lines = head();
+    let mut estimate = c(0, 0);
+    estimate["total_tokens"] = json!(40);
+    lines.extend([
+        cc(c(100, 20), c(1000, 200)),
+        request(AT, "first", c(80, 10)),
+        cc(c(80, 10), c(580, 110)),
+        cc(c(80, 10), c(580, 110)),
+        request(AT, "compaction", c(90, 15)),
+        turn(AT),
+        cc(estimate, c(580, 110)),
+        request(AT, "second", c(30, 5)),
+        cc(c(30, 5), c(610, 115)),
+        turn(AT),
+        cc(c(20, 2), c(630, 117)),
+        request(AT, "interrupted", c(40, 4)),
+        turn(AT),
+        cc(c(10, 1), c(680, 122)),
+        request(AT, "", c(15, 3)),
+        turn(AT),
+        request(AT, "upgraded", c(25, 5)),
+        cc(c(25, 5), c(720, 130)),
+        request(AT, "", c(10, 1)),
+        cc(c(10, 1), c(730, 131)),
+        cc(c(10, 1), c(730, 131)),
+    ]);
+    assert_eq!(billed(&lines).await, (420, 66));
+}
+
+#[tokio::test]
+async fn ledger_response_ids_are_deduplicated_within_a_session() {
+    let record = request(AT, "shared-id", c(80, 10));
+    let mut first = head();
+    first.extend([
+        record.clone(),
+        record.clone(),
+        turn(AT),
+        cc(c(20, 2), c(100, 12)),
+    ]);
+    let mut copy = head();
+    copy.push(record.clone());
+    let other = [meta("other", AT, json!({})), turn(AT), record];
+    let actual = buckets(&[&first, &copy, &other]).await;
+    assert_eq!(actual.len(), 1);
+    assert_eq!(tokens(&actual[0]), (180, 22));
+}
+
+#[tokio::test]
+async fn reconciles_interrupted_requests_under_their_original_model_and_day() {
+    let before = "2026-08-01T23:59:50Z";
+    let after = "2026-08-02T00:00:02Z";
+    let mut changed_model = turn(after);
+    changed_model["payload"]["model"] = json!("gpt-6-astra");
+    let lines = [
+        meta("session-a", before, json!({})),
+        turn(before),
+        request(before, "", c(100, 20)),
+        stamped(before, cc(c(100, 20), c(100, 20))),
+        request("2026-08-01T23:59:59Z", "", c(150, 10)),
+        request("2026-08-02T00:00:01Z", "", c(50, 5)),
+        changed_model,
+        request(after, "", c(50, 5)),
+        request("2026-08-02T00:00:04Z", "", c(30, 5)),
+        turn("2026-08-02T00:00:05Z"),
+        request("2026-08-02T00:00:06Z", "", c(200, 30)),
+        stamped("2026-08-02T00:00:07Z", cc(c(200, 30), c(580, 75))),
+    ];
+    let actual = buckets(&[&lines]).await;
+    let bucket_tokens = |day: &str, model: &str| {
+        tokens(
+            actual
+                .iter()
+                .find(|bucket| bucket["day"] == day && bucket["model"] == model)
+                .unwrap(),
+        )
+    };
+    assert_eq!(actual.len(), 3);
+    assert_eq!(bucket_tokens("2026-08-01", "gpt-5.6-sol"), (250, 30));
+    assert_eq!(bucket_tokens("2026-08-02", "gpt-5.6-sol"), (250, 35));
+    assert_eq!(bucket_tokens("2026-08-02", "gpt-6-astra"), (80, 10));
 }
