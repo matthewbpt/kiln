@@ -92,7 +92,9 @@ fn task(id: &str, child: Option<&str>, status: TaskStatus) -> Task {
         title: format!("task {id}"),
         child: child.map(ThreadId::new),
         provider: Some(ProviderKind::Codex),
+        instance_id: Some("codex".into()),
         model: Some("gpt-5.5-codex".into()),
+        model_label: None,
         status,
         native: false,
         machine: None,
@@ -221,6 +223,113 @@ fn a_remote_task_without_a_label_uses_the_known_machine_name() {
         s.tasks(&ThreadId::new("p"))[0].machine.as_deref(),
         Some("Yoga")
     );
+}
+
+/// A world whose two machines list different models under the alias `opus`.
+fn world_with_models(threads: Vec<ThreadShell>) -> AppState {
+    let mut s = world(threads);
+    for (environment, slug, name) in [
+        ("mac", "claude-opus-5-6", "Opus 5.6"),
+        ("yoga", "claude-opus-5-5", "Opus 5.5"),
+    ] {
+        s.apply(Update::ProvidersUpdated {
+            environment_id: EnvironmentId::new(environment),
+            catalog: Catalog::from_wire(&[serde_json::json!({
+                "instanceId": "claudeAgent", "driver": "claudeAgent",
+                "models": [{"slug": slug, "name": name, "aliases": ["opus"]}]
+            })]),
+        });
+    }
+    s
+}
+
+fn opus_task(id: &str, child: Option<&str>) -> Task {
+    let mut row = task(id, child, TaskStatus::Working);
+    row.instance_id = Some("claudeAgent".into());
+    row.model = Some("opus".into());
+    row
+}
+
+#[test]
+fn a_task_shows_the_name_its_own_machine_gives_the_model() {
+    let mut nested = child("nested", "app", "here");
+    nested.model.model = "claude-opus-5-6".into();
+    let mut s = world_with_models(vec![
+        thread("p", "app"),
+        child("here", "app", "p"),
+        child("there", "far", "p"),
+        nested,
+    ]);
+    let mut remote = opus_task("remote", None);
+    remote.remote = remote_task("remote", "yoga", "far-thread").remote;
+    let mut unreachable = opus_task("unreachable", None);
+    unreachable.model = Some("claude-opus-5-6".into());
+    unreachable.remote = remote_task("unreachable", "devbox", "x").remote;
+    let mut unreported = opus_task("unreported", None);
+    unreported.model = None;
+    load(
+        &mut s,
+        "p",
+        vec![
+            opus_task("local", Some("here")),
+            opus_task("away", Some("there")),
+            opus_task("native", None),
+            remote,
+            unreachable,
+            unreported,
+        ],
+    );
+    let tasks = s.tasks(&ThreadId::new("p"));
+    let label = |id: &str| {
+        let task = tasks.iter().find(|t| t.id == id).unwrap();
+        (task.model.as_deref(), task.model_label.as_deref())
+    };
+    assert_eq!(label("local"), (Some("opus"), Some("Opus 5.6")));
+    assert_eq!(label("away"), (Some("opus"), Some("Opus 5.5")));
+    assert_eq!(label("native"), (Some("opus"), Some("Opus 5.6")));
+    assert_eq!(label("remote"), (Some("opus"), Some("Opus 5.5")));
+    assert_eq!(
+        label("unreachable"),
+        (Some("claude-opus-5-6"), Some("Claude Opus 5.6")),
+        "no list for that machine"
+    );
+    assert_eq!(label("unreported"), (None, None));
+    assert_eq!(label("nested"), (Some("claude-opus-5-6"), Some("Opus 5.6")));
+}
+
+#[test]
+fn a_thread_shows_the_name_its_own_server_gives_the_model() {
+    let mut here = thread("here", "app");
+    here.model.model = "opus".into();
+    let mut there = thread("there", "far");
+    there.model.model = "opus".into();
+    let s = world_with_models(vec![here, there]);
+    let label = |id: &str| s.thread_model_label(s.thread(&ThreadId::new(id)).unwrap());
+    assert_eq!(label("here"), "Opus 5.6");
+    assert_eq!(label("there"), "Opus 5.5");
+}
+
+#[test]
+fn a_transcript_read_from_a_linked_machine_does_not_use_this_machines_models() {
+    let mut s = world_with_models(vec![thread("p", "app")]);
+    s.go_to(&ThreadId::new("p"));
+    let handoff = Handoff {
+        from: Vec::new(),
+        to: HandoffEndpoint {
+            instance_id: "claudeAgent".into(),
+            model: Some("opus".into()),
+        },
+    };
+    assert_eq!(
+        s.transcript_catalog().handoff_label(&handoff),
+        "to Opus 5.6"
+    );
+    let row = remote_task("r1", "devbox", "far-thread");
+    let Some(RemoteOpening::Linked(id)) = open_remote(&mut s, "p", &row) else {
+        panic!("expected a linked read");
+    };
+    s.go_to(&id);
+    assert_eq!(s.transcript_catalog().handoff_label(&handoff), "to opus");
 }
 
 #[test]

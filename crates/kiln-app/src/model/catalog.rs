@@ -1,6 +1,9 @@
 //! Providers and models as the environment's server config reports them (`ServerConfig.providers`),
 //! and the pure logic behind the composer's provider/model/option pickers.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde_json::Value;
 
 use super::types::{Handoff, HandoffEndpoint, ModelSelection, OptionValue, ProviderKind};
@@ -349,6 +352,20 @@ impl ProviderInstance {
     pub fn can_run(&self) -> bool {
         self.usable && !self.account.signed_out
     }
+
+    /// `resolveSelectableModel`: the listed model `value` means, by slug, name or alias.
+    fn resolve_model(&self, value: &str) -> Option<&ModelEntry> {
+        let by_slug = |slug: &str| self.models.iter().find(|m| m.slug == slug);
+        let wanted = value.to_lowercase();
+        by_slug(value)
+            .or_else(|| self.models.iter().find(|m| m.name.to_lowercase() == wanted))
+            .or_else(|| {
+                self.models
+                    .iter()
+                    .find(|m| m.aliases.iter().any(|a| a.to_lowercase() == wanted))
+            })
+            .or_else(|| by_slug(built_in_alias(&self.driver, value)?))
+    }
 }
 
 impl Catalog {
@@ -387,7 +404,7 @@ impl Catalog {
                         .map(|(i, m)| ModelEntry {
                             aliases: Vec::new(),
                             slug: (*m).to_owned(),
-                            name: (*m).to_owned(),
+                            name: format_model_slug_name(m),
                             is_default: i == 0,
                             custom: false,
                             legacy: false,
@@ -474,10 +491,19 @@ impl Catalog {
             .collect()
     }
 
-    /// The display name of a selection's model (falls back to its slug).
+    /// The display name of a selection's model.
     pub fn model_label(&self, selection: &ModelSelection) -> String {
-        self.model(&selection.instance_id, &selection.model)
-            .map_or_else(|| selection.model.clone(), |m| m.name.clone())
+        self.model_name(&selection.instance_id, &selection.model)
+    }
+
+    /// What to call `model` of an instance: its name in the list, else a readable form of the
+    /// ID (`resolveSubagentMetadata`, but with the full name the composer shows, not the short
+    /// one).
+    pub fn model_name(&self, instance_id: &str, model: &str) -> String {
+        let model = model.trim();
+        self.instance(instance_id)
+            .and_then(|instance| instance.resolve_model(model))
+            .map_or_else(|| format_model_slug_name(model), |m| m.name.clone())
     }
 
     /// The provider's display name for a selection (falls back to the driver's label).
@@ -490,9 +516,7 @@ impl Catalog {
     /// (T3's `HandoffEndpoint`).
     pub fn handoff_label(&self, handoff: &Handoff) -> String {
         let label = |end: &HandoffEndpoint| match end.model.as_deref().map(str::trim) {
-            Some(model) if !model.is_empty() => self
-                .model(&end.instance_id, model)
-                .map_or_else(|| model.to_owned(), |m| m.name.clone()),
+            Some(model) if !model.is_empty() => self.model_name(&end.instance_id, model),
             _ => self
                 .instance(&end.instance_id)
                 .map_or_else(|| end.instance_id.clone(), |i| i.name.clone()),
@@ -583,6 +607,52 @@ impl Catalog {
             })
             .collect()
     }
+}
+
+/// `formatModelSlugName`: a readable name for a model no list names. IDs it does not recognise
+/// are kept as they are.
+fn format_model_slug_name(slug: &str) -> String {
+    static GPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?i:gpt)-[0-9]").unwrap());
+    static FAMILY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?i:claude-(opus|sonnet|haiku|fable)|gemini|grok|composer)-[0-9]").unwrap()
+    });
+    static MINOR_VERSION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^((?i:claude-[a-z]+)-[0-9]+)-([0-9]{1,2})(-|\[|$)").unwrap());
+    let (prefix, name) = slug.split_at(slug.rfind('/').map_or(0, |at| at + 1));
+    let (name, separator) = if GPT.is_match(name) {
+        (format!("GPT{}", &name["gpt".len()..]).into(), "-")
+    } else if FAMILY.is_match(name) {
+        (MINOR_VERSION.replace(name, "$1.$2$3"), " ")
+    } else {
+        return slug.to_owned();
+    };
+    let parts: Vec<String> = name
+        .split('-')
+        .map(|part| {
+            let mut part = part.to_owned();
+            if let Some(first) = part.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            part
+        })
+        .collect();
+    format!("{prefix}{}", parts.join(separator))
+}
+
+/// `MODEL_SLUG_ALIASES_BY_PROVIDER`: short names T3 knows for a driver's models, whatever the
+/// server lists.
+fn built_in_alias(driver: &str, model: &str) -> Option<&'static str> {
+    Some(match (driver, model) {
+        ("codex", "gpt-5-codex" | "5.4") => "gpt-5.4",
+        ("codex", "5.3" | "gpt-5.3") => "gpt-5.3-codex",
+        ("codex", "5.3-spark" | "gpt-5.3-spark") => "gpt-5.3-codex-spark",
+        ("cursor", "composer") => "composer-2",
+        ("cursor", "composer-1") => "composer-1.5",
+        ("cursor", "opus-4.6-thinking" | "opus-4.6") => "claude-opus-4-6",
+        ("cursor", "sonnet-4.6-thinking" | "sonnet-4.6") => "claude-sonnet-4-6",
+        ("cursor", "opus-4.5-thinking" | "opus-4.5") => "claude-opus-4-5",
+        _ => return None,
+    })
 }
 
 /// `selection` with one option set.
@@ -725,12 +795,89 @@ mod tests {
     }
 
     #[test]
-    fn labels_fall_back_to_slugs_for_models_the_server_no_longer_lists() {
+    fn a_model_the_server_no_longer_lists_gets_a_readable_name() {
         let c = catalog();
         let old = ModelSelection::new(ProviderKind::Codex, "gpt-4");
-        assert_eq!(c.model_label(&old), "gpt-4");
+        assert_eq!(c.model_label(&old), "GPT-4");
         assert_eq!(c.provider_label(&old), "Codex");
         let known = c.select_model("codex", "gpt-5.5").unwrap();
         assert_eq!(c.model_label(&known), "GPT-5.5");
+        let gone = ModelSelection::new(ProviderKind::ClaudeAgent, "claude-opus-5-6");
+        assert_eq!(c.model_label(&gone), "Claude Opus 5.6");
+    }
+
+    /// A list that names `opus` as an alias, and Codex and Cursor models T3 has built-in aliases
+    /// for (`MODEL_SLUG_ALIASES_BY_PROVIDER`).
+    fn aliased() -> Catalog {
+        Catalog::from_wire(&[
+            json!({"instanceId": "claudeAgent", "driver": "claudeAgent", "models": [
+                {"slug": "claude-opus-5-6", "name": "Opus 5.6", "aliases": ["opus", "opus-5.6"]},
+                {"slug": "claude-sonnet-5-6", "name": "Sonnet 5.6"}]}),
+            json!({"instanceId": "codex_work", "driver": "codex", "models": [
+                {"slug": "gpt-5.3-codex", "name": "GPT-5.3 Codex"}]}),
+            json!({"instanceId": "cursor", "driver": "cursor", "models": [
+                {"slug": "claude-opus-4-6", "name": "Opus 4.6"}]}),
+        ])
+    }
+
+    #[test]
+    fn a_label_finds_the_model_by_slug_name_or_alias() {
+        let c = aliased();
+        let label = |instance: &str, model: &str| {
+            c.model_label(&ModelSelection {
+                instance_id: instance.into(),
+                ..ModelSelection::new(ProviderKind::Codex, model)
+            })
+        };
+        assert_eq!(label("claudeAgent", "claude-opus-5-6"), "Opus 5.6");
+        assert_eq!(label("claudeAgent", "opus"), "Opus 5.6");
+        assert_eq!(label("claudeAgent", " OPUS "), "Opus 5.6");
+        assert_eq!(label("claudeAgent", "sonnet 5.6"), "Sonnet 5.6");
+        assert_eq!(label("codex_work", "5.3"), "GPT-5.3 Codex");
+        assert_eq!(label("cursor", "opus-4.6-thinking"), "Opus 4.6");
+        // Built-in aliases belong to one driver, and lead nowhere when the model is not listed.
+        assert_eq!(label("claudeAgent", "5.3"), "5.3");
+        assert_eq!(label("codex_work", "5.4"), "5.4");
+        // An instance the server does not have.
+        assert_eq!(label("gone", "opus"), "opus");
+    }
+
+    #[test]
+    fn a_handoff_names_its_models_the_same_way() {
+        let end = |instance: &str, model: &str| HandoffEndpoint {
+            instance_id: instance.into(),
+            model: Some(model.into()),
+        };
+        let handoff = Handoff {
+            from: vec![end("codex_work", "gpt-5.1-codex-max")],
+            to: end("claudeAgent", "opus"),
+        };
+        assert_eq!(
+            aliased().handoff_label(&handoff),
+            "from GPT-5.1-Codex-Max to Opus 5.6"
+        );
+    }
+
+    /// Expected values are what T3's `formatModelSlugName` returns.
+    #[test]
+    fn slugs_read_as_t3_formats_them() {
+        for (slug, name) in [
+            ("claude-opus-5-6", "Claude Opus 5.6"),
+            ("claude-opus-5", "Claude Opus 5"),
+            ("claude-opus-5-5[1m]", "Claude Opus 5.5[1m]"),
+            ("claude-opus-4-6-thinking", "Claude Opus 4.6 Thinking"),
+            ("claude-sonnet-4-20250514", "Claude Sonnet 4 20250514"),
+            ("anthropic/claude-haiku-4-5", "anthropic/Claude Haiku 4.5"),
+            ("gemini-3-pro", "Gemini 3 Pro"),
+            ("composer-2", "Composer 2"),
+            ("gpt-5.5-codex", "GPT-5.5-Codex"),
+            ("openai/gpt-5.4", "openai/GPT-5.4"),
+            ("opus", "opus"),
+            ("claude-instant-1", "claude-instant-1"),
+            ("mistral-large-4-0", "mistral-large-4-0"),
+            ("gpt-oss", "gpt-oss"),
+        ] {
+            assert_eq!(format_model_slug_name(slug), name);
+        }
     }
 }

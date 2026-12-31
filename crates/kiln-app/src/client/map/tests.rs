@@ -2416,6 +2416,10 @@ fn a_native_subagent_and_a_remote_task_are_told_apart() {
     assert_eq!(tasks[0].status, TaskStatus::Working);
     assert_eq!(tasks[0].child, None);
     assert_eq!(tasks[0].model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(
+        tasks[0].instance_id.as_deref(),
+        Some(projection.subagents[0].provider_instance_id.as_str())
+    );
     assert!(!tasks[1].native);
     assert_eq!(
         tasks[1].remote,

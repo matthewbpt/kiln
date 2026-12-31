@@ -142,14 +142,9 @@ impl AppState {
         if !thread.lineage.provider_native() {
             return None;
         }
-        let catalog = self.environment_of(id).map(|env| self.catalog_for(&env.id));
-        let model = catalog.map_or_else(
-            || thread.model.model.clone(),
-            |catalog| catalog.model_label(&thread.model),
-        );
         Some(SubagentBar {
             provider: thread.model.provider,
-            model,
+            model: self.thread_model_label(thread),
             effort: effort(&thread.model.options),
             run: self.subagent_runs.get(id).cloned(),
             parent: self.task_parent(id).map(|parent| parent.id.clone()),
