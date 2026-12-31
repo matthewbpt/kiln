@@ -638,6 +638,7 @@ impl Backend for DemoBackend {
             | Command::UpdateProvider(_)
             | Command::UpdateAllProviders(_)
             | Command::RefreshUsageLimits { .. }
+            | Command::RefreshWorkspaceSkills { .. }
             | Command::UpdateModelFavorites { .. } => {}
             Command::SetWorktrunk { enabled } => {
                 let mut inner = self.inner.lock().unwrap();

@@ -108,11 +108,25 @@ pub(crate) fn register(registry: &mut Registry, state: Arc<ServerState>) {
                         )
                         .await;
                 } else {
-                    // A CLI installed (or moved) since is found again.
-                    providers.reconfigure();
-                    providers
-                        .probe_models(std::path::PathBuf::from(&state.cwd))
-                        .await;
+                    // With `cwd`: a composer there wants the instance's skills in that folder.
+                    let folder = input.0["instanceId"].as_str().zip(input.0["cwd"].as_str());
+                    let fresh = input.0["fresh"] == true;
+                    let answered = match folder {
+                        Some((id, cwd)) if !fresh => {
+                            providers.refresh_workspace_skills(id, cwd, false).await
+                        }
+                        _ => false,
+                    };
+                    if !answered {
+                        // A CLI installed (or moved) since is found again.
+                        providers.reconfigure();
+                        providers
+                            .probe_models(std::path::PathBuf::from(&state.cwd))
+                            .await;
+                        if let Some((id, cwd)) = folder.filter(|_| fresh) {
+                            providers.refresh_workspace_skills(id, cwd, true).await;
+                        }
+                    }
                 }
                 let mut shown = providers.server_providers(&state.home, &now());
                 if input.0["usageLimitsCommand"] == true {

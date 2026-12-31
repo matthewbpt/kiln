@@ -1411,6 +1411,25 @@ impl ClientBackend {
         });
     }
 
+    /// The composer's popup opened: the environment reads the skills the provider offers in the
+    /// composer's folder. They come back on its config stream; a failure keeps the ones shown.
+    fn refresh_workspace_skills(
+        &self,
+        environment_id: &EnvironmentId,
+        instance_id: String,
+        cwd: String,
+    ) {
+        let Some(client) = self.shared.registry.get(environment_id.as_str()) else {
+            return;
+        };
+        self.shared.handle.spawn(async move {
+            let input = serde_json::json!({"instanceId": instance_id, "cwd": cwd});
+            if let Err(error) = client.call("server.refreshProviders", input).await {
+                tracing::warn!(%error, "reading the folder's skills failed");
+            }
+        });
+    }
+
     /// Settings → Usage: reads a window from each environment at once, passing on each state.
     fn read_usage(
         &self,
@@ -2666,6 +2685,7 @@ async fn run_command(shared: &Arc<Shared>, command: Command) {
         | Command::UpdateProvider(_)
         | Command::UpdateAllProviders(_)
         | Command::RefreshUsageLimits { .. }
+        | Command::RefreshWorkspaceSkills { .. }
         | Command::ReadUsage { .. }
         | Command::RefreshLimits { .. }
         | Command::CreatePairingLink { .. }
@@ -2987,6 +3007,11 @@ impl Backend for ClientBackend {
                 thread_id,
                 instance_id,
             } => self.refresh_usage_limits(&thread_id, instance_id),
+            Command::RefreshWorkspaceSkills {
+                environment_id,
+                instance_id,
+                cwd,
+            } => self.refresh_workspace_skills(&environment_id, instance_id, cwd),
             Command::ReadUsage {
                 environment_ids,
                 window,

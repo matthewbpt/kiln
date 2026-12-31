@@ -45,10 +45,16 @@ in `model/composer_menu/tests.rs`.
 ## 3. `/` commands and skills
 
 - **Where the list comes from.** `ServerProvider.slashCommands` (`{name, description?, input?: {hint}}`) and
-  `.skills` (`{name, description?, path, scope?, enabled, userInvocationOnly?, userInvocable?}`) in the server config.
+  `.skills` (`{name, description?, path, scope?, enabled, displayName?, shortDescription?, userInvocationOnly?, userInvocable?}`) in the server config.
   Our server fills them from the provider: Claude's `initialize` reply (`commands: [{name, description,
   argumentHint}]`, built-ins and skills together; the same handshake that lists models) plus `SKILL.md` folders in
-  `~/.claude/skills` and `<cwd>/.claude/skills`; Codex: `$CODEX_HOME/skills`, `~/.agents/skills`, `<cwd>/.agents/skills`.
+  `~/.claude/skills` and `<cwd>/.claude/skills`; Codex: the app-server's `skills/list` (providers.md §3), which includes
+  enabled plugins' skills (`plugin:skill`). One that fails or does not answer in 20 s leaves the list empty, not the models.
+- **A folder's own skills.** `.skills` is what the server's own folder offers. `server.refreshProviders {instanceId, cwd}`
+  reads another folder's, which then stand in `workspaceSnapshots` (`{cwd, checkedAt, slashCommands, skills}`, 16 folders
+  per instance, read again after 5 minutes or with `fresh`), and `resolveProviderSkillsForCwd` prefers them there. Our
+  server does this for Codex only; for the others the call refreshes every provider. Our composer asks when a `/` or `$`
+  popup opens on a Codex thread.
   `ServerProvider` frames validate against T3's generated schema (`providers_config.rs`).
 - **The popup.** T3's order: built-ins, provider commands, skills (as `/skill:name`), ranked by `scoreQueryMatch`
   (exact < prefix < word-boundary < substring < fuzzy; names before descriptions). A provider command with a visible
@@ -57,7 +63,7 @@ in `model/composer_menu/tests.rs`.
   for Claude at the start of the message we write `/name ` directly, which Claude expands. `/model` removes its text and
   opens the same model picker as the composer button.
 - Deferred: `/side`, `/btw`, T3's `/clear` (side chats, fresh session), `$name` rewriting on the server for Codex,
-  per-workspace snapshots (`workspaceSnapshots`) and the `/compact` / `/usage` special cases.
+  per-folder slash commands and models from `workspaceSnapshots`, and the `/compact` / `/usage` special cases.
 
 ## 4. Sending while the agent works
 

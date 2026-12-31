@@ -10,6 +10,7 @@ pub mod replay;
 mod reset;
 mod server;
 mod session;
+mod skills;
 pub mod socket;
 mod subagents;
 mod turn;
@@ -32,10 +33,12 @@ use crate::provider::{
     EventStream, InstanceConfig, NativeThread, OpenSessionInput, ProviderAdapter, ProviderDriver,
     ProviderInstance, ProviderSession, driver_kind,
 };
-use crate::skills;
 use crate::transport::{LaunchSpec, Launcher, ProcessLauncher};
 use server::AppServer;
 use socket::SocketLauncher;
+
+/// T3's budget for what a probe asks besides the models (`CODEX_AUTH_PROBE_TIMEOUT_MS`).
+const SKILLS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub struct CodexAdapterConfig {
@@ -145,32 +148,44 @@ impl CodexAdapter {
         })
     }
 
-    /// The skill folders Codex reads for `cwd`: `$CODEX_HOME/skills` (default `~/.codex`), the
-    /// shared `~/.agents/skills`, and the project's `.agents/skills`.
-    fn skills(&self, cwd: &std::path::Path) -> Vec<ProviderSkill> {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let codex_home = self
-            .config
-            .env
-            .iter()
-            .find(|(key, _)| key == "CODEX_HOME")
-            .map(|(_, value)| PathBuf::from(value))
-            .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-            .or_else(|| home.clone().map(|h| h.join(".codex")));
-        let mut found = codex_home
-            .map(|dir| skills::scan_skills(&dir.join("skills"), "user"))
-            .unwrap_or_default();
-        if let Some(home) = home {
-            found.extend(skills::scan_skills(
-                &home.join(".agents").join("skills"),
-                "user",
-            ));
-        }
-        found.extend(skills::scan_skills(
-            &cwd.join(".agents").join("skills"),
-            "repo",
-        ));
-        found
+    /// The skills Codex offers in `cwd` (`skills/list`): the user's, the project's, and those of
+    /// enabled plugins. The app-server keeps what it read before, so it is told to read again.
+    pub async fn skills(&self, cwd: &std::path::Path) -> Result<Vec<ProviderSkill>> {
+        let server = self.server(cwd).await?;
+        let cwd = cwd.to_string_lossy();
+        let reply = server
+            .peer
+            .request_with_timeout(
+                "skills/list",
+                json!({"cwds": [cwd], "forceReload": true}),
+                SKILLS_TIMEOUT,
+            )
+            .await
+            .map_err(|e| ProviderError::Protocol(e.to_string()))?;
+        skills::listed_skills(&reply, &cwd)
+            .ok_or_else(|| ProviderError::Protocol("unreadable skills/list answer".into()))
+    }
+
+    /// See [`ProviderInstance::probe`]. A Codex that cannot list its skills or its allowance
+    /// reports none; the models are required.
+    pub async fn probe(&self, cwd: &std::path::Path) -> Result<ProviderProbe> {
+        // Started once, before the requests that share it.
+        self.server(cwd).await?;
+        let (usage, models, skills) = tokio::join!(
+            self.probe_usage(cwd),
+            self.probe_models(cwd.to_path_buf()),
+            self.skills(cwd),
+        );
+        Ok(ProviderProbe {
+            models: models?,
+            slash_commands: Vec::new(),
+            skills: skills.unwrap_or_else(|error| {
+                tracing::warn!(%error, "Codex did not list its skills");
+                Vec::new()
+            }),
+            usage,
+            auth: None,
+        })
     }
 
     /// The account's allowance (`account/rateLimits/read`). A failure is no answer, not a
@@ -336,15 +351,11 @@ impl ProviderInstance for CodexInstance {
     }
 
     async fn probe(&self, cwd: PathBuf) -> Result<ProviderProbe> {
-        let skills = self.adapter.skills(&cwd);
-        let usage = self.adapter.probe_usage(&cwd).await;
-        Ok(ProviderProbe {
-            models: self.adapter.probe_models(cwd).await?,
-            slash_commands: Vec::new(),
-            skills,
-            usage,
-            auth: None,
-        })
+        self.adapter.probe(&cwd).await
+    }
+
+    async fn workspace_skills(&self, cwd: PathBuf) -> Result<Option<Vec<ProviderSkill>>> {
+        self.adapter.skills(&cwd).await.map(Some)
     }
 }
 

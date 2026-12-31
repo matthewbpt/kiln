@@ -27,6 +27,8 @@ use crate::provider_settings::{self, ResolvedInstance};
 
 pub(crate) mod maintenance;
 use maintenance::{Installation, Maintenance};
+mod workspace_skills;
+use workspace_skills::WorkspaceSkills;
 
 /// An instance's id, driver and own environment variables.
 pub type InstanceEnv = (String, String, Vec<(String, String)>);
@@ -271,6 +273,8 @@ pub(crate) struct ProviderRegistry {
     models: RwLock<HashMap<String, Vec<ProviderModel>>>,
     /// What each instance's composer completes, from its last probe: slash commands and skills.
     composer: RwLock<HashMap<String, ComposerCatalog>>,
+    /// The skills each instance offers in the folders clients asked about.
+    workspace_skills: WorkspaceSkills,
     /// What each instance's account allowance looks like (`ServerProvider.usageLimits`).
     usage: RwLock<HashMap<String, UsageLimits>>,
     /// Each instance's sign-in, from its last probe (`ServerProvider.auth`).
@@ -320,6 +324,7 @@ impl ProviderRegistry {
             entries: RwLock::new(entries),
             models: RwLock::new(models),
             composer: RwLock::new(HashMap::new()),
+            workspace_skills: WorkspaceSkills::default(),
             usage: RwLock::new(HashMap::new()),
             auth: RwLock::new(HashMap::new()),
             processes: Supervisor::persistent(home.join("processes")),
@@ -458,10 +463,7 @@ impl ProviderRegistry {
 
     fn publish_usage(&self, spec: &ProviderInstanceSpec, probe: &UsageProbe) {
         let entries = self.entries.read().unwrap();
-        if entries.iter().filter_map(Entry::usable).any(|current| {
-            current.instance_id == spec.instance_id
-                && Arc::ptr_eq(&current.instance, &spec.instance)
-        }) {
+        if is_current(&entries, spec) {
             self.apply_usage_probe(
                 &spec.instance_id,
                 &spec.driver,
@@ -513,6 +515,7 @@ impl ProviderRegistry {
                         None => models.remove(&entry.instance_id),
                     };
                     self.composer.write().unwrap().remove(&entry.instance_id);
+                    self.workspace_skills.forget(&entry.instance_id);
                     self.auth.write().unwrap().remove(&entry.instance_id);
                     self.usage.write().unwrap().remove(&entry.instance_id);
                 }
@@ -825,15 +828,21 @@ impl ProviderRegistry {
             };
             match spec.instance.probe(cwd.clone()).await {
                 Ok(probe) => {
+                    if let Some(usage) = &probe.usage {
+                        self.publish_usage(spec, usage);
+                    }
+                    // Held while storing: once the settings have changed, this is what another
+                    // account or home offers.
+                    let entries = self.entries.read().unwrap();
+                    if !is_current(&entries, spec) {
+                        continue;
+                    }
                     if !probe.models.is_empty() {
                         let mut models = self.models.write().unwrap();
                         if models.get(&spec.instance_id) != Some(&probe.models) {
                             models.insert(spec.instance_id.clone(), probe.models);
                             changed = true;
                         }
-                    }
-                    if let Some(usage) = &probe.usage {
-                        self.publish_usage(spec, usage);
                     }
                     if let Some(auth) = probe.auth {
                         let mut known = self.auth.write().unwrap();
@@ -960,6 +969,12 @@ impl ProviderRegistry {
                     "slashCommands": slash_commands,
                     "skills": skills,
                 });
+                let folders = self
+                    .workspace_skills
+                    .snapshots(&entry.instance_id, &provider["slashCommands"]);
+                if let Some(folders) = folders {
+                    provider["workspaceSnapshots"] = folders;
+                }
                 if let Some(color) = &entry.accent_color {
                     provider["accentColor"] = json!(color);
                 }
@@ -976,6 +991,14 @@ impl ProviderRegistry {
             })
             .collect()
     }
+}
+
+/// Whether new work still runs on this very `spec`, which a settings change replaces.
+fn is_current(entries: &[Entry], spec: &ProviderInstanceSpec) -> bool {
+    let mut usable = entries.iter().filter_map(Entry::usable);
+    usable.any(|current| {
+        current.instance_id == spec.instance_id && Arc::ptr_eq(&current.instance, &spec.instance)
+    })
 }
 
 fn supports_text_generation(entry: &Entry) -> bool {
@@ -1278,7 +1301,12 @@ pub(crate) fn with_usage_limits_command(providers: &mut [Value]) {
             .filter(|existing| existing["name"] != "usage-limits")
             .collect();
         commands.push(command.clone());
-        provider["slashCommands"] = Value::Array(commands);
+        let commands = Value::Array(commands);
+        let folders = provider["workspaceSnapshots"].as_array_mut();
+        for folder in folders.into_iter().flatten() {
+            folder["slashCommands"] = commands.clone();
+        }
+        provider["slashCommands"] = commands;
     }
 }
 

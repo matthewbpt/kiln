@@ -1,0 +1,118 @@
+{
+  "data": [
+    {
+      "cwd": "/src/work",
+      "skills": [
+        {
+          "name": "deploy",
+          "description": "Deploy it",
+          "path": "/src/work/.agents/skills/deploy/SKILL.md",
+          "scope": "repo",
+          "enabled": true,
+          "pluginId": null
+        },
+        {
+          "name": "herdr",
+          "description": "Control Herdr, a terminal multiplexer for coding agents.",
+          "path": "/home/dev/.agents/skills/herdr/SKILL.md",
+          "scope": "user",
+          "enabled": true,
+          "pluginId": null
+        },
+        {
+          "name": "mattpocock-skills:hidden",
+          "description": "A switched-off skill.",
+          "path": "/codex-home/plugins/cache/kiln-fixture/mattpocock-skills/1.0.0/skills/hidden/SKILL.md",
+          "scope": "user",
+          "enabled": false,
+          "pluginId": "mattpocock-skills@kiln-fixture"
+        },
+        {
+          "name": "mattpocock-skills:to-spec",
+          "description": "Turn the conversation into a spec.",
+          "path": "/codex-home/plugins/cache/kiln-fixture/mattpocock-skills/1.0.0/skills/to-spec/SKILL.md",
+          "scope": "user",
+          "enabled": true,
+          "pluginId": "mattpocock-skills@kiln-fixture"
+        },
+        {
+          "name": "skill-creator",
+          "description": "Create or update a Codex skill with appropriately scoped instructions and any needed supporting resources.",
+          "shortDescription": "Create or update a skill",
+          "interface": {
+            "displayName": "Skill Creator",
+            "shortDescription": "Create or update a skill",
+            "iconSmall": "/codex-home/skills/.system/skill-creator/assets/skill-creator-small.svg",
+            "iconLarge": "/codex-home/skills/.system/skill-creator/assets/skill-creator.png",
+            "iconSmallUrl": null,
+            "iconLargeUrl": null,
+            "brandColor": null,
+            "defaultPrompt": null
+          },
+          "path": "/codex-home/skills/.system/skill-creator/SKILL.md",
+          "scope": "system",
+          "enabled": true,
+          "pluginId": null
+        }
+      ],
+      "errors": []
+    },
+    {
+      "cwd": "/src/other",
+      "skills": [
+        {
+          "name": "lint",
+          "description": "Lint it",
+          "path": "/src/other/.agents/skills/lint/SKILL.md",
+          "scope": "repo",
+          "enabled": true,
+          "pluginId": null
+        },
+        {
+          "name": "herdr",
+          "description": "Control Herdr, a terminal multiplexer for coding agents.",
+          "path": "/home/dev/.agents/skills/herdr/SKILL.md",
+          "scope": "user",
+          "enabled": true,
+          "pluginId": null
+        },
+        {
+          "name": "mattpocock-skills:hidden",
+          "description": "A switched-off skill.",
+          "path": "/codex-home/plugins/cache/kiln-fixture/mattpocock-skills/1.0.0/skills/hidden/SKILL.md",
+          "scope": "user",
+          "enabled": false,
+          "pluginId": "mattpocock-skills@kiln-fixture"
+        },
+        {
+          "name": "mattpocock-skills:to-spec",
+          "description": "Turn the conversation into a spec.",
+          "path": "/codex-home/plugins/cache/kiln-fixture/mattpocock-skills/1.0.0/skills/to-spec/SKILL.md",
+          "scope": "user",
+          "enabled": true,
+          "pluginId": "mattpocock-skills@kiln-fixture"
+        },
+        {
+          "name": "skill-creator",
+          "description": "Create or update a Codex skill with appropriately scoped instructions and any needed supporting resources.",
+          "shortDescription": "Create or update a skill",
+          "interface": {
+            "displayName": "Skill Creator",
+            "shortDescription": "Create or update a skill",
+            "iconSmall": "/codex-home/skills/.system/skill-creator/assets/skill-creator-small.svg",
+            "iconLarge": "/codex-home/skills/.system/skill-creator/assets/skill-creator.png",
+            "iconSmallUrl": null,
+            "iconLargeUrl": null,
+            "brandColor": null,
+            "defaultPrompt": null
+          },
+          "path": "/codex-home/skills/.system/skill-creator/SKILL.md",
+          "scope": "system",
+          "enabled": true,
+          "pluginId": null
+        }
+      ],
+      "errors": []
+    }
+  ]
+}

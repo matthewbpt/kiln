@@ -223,7 +223,7 @@ fn version(raw: Option<&str>) -> Option<Version> {
     Version::parse(raw?.trim_start_matches('v')).ok()
 }
 
-fn now() -> String {
+pub(super) fn now() -> String {
     kiln_protocol::time::Timestamp::from(chrono::Utc::now()).to_string()
 }
 
