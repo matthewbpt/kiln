@@ -640,7 +640,11 @@ hook for `SessionStart`.
   notification with `<status>killed</status>` follows.
 - When background work ends, Claude submits a prompt to itself: `UserPromptSubmit` with one `<task-notification>` (`task-id`,
   `status`, `summary`, `result`), one turn for each. Mid-turn it comes after a tool result, with the running turn's `prompt_id`.
-  The transcript's row has `origin.kind: "task-notification"`, but is written only after the hook is answered.
+  The transcript's user row has `origin.kind: "task-notification"`, but is written only after the hook is answered.
+  Claude Code 2.1.358 can also record a notification absorbed mid-turn as a `queued_command` attachment, with
+  `attachment.origin.kind: "task-notification"` and the running prompt ID on a row in its parent chain. The
+  attachment's timestamp is from when the notification entered the queue. Kiln captures the baseline before answering
+  a new prompt's hook and waits briefly for a matching new transcript row before attributing the prompt to Claude.
 - `Stop.background_tasks` also lists shells (`type: "shell"`).
 - `/model <name>` typed in the CLI saves the user's default model in `settings.json`. Don't script it.
 

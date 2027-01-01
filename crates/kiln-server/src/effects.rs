@@ -670,7 +670,7 @@ impl OrchestratorEffects {
         sessions::run_turn(
             orchestrator,
             turn,
-            capture_baseline(orchestrator, &projection, &run, BASELINE_BUDGET),
+            capture_baseline(orchestrator, &projection, &run, BASELINE_BUDGET, None),
         )
         .await
     }
@@ -1213,6 +1213,23 @@ impl OrchestratorEffects {
     }
 }
 
+pub(crate) enum BaselineSnapshot {
+    Captured(String),
+    Missing,
+}
+
+pub(crate) fn baseline_ready(
+    projection: &kiln_protocol::orchestration::ThreadProjection,
+    ordinal: u64,
+) -> bool {
+    let scope_id = ids::checkpoint_scope(&projection.thread.id, "root");
+    projection.checkpoints.iter().any(|checkpoint| {
+        checkpoint.scope_id == scope_id
+            && checkpoint.ordinal_within_scope == ordinal
+            && checkpoint.status == CheckpointStatus::Ready
+    })
+}
+
 /// Snapshots the workspace before a run, so the turn's changes can be diffed. Best effort,
 /// within a short `budget`: a turn starts without one rather than wait. When no checkpoint
 /// already stands for the state before the run (the first run's, or the one after a rollback
@@ -1223,6 +1240,7 @@ pub(crate) async fn capture_baseline(
     projection: &kiln_protocol::orchestration::ThreadProjection,
     run: &kiln_protocol::orchestration::Run,
     budget: Duration,
+    prepared: Option<BaselineSnapshot>,
 ) {
     let scope_id = ids::checkpoint_scope(&projection.thread.id, "root");
     let Some(scope) = projection
@@ -1234,27 +1252,37 @@ pub(crate) async fn capture_baseline(
     };
     let ordinal = run.ordinal.saturating_sub(1);
     let reference = kiln_git::checkpoint::checkpoint_ref(scope_id.as_str(), ordinal as u32);
-    let already = projection.checkpoints.iter().any(|c| {
-        c.scope_id == scope_id
-            && c.ordinal_within_scope == ordinal
-            && c.status == CheckpointStatus::Ready
-    });
     let cwd = PathBuf::from(&scope.cwd);
     // Never over a checkpoint that exists: ref `n-1` is the previous run's own snapshot, and
     // what changed between the turns belongs to the next turn's diff, as in T3.
-    if already {
+    if baseline_ready(projection, ordinal) {
         return;
     }
-    let capture = kiln_git::checkpoint::capture_checkpoint(&cwd, &reference);
-    let captured = match tokio::time::timeout(budget, capture).await {
-        Ok(Ok(_)) => true,
-        Ok(Err(error)) => {
-            tracing::debug!(%error, "no baseline checkpoint");
-            false
+    let was_prepared = prepared.is_some();
+    let capture = async {
+        match prepared {
+            Some(BaselineSnapshot::Captured(commit)) => {
+                kiln_git::checkpoint::point_checkpoint_at(&cwd, &reference, &commit).await
+            }
+            Some(BaselineSnapshot::Missing) => return false,
+            None => kiln_git::checkpoint::capture_checkpoint(&cwd, &reference)
+                .await
+                .map(drop),
         }
-        Err(_) => {
-            tracing::debug!("baseline checkpoint timed out");
-            false
+        .map_err(|error| tracing::debug!(%error, "no baseline checkpoint"))
+        .is_ok()
+    };
+    // A prepared snapshot already has the workspace state. Publishing its ref can happen
+    // after the hook has been released, even when the remaining hook budget is zero.
+    let captured = if was_prepared {
+        capture.await
+    } else {
+        match tokio::time::timeout(budget, capture).await {
+            Ok(captured) => captured,
+            Err(_) => {
+                tracing::debug!("baseline checkpoint timed out");
+                false
+            }
         }
     };
     let Some(node_id) = run.root_node_id.clone() else {

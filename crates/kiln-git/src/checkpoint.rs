@@ -173,13 +173,20 @@ async fn snapshot_tree(cwd: &Path) -> Result<(String, Option<String>)> {
 /// Not yet ported: nested-scope exclusions, the clean-HEAD shortcut, sparse checkouts and the
 /// `T3-Head-Moved-At` trailer.
 pub async fn capture_checkpoint(cwd: &Path, checkpoint_ref: &str) -> Result<String> {
-    let (tree, head) = snapshot_tree(cwd).await?;
     let message = format!("t3 checkpoint ref={checkpoint_ref}");
+    let commit = snapshot_checkpoint(cwd, &message).await?;
+    point_checkpoint_at(cwd, checkpoint_ref, &commit).await?;
+    Ok(commit)
+}
+
+/// Capture a checkpoint commit before its ref is known.
+pub async fn snapshot_checkpoint(cwd: &Path, message: &str) -> Result<String> {
+    let (tree, head) = snapshot_tree(cwd).await?;
     let mut commit_args = vec!["commit-tree", tree.as_str()];
     if let Some(head) = head.as_deref() {
         commit_args.extend(["-p", head]);
     }
-    commit_args.extend(["-m", message.as_str()]);
+    commit_args.extend(["-m", message]);
     let commit = identity_env(Git::new(cwd)).run(&commit_args).await?;
     let commit = commit.trim().to_string();
     if commit.is_empty() {
@@ -187,10 +194,15 @@ pub async fn capture_checkpoint(cwd: &Path, checkpoint_ref: &str) -> Result<Stri
             "git commit-tree returned an empty commit oid".into(),
         ));
     }
-    Git::new(cwd)
-        .run(["update-ref", checkpoint_ref, commit.as_str()])
-        .await?;
     Ok(commit)
+}
+
+/// Publish a checkpoint captured before its ref was known.
+pub async fn point_checkpoint_at(cwd: &Path, checkpoint_ref: &str, commit: &str) -> Result<()> {
+    Git::new(cwd)
+        .run(["update-ref", checkpoint_ref, commit])
+        .await?;
+    Ok(())
 }
 
 /// Delete a checkpoint ref.

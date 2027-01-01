@@ -10,19 +10,20 @@
 //! terminal's title ([`HookReader::title`]). Both only add to the hooks: if Claude changes them,
 //! an interrupted run ends with the next prompt or the CLI instead.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
-use super::hook_subagents::{Subagents, notifications};
+use super::hook_subagents::{Notification, Subagents, notification_shaped, notifications};
 use super::requests::Requests;
 pub use super::requests::answer;
 use super::subagents::{AGENT_TOOL, task_item_id};
 use super::text;
-use super::transcript::{self, Kind};
+use super::transcript::{self, Kind, NotificationOrigin};
 use super::turn::{tool_item_kind, tool_result_text};
 use crate::background::WakeNotice;
 pub use crate::cli::{SessionChange, Step};
@@ -59,6 +60,10 @@ const ANSWER_MARGIN: Duration = Duration::from_secs(10);
 /// How long Claude must look idle before a turn it does not report on is over. A turn that ends
 /// otherwise has its hook or its row by then.
 pub const SETTLE: Duration = Duration::from_millis(1500);
+/// How long a released prompt may wait for its transcript attribution.
+const PROMPT_EVIDENCE_WAIT: Duration = Duration::from_secs(1);
+/// Keep the hook queue bounded even if the CLI sends many tool results before the transcript.
+const MAX_DEFERRED_HOOKS: usize = 16;
 /// How much longer than Kiln holds an answer the CLI waits for it.
 const HOLD_MARGIN: Duration = Duration::from_secs(2);
 
@@ -98,6 +103,8 @@ pub enum Wanted {
     Nothing,
     /// The one the hooks name.
     File(PathBuf),
+    /// The prompt's evidence can refer to rows before the latest poll.
+    Prompt(PathBuf),
     /// That of the session the CLI was started with; no hook has named it.
     Launched,
 }
@@ -138,6 +145,74 @@ struct Turn {
     model: Option<String>,
 }
 
+struct PendingPrompt {
+    session_id: String,
+    prompt_id: Option<String>,
+    prompt: String,
+    notices: Vec<Notification>,
+    joins: bool,
+    submitted: DateTime<Utc>,
+    evidence_until: Instant,
+    sampled_before_submit: bool,
+    seen_working: bool,
+    hooks: Vec<Value>,
+    ambiguous_rows: usize,
+}
+
+impl PendingPrompt {
+    fn fresh(&self, row: &transcript::Row) -> bool {
+        row.written
+            .is_some_and(|written| written.timestamp_millis() >= self.submitted.timestamp_millis())
+    }
+
+    fn has_identity(&self, session: &str, evidence: &transcript::NotificationPrompt) -> bool {
+        self.prompt_id.as_deref() == Some(evidence.prompt_id.as_str())
+            && self.session_id == session
+            && self.prompt == evidence.text
+    }
+
+    fn fresh_evidence(
+        &self,
+        row: &transcript::Row,
+        evidence: &transcript::NotificationPrompt,
+        turn: Option<&Turn>,
+    ) -> bool {
+        match evidence.origin {
+            NotificationOrigin::Absorbed { tool_result_at } => {
+                // The attachment's timestamp is from enqueueing. Its UUID must be new
+                // since the pre-hook sample, and its tool result must be of this turn.
+                self.sampled_before_submit
+                    && self.joins
+                    && turn.is_some_and(|turn| {
+                        tool_result_at.timestamp_millis() >= turn.began.timestamp_millis()
+                    })
+            }
+            _ => self.fresh(row),
+        }
+    }
+
+    fn defers(&self, payload: &Value, name: &str) -> bool {
+        self.hooks.len() < MAX_DEFERRED_HOOKS
+            && payload["session_id"] == self.session_id
+            && match name {
+                "SubagentStart" | "SubagentStop" => true,
+                "PreToolUse" | "PostToolUse" | "PostToolUseFailure" => {
+                    payload["agent_id"].is_string()
+                        || payload["prompt_id"].as_str() == self.prompt_id.as_deref()
+                }
+                // A request needs to be shown now. A new submission or end of turn also
+                // needs to settle this input before it can be handled.
+                _ => false,
+            }
+    }
+}
+
+fn prompt_fingerprint(session: &str, id: &str, prompt: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (session, id, prompt).hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Follows one launch of the CLI through its hooks.
 pub struct HookReader {
     launched: DateTime<Utc>,
@@ -164,6 +239,11 @@ pub struct HookReader {
     /// Typed while a turn ran. Claude reads them at the turn's next tool result; what is left
     /// when it ends becomes a turn of its own, which no prompt hook announces.
     queued: Vec<String>,
+    pending: Option<PendingPrompt>,
+    /// A transcript tail can be read more than once, including immediately before a submission.
+    seen_prompt_rows: HashSet<String>,
+    /// An indistinguishable row for an unresolved submission could arrive during a later one.
+    unresolved_prompts: HashMap<u64, usize>,
     subagents: Subagents,
 }
 
@@ -195,6 +275,9 @@ impl HookReader {
             turn: None,
             last: None,
             queued: Vec::new(),
+            pending: None,
+            seen_prompt_rows: HashSet::new(),
+            unresolved_prompts: HashMap::new(),
             subagents: Subagents::default(),
         }
     }
@@ -206,10 +289,28 @@ impl HookReader {
 
     /// Where a row that matters now would be written.
     pub fn wanted(&self) -> Wanted {
-        match (&self.turn, &self.transcript) {
-            (Some(_), Some(path)) => Wanted::File(path.clone()),
+        match &self.transcript {
+            Some(path) if self.pending.is_some() => Wanted::Prompt(path.clone()),
+            Some(path) if self.turn.is_some() => Wanted::File(path.clone()),
             _ if !self.heard && !self.told => Wanted::Launched,
             _ => Wanted::Nothing,
+        }
+    }
+
+    /// The hook endpoint samples the transcript before a candidate and before later hooks
+    /// that might need to record its effects.
+    pub fn wants_prompt_evidence(&self, payload: &Value) -> bool {
+        self.pending.is_some()
+            || (payload["hook_event_name"] == "UserPromptSubmit"
+                && payload["prompt"].as_str().is_some_and(notification_shaped))
+    }
+
+    /// Claude can write the row once the hook returns. Even if the hook is dropped,
+    /// the pending input settles after its acknowledgement budget and evidence wait.
+    pub fn prompt_acknowledgement_due(&mut self, hold: Duration, sampled_before_submit: bool) {
+        if let Some(pending) = &mut self.pending {
+            pending.evidence_until = Instant::now() + hold + PROMPT_EVIDENCE_WAIT;
+            pending.sampled_before_submit |= sampled_before_submit;
         }
     }
 
@@ -248,12 +349,67 @@ impl HookReader {
         out
     }
 
+    /// Reads the transcript tail for attribution, including any parent rows.
+    pub fn prompt_evidence(&mut self, lines: &[u8]) -> Vec<Step> {
+        let mut out = Vec::new();
+        for row in transcript::rows(lines) {
+            self.attribute(&row, &mut out);
+        }
+        out
+    }
+
+    fn attribute(&mut self, row: &transcript::Row, out: &mut Vec<Step>) {
+        let (Some(evidence), Some(session)) = (&row.notification_prompt, &row.session_id) else {
+            return;
+        };
+        if !self.seen_prompt_rows.insert(row.uuid.clone()) {
+            return;
+        }
+        let fingerprint = prompt_fingerprint(session, &evidence.prompt_id, &evidence.text);
+        if let Some(pending) = &mut self.pending
+            && pending.has_identity(session, evidence)
+        {
+            if pending.fresh_evidence(row, evidence, self.turn.as_ref()) {
+                if self.unresolved_prompts.contains_key(&fingerprint) {
+                    // The row may belong to any of these submissions. Account for it
+                    // when settling this prompt, without acting on its attribution.
+                    pending.ambiguous_rows += 1;
+                } else {
+                    self.finish_prompt(Some(evidence.origin), out);
+                    self.subagents.report_roster(out);
+                }
+            }
+        } else {
+            // A row observed outside of an indistinguishable pending submission can
+            // account for an earlier fallback. It must not suppress a later report.
+            self.account_late_rows(fingerprint, 1);
+        }
+    }
+
+    fn account_late_rows(&mut self, fingerprint: u64, rows: usize) {
+        if let Entry::Occupied(mut count) = self.unresolved_prompts.entry(fingerprint) {
+            *count.get_mut() = count.get().saturating_sub(rows);
+            if *count.get() == 0 {
+                count.remove();
+            }
+        }
+    }
+
     /// Reads new lines of the transcript. A line may be given twice.
     pub fn transcript(&mut self, lines: &[u8]) -> Vec<Step> {
         let mut out = Vec::new();
         for row in transcript::rows(lines) {
+            self.attribute(&row, &mut out);
             match row.kind {
                 Kind::Stopped { .. } => {
+                    if self.pending.as_ref().is_some_and(|pending| {
+                        pending.prompt_id.is_some()
+                            && pending.prompt_id == row.prompt_id
+                            && row.session_id.as_deref() == Some(pending.session_id.as_str())
+                            && pending.fresh(&row)
+                    }) {
+                        self.finish_prompt(None, &mut out);
+                    }
                     let of_turn =
                         |turn: &Turn| turn.prompt_id.is_some() && turn.prompt_id == row.prompt_id;
                     if self.turn.as_ref().is_some_and(of_turn) {
@@ -320,6 +476,9 @@ impl HookReader {
             if let Some(turn) = &mut self.turn {
                 turn.seen_working |= working;
             }
+            if let Some(pending) = &mut self.pending {
+                pending.seen_working |= working;
+            }
         }
         (out, self.withdrawn())
     }
@@ -349,6 +508,13 @@ impl HookReader {
     /// Kiln looks in from time to time: something that should have come may not have.
     pub fn check(&mut self) -> Vec<Step> {
         let mut out = Vec::new();
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| Instant::now() >= pending.evidence_until)
+        {
+            self.finish_prompt(None, &mut out);
+        }
         if self.subagents.overdue(Instant::now()) {
             self.subagents.report_roster(&mut out);
         }
@@ -357,6 +523,7 @@ impl HookReader {
 
     /// The user stopped the turn.
     fn stopped(&mut self, out: &mut Vec<Step>) {
+        self.finish_prompt(None, out);
         self.subagents.turn_stopped(out);
         self.withdraw_requests(out);
         self.subagents.report_roster(out);
@@ -369,24 +536,41 @@ impl HookReader {
     fn withdrawn(&self) -> bool {
         let stopped = |turn: &Turn| turn.seen_working && !turn.used_tool;
         // The title also shows idle while a subagent's request waits, whatever the turn does.
-        !self.working && !self.requests.any_wait() && self.turn.as_ref().is_some_and(stopped)
+        !self.working
+            && !self.requests.any_wait()
+            && (self.turn.as_ref().is_some_and(stopped)
+                || self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| !pending.joins && pending.seen_working))
     }
 
     /// Reads one hook's payload. Payloads must come in the order the CLI sent them.
     pub fn read(&mut self, payload: &Value) -> Vec<Step> {
         let mut out = Vec::new();
-        self.heard = true;
         let name = payload["hook_event_name"].as_str().unwrap_or_default();
+        if let Some(pending) = &mut self.pending {
+            if pending.defers(payload, name) {
+                pending.hooks.push(payload.clone());
+                return out;
+            }
+            self.finish_prompt(None, &mut out);
+        }
+        self.read_hook(name, payload, &mut out);
+        out
+    }
+
+    fn read_hook(&mut self, name: &str, payload: &Value, out: &mut Vec<Step>) {
+        self.heard = true;
         if payload["agent_id"].is_string() {
-            self.read_subagent(name, payload, &mut out);
+            self.read_subagent(name, payload, out);
         } else {
-            self.read_own(name, payload, &mut out);
+            self.read_own(name, payload, out);
         }
         // Afterwards, as the hook may have been the first of a turn.
-        self.follow_requests(name, payload, &mut out);
-        self.withdraw_requests(&mut out);
-        self.subagents.report_roster(&mut out);
-        out
+        self.follow_requests(name, payload, out);
+        self.withdraw_requests(out);
+        self.subagents.report_roster(out);
     }
 
     /// A hook of a subagent: its own work, not the thread's turn. After `/clear` it may name
@@ -432,23 +616,33 @@ impl HookReader {
                     return;
                 };
                 let prompt_id = text(payload, "prompt_id");
-                let joins = |turn: &Turn| turn.prompt_id.is_some() && turn.prompt_id == prompt_id;
-                let joins = self.turn.as_ref().is_some_and(joins);
+                let session_id = self.session_id.clone();
+                let joins = self.turn.as_ref().is_some_and(|turn| {
+                    turn.native_thread_id == session_id
+                        && turn.prompt_id.is_some()
+                        && turn.prompt_id == prompt_id
+                });
                 if let Some(notices) = notifications(&prompt) {
-                    let mut told = |notice| self.subagents.notified(notice, out);
-                    let reports: Vec<_> = notices.iter().map(&mut told).collect();
-                    // Otherwise the running turn has read it already.
                     if !joins {
-                        let said: Vec<_> = notices.into_iter().map(|told| told.summary).collect();
-                        let wake = WakeNotice::from_reports(&reports);
-                        self.start(payload, said.join("\n"), Some(wake), out);
+                        self.end(TurnStatus::Interrupted, None, out);
+                        self.subagents.busy();
+                        out.push(Step::PrepareTurn);
                     }
-                } else if joins {
-                    self.queued.push(prompt);
+                    self.pending = Some(PendingPrompt {
+                        session_id,
+                        prompt_id,
+                        prompt,
+                        notices,
+                        joins,
+                        submitted: Utc::now(),
+                        evidence_until: Instant::now() + PROMPT_EVIDENCE_WAIT,
+                        sampled_before_submit: false,
+                        seen_working: self.working,
+                        hooks: Vec::new(),
+                        ambiguous_rows: 0,
+                    });
                 } else {
-                    // One taken back from the queue is typed again, or was dropped.
-                    self.queued.clear();
-                    self.start(payload, prompt, None, out);
+                    self.typed_prompt(session_id, prompt_id, prompt, joins, out);
                 }
             }
             "PreToolUse" => {
@@ -529,9 +723,84 @@ impl HookReader {
         }
     }
 
+    fn finish_prompt(&mut self, origin: Option<NotificationOrigin>, out: &mut Vec<Step>) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        if origin.is_none()
+            && let Some(id) = &pending.prompt_id
+        {
+            let fingerprint = prompt_fingerprint(&pending.session_id, id, &pending.prompt);
+            *self.unresolved_prompts.entry(fingerprint).or_default() += 1;
+            self.account_late_rows(fingerprint, pending.ambiguous_rows);
+        }
+        if matches!(
+            origin,
+            Some(NotificationOrigin::Claude | NotificationOrigin::Absorbed { .. })
+        ) {
+            let reports: Vec<_> = pending
+                .notices
+                .iter()
+                .map(|notice| self.subagents.notified(notice, out))
+                .collect();
+            // The running turn has read a mid-turn notification already.
+            if !pending.joins {
+                let said: Vec<_> = pending
+                    .notices
+                    .into_iter()
+                    .map(|notice| notice.summary)
+                    .collect();
+                let wake = WakeNotice::from_reports(&reports);
+                self.start_turn(
+                    pending.session_id,
+                    pending.prompt_id,
+                    said.join("\n"),
+                    Some(wake),
+                    out,
+                );
+            }
+        } else {
+            self.typed_prompt(
+                pending.session_id,
+                pending.prompt_id,
+                pending.prompt,
+                pending.joins,
+                out,
+            );
+        }
+        if !pending.joins
+            && let Some(turn) = &mut self.turn
+        {
+            turn.began = pending.submitted;
+            turn.seen_working |= pending.seen_working;
+        }
+        for hook in pending.hooks {
+            let name = hook["hook_event_name"].as_str().unwrap_or_default();
+            self.read_hook(name, &hook, out);
+        }
+    }
+
+    fn typed_prompt(
+        &mut self,
+        session_id: String,
+        prompt_id: Option<String>,
+        prompt: String,
+        joins: bool,
+        out: &mut Vec<Step>,
+    ) {
+        if joins {
+            self.queued.push(prompt);
+        } else {
+            // One taken back from the queue is typed again, or was dropped.
+            self.queued.clear();
+            self.start_turn(session_id, prompt_id, prompt, None, out);
+        }
+    }
+
     /// `/clear` and `/resume` are seen in [`SESSIONS`], or in the next hook if that comes first.
     fn follow_session(&mut self, payload: &Value, out: &mut Vec<Step>) {
         if let Some(id) = text(payload, "session_id").filter(|id| *id != self.session_id) {
+            self.finish_prompt(None, out);
             let left = std::mem::replace(&mut self.session_id, id.clone());
             self.gone_from.insert(left);
             out.push(Step::SessionChanged {
@@ -557,6 +826,7 @@ impl HookReader {
         } else {
             ItemStatus::Interrupted
         };
+        self.finish_prompt(None, &mut out);
         self.subagents.end_all(ended, &mut out);
         self.withdraw_requests(&mut out);
         self.subagents.report_roster(&mut out);
@@ -572,11 +842,28 @@ impl HookReader {
         wake: Option<WakeNotice>,
         out: &mut Vec<Step>,
     ) {
+        self.start_turn(
+            text(payload, "session_id").unwrap_or_default(),
+            text(payload, "prompt_id"),
+            prompt,
+            wake,
+            out,
+        );
+    }
+
+    fn start_turn(
+        &mut self,
+        native_thread_id: String,
+        prompt_id: Option<String>,
+        prompt: String,
+        wake: Option<WakeNotice>,
+        out: &mut Vec<Step>,
+    ) {
         self.end(TurnStatus::Interrupted, None, out);
         let turn = Turn {
             id: format!("provider-turn:claude-terminal:{}", uuid::Uuid::new_v4()),
-            native_thread_id: text(payload, "session_id").unwrap_or_default(),
-            prompt_id: text(payload, "prompt_id"),
+            native_thread_id,
+            prompt_id,
             replies: 0,
             compactions: 0,
             compacting: None,
