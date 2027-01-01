@@ -410,17 +410,8 @@ impl HookReader {
                     }) {
                         self.finish_prompt(None, &mut out);
                     }
-                    let of_turn = |turn: &Turn| {
-                        turn.prompt_id.is_some()
-                            && turn.prompt_id == row.prompt_id
-                            && row
-                                .session_id
-                                .as_ref()
-                                .is_none_or(|id| id == &turn.native_thread_id)
-                            && row.written.is_none_or(|written| {
-                                written.timestamp_millis() >= turn.began.timestamp_millis()
-                            })
-                    };
+                    let of_turn =
+                        |turn: &Turn| turn.prompt_id.is_some() && turn.prompt_id == row.prompt_id;
                     if self.turn.as_ref().is_some_and(of_turn) {
                         self.stopped(&mut out);
                     }
