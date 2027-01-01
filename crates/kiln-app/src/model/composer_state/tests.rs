@@ -1068,7 +1068,7 @@ fn skills_that_arrive_leave_the_highlight_on_its_row() {
 
 /// Antigravity names a plugin's skill by itself and shows the plugin in `displayName`.
 fn antigravity_state() -> AppState {
-    let plugins = |name: &str, plugin: &str, description: &str, enabled: bool| {
+    let plugin_skill = |name: &str, plugin: &str, description: &str, enabled: bool| {
         json!({"name": name, "displayName": format!("{plugin}:{name}"), "scope": "user",
             "description": description, "path": format!("/p/{plugin}/skills/{name}/SKILL.md"),
             "enabled": enabled})
@@ -1082,8 +1082,8 @@ fn antigravity_state() -> AppState {
             "models": [{"slug": "gemini-4", "name": "Gemini 4", "isCustom": false}],
             "slashCommands": [],
             "skills": [
-                plugins("audit", "team", "Check the dependencies.", true),
-                plugins("off", "team", "A switched-off skill.", false),
+                plugin_skill("audit", "team", "Check the dependencies.", true),
+                plugin_skill("off", "team", "A switched-off skill.", false),
                 {"name": "lint", "path": "/s/lint/SKILL.md", "scope": "user", "enabled": true},
             ],
         })]),

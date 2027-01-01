@@ -302,7 +302,7 @@ impl ProviderDriver for AntigravityDriver {
         };
         Ok(Arc::new(AntigravityInstance {
             id: config.instance_id,
-            homes: skill_homes(&adapter_config),
+            homes: SkillHomes::of(&adapter_config),
             quota: (
                 adapter_config.binary_path.clone(),
                 adapter_config.env.clone(),
@@ -316,26 +316,36 @@ impl ProviderDriver for AntigravityDriver {
     }
 }
 
-/// The user's home and the profile (`GEMINI_HOME`) skills are read from, as agy finds them.
-fn skill_homes(config: &AntigravityConfig) -> (PathBuf, PathBuf) {
-    let set = |name: &str| {
-        let own = config.env.iter().rev().find(|(key, _)| key == name);
-        own.map(|(_, value)| value.clone())
-            .or_else(|| std::env::var(name).ok())
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    let user = set("HOME").or_else(std::env::home_dir).unwrap_or_default();
-    let profile = config
-        .gemini_dir
-        .clone()
-        .or_else(|| set("GEMINI_HOME"))
-        .unwrap_or_else(|| user.join(".gemini"));
-    (user, profile)
+/// Where an instance's skills are read from.
+#[derive(Clone)]
+struct SkillHomes {
+    user: PathBuf,
+    /// `GEMINI_HOME`.
+    profile: PathBuf,
+}
+
+impl SkillHomes {
+    /// As agy finds them: the instance's environment, else the server's.
+    fn of(config: &AntigravityConfig) -> Self {
+        let set = |name: &str| {
+            let own = config.env.iter().rev().find(|(key, _)| key == name);
+            own.map(|(_, value)| value.clone())
+                .or_else(|| std::env::var(name).ok())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        let user = set("HOME").or_else(std::env::home_dir).unwrap_or_default();
+        let profile = config
+            .gemini_dir
+            .clone()
+            .or_else(|| set("GEMINI_HOME"))
+            .unwrap_or_else(|| user.join(".gemini"));
+        Self { user, profile }
+    }
 }
 
 pub struct AntigravityInstance {
-    homes: (PathBuf, PathBuf),
+    homes: SkillHomes,
     quota: (PathBuf, Vec<(String, String)>, Supervisor),
     id: String,
     adapter: Arc<AcpAdapter>,
@@ -403,12 +413,12 @@ impl ProviderInstance for AntigravityInstance {
 
 impl AntigravityInstance {
     async fn skills(&self, cwd: Option<PathBuf>) -> Result<Vec<ProviderSkill>> {
-        let (user_home, profile) = self.homes.clone();
+        let homes = self.homes.clone();
         let scan = tokio::task::spawn_blocking(move || {
             skills::discover(&skills::Folders {
                 cwd: cwd.as_deref(),
-                user_home: &user_home,
-                profile: &profile,
+                user_home: &homes.user,
+                profile: &homes.profile,
             })
         });
         scan.await

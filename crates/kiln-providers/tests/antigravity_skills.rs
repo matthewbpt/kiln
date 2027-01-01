@@ -117,7 +117,16 @@ fn the_first_root_keeps_a_name_and_the_list_is_in_locale_order() {
         "---\ndescription: d\n---\n",
     );
 
-    assert_eq!(m.names(), ["deploy", "SKILL", "Zeta"]);
+    for (folder, name) in ["e.f", "e-f", "e_f", "éa", "ez", "E"].iter().enumerate() {
+        named(&m.cwd.join(format!(".agents/skills/{folder}")), name);
+    }
+
+    assert_eq!(
+        m.names(),
+        [
+            "deploy", "E", "e_f", "e-f", "e.f", "éa", "ez", "SKILL", "Zeta"
+        ]
+    );
     assert_eq!(m.skills().unwrap()[0].path, first);
 }
 

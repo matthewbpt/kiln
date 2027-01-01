@@ -9,6 +9,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
 use yaml_rust2::scanner::{Marker, TScalarStyle};
 
@@ -106,20 +108,30 @@ pub fn discover(folders: &Folders<'_>) -> Result<Vec<ProviderSkill>> {
 }
 
 /// `localeCompare` as far as skill names go: punctuation, then digits, then letters whatever
-/// their case, lower case first between names that differ in nothing else.
-fn locale_key(name: &str) -> (Vec<(u8, char)>, Vec<bool>) {
-    let primary = name.chars().map(|c| {
-        let class = match c {
-            '_' => 0,
-            '-' => 1,
-            c if c.is_alphabetic() => 4,
-            c if c.is_numeric() => 3,
-            _ => 2,
-        };
-        (class, c.to_lowercase().next().unwrap_or(c))
+/// their case or accents; between names that differ in nothing else, unaccented and lower case
+/// first.
+fn locale_key(name: &str) -> (Vec<(u8, char)>, String, Vec<bool>) {
+    // ICU's order of the punctuation a name is likely to have.
+    const PUNCTUATION: &str = " _-,;:!?.";
+    let decomposed: String = name.nfd().collect();
+    let letters = decomposed.chars().filter(|c| !is_combining_mark(*c));
+    let primary = letters.map(|c| {
+        let c = c.to_lowercase().next().unwrap_or(c);
+        match PUNCTUATION.chars().position(|p| p == c) {
+            Some(rank) => (rank as u8, c),
+            None if c.is_alphabetic() => (u8::MAX, c),
+            None if c.is_numeric() => (u8::MAX - 1, c),
+            None => (u8::MAX - 2, c),
+        }
     });
+    let primary = primary.collect();
+    let marks = decomposed
+        .chars()
+        .filter(|c| is_combining_mark(*c))
+        .collect();
     (
-        primary.collect(),
+        primary,
+        marks,
         name.chars().map(char::is_uppercase).collect(),
     )
 }
@@ -498,6 +510,7 @@ fn plugin_preferences(path: &Path) -> Result<BTreeMap<String, Option<bool>>> {
     let Some(info) = stat(path)?.filter(Metadata::is_file) else {
         return Ok(BTreeMap::new());
     };
+    // Bounded like the other files, but T3 does not charge it to the scan.
     if info.len() > MAX_SKILL_BYTES {
         return Err(ScanError::Budget(path.to_owned()));
     }
