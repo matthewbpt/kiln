@@ -14,6 +14,7 @@ use super::text;
 pub struct Row {
     pub uuid: String,
     pub parent: Option<String>,
+    pub session_id: Option<String>,
     /// What the program that wrote it signs its rows with.
     pub entrypoint: Option<String>,
     pub written: Option<DateTime<Utc>>,
@@ -24,6 +25,17 @@ pub struct Row {
     /// Claude's id for the prompt of the turn, as its hooks carry it.
     pub prompt_id: Option<String>,
     pub kind: Kind,
+    /// Attribution evidence for a notification-shaped prompt.
+    pub notification_prompt: Option<NotificationPrompt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationPrompt {
+    pub prompt_id: String,
+    pub text: String,
+    pub automatic: bool,
+    /// When Claude absorbs a notification into a running turn it can write an attachment.
+    pub absorbed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +79,7 @@ pub fn rows(bytes: &[u8]) -> Vec<Row> {
         rows.push(Row {
             uuid,
             parent,
+            session_id: text(&value, "sessionId"),
             entrypoint: text(&value, "entrypoint"),
             written: value["timestamp"]
                 .as_str()
@@ -75,6 +88,7 @@ pub fn rows(bytes: &[u8]) -> Vec<Row> {
             message_id: text(&value["message"], "id"),
             model: text(&value["message"], "model"),
             prompt_id: text(&value, "promptId"),
+            notification_prompt: notification_prompt(&value, kind, &rows),
             kind,
         });
     }
@@ -131,4 +145,59 @@ fn user_kind(content: &Value, origin: Option<&str>) -> Kind {
         // tells itself is in tags too.
         typed: matches!(origin, None | Some("human")) && !text.starts_with('<'),
     }
+}
+
+fn notification_prompt(row: &Value, kind: Kind, prior: &[Row]) -> Option<NotificationPrompt> {
+    let (content, origin, prompt_id, absorbed) =
+        if matches!(kind, Kind::Prompt { .. }) && row["message"]["role"] == "user" {
+            (
+                &row["message"]["content"],
+                &row["origin"]["kind"],
+                text(row, "promptId")?,
+                false,
+            )
+        } else {
+            let attachment = &row["attachment"];
+            if row["type"] != "attachment"
+                || attachment["type"] != "queued_command"
+                || attachment["commandMode"] != "task-notification"
+                || attachment["origin"]["kind"] != "task-notification"
+            {
+                return None;
+            }
+            // The attachment has the queue entry's timestamp and no promptId. Its parent
+            // chain leads back to the prompt of the tool result that absorbed it.
+            let mut parent = row["parentUuid"].as_str()?;
+            let mut prompt_id = None;
+            for previous in prior.iter().rev() {
+                if previous.uuid == parent {
+                    if previous.prompt_id.is_some() {
+                        prompt_id = previous.prompt_id.clone();
+                        break;
+                    }
+                    parent = previous.parent.as_deref()?;
+                }
+            }
+            (
+                &attachment["prompt"],
+                &attachment["origin"]["kind"],
+                prompt_id?,
+                true,
+            )
+        };
+    let automatic = match origin.as_str() {
+        Some("task-notification") => true,
+        None | Some("human") => false,
+        _ => return None,
+    };
+    let content = content.as_str()?;
+    if !content.trim_start().starts_with("<task-notification>") {
+        return None;
+    }
+    Some(NotificationPrompt {
+        prompt_id,
+        text: content.to_owned(),
+        automatic,
+        absorbed,
+    })
 }

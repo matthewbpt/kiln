@@ -48,7 +48,7 @@ use super::launches::Launching;
 use super::notices;
 use super::reopen;
 use super::watch::{Watch, last_rows};
-use crate::effects;
+use crate::effects::{self, BaselineSnapshot};
 use crate::orchestrator::{EventMapper, Orchestrator};
 use crate::sessions::session_record;
 use crate::terminal::{AgentExit, AgentNews};
@@ -434,7 +434,7 @@ impl Launch {
         let asked = requests.next().map(|request| self.held.hold(request));
         let starts = steps
             .iter()
-            .any(|step| matches!(step, Step::StartTurn { .. }));
+            .any(|step| matches!(step, Step::PrepareTurn | Step::StartTurn { .. }));
         let (done, wait) = oneshot::channel();
         let _ = self.work.send(Work::Steps(Steps {
             steps,
@@ -505,15 +505,29 @@ async fn hook(State(hooks): State<Hooks>, headers: HeaderMap, body: Body) -> Res
         return StatusCode::BAD_REQUEST.into_response();
     };
     let waits = hooks.endpoint.waits;
-    // The turn's last rows may not have been looked at yet, and say which model it ran on. A
-    // subagent's hooks name the conversation's transcript too.
-    if payload["hook_event_name"] == "Stop"
+    // Read before later hooks need the prompt's attribution or the model of the last reply.
+    // Sampling before a candidate also marks any rows already present as older submissions.
+    let stops = payload["hook_event_name"] == "Stop";
+    let submits_prompt = payload["hook_event_name"] == "UserPromptSubmit";
+    let lines = if (stops || launch.reader().wants_prompt_evidence(&payload))
         && let Some(path) = payload["transcript_path"].as_str()
     {
-        let lines = last_rows(path.into()).await;
-        launch.observe(|reader| reader.transcript(&lines));
-    }
-    match launch.report(waits.start, |reader| reader.read(&payload)) {
+        last_rows(path.into()).await
+    } else {
+        Vec::new()
+    };
+    match launch.report(waits.start, |reader| {
+        let mut steps = if stops {
+            reader.transcript(&lines)
+        } else {
+            reader.prompt_evidence(&lines)
+        };
+        steps.extend(reader.read(&payload));
+        if submits_prompt {
+            reader.prompt_acknowledgement_due(waits.start);
+        }
+        steps
+    }) {
         Some(WaitFor::Start(recorded)) => {
             if tokio::time::timeout(waits.start, recorded).await.is_err() {
                 tracing::warn!("a Terminal thread's turn goes on before its start is recorded");
@@ -524,7 +538,7 @@ async fn hook(State(hooks): State<Hooks>, headers: HeaderMap, body: Body) -> Res
             let of_subagent = payload["agent_id"].is_string();
             let answer = held::wait(
                 orchestrator,
-                launch,
+                launch.clone(),
                 asked,
                 of_subagent,
                 waits.answer,
@@ -536,6 +550,9 @@ async fn hook(State(hooks): State<Hooks>, headers: HeaderMap, body: Body) -> Res
             }
         }
         None => {}
+    }
+    if submits_prompt {
+        launch.reader().prompt_acknowledgement_due(Duration::ZERO);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -704,6 +721,7 @@ pub(super) struct Recorder {
     instance: Arc<dyn ProviderInstance>,
     cwd: PathBuf,
     mapper: EventMapper,
+    baseline: Option<BaselineSnapshot>,
     /// The CLI is in a conversation of another thread.
     elsewhere: bool,
     /// The CLI was closed because its conversation is in use elsewhere.
@@ -730,6 +748,7 @@ impl Recorder {
             instance,
             cwd,
             mapper: EventMapper::new(thread.id.clone(), driver.into(), session_id),
+            baseline: None,
             elsewhere: false,
             closed: false,
             unanswered: Vec::new(),
@@ -794,12 +813,18 @@ impl Recorder {
 
     async fn carry_out(&mut self, step: Step, until: Instant) -> Result<(), String> {
         match step {
+            Step::PrepareTurn => {
+                self.baseline = Some(BaselineSnapshot::Missing);
+                self.baseline = Some(self.prepare_baseline(until).await?);
+                Ok(())
+            }
             Step::StartTurn {
                 provider_turn_id,
                 native_thread_id,
                 prompt,
                 wake,
             } => {
+                let baseline = self.baseline.take();
                 let by_user = wake.is_none();
                 let typed = self.typed(&prompt, None, wake).await;
                 if by_user && typed.is_err() {
@@ -808,7 +833,7 @@ impl Recorder {
                 let run = typed?;
                 self.mapper.register_turn(&provider_turn_id, run.id.clone());
                 let started = self
-                    .turn_started(&run, provider_turn_id, native_thread_id, until)
+                    .turn_started(&run, provider_turn_id, native_thread_id, until, baseline)
                     .await;
                 if let Err(error) = &started {
                     // Nothing would ever end a run that did not start.
@@ -1015,16 +1040,53 @@ impl Recorder {
         matches!(event, NewEvent::Thread(event) if event.thread_id == self.thread_id)
     }
 
+    async fn prepare_baseline(&self, until: Instant) -> Result<BaselineSnapshot, String> {
+        let capture = async {
+            self.previous_run_over().await?;
+            let projection = self.projection().await?;
+            let ordinal = projection
+                .runs
+                .iter()
+                .map(|run| run.ordinal)
+                .max()
+                .unwrap_or(0);
+            if effects::baseline_ready(&projection, ordinal) {
+                return Ok(BaselineSnapshot::Missing);
+            }
+            match kiln_git::checkpoint::snapshot_checkpoint(&self.cwd, "t3 checkpoint baseline")
+                .await
+            {
+                Ok(commit) => Ok(BaselineSnapshot::Captured(commit)),
+                Err(error) => {
+                    tracing::debug!(%error, "no baseline checkpoint");
+                    Ok(BaselineSnapshot::Missing)
+                }
+            }
+        };
+        match tokio::time::timeout_at(until, capture).await {
+            Ok(snapshot) => snapshot,
+            Err(_) => Ok(BaselineSnapshot::Missing),
+        }
+    }
+
     async fn turn_started(
         &mut self,
         run: &Run,
         provider_turn_id: String,
         native_thread_id: String,
         until: Instant,
+        baseline: Option<BaselineSnapshot>,
     ) -> Result<(), String> {
         // Once the CLI goes on, the folder is no longer as the turn found it.
         let left = until.saturating_duration_since(Instant::now());
-        effects::capture_baseline(&self.orchestrator, &self.projection().await?, run, left).await;
+        effects::capture_baseline(
+            &self.orchestrator,
+            &self.projection().await?,
+            run,
+            left,
+            baseline,
+        )
+        .await;
         let session = session_record(
             self.instance.as_ref(),
             &self.driver,

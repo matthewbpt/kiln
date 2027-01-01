@@ -111,30 +111,35 @@ impl Watch {
                     self.launch.observe(|reader| reader.settled());
                 }
                 _ = poll.tick() => {
-                    self.launch.observe(|reader| reader.check());
                     let lines;
                     (noted, lines) = read(noted, self.sessions.clone()).await;
                     if !lines.is_empty() {
                         self.launch.observe(|reader| reader.sessions(&lines));
                     }
-                    let path = match self.launch.wanted() {
+                    let file = match self.launch.wanted() {
                         Wanted::Nothing => None,
-                        Wanted::File(path) => Some(path),
+                        Wanted::File(path) => Some((path, false)),
+                        Wanted::Prompt(path) => Some((path, true)),
                         Wanted::Launched => {
                             if found.is_none() && Instant::now() >= look {
                                 found = self.find().await;
                                 look = Instant::now() + LOOK;
                             }
-                            found.clone()
+                            found.clone().map(|path| (path, false))
                         }
                     };
-                    if let Some(path) = path {
+                    if let Some((path, include_parent_rows)) = file {
+                        if include_parent_rows {
+                            let lines = last_rows(path.clone()).await;
+                            self.launch.observe(|reader| reader.prompt_evidence(&lines));
+                        }
                         let lines;
                         (tail, lines) = read(tail, path).await;
                         if !lines.is_empty() {
                             self.launch.observe(|reader| reader.transcript(&lines));
                         }
                     }
+                    self.launch.observe(|reader| reader.check());
                     if let Some(turn) = stopping.take() {
                         stopping = self.stop(turn);
                     }

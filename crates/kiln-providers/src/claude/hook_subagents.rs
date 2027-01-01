@@ -510,10 +510,7 @@ pub(super) struct Notification {
     result: Option<String>,
 }
 
-/// Reads the notifications a prompt consists of. `None`: someone typed it.
-///
-/// The transcript marks such a prompt too (`origin.kind`), but its row is only written once the
-/// hook is answered, when the run must already have begun.
+/// Extracts candidate notifications from a prompt. Only the transcript can attribute them.
 pub(super) fn notifications(prompt: &str) -> Option<Vec<Notification>> {
     const OPEN: &str = "<task-notification>";
     const CLOSE: &str = "</task-notification>";

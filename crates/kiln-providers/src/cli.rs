@@ -21,6 +21,9 @@ use crate::transport::LaunchSpec;
 /// Something the CLI did, to be carried out for the thread, in order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
+    /// Capture the next turn's baseline before acknowledging a Claude prompt whose author
+    /// will be known only after it is released.
+    PrepareTurn,
     /// The CLI begins a turn. Events that name `provider_turn_id` follow.
     StartTurn {
         provider_turn_id: String,
