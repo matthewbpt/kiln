@@ -19,6 +19,7 @@
 //! the live runtime mode. The literal table is [`permission_disposition`]'s tests.
 
 pub mod policy;
+pub mod skills;
 
 mod usage;
 
@@ -33,9 +34,9 @@ use crate::acp::{
     AcpAdapter, AcpAdapterConfig, AcpFlavor, ConfigWrite, ModeState, ModelRequest, ResumeMethod,
 };
 use crate::capabilities::*;
-use crate::error::Result;
+use crate::error::{ProviderError, Result};
 use crate::events::{UserInputOption, UserInputQuestion};
-use crate::models::{ProviderModel, ProviderProbe, UsageProbe};
+use crate::models::{ProviderModel, ProviderProbe, ProviderSkill, UsageProbe};
 use crate::process::Supervisor;
 use crate::provider::{
     EventStream, InstanceConfig, NativeThread, OpenSessionInput, ProviderAdapter, ProviderDriver,
@@ -301,6 +302,7 @@ impl ProviderDriver for AntigravityDriver {
         };
         Ok(Arc::new(AntigravityInstance {
             id: config.instance_id,
+            homes: SkillHomes::of(&adapter_config),
             quota: (
                 adapter_config.binary_path.clone(),
                 adapter_config.env.clone(),
@@ -314,7 +316,36 @@ impl ProviderDriver for AntigravityDriver {
     }
 }
 
+/// Where an instance's skills are read from.
+#[derive(Clone)]
+struct SkillHomes {
+    user: PathBuf,
+    /// `GEMINI_HOME`.
+    profile: PathBuf,
+}
+
+impl SkillHomes {
+    /// As agy finds them: the instance's environment, else the server's.
+    fn of(config: &AntigravityConfig) -> Self {
+        let set = |name: &str| {
+            let own = config.env.iter().rev().find(|(key, _)| key == name);
+            own.map(|(_, value)| value.clone())
+                .or_else(|| std::env::var(name).ok())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        let user = set("HOME").or_else(std::env::home_dir).unwrap_or_default();
+        let profile = config
+            .gemini_dir
+            .clone()
+            .or_else(|| set("GEMINI_HOME"))
+            .unwrap_or_else(|| user.join(".gemini"));
+        Self { user, profile }
+    }
+}
+
 pub struct AntigravityInstance {
+    homes: SkillHomes,
     quota: (PathBuf, Vec<(String, String)>, Supervisor),
     id: String,
     adapter: Arc<AcpAdapter>,
@@ -328,8 +359,22 @@ impl ProviderInstance for AntigravityInstance {
         ))
     }
 
+    /// ACP reports no skills. What every workspace has is read here; a folder's own only with
+    /// [`ProviderInstance::workspace_skills`], so that no folder is offered another's.
     async fn probe(&self, cwd: PathBuf) -> Result<ProviderProbe> {
-        crate::acp::probe_with_usage(self, cwd).await
+        let (probe, skills) =
+            tokio::join!(crate::acp::probe_with_usage(self, cwd), self.skills(None));
+        Ok(ProviderProbe {
+            skills: skills.unwrap_or_else(|error| {
+                tracing::warn!(instance = %self.id, %error, "reading skills failed");
+                Vec::new()
+            }),
+            ..probe?
+        })
+    }
+
+    async fn workspace_skills(&self, cwd: PathBuf) -> Result<Option<Vec<ProviderSkill>>> {
+        self.skills(Some(cwd)).await.map(Some)
     }
 
     fn id(&self) -> &str {
@@ -363,6 +408,22 @@ impl ProviderInstance for AntigravityInstance {
         let models = session.models();
         session.close().await;
         Ok(models)
+    }
+}
+
+impl AntigravityInstance {
+    async fn skills(&self, cwd: Option<PathBuf>) -> Result<Vec<ProviderSkill>> {
+        let homes = self.homes.clone();
+        let scan = tokio::task::spawn_blocking(move || {
+            skills::discover(&skills::Folders {
+                cwd: cwd.as_deref(),
+                user_home: &homes.user,
+                profile: &homes.profile,
+            })
+        });
+        scan.await
+            .map_err(|error| ProviderError::Protocol(error.to_string()))?
+            .map_err(|error| ProviderError::Protocol(error.to_string()))
     }
 }
 

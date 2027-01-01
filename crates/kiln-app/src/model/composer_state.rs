@@ -329,6 +329,7 @@ impl AppState {
         );
         items.extend(skills.iter().map(|s| MenuItem::Skill {
             name: s.name.clone(),
+            display_name: s.display_name.clone(),
             description: s.description.clone(),
             scope: s.scope.clone(),
         }));
@@ -355,12 +356,15 @@ impl AppState {
         }
     }
 
-    /// Asks for the skills Codex offers in the composer's folder: plugins and projects add their
-    /// own. The server answers from memory when it read them a moment ago.
+    /// Asks for the skills Codex or Antigravity offers in the composer's folder: plugins and
+    /// projects add their own. The server answers from memory when it read them a moment ago.
     fn ask_for_workspace_skills(&self) -> Option<Command> {
         let instance_id = self.composer_model()?.instance_id;
         let driver = &self.composer_catalog().instance(&instance_id)?.driver;
-        if ProviderKind::from_instance(driver) != ProviderKind::Codex {
+        if !matches!(
+            ProviderKind::from_instance(driver),
+            ProviderKind::Codex | ProviderKind::Antigravity
+        ) {
             return None;
         }
         let (environment_id, cwd) = self.mention_root()?;

@@ -9,6 +9,7 @@ fn trigger(text: &str) -> Option<Trigger> {
 fn skill(name: &str, description: &str) -> MenuItem {
     MenuItem::Skill {
         name: name.into(),
+        display_name: None,
         description: Some(description.into()),
         scope: None,
     }
@@ -313,6 +314,7 @@ fn skills_match_on_name_description_and_scope() {
         skill("pdf", "Read and make documents"),
         MenuItem::Skill {
             name: "deploy".into(),
+            display_name: None,
             description: None,
             scope: Some("project".into()),
         },

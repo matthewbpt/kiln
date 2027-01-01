@@ -50,14 +50,17 @@ in `model/composer_menu/tests.rs`.
   argumentHint}]`, built-ins and skills together; the same handshake that lists models) plus `SKILL.md` folders in
   `~/.claude/skills` and `<cwd>/.claude/skills`; Codex: the app-server's `skills/list` (providers.md §3), which includes
   enabled plugins' skills (`plugin:skill`). One that fails or does not answer in 20 s leaves the list empty, not the models.
+  Antigravity: read from disk (providers.md §4, *Skills*); a plugin's skill keeps its own `name` and has
+  `displayName: "plugin:skill"`. Its `.skills` holds only what every folder has (the user's and the profile's).
 - **A folder's own skills.** `.skills` is what the server's own folder offers. `server.refreshProviders {instanceId, cwd}`
   reads another folder's, which then stand in `workspaceSnapshots` (`{cwd, checkedAt, slashCommands, skills}`, 16 folders
   per instance, read again after 5 minutes or with `fresh`), and `resolveProviderSkillsForCwd` prefers them there. Our
-  server does this for Codex only; for the others the call refreshes every provider. Our composer asks when a `/` or `$`
-  popup opens on a Codex thread.
+  server does this for Codex and Antigravity; for the others the call refreshes every provider. Our composer asks when a
+  `/` or `$` popup opens on a thread of either.
   `ServerProvider` frames validate against T3's generated schema (`providers_config.rs`).
 - **The popup.** T3's order: built-ins, provider commands, skills (as `/skill:name`), ranked by `scoreQueryMatch`
-  (exact < prefix < word-boundary < substring < fuzzy; names before descriptions). A provider command with a visible
+  (exact < prefix < word-boundary < substring < fuzzy; names, then `displayName`, before descriptions). A skill with a
+  `displayName` shows it (`/skill:plugin:skill`) and is still written by its `name`. A provider command with a visible
   skill's name shows once, as the skill; T3's own `/model` replaces the provider's. (T3's `/clear` also replaces the provider's; ours does not exist yet, so the provider's `/clear` stays.)
 - **Picking.** A command writes `/name `. A skill writes `$name ` (T3 inserts that and rewrites it for the provider);
   for Claude at the start of the message we write `/name ` directly, which Claude expands. `/model` removes its text and

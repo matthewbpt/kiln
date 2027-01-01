@@ -555,6 +555,7 @@ pub enum MenuItem {
     /// A skill the provider reported.
     Skill {
         name: String,
+        display_name: Option<String>,
         description: Option<String>,
         scope: Option<String>,
     },
@@ -589,7 +590,9 @@ impl MenuItem {
             Self::Path { path, .. } => basename(path).to_owned(),
             Self::BuiltIn { command, .. } => format!("/{}", command.name()),
             Self::Command { name, .. } => format!("/{name}"),
-            Self::Skill { name, .. } => format!("/skill:{name}"),
+            Self::Skill {
+                name, display_name, ..
+            } => format!("/skill:{}", display_name.as_ref().unwrap_or(name)),
             Self::Model { name, .. } => name.clone(),
         }
     }
@@ -660,6 +663,7 @@ pub fn search_slash(items: &[MenuItem], query: &str) -> Vec<MenuItem> {
             let (score, tie) = match item {
                 MenuItem::Skill {
                     name,
+                    display_name,
                     description,
                     scope,
                 } => {
@@ -669,6 +673,7 @@ pub fn search_slash(items: &[MenuItem], query: &str) -> Vec<MenuItem> {
                         let skill_query = query.strip_prefix("skill:").unwrap_or(&query);
                         let score = skill_score(
                             name,
+                            display_name.as_deref(),
                             description.as_deref(),
                             scope.as_deref(),
                             skill_query,
@@ -725,6 +730,7 @@ fn best<const N: usize>(scores: [Option<i64>; N]) -> Option<i64> {
 /// `scoreProviderSkill`.
 fn skill_score(
     name: &str,
+    display_name: Option<&str>,
     description: Option<&str>,
     scope: Option<&str>,
     query: &str,
@@ -739,6 +745,14 @@ fn skill_score(
         includes: Some(6),
         fuzzy: Some(100),
         markers: &["-", "_", "/"],
+    };
+    let label_bases = Bases {
+        exact: 1,
+        prefix: Some(3),
+        boundary: Some(5),
+        includes: Some(7),
+        fuzzy: Some(110),
+        markers: &[" ", "-", "_", "/"],
     };
     let description_bases = Bases {
         exact: 30,
@@ -758,6 +772,11 @@ fn skill_score(
     };
     best([
         score_match(&name.to_lowercase(), query, &name_bases),
+        score_match(
+            &display_name.unwrap_or(name).to_lowercase(),
+            query,
+            &label_bases,
+        ),
         description.and_then(|d| score_match(&d.to_lowercase(), query, &description_bases)),
         scope.and_then(|s| score_match(&s.to_lowercase(), query, &scope_bases)),
     ])
@@ -769,21 +788,39 @@ pub fn search_skills(items: &[MenuItem], query: &str) -> Vec<MenuItem> {
         .trim()
         .trim_start_matches(is_currency_symbol)
         .to_lowercase();
-    let mut ranked: Vec<(i64, &MenuItem)> = items
+    // Equal matches go by what they show, then by name (`searchProviderSkills`).
+    let mut ranked: Vec<(i64, (String, &str), &MenuItem)> = items
         .iter()
         .filter_map(|item| match item {
             MenuItem::Skill {
                 name,
+                display_name,
                 description,
                 scope,
-            } => skill_score(name, description.as_deref(), scope.as_deref(), &query)
-                .or(query.is_empty().then_some(0))
-                .map(|score| (score, item)),
+            } => {
+                let label = display_name.as_deref();
+                let score = skill_score(
+                    name,
+                    label,
+                    description.as_deref(),
+                    scope.as_deref(),
+                    &query,
+                )?;
+                let tie = if query.is_empty() {
+                    Default::default()
+                } else {
+                    (label.unwrap_or(name).to_lowercase(), name.as_str())
+                };
+                Some((score, tie, item))
+            }
             _ => None,
         })
         .collect();
-    ranked.sort_by_key(|(score, _)| *score);
-    ranked.into_iter().map(|(_, item)| item.clone()).collect()
+    ranked.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    ranked
+        .into_iter()
+        .map(|(_, _, item)| item.clone())
+        .collect()
 }
 
 #[cfg(test)]
