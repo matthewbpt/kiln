@@ -514,17 +514,19 @@ async fn hook(State(hooks): State<Hooks>, headers: HeaderMap, body: Body) -> Res
     {
         last_rows(path.into()).await
     } else {
-        Vec::new()
+        None
     };
+    let sampled = lines.is_some();
+    let lines = lines.as_deref().unwrap_or_default();
     match launch.report(waits.start, |reader| {
         let mut steps = if stops {
-            reader.transcript(&lines)
+            reader.transcript(lines)
         } else {
-            reader.prompt_evidence(&lines)
+            reader.prompt_evidence(lines)
         };
         steps.extend(reader.read(&payload));
         if submits_prompt {
-            reader.prompt_acknowledgement_due(waits.start);
+            reader.prompt_acknowledgement_due(waits.start, sampled);
         }
         steps
     }) {
@@ -552,7 +554,9 @@ async fn hook(State(hooks): State<Hooks>, headers: HeaderMap, body: Body) -> Res
         None => {}
     }
     if submits_prompt {
-        launch.reader().prompt_acknowledgement_due(Duration::ZERO);
+        launch
+            .reader()
+            .prompt_acknowledgement_due(Duration::ZERO, false);
     }
     StatusCode::NO_CONTENT.into_response()
 }

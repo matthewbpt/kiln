@@ -7,7 +7,7 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::text;
+use super::{hook_subagents::notification_shaped, text};
 
 /// A row of the thread's own conversation; a subagent's are left out.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,9 +33,17 @@ pub struct Row {
 pub struct NotificationPrompt {
     pub prompt_id: String,
     pub text: String,
-    pub automatic: bool,
-    /// When Claude absorbs a notification into a running turn it can write an attachment.
-    pub absorbed: bool,
+    pub origin: NotificationOrigin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationOrigin {
+    Human,
+    Claude,
+    /// Claude attached the notification to a tool result in the running turn.
+    Absorbed {
+        tool_result_at: DateTime<Utc>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,13 +156,16 @@ fn user_kind(content: &Value, origin: Option<&str>) -> Kind {
 }
 
 fn notification_prompt(row: &Value, kind: Kind, prior: &[Row]) -> Option<NotificationPrompt> {
-    let (content, origin, prompt_id, absorbed) =
+    let (content, prompt_id, origin) =
         if matches!(kind, Kind::Prompt { .. }) && row["message"]["role"] == "user" {
             (
                 &row["message"]["content"],
-                &row["origin"]["kind"],
                 text(row, "promptId")?,
-                false,
+                match row["origin"]["kind"].as_str() {
+                    Some("task-notification") => NotificationOrigin::Claude,
+                    None | Some("human") => NotificationOrigin::Human,
+                    _ => return None,
+                },
             )
         } else {
             let attachment = &row["attachment"];
@@ -168,36 +179,37 @@ fn notification_prompt(row: &Value, kind: Kind, prior: &[Row]) -> Option<Notific
             // The attachment has the queue entry's timestamp and no promptId. Its parent
             // chain leads back to the prompt of the tool result that absorbed it.
             let mut parent = row["parentUuid"].as_str()?;
-            let mut prompt_id = None;
+            let mut tool_result = None;
             for previous in prior.iter().rev() {
                 if previous.uuid == parent {
                     if previous.prompt_id.is_some() {
-                        prompt_id = previous.prompt_id.clone();
+                        if previous.session_id.as_deref() != row["sessionId"].as_str()
+                            || !matches!(previous.kind, Kind::Context | Kind::RefusedTool)
+                        {
+                            return None;
+                        }
+                        tool_result = Some(previous);
                         break;
                     }
                     parent = previous.parent.as_deref()?;
                 }
             }
+            let tool_result = tool_result?;
             (
                 &attachment["prompt"],
-                &attachment["origin"]["kind"],
-                prompt_id?,
-                true,
+                tool_result.prompt_id.clone()?,
+                NotificationOrigin::Absorbed {
+                    tool_result_at: tool_result.written?,
+                },
             )
         };
-    let automatic = match origin.as_str() {
-        Some("task-notification") => true,
-        None | Some("human") => false,
-        _ => return None,
-    };
     let content = content.as_str()?;
-    if !content.trim_start().starts_with("<task-notification>") {
+    if !notification_shaped(content) {
         return None;
     }
     Some(NotificationPrompt {
         prompt_id,
         text: content.to_owned(),
-        automatic,
-        absorbed,
+        origin,
     })
 }

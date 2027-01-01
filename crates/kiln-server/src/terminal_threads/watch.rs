@@ -113,7 +113,7 @@ impl Watch {
                 _ = poll.tick() => {
                     let lines;
                     (noted, lines) = read(noted, self.sessions.clone()).await;
-                    if !lines.is_empty() {
+                    if let Some(lines) = lines.filter(|lines| !lines.is_empty()) {
                         self.launch.observe(|reader| reader.sessions(&lines));
                     }
                     let file = match self.launch.wanted() {
@@ -129,13 +129,14 @@ impl Watch {
                         }
                     };
                     if let Some((path, include_parent_rows)) = file {
-                        if include_parent_rows {
-                            let lines = last_rows(path.clone()).await;
+                        if include_parent_rows
+                            && let Some(lines) = last_rows(path.clone()).await
+                        {
                             self.launch.observe(|reader| reader.prompt_evidence(&lines));
                         }
                         let lines;
                         (tail, lines) = read(tail, path).await;
-                        if !lines.is_empty() {
+                        if let Some(lines) = lines.filter(|lines| !lines.is_empty()) {
                             self.launch.observe(|reader| reader.transcript(&lines));
                         }
                     }
@@ -194,20 +195,22 @@ struct Tail {
 }
 
 /// The end of a transcript, for one who cannot wait for the next look.
-pub(super) async fn last_rows(path: PathBuf) -> Vec<u8> {
+pub(super) async fn last_rows(path: PathBuf) -> Option<Vec<u8>> {
     read(Tail::default(), path).await.1
 }
 
 /// The whole lines added to `path`. One that cannot be read has none.
-async fn read(mut tail: Tail, path: PathBuf) -> (Tail, Vec<u8>) {
+async fn read(mut tail: Tail, path: PathBuf) -> (Tail, Option<Vec<u8>>) {
     if tail.path != path {
         tail = Tail { path, offset: 0 };
     }
     tokio::task::spawn_blocking(move || {
-        let lines = tail.read().unwrap_or_else(|error| {
-            tracing::debug!(%error, "could not read a Claude transcript");
-            Vec::new()
-        });
+        let lines = tail
+            .read()
+            .map_err(|error| {
+                tracing::debug!(%error, "could not read a Claude transcript");
+            })
+            .ok();
         (tail, lines)
     })
     .await

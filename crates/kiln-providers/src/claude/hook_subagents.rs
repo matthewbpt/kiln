@@ -510,16 +510,21 @@ pub(super) struct Notification {
     result: Option<String>,
 }
 
+const NOTIFICATION_OPEN: &str = "<task-notification>";
+
+pub(super) fn notification_shaped(prompt: &str) -> bool {
+    prompt.trim_start().starts_with(NOTIFICATION_OPEN)
+}
+
 /// Extracts candidate notifications from a prompt. Only the transcript can attribute them.
 pub(super) fn notifications(prompt: &str) -> Option<Vec<Notification>> {
-    const OPEN: &str = "<task-notification>";
     const CLOSE: &str = "</task-notification>";
     let mut rest = prompt.trim();
     let mut found = Vec::new();
     while !rest.is_empty() {
-        let inside = rest.strip_prefix(OPEN)?;
+        let inside = rest.strip_prefix(NOTIFICATION_OPEN)?;
         // A subagent's result may hold the closing tag: the last one before another begins.
-        let end = match inside.find(&format!("{CLOSE}\n{OPEN}")) {
+        let end = match inside.find(&format!("{CLOSE}\n{NOTIFICATION_OPEN}")) {
             Some(end) => end,
             None => inside.rfind(CLOSE)?,
         };

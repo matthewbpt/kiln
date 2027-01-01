@@ -2321,6 +2321,56 @@ async fn stale_unrelated_and_late_transcript_rows_cannot_claim_a_prompt() {
 }
 
 #[tokio::test]
+async fn early_escape_ends_a_pending_prompt_even_without_a_transcript() {
+    let mut scene = Scene::start().await;
+    let hooks = recorded("subagent-stopped");
+    let report = &hooks[at(&hooks, "UserPromptSubmit", None, 2)];
+    scene.play(&scene.here(std::slice::from_ref(report))).await;
+    scene.title("◐ Working").await;
+    scene.title("✳ Idle").await;
+    let thread = scene.after(1).await;
+    assert_eq!(
+        messages(&thread),
+        [("user", report["prompt"].as_str().unwrap(), 1)]
+    );
+    assert_eq!(statuses(&thread), ["interrupted"]);
+}
+
+#[tokio::test]
+async fn a_late_row_seen_between_submissions_does_not_hide_the_next_report() {
+    let mut scene = Scene::start().await;
+    let hooks = scene.here(&recorded("subagent-stopped"));
+    let first = at(&hooks, "Stop", None, 0);
+    let at_report = at(&hooks, "UserPromptSubmit", None, 2);
+    let report = &hooks[at_report];
+    let end = &hooks[at(&hooks, "Stop", None, 2)];
+    scene.play(&hooks[..=first]).await;
+    scene.after(1).await;
+    scene.play(std::slice::from_ref(report)).await;
+    let mut still_running = end.clone();
+    still_running["background_tasks"] = hooks[first]["background_tasks"].clone();
+    scene.play(&[still_running]).await;
+    let thread = scene.after(2).await;
+    assert_eq!(thread["messages"][2]["createdBy"], "user");
+    assert_eq!(subagents(&thread), [("Long (general-purpose)", "running")]);
+
+    scene.write_rows(&[prompt_row(report, Some("task-notification"))]);
+    scene.play(std::slice::from_ref(report)).await;
+    scene.write_rows(&[prompt_row(report, Some("task-notification"))]);
+    scene.play(std::slice::from_ref(end)).await;
+    let thread = scene.after(3).await;
+    assert_eq!(thread["messages"][4]["createdBy"], "agent");
+    assert_eq!(
+        thread["messages"][4]["notification"]["outcome"],
+        "cancelled"
+    );
+    assert_eq!(
+        subagents(&thread),
+        [("Long (general-purpose)", "cancelled")]
+    );
+}
+
+#[tokio::test]
 async fn a_report_the_running_turn_reads_is_no_message() {
     let mut scene = Scene::start().await;
     let hooks = scene.here(&recorded("subagent-reports-mid-turn"));
@@ -2328,7 +2378,8 @@ async fn a_report_the_running_turn_reads_is_no_message() {
     // Leave the subagent running so only the absorbed notification can settle it.
     let first_stop = at(&hooks, "SubagentStop", None, 0);
     scene.play(&hooks[..first_stop]).await;
-    scene.play(&hooks[first_stop + 1..=report]).await;
+    // Claude has already started another tool by the time the row reaches the transcript.
+    scene.play(&hooks[first_stop + 1..=report + 1]).await;
     // Claude 2.1.358 can persist an absorbed notification via a queued-command
     // attachment. Replay that captured shape with the subagent report from these hooks.
     let mut transcript = rows("task-notification-mid-turn");
@@ -2338,7 +2389,7 @@ async fn a_report_the_running_turn_reads_is_no_message() {
     transcript[0]["promptId"] = hooks[report]["prompt_id"].clone();
     transcript[2]["attachment"]["prompt"] = hooks[report]["prompt"].clone();
     scene.write_rows(&transcript);
-    scene.play(&hooks[report + 1..]).await;
+    scene.play(&hooks[report + 2..]).await;
     let thread = scene.after(1).await;
     let said = messages(&thread);
     assert_eq!(said.len(), 2);
