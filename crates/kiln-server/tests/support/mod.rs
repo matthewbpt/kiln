@@ -245,10 +245,17 @@ impl Harness {
         fake: &fake_provider::FakeProvider,
         kinds: &[&'static str],
     ) -> Self {
+        let drivers = kinds.iter().map(|kind| fake.driver_spec(kind)).collect();
+        Self::start_drivers(home, drivers).await
+    }
+
+    /// A server on `home` whose providers are `drivers`, configured by the settings.
+    pub async fn start_drivers(
+        home: tempfile::TempDir,
+        drivers: Vec<kiln_server::providers::DriverSpec>,
+    ) -> Self {
         let mut options = options(home.path());
-        options.providers = kiln_server::providers::ProviderSetup::Drivers(
-            kinds.iter().map(|kind| fake.driver_spec(kind)).collect(),
-        );
+        options.providers = kiln_server::providers::ProviderSetup::Drivers(drivers);
         let app = App::open(options).unwrap();
         let registry = app.default_registry();
         let server = app.serve(registry).await.unwrap();

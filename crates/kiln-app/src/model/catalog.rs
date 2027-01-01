@@ -132,7 +132,10 @@ pub struct SlashCommandEntry {
 /// `ServerProviderSkill`, as the composer needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillEntry {
+    /// What a prompt writes.
     pub name: String,
+    /// What the picker shows instead of the name: a plugin's skill carries its plugin.
+    pub display_name: Option<String>,
     pub description: Option<String>,
     pub scope: Option<String>,
 }
@@ -260,6 +263,10 @@ fn skills(v: &Value) -> Vec<SkillEntry> {
                     .or_else(|| str_of(s, "description"))
                     .map(str::to_owned),
                 scope: str_of(s, "scope").map(str::to_owned),
+                display_name: str_of(s, "displayName")
+                    .map(str::trim)
+                    .filter(|label| !label.is_empty())
+                    .map(str::to_owned),
                 name,
             })
         })

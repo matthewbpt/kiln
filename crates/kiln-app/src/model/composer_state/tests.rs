@@ -1065,3 +1065,67 @@ fn skills_that_arrive_leave_the_highlight_on_its_row() {
         "/skill:mattpocock-skills:to-spec"
     );
 }
+
+/// Antigravity names a plugin's skill by itself and shows the plugin in `displayName`.
+fn antigravity_state() -> AppState {
+    let plugins = |name: &str, plugin: &str, description: &str, enabled: bool| {
+        json!({"name": name, "displayName": format!("{plugin}:{name}"), "scope": "user",
+            "description": description, "path": format!("/p/{plugin}/skills/{name}/SKILL.md"),
+            "enabled": enabled})
+    };
+    let mut s = state();
+    report(
+        &mut s,
+        Catalog::from_wire(&[json!({
+            "instanceId": "antigravity", "driver": "antigravity", "displayName": "Antigravity",
+            "enabled": true, "installed": true, "status": "ready",
+            "models": [{"slug": "gemini-4", "name": "Gemini 4", "isCustom": false}],
+            "slashCommands": [],
+            "skills": [
+                plugins("audit", "team", "Check the dependencies.", true),
+                plugins("off", "team", "A switched-off skill.", false),
+                {"name": "lint", "path": "/s/lint/SKILL.md", "scope": "user", "enabled": true},
+            ],
+        })]),
+    );
+    s.set_composer_model(ModelSelection::new(ProviderKind::Antigravity, "gemini-4"));
+    s
+}
+
+#[test]
+fn a_plugins_skill_shows_its_plugin_and_is_written_by_its_own_name() {
+    let mut s = antigravity_state();
+    typed(&mut s, "$");
+    assert_eq!(labels(&s), ["/skill:team:audit", "/skill:lint"]);
+    for query in ["$audit", "$team", "$depend"] {
+        typed(&mut s, query);
+        assert_eq!(labels(&s), ["/skill:team:audit"], "{query}");
+    }
+    typed(&mut s, "/team");
+    assert_eq!(labels(&s), ["/skill:team:audit"]);
+
+    let text = "run $tea please";
+    s.set_draft(text);
+    s.composer_text_changed(text, "run $tea".len());
+    assert_eq!(
+        s.accept_menu_item(None, text),
+        Some(MenuAccept::Replace {
+            range: 4..9,
+            text: "$audit ".into(),
+            mention: None
+        })
+    );
+}
+
+#[test]
+fn opening_antigravitys_skills_asks_for_those_of_the_threads_folder() {
+    let mut s = antigravity_state();
+    assert_eq!(
+        typed(&mut s, "$"),
+        [Command::RefreshWorkspaceSkills {
+            environment_id: EnvironmentId::new("local"),
+            instance_id: "antigravity".into(),
+            cwd: "/wt/t1".into(),
+        }]
+    );
+}

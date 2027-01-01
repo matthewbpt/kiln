@@ -983,6 +983,24 @@ Agent to client:
 
 ---
 
+### 4.4 Skills (`AntigravitySkills.ts`)
+
+ACP reports no skills; T3 reads them from disk for a folder (`snapshotForCwd`), and so do we
+(`antigravity/skills.rs`). The first definition of a name wins, in this order; the list is then in
+`localeCompare` order.
+
+1. Native roots: `~/.gemini/config/skills`, `<cwd>/.gemini/skills`, `~/.gemini/antigravity-cli/skills`,
+   `<cwd>/.agents/skills`, `<cwd>/.agent/skills`. `~/.agents/skills` is not one.
+2. `skills.json`: `<cwd>/.agents`, `<cwd>/.agent` (paths relative to `<cwd>`), then `<GEMINI_HOME>/config`,
+   `~/.gemini/config`. `inherits` (10 deep) and `entries` with `include_only` / `exclude` of exact names; `~` is not
+   expanded.
+3. Plugins in `<GEMINI_HOME>/config/plugins`, unless `config.json` disables them: `skills/` plus the manifest's `skills`.
+   `displayName` is `plugin:skill`.
+
+`~` is `HOME` from the instance's environment, else the server's. Limits: 1 MB a file, 8 MB and 10,000 entries a scan;
+past them, or on an unreadable path, the scan fails and offers nothing new. T3 runs agy in a private `GEMINI_HOME`
+into which it links the user's skills; we run agy in its default one, and link nothing into one set in settings.
+
 ## 4b. Vibe driver (ACP): Kiln's flavour
 
 Mistral Vibe is not a T3 provider: T3 has no Vibe driver, so this section documents our own
