@@ -27,6 +27,7 @@ pub struct Row {
     pub kind: Kind,
     /// Attribution evidence for a notification-shaped prompt.
     pub notification_prompt: Option<NotificationPrompt>,
+    tool_result: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +98,8 @@ pub fn rows(bytes: &[u8]) -> Vec<Row> {
             model: text(&value["message"], "model"),
             prompt_id: text(&value, "promptId"),
             notification_prompt: notification_prompt(&value, kind, &rows),
+            tool_result: value["type"] == "user"
+                && value["message"]["content"][0]["type"] == "tool_result",
             kind,
         });
     }
@@ -184,7 +187,7 @@ fn notification_prompt(row: &Value, kind: Kind, prior: &[Row]) -> Option<Notific
                 if previous.uuid == parent {
                     if previous.prompt_id.is_some() {
                         if previous.session_id.as_deref() != row["sessionId"].as_str()
-                            || !matches!(previous.kind, Kind::Context | Kind::RefusedTool)
+                            || !previous.tool_result
                         {
                             return None;
                         }

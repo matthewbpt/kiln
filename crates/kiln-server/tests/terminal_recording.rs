@@ -162,15 +162,18 @@ impl Scene {
 
     /// Has Claude add rows to the transcript, as of now.
     fn write_rows(&self, rows: &[Value]) {
-        use std::io::Write as _;
-        let mut lines = String::new();
-        for row in rows {
-            let mut row = row.clone();
+        let mut rows = rows.to_vec();
+        for row in &mut rows {
             if row["timestamp"].is_string() {
                 row["timestamp"] = json!(chrono::Utc::now());
             }
-            lines += &format!("{row}\n");
         }
+        self.append_rows(&rows);
+    }
+
+    fn append_rows(&self, rows: &[Value]) {
+        use std::io::Write as _;
+        let lines: String = rows.iter().map(|row| format!("{row}\n")).collect();
         let mut file = std::fs::File::options()
             .create(true)
             .append(true)
@@ -2307,9 +2310,13 @@ async fn stale_unrelated_and_late_transcript_rows_cannot_claim_a_prompt() {
     scene.play(&scene.here(std::slice::from_ref(end))).await;
     scene.after(1).await;
 
-    // The expired submission could have written a matching row after a second submission.
+    // Two rows arrived during the second submission. Kiln cannot tell which was
+    // delayed from the first, so neither the human nor the automatic row can settle it.
     scene.play(&scene.here(std::slice::from_ref(report))).await;
-    scene.write_rows(&[prompt_row(report, Some("task-notification"))]);
+    scene.write_rows(&[
+        prompt_row(report, Some("human")),
+        prompt_row(report, Some("task-notification")),
+    ]);
     scene.play(&scene.here(std::slice::from_ref(end))).await;
     let thread = scene.after(2).await;
     let said = messages(&thread);
@@ -2318,6 +2325,17 @@ async fn stale_unrelated_and_late_transcript_rows_cannot_claim_a_prompt() {
     assert_eq!(said[2], ("user", prompt, 2));
     assert_eq!(thread["messages"][0]["createdBy"], "user");
     assert_eq!(thread["messages"][2]["createdBy"], "user");
+
+    // Both earlier rows have now been seen. The next fresh report is attributable.
+    scene.play(&scene.here(std::slice::from_ref(report))).await;
+    scene.write_rows(&[prompt_row(report, Some("task-notification"))]);
+    scene.play(&scene.here(std::slice::from_ref(end))).await;
+    let thread = scene.after(3).await;
+    assert_eq!(thread["messages"][4]["createdBy"], "agent");
+    assert_eq!(
+        thread["messages"][4]["text"],
+        "Agent \"Long\" was stopped by Claude"
+    );
 }
 
 #[tokio::test]
@@ -2388,7 +2406,11 @@ async fn a_report_the_running_turn_reads_is_no_message() {
     }
     transcript[0]["promptId"] = hooks[report]["prompt_id"].clone();
     transcript[2]["attachment"]["prompt"] = hooks[report]["prompt"].clone();
-    scene.write_rows(&transcript);
+    let now = chrono::Utc::now();
+    transcript[0]["timestamp"] = json!(now);
+    transcript[1]["timestamp"] = json!(now);
+    transcript[2]["timestamp"] = json!(now - chrono::TimeDelta::seconds(5));
+    scene.append_rows(&transcript);
     scene.play(&hooks[report + 2..]).await;
     let thread = scene.after(1).await;
     let said = messages(&thread);

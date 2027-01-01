@@ -516,8 +516,11 @@ async fn hook(State(hooks): State<Hooks>, headers: HeaderMap, body: Body) -> Res
     } else {
         None
     };
-    let sampled = lines.is_some();
-    let lines = lines.as_deref().unwrap_or_default();
+    let sampled = lines.as_ref().is_some_and(|sample| sample.complete);
+    let lines = lines
+        .as_ref()
+        .map(|sample| sample.lines.as_slice())
+        .unwrap_or_default();
     match launch.report(waits.start, |reader| {
         let mut steps = if stops {
             reader.transcript(lines)

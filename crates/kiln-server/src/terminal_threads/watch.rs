@@ -113,8 +113,8 @@ impl Watch {
                 _ = poll.tick() => {
                     let lines;
                     (noted, lines) = read(noted, self.sessions.clone()).await;
-                    if let Some(lines) = lines.filter(|lines| !lines.is_empty()) {
-                        self.launch.observe(|reader| reader.sessions(&lines));
+                    if let Some(rows) = lines.filter(|rows| !rows.lines.is_empty()) {
+                        self.launch.observe(|reader| reader.sessions(&rows.lines));
                     }
                     let file = match self.launch.wanted() {
                         Wanted::Nothing => None,
@@ -130,14 +130,14 @@ impl Watch {
                     };
                     if let Some((path, include_parent_rows)) = file {
                         if include_parent_rows
-                            && let Some(lines) = last_rows(path.clone()).await
+                            && let Some(rows) = last_rows(path.clone()).await
                         {
-                            self.launch.observe(|reader| reader.prompt_evidence(&lines));
+                            self.launch.observe(|reader| reader.prompt_evidence(&rows.lines));
                         }
                         let lines;
                         (tail, lines) = read(tail, path).await;
-                        if let Some(lines) = lines.filter(|lines| !lines.is_empty()) {
-                            self.launch.observe(|reader| reader.transcript(&lines));
+                        if let Some(rows) = lines.filter(|rows| !rows.lines.is_empty()) {
+                            self.launch.observe(|reader| reader.transcript(&rows.lines));
                         }
                     }
                     self.launch.observe(|reader| reader.check());
@@ -194,13 +194,19 @@ struct Tail {
     offset: u64,
 }
 
+pub(super) struct TranscriptSample {
+    pub lines: Vec<u8>,
+    /// A partial row already on disk could otherwise appear new once it is completed.
+    pub complete: bool,
+}
+
 /// The end of a transcript, for one who cannot wait for the next look.
-pub(super) async fn last_rows(path: PathBuf) -> Option<Vec<u8>> {
+pub(super) async fn last_rows(path: PathBuf) -> Option<TranscriptSample> {
     read(Tail::default(), path).await.1
 }
 
 /// The whole lines added to `path`. One that cannot be read has none.
-async fn read(mut tail: Tail, path: PathBuf) -> (Tail, Option<Vec<u8>>) {
+async fn read(mut tail: Tail, path: PathBuf) -> (Tail, Option<TranscriptSample>) {
     if tail.path != path {
         tail = Tail { path, offset: 0 };
     }
@@ -218,13 +224,16 @@ async fn read(mut tail: Tail, path: PathBuf) -> (Tail, Option<Vec<u8>>) {
 }
 
 impl Tail {
-    fn read(&mut self) -> std::io::Result<Vec<u8>> {
+    fn read(&mut self) -> std::io::Result<TranscriptSample> {
         let size = size(&self.path)?;
         if size < self.offset {
             self.offset = 0;
         }
         if size == self.offset {
-            return Ok(Vec::new());
+            return Ok(TranscriptSample {
+                lines: Vec::new(),
+                complete: true,
+            });
         }
         let start = self.offset.max(size.saturating_sub(MOST));
         let mut file = File::open(&self.path)?;
@@ -235,7 +244,10 @@ impl Tail {
         let whole = lines.iter().rposition(|byte| *byte == b'\n');
         lines.truncate(whole.map_or(0, |at| at + 1));
         self.offset = start + lines.len() as u64;
-        Ok(lines)
+        Ok(TranscriptSample {
+            lines,
+            complete: self.offset == size,
+        })
     }
 }
 

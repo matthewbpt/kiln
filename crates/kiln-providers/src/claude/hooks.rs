@@ -156,6 +156,7 @@ struct PendingPrompt {
     sampled_before_submit: bool,
     seen_working: bool,
     hooks: Vec<Value>,
+    ambiguous_rows: usize,
 }
 
 impl PendingPrompt {
@@ -365,20 +366,29 @@ impl HookReader {
             return;
         }
         let fingerprint = prompt_fingerprint(session, &evidence.prompt_id, &evidence.text);
-        if let Some(pending) = &self.pending
+        if let Some(pending) = &mut self.pending
             && pending.has_identity(session, evidence)
         {
-            if pending.fresh_evidence(row, evidence, self.turn.as_ref())
-                && (evidence.origin == NotificationOrigin::Human
-                    || !self.unresolved_prompts.contains_key(&fingerprint))
-            {
-                self.finish_prompt(Some(evidence.origin), out);
-                self.subagents.report_roster(out);
+            if pending.fresh_evidence(row, evidence, self.turn.as_ref()) {
+                if self.unresolved_prompts.contains_key(&fingerprint) {
+                    // The row may belong to any of these submissions. Account for it
+                    // when settling this prompt, without acting on its attribution.
+                    pending.ambiguous_rows += 1;
+                } else {
+                    self.finish_prompt(Some(evidence.origin), out);
+                    self.subagents.report_roster(out);
+                }
             }
-        } else if let Entry::Occupied(mut count) = self.unresolved_prompts.entry(fingerprint) {
+        } else {
             // A row observed outside of an indistinguishable pending submission can
             // account for an earlier fallback. It must not suppress a later report.
-            *count.get_mut() -= 1;
+            self.account_late_rows(fingerprint, 1);
+        }
+    }
+
+    fn account_late_rows(&mut self, fingerprint: u64, rows: usize) {
+        if let Entry::Occupied(mut count) = self.unresolved_prompts.entry(fingerprint) {
+            *count.get_mut() = count.get().saturating_sub(rows);
             if *count.get() == 0 {
                 count.remove();
             }
@@ -638,6 +648,7 @@ impl HookReader {
                         sampled_before_submit: false,
                         seen_working: self.working,
                         hooks: Vec::new(),
+                        ambiguous_rows: 0,
                     });
                 } else {
                     self.typed_prompt(session_id, prompt_id, prompt, joins, out);
@@ -730,6 +741,7 @@ impl HookReader {
         {
             let fingerprint = prompt_fingerprint(&pending.session_id, id, &pending.prompt);
             *self.unresolved_prompts.entry(fingerprint).or_default() += 1;
+            self.account_late_rows(fingerprint, pending.ambiguous_rows);
         }
         if matches!(
             origin,
