@@ -196,6 +196,8 @@ pub struct ServerOptions {
     pub heartbeat_interval: Duration,
     /// Which provider instances the server offers.
     pub providers: ProviderSetup,
+    /// Where provider CLIs' native installers publish their releases.
+    pub provider_releases: providers::ReleaseSources,
     /// Effect workers. A single worker handles ordinary effects while titles use a dedicated worker.
     pub effect_workers: usize,
     /// Linked environments (`settings.linkedEnvironmentsEnabled`): links to other environments
@@ -255,6 +257,7 @@ impl ServerOptions {
             started_by_app: false,
             heartbeat_interval: Duration::from_secs(20),
             providers: ProviderSetup::Detect,
+            provider_releases: Default::default(),
             effect_workers: 4,
             linked_environments: true,
             kiln_peer_extensions: true,
@@ -421,7 +424,8 @@ impl App {
         if let Some(env) = &options.terminal_env {
             terminal_options.base_env = env.clone();
         }
-        let providers = ProviderRegistry::new(&options.providers, &options.home);
+        let mut providers = ProviderRegistry::new(&options.providers, &options.home);
+        providers.set_release_sources(options.provider_releases.clone());
         terminal_options.processes = providers.processes().clone();
         let terminals = terminal::TerminalManager::new(terminal_options);
         let orchestrator = Orchestrator::new(crate::orchestrator::OrchestratorParts {

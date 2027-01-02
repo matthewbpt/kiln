@@ -25,8 +25,11 @@ use serde_json::{Value, json};
 
 use crate::provider_settings::{self, ResolvedInstance};
 
+mod installation;
 pub(crate) mod maintenance;
-use maintenance::{Installation, Maintenance};
+pub use installation::ReleaseSources;
+use installation::{Context, Installation};
+use maintenance::Maintenance;
 mod workspace_skills;
 use workspace_skills::WorkspaceSkills;
 
@@ -124,7 +127,9 @@ struct Entry {
     failure: Option<String>,
     /// The binary the settings or the driver name, for messages.
     binary: String,
+    /// Who can update the executable, from the last check of it.
     installation: Option<Installation>,
+    ownership_checked: bool,
     maintenance_id: Option<String>,
 }
 
@@ -307,6 +312,7 @@ impl ProviderRegistry {
                         failure: None,
                         binary: String::new(),
                         installation: None,
+                        ownership_checked: false,
                         maintenance_id: None,
                     })
                     .collect(),
@@ -334,6 +340,10 @@ impl ProviderRegistry {
         };
         registry.reconfigure();
         registry
+    }
+
+    pub(crate) fn set_release_sources(&mut self, sources: ReleaseSources) {
+        self.maintenance.sources = sources;
     }
 
     pub fn processes(&self) -> &Supervisor {
@@ -817,9 +827,11 @@ impl ProviderRegistry {
                         changed = true;
                     }
                 }
-                if let Some(installation) = &entry.installation {
+                if entry.spec.is_some()
+                    && let Some(installation) = self.resolve_ownership(entry, &cwd).await
+                {
                     self.maintenance
-                        .refresh_release(self, installation, checked_version.as_deref())
+                        .refresh_release(self, &installation, checked_version.as_deref(), &cwd)
                         .await;
                 }
             }
@@ -867,6 +879,40 @@ impl ProviderRegistry {
         if changed || support != self.terminal_support() {
             self.changes.send_modify(|revision| *revision += 1);
         }
+    }
+
+    /// Finds who can update the instance's executable, and keeps the answer on its entry.
+    async fn resolve_ownership(&self, entry: &Entry, cwd: &Path) -> Option<Installation> {
+        let config = entry.config.as_ref()?;
+        let context = Context {
+            binary: config.binary_path.as_deref()?,
+            env: &config.env,
+            cwd,
+            processes: &self.processes,
+        };
+        let installation = Installation::resolve(&entry.driver, &context).await;
+        let changed = {
+            let mut entries = self.entries.write().unwrap();
+            let slot = entries.iter_mut().find(|current| {
+                current.instance_id == entry.instance_id && current.config == entry.config
+            })?;
+            let changed = !slot.ownership_checked || slot.installation != installation;
+            slot.ownership_checked = true;
+            // An update that leaves the installation unrecognized still reports how it ended.
+            let keeps_id = slot
+                .installation
+                .as_ref()
+                .is_some_and(|old| self.maintenance.busy(old));
+            if !keeps_id {
+                slot.maintenance_id = installation.as_ref().map(|found| found.id().to_owned());
+            }
+            slot.installation = installation.clone();
+            changed
+        };
+        if changed {
+            self.notify_providers_changed();
+        }
+        installation
     }
 
     fn locates(&self, driver: &str) -> bool {
@@ -1126,21 +1172,15 @@ fn entry_for(
         launch_args: instance.launch_args.clone(),
         processes: processes.clone(),
     };
-    let installation = located
-        .as_deref()
-        .filter(|_| driver.locate)
-        .and_then(|path| Installation::resolve(&instance.driver, path));
-    let maintenance_id = installation
-        .as_ref()
-        .map(|target| target.id().to_owned())
-        .or_else(|| {
-            previous
-                .filter(|old| {
-                    located.is_none() && old.binary == binary && old.driver == instance.driver
-                })?
-                .maintenance_id
-                .clone()
-        });
+    // What was learnt of who owns it stays while nothing it was made with changes, and the
+    // update state stays while an update has moved the executable away.
+    let unchanged =
+        previous.filter(|old| located.is_some() && old.config.as_ref() == Some(&config));
+    let installation = unchanged.and_then(|old| old.installation.clone());
+    let ownership_checked = unchanged.is_some_and(|old| old.ownership_checked);
+    let maintenance_id = previous
+        .filter(|old| old.binary == binary && old.driver == instance.driver)
+        .and_then(|old| old.maintenance_id.clone());
     let reuse = previous
         .filter(|p| located.is_some() && p.config.as_ref() == Some(&config) && p.spec.is_some());
     let (spec, version, failure) = match (reuse, located) {
@@ -1195,6 +1235,7 @@ fn entry_for(
         failure,
         binary,
         installation,
+        ownership_checked,
         maintenance_id,
     }
 }
@@ -1213,6 +1254,7 @@ fn same_entries(a: &[Entry], b: &[Entry]) -> bool {
                 && a.version == b.version
                 && a.failure == b.failure
                 && a.installation == b.installation
+                && a.ownership_checked == b.ownership_checked
                 && a.maintenance_id == b.maintenance_id
         })
 }

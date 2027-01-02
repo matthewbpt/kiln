@@ -2,21 +2,16 @@
 //! from the same executable the registry probes and is verified again before it runs.
 
 use std::collections::HashMap;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use semver::Version;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 
-use super::{Entry, ProviderRegistry, check_version, locate};
+use super::installation::{Installation, ReleaseSources, run, version};
+use super::{Entry, ProviderRegistry, check_version};
 use crate::ServerState;
 use crate::rpc::{RpcError, RpcResult};
 
@@ -57,172 +52,6 @@ fn optional_target_version<'de, D: Deserializer<'de>>(
     Ok(Some(trimmed.to_owned()))
 }
 
-/// The updater and prefix are derived independently of instance env and launch arguments.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Installation {
-    id: String,
-    prefix: PathBuf,
-    package: &'static str,
-    node: PathBuf,
-    npm: PathBuf,
-}
-
-impl Installation {
-    pub(super) fn id(&self) -> &str {
-        &self.id
-    }
-
-    pub(super) fn resolve(driver: &str, binary: &Path) -> Option<Self> {
-        let (package, command) = match driver {
-            "codex" => ("@openai/codex", "codex"),
-            "claudeAgent" => ("@anthropic-ai/claude-code", "claude"),
-            _ => return None,
-        };
-        let binary = executable(binary)?;
-        let prefix = binary.ancestors().skip(1).find_map(|dir| {
-            let prefix = dir.ancestors().nth(4)?;
-            if prefix.join("lib/node_modules").join(package) != dir {
-                return None;
-            }
-            (package_bin(dir, package, command).as_ref() == Some(&binary)
-                && executable(&prefix.join("bin").join(command)).as_ref() == Some(&binary))
-            .then(|| prefix.to_owned())
-        })?;
-        let (node, npm) = npm_in(&prefix.join("bin")).or_else(|| {
-            let launcher = locate("npm")?;
-            npm_in(launcher.parent()?)
-        })?;
-        let mut digest = Sha256::new();
-        digest.update(prefix.as_os_str().as_encoded_bytes());
-        digest.update([0]);
-        digest.update(package);
-        Some(Self {
-            id: hex::encode(digest.finalize()),
-            prefix,
-            package,
-            node,
-            npm,
-        })
-    }
-
-    fn npm(&self, operation: &str) -> Command {
-        let mut command = Command::new(&self.node);
-        command
-            .arg(&self.npm)
-            .args([operation, "-g", "--prefix"])
-            .arg(&self.prefix)
-            .current_dir(&self.prefix)
-            .stdin(Stdio::null());
-        command
-    }
-
-    fn install_command(&self) -> Command {
-        let mut command = self.npm("install");
-        command
-            .arg(format!("--allow-scripts={}", self.package))
-            .arg(format!("{}@latest", self.package));
-        command
-    }
-
-    fn display_command(&self) -> Option<String> {
-        let command = self.install_command();
-        let command = command.as_std();
-        std::iter::once(command.get_program())
-            .chain(command.get_args())
-            .map(|arg| Some(format!("'{}'", arg.to_str()?.replace('\'', "'\\''"))))
-            .collect::<Option<Vec<_>>>()
-            .map(|args| args.join(" "))
-    }
-
-    async fn latest(&self, registry: &ProviderRegistry, current: &Version) -> Option<Version> {
-        let mut command = self.npm("outdated");
-        command.args([
-            "--json",
-            self.package,
-            "--fetch-retries=0",
-            "--fetch-timeout=5000",
-        ]);
-        let (status, output) =
-            tokio::time::timeout(Duration::from_secs(8), run(registry, command, true))
-                .await
-                .ok()?
-                .ok()?;
-        if !matches!(status.code(), Some(0 | 1)) {
-            return None;
-        }
-        let output: Value = serde_json::from_slice(&output).ok()?;
-        let packages = output.as_object()?;
-        if packages.is_empty() && status.success() {
-            return Some(current.clone());
-        }
-        let release = packages.get(self.package)?;
-        if packages.contains_key("error") {
-            return None;
-        }
-        version(release["latest"].as_str())
-    }
-}
-
-fn executable(path: &Path) -> Option<PathBuf> {
-    let path = path.canonicalize().ok()?;
-    let metadata = path.metadata().ok()?;
-    (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(path)
-}
-
-fn package_bin(dir: &Path, name: &str, bin: &str) -> Option<PathBuf> {
-    let manifest = std::fs::read(dir.join("package.json")).ok()?;
-    let manifest: Value = serde_json::from_slice(&manifest).ok()?;
-    if manifest["name"] != name {
-        return None;
-    }
-    let entry = manifest["bin"]
-        .as_str()
-        .or_else(|| manifest["bin"][bin].as_str())?;
-    let path = executable(&dir.join(entry))?;
-    path.starts_with(dir).then_some(path)
-}
-
-fn npm_in(bin: &Path) -> Option<(PathBuf, PathBuf)> {
-    let npm = executable(&bin.join("npm"))?;
-    // Homebrew's bin links run into its npm keg. Verify the canonical launcher against its
-    // own package manifest rather than relying on the spelling of the PATH entry.
-    let package = npm.parent()?.parent()?;
-    if package_bin(package, "npm", "npm").as_ref() != Some(&npm) {
-        return None;
-    }
-    Some((executable(&bin.join("node"))?, npm))
-}
-
-/// Keep only the small JSON reply needed to check releases. Installer
-/// output can contain local paths or registry credentials and is never sent to readers.
-async fn run(
-    registry: &ProviderRegistry,
-    mut command: Command,
-    capture: bool,
-) -> io::Result<(std::process::ExitStatus, Vec<u8>)> {
-    command.stderr(Stdio::null()).stdout(if capture {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    });
-    let mut process = registry.processes().spawn(&mut command)?;
-    let child = process.child();
-    async fn read(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
-        let mut output = Vec::new();
-        if let Some(mut pipe) = pipe {
-            (&mut pipe).take(32 * 1024).read_to_end(&mut output).await?;
-            tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
-        }
-        Ok(output)
-    }
-    let stdout = child.stdout.take();
-    tokio::try_join!(child.wait(), read(stdout))
-}
-
-fn version(raw: Option<&str>) -> Option<Version> {
-    Version::parse(raw?.trim_start_matches('v')).ok()
-}
-
 pub(super) fn now() -> String {
     kiln_protocol::time::Timestamp::from(chrono::Utc::now()).to_string()
 }
@@ -241,6 +70,7 @@ pub(super) struct Maintenance {
     // Even different packages can share an npm prefix. Keep one package mutation running
     // at a time on this server, through verification of the resulting installation.
     install_gate: tokio::sync::Mutex<()>,
+    pub(super) sources: ReleaseSources,
 }
 
 impl Maintenance {
@@ -264,13 +94,16 @@ impl Maintenance {
                 None,
                 None,
                 None,
-                Some("Manual update required for this installation."),
+                // Nothing is said before the first check of who owns the executable.
+                entry
+                    .ownership_checked
+                    .then_some("Manual update required for this installation."),
             );
             return;
         };
         let releases = self.releases.read().unwrap();
         let release = releases
-            .get(&installation.id)
+            .get(installation.id())
             .filter(|release| Some(&release.current) == current.as_ref());
         provider["versionAdvisory"] = advisory(
             &entry.version,
@@ -285,7 +118,7 @@ impl Maintenance {
         self.updates
             .read()
             .unwrap()
-            .get(&installation.id)
+            .get(installation.id())
             .is_some_and(active)
     }
 
@@ -294,18 +127,20 @@ impl Maintenance {
         registry: &ProviderRegistry,
         installation: &Installation,
         raw: Option<&str>,
+        cwd: &Path,
     ) {
         let Some(current) = version(raw) else { return };
         if self
             .releases
             .read()
             .unwrap()
-            .get(&installation.id)
+            .get(installation.id())
             .is_some_and(|release| release.current == current && release.expires > Instant::now())
         {
             return;
         }
-        self.check_release(registry, installation, current).await;
+        self.check_release(registry, installation, current, cwd)
+            .await;
     }
 
     async fn check_release(
@@ -313,11 +148,14 @@ impl Maintenance {
         registry: &ProviderRegistry,
         installation: &Installation,
         current: Version,
+        cwd: &Path,
     ) -> Option<Version> {
-        let latest = installation.latest(registry, &current).await;
+        let latest = installation
+            .latest(registry.processes(), &self.sources, cwd, &current)
+            .await;
         let expires = Instant::now() + Duration::from_secs(if latest.is_some() { 300 } else { 60 });
         self.releases.write().unwrap().insert(
-            installation.id.clone(),
+            installation.id().to_owned(),
             Release {
                 current,
                 latest: latest.clone(),
@@ -329,14 +167,26 @@ impl Maintenance {
         latest
     }
 
+    fn updating(&self, registry: &ProviderRegistry, instance: &str) -> bool {
+        let entries = registry.entries.read().unwrap();
+        let updates = self.updates.read().unwrap();
+        entries
+            .iter()
+            .filter(|entry| entry.instance_id == instance)
+            .filter_map(|entry| entry.maintenance_id.as_ref())
+            .any(|id| updates.get(id).is_some_and(active))
+    }
+
     fn set_state(&self, registry: &ProviderRegistry, installation: &Installation, state: Value) {
         self.updates
             .write()
             .unwrap()
-            .insert(installation.id.clone(), state);
+            .insert(installation.id().to_owned(), state);
         registry.notify_providers_changed();
     }
 }
+
+const ALREADY_UPDATING: &str = "This installation already has an update in progress.";
 
 fn active(state: &Value) -> bool {
     matches!(state["status"].as_str(), Some("queued" | "running"))
@@ -384,11 +234,16 @@ fn update_error(driver: &str, reason: &str) -> RpcError {
     )
 }
 
-fn installation(
+/// Who owns the instance's executable right now.
+async fn installation(
     registry: &ProviderRegistry,
     driver: &str,
     id: &str,
+    cwd: &Path,
 ) -> Option<(Entry, Installation)> {
+    if !registry.locates(driver) {
+        return None;
+    }
     let entry = registry
         .entries
         .read()
@@ -398,7 +253,7 @@ fn installation(
             entry.driver == driver && entry.instance_id == id && entry.usable().is_some()
         })?
         .clone();
-    let installation = entry.installation.clone()?;
+    let installation = registry.resolve_ownership(&entry, cwd).await?;
     Some((entry, installation))
 }
 
@@ -413,21 +268,25 @@ pub(crate) async fn update(state: Arc<ServerState>, input: UpdateInput) -> RpcRe
     }
     let id = input.instance_id.unwrap_or_else(|| driver.clone());
     let registry = &state.orchestrator.inner.providers;
-    let (_, installation) = installation(registry, &driver, &id).ok_or_else(|| {
-        update_error(&driver, "This provider does not support one-click updates.")
-    })?;
+    // Asked first: mid-install the executable can be gone, and with it who owns it.
+    if registry.maintenance.updating(registry, &id) {
+        return Err(update_error(&driver, ALREADY_UPDATING));
+    }
+    let cwd = PathBuf::from(&state.cwd);
+    let (_, installation) = installation(registry, &driver, &id, &cwd)
+        .await
+        .ok_or_else(|| {
+            update_error(&driver, "This provider does not support one-click updates.")
+        })?;
     let updating = state.orchestrator.inner.work_gate.provider_update();
     let updating = updating.ok_or_else(|| update_error(&driver, crate::work::CLOSED))?;
     {
         let mut updates = registry.maintenance.updates.write().unwrap();
-        if updates.get(&installation.id).is_some_and(active) {
-            return Err(update_error(
-                &driver,
-                "This installation already has an update in progress.",
-            ));
+        if updates.get(installation.id()).is_some_and(active) {
+            return Err(update_error(&driver, ALREADY_UPDATING));
         }
         updates.insert(
-            installation.id.clone(),
+            installation.id().to_owned(),
             update_state("queued", None, None, "Waiting to update the provider."),
         );
     }
@@ -453,8 +312,13 @@ pub(crate) async fn update(state: Arc<ServerState>, input: UpdateInput) -> RpcRe
         let cwd = PathBuf::from(&state.cwd);
         let result = perform_update(registry, &driver, &id, &installation, &cwd, &started).await;
         let (status, message) = match result {
-            Ok(Some(version)) => ("succeeded", format!("Installed version {version}.")),
-            Ok(None) => ("unchanged", "The installed version did not change.".into()),
+            Ok(Outcome::Updated(version)) => ("succeeded", format!("Installed version {version}.")),
+            Ok(Outcome::Unchanged) => ("unchanged", "The installed version did not change.".into()),
+            Ok(Outcome::StillOutdated) => (
+                "unchanged",
+                "The update ran, but the installed version is still behind the latest release."
+                    .into(),
+            ),
             Err(reason) => ("failed", reason),
         };
         maintenance.set_state(
@@ -468,6 +332,12 @@ pub(crate) async fn update(state: Arc<ServerState>, input: UpdateInput) -> RpcRe
     .map_err(RpcError::defect)
 }
 
+enum Outcome {
+    Updated(Version),
+    Unchanged,
+    StillOutdated,
+}
+
 async fn perform_update(
     registry: &ProviderRegistry,
     driver: &str,
@@ -475,10 +345,11 @@ async fn perform_update(
     expected: &Installation,
     cwd: &Path,
     started: &str,
-) -> Result<Option<Version>, String> {
-    let verify = || {
+) -> Result<Outcome, String> {
+    let verify = || async {
         registry.reconfigure();
-        installation(registry, driver, id)
+        installation(registry, driver, id, cwd)
+            .await
             .filter(|(_, actual)| actual == expected)
             .map(|(entry, _)| {
                 entry
@@ -487,23 +358,32 @@ async fn perform_update(
             })
             .ok_or_else(|| "The provider installation changed. Refresh and try again.".to_owned())
     };
-    let config = verify()?;
+    let config = verify().await?;
     let (before, failure) = check_version(&config, cwd).await;
     let before = version(before.as_deref())
         .filter(|_| failure.is_none())
         .ok_or("Could not verify the installed CLI version.")?;
     let maintenance = &registry.maintenance;
     let latest = maintenance
-        .check_release(registry, expected, before.clone())
-        .await
-        .ok_or(
-            "Could not verify the latest release. Check the registry connection and try again.",
-        )?;
-    if !before.cmp_precedence(&latest).is_lt() {
-        registry.probe_installation(cwd.to_owned(), expected).await;
-        return Ok(None);
+        .check_release(registry, expected, before.clone(), cwd)
+        .await;
+    // npm cannot install what it cannot look up; the other updaters find their own release.
+    if latest.is_none() && expected.is_npm() {
+        return Err(
+            "Could not verify the latest release. Check the registry connection and try again."
+                .into(),
+        );
     }
-    let config = verify()?;
+    let outdated = |version: &Version| {
+        latest
+            .as_ref()
+            .is_some_and(|latest| version.cmp_precedence(latest).is_lt())
+    };
+    if latest.is_some() && !outdated(&before) {
+        registry.probe_installation(cwd.to_owned(), expected).await;
+        return Ok(Outcome::Unchanged);
+    }
+    let config = verify().await?;
     maintenance.set_state(
         registry,
         expected,
@@ -511,10 +391,13 @@ async fn perform_update(
             "running",
             Some(started),
             None,
-            "Installing the latest release with npm.",
+            &format!(
+                "Installing the latest release with {}.",
+                expected.installer()
+            ),
         ),
     );
-    let result = run(registry, expected.install_command(), false).await;
+    let result = run(registry.processes(), expected.update_command(cwd), false).await;
 
     maintenance.set_state(
         registry,
@@ -528,13 +411,20 @@ async fn perform_update(
     );
     registry.reconfigure();
     registry.probe_installation(cwd.to_owned(), expected).await;
-    let (status, _) = result.map_err(|error| format!("Could not run npm: {error}"))?;
+    let installer = expected.installer();
+    let (status, _) = result.map_err(|error| format!("Could not run {installer}: {error}"))?;
     if !status.success() {
-        return Err(format!("npm update failed ({status})."));
+        return Err(format!("The update with {installer} failed ({status})."));
     }
     let (after, failure) = check_version(&config, cwd).await;
     let after = version(after.as_deref())
         .filter(|_| failure.is_none())
-        .ok_or("npm completed, but the updated CLI version could not be verified.")?;
-    Ok((after != before).then_some(after))
+        .ok_or("The update ran, but the updated CLI version could not be verified.")?;
+    Ok(if outdated(&after) {
+        Outcome::StillOutdated
+    } else if after == before {
+        Outcome::Unchanged
+    } else {
+        Outcome::Updated(after)
+    })
 }
