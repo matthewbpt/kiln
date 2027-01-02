@@ -105,11 +105,16 @@ fn is_scheduled_fresh_run(projection: &ThreadProjection, run: &Run) -> bool {
 /// Ordinal of the latest started fresh-context run (0: none). Runs before it never reach a
 /// provider again (`contextBoundaryOrdinal`).
 pub fn context_boundary(projection: &ThreadProjection) -> u64 {
+    context_boundary_through(projection, u64::MAX)
+}
+
+pub(crate) fn context_boundary_through(projection: &ThreadProjection, through: u64) -> u64 {
     projection
         .runs
         .iter()
         .filter(|run| {
-            run.fresh_context == Some(true)
+            run.ordinal <= through
+                && run.fresh_context == Some(true)
                 && run.status != RunStatus::Queued
                 && !(run.status == RunStatus::Cancelled && run.started_at.is_none())
                 && !is_scheduled_fresh_run(projection, run)

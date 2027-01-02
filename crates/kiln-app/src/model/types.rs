@@ -657,6 +657,7 @@ pub enum ItemKind {
     },
     /// The thread's history went to another provider here (T3's `HandoffRow`). Never folded.
     Handoff {
+        title: Option<String>,
         endpoints: Handoff,
         failed: bool,
     },

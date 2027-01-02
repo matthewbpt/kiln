@@ -412,7 +412,7 @@ fn is_held_run(run: &Run) -> bool {
 }
 
 /// `isOrchestrationV2TurnItemVisible`.
-fn is_visible(projection: &ThreadProjection, item: &KnownTurnItem) -> bool {
+pub(crate) fn is_visible(projection: &ThreadProjection, item: &KnownTurnItem) -> bool {
     if let Some(run_id) = &item.run_id
         && projection
             .runs

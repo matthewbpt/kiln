@@ -349,7 +349,7 @@ async fn refusals_come_in_order_and_name_what_is_wrong() {
     assert!(
         refused
             .to_string()
-            .contains("thread.merge_back is not supported yet."),
+            .contains(&format!("Thread {source} is not a fork of {source}.")),
         "{refused}"
     );
 }
@@ -502,4 +502,225 @@ async fn a_portable_fork_rewound_to_its_start_is_told_the_history_again() {
     let last = &scene.fake.turns().last().unwrap().text.clone();
     assert!(last.contains("remember the word ALPHA"), "{last}");
     assert!(last.ends_with("User message:\nand now?"), "{last}");
+}
+
+#[tokio::test]
+async fn merge_back_delivers_only_fork_context_and_deduplicates_a_second_merge() {
+    let mut scene = scene().await;
+    let parent = scene.thread("Parent").await;
+    let mut mcp = scene.outside().await;
+    let reply = mcp
+        .tool(TOOL, json!({"action": "fork", "threadId": parent}))
+        .await
+        .unwrap();
+    let fork = reply["targetThreadId"].as_str().unwrap().to_owned();
+    let stream = scene
+        .rpc
+        .subscribe("orchestration.subscribeThread", json!({"threadId": parent}))
+        .await;
+    assert_eq!(scene.rpc.next(stream).await["kind"], "snapshot");
+    for (index, marker) in ["FORK FIRST", "FORK SECOND"].into_iter().enumerate() {
+        let request = format!("apply merge {index}");
+        scene.send(&fork, &format!("fork-{index}"), marker).await;
+        scene.finished_runs(&fork, index + 1).await;
+
+        let before = scene.fake.turns().len();
+        let reply = mcp
+            .tool(
+                TOOL,
+                json!({"action": "merge_back", "threadId": fork, "targetThreadId": parent}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["targetThreadId"], parent);
+        assert!(reply["sequence"].as_u64().is_some());
+        assert_eq!(scene.fake.turns().len(), before);
+        for id in [&parent, &fork] {
+            assert_eq!(
+                status(&mut mcp, id).await.last().unwrap()["status"],
+                "pending"
+            );
+        }
+
+        scene
+            .send(&parent, &format!("parent-{index}"), &request)
+            .await;
+        scene.finished_runs(&parent, index + 2).await;
+        let turns = scene.fake.turns();
+        let prompt = &turns[before].text;
+        assert!(prompt.starts_with("Context handoff (merge_back / fork_delta_summary):\n"));
+        assert!(prompt.contains("[Historical user; user_message;"));
+        assert!(prompt.contains(marker), "{prompt}");
+        assert!(!prompt.contains("remember the word ALPHA"), "{prompt}");
+        assert_eq!(prompt.contains("FORK FIRST"), index == 0, "{prompt}");
+        assert!(prompt.ends_with(&format!("\n\nUser message:\n{request}")));
+        assert_eq!(turns[before].native_thread_id, turns[0].native_thread_id);
+
+        for id in [&parent, &fork] {
+            assert_eq!(
+                status(&mut mcp, id).await.last().unwrap()["status"],
+                "consumed"
+            );
+        }
+        let projection = scene.projection(&parent).await;
+        assert!(
+            !projection["visibleTurnItems"]
+                .to_string()
+                .contains("Context handoff (")
+        );
+        let handoff = &projection["contextHandoffs"][index];
+        assert_eq!(handoff["summaryText"], "");
+        assert!(handoff.get("history").is_none());
+        assert!(handoff.get("delivery").is_none());
+        if index == 0 {
+            let frame = scene.rpc.collect(stream, Duration::from_millis(100)).await;
+            assert_matches_t3_merge_back(&frame);
+        }
+    }
+}
+
+// Event fields captured from an isolated T3 v0.1.14 server with Claude, excluding per-run IDs
+// and timestamps. The stream serializes the handoff's allocated ordinal, before the user item.
+fn assert_matches_t3_merge_back(frames: &[Value]) {
+    let events: Vec<Value> = frames
+        .iter()
+        .map(|frame| &frame["event"])
+        .filter_map(|event| {
+            let kind = event["type"].as_str()?;
+            let payload = &event["payload"];
+            match kind {
+                "context-transfer.created"
+                | "context-transfer.updated"
+                | "context-handoff.updated" => {}
+                "turn-item.updated" if payload["type"] == "handoff" => {}
+                _ => return None,
+            }
+            let mut row = json!({
+                "event": kind, "hasRun": !event["runId"].is_null(),
+                "hasNode": !event["nodeId"].is_null(), "status": payload["status"],
+            });
+            for key in ["type", "strategy", "ordinal", "title"] {
+                if let Some(value) = payload.get(key) {
+                    row[key] = value.clone();
+                }
+            }
+            if let Some(strategy) = payload["resolution"].get("strategy") {
+                row["resolution"] = strategy.clone();
+            }
+            Some(row)
+        })
+        .take(4)
+        .collect();
+    let captured: Value =
+        serde_json::from_str(include_str!("fixtures/t3-merge-back.json")).unwrap();
+    assert_eq!(json!(events), captured);
+}
+
+#[tokio::test]
+async fn sibling_merges_survive_a_slash_command_and_a_deleted_fork() {
+    let mut scene = scene().await;
+    let parent = scene.thread("Parent").await;
+    let mut mcp = scene.outside().await;
+    let mut forks = Vec::new();
+    for marker in ["FIRST SIBLING", "SECOND SIBLING"] {
+        let reply = mcp
+            .tool(TOOL, json!({"action": "fork", "threadId": parent}))
+            .await
+            .unwrap();
+        let fork = reply["targetThreadId"].as_str().unwrap().to_owned();
+        scene.send(&fork, marker, marker).await;
+        scene.finished_runs(&fork, 1).await;
+        forks.push(fork);
+    }
+    let merge = |fork| json!({"action": "merge_back", "threadId": fork, "targetThreadId": parent});
+    mcp.tool(TOOL, merge(&forks[0])).await.unwrap();
+    let blocked = mcp.tool(TOOL, merge(&forks[1])).await.unwrap_err();
+    assert!(
+        blocked
+            .to_string()
+            .contains("already has pending context from another side chat or fork")
+    );
+
+    scene
+        .rpc
+        .ok(
+            "orchestration.dispatchCommand",
+            json!({"type": "thread.delete", "commandId": "delete-fork", "threadId": forks[0]}),
+        )
+        .await;
+    scene.send(&parent, "slash", "/help").await;
+    scene.finished_runs(&parent, 2).await;
+    assert_eq!(scene.fake.turns().last().unwrap().text, "/help");
+    scene
+        .send(&parent, "apply-first", "use the first result")
+        .await;
+    scene.finished_runs(&parent, 3).await;
+    let first = &scene.fake.turns().last().unwrap().text.clone();
+    assert!(first.contains("FIRST SIBLING"), "{first}");
+    assert!(!first.contains("SECOND SIBLING"), "{first}");
+
+    mcp.tool(TOOL, merge(&forks[1])).await.unwrap();
+    scene
+        .send(&parent, "apply-second", "use the second result")
+        .await;
+    scene.finished_runs(&parent, 4).await;
+    let second = &scene.fake.turns().last().unwrap().text.clone();
+    assert!(second.contains("SECOND SIBLING"), "{second}");
+    assert!(!second.contains("FIRST SIBLING"), "{second}");
+    let transfers = status(&mut mcp, &parent).await;
+    for (transfer, fork) in transfers
+        .iter()
+        .filter(|t| t["targetThreadId"] == parent)
+        .zip(&forks)
+    {
+        assert_eq!(transfer["sourceThreadId"], fork.as_str());
+        assert_eq!(transfer["status"], "consumed");
+    }
+}
+
+#[tokio::test]
+async fn merge_back_receipts_replay_and_a_refused_prompt_can_be_retried() {
+    let mut scene = scene().await;
+    let parent = scene.thread("Parent").await;
+    let mut mcp = scene.outside().await;
+    let reply = mcp
+        .tool(TOOL, json!({"action": "fork", "threadId": parent}))
+        .await
+        .unwrap();
+    let fork = reply["targetThreadId"].as_str().unwrap().to_owned();
+    scene.send(&fork, "source-turn", "RETRY MARKER").await;
+    scene.finished_runs(&fork, 1).await;
+    let projection = scene.projection(&fork).await;
+    let command = json!({
+        "type": "thread.merge_back", "commandId": "merge-receipt", "sourceThreadId": fork,
+        "targetThreadId": parent, "sourcePoint": {"type": "run", "runId": projection["runs"][0]["id"]},
+        "createdBy": "user", "creationSource": "mobile",
+    });
+    let accepted = scene
+        .rpc
+        .ok("orchestration.dispatchCommand", command.clone())
+        .await;
+    let replayed = scene.rpc.ok("orchestration.dispatchCommand", command).await;
+    assert_eq!(accepted["sequence"], replayed["sequence"]);
+    assert_eq!(status(&mut mcp, &parent).await.len(), 2);
+
+    scene.fake.fail_start_with("input refused");
+    scene.send(&parent, "refused", "first attempt").await;
+    for _ in 0..200 {
+        let projection = scene.projection(&parent).await;
+        if projection["runs"][1]["status"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        scene.projection(&parent).await["runs"][1]["status"],
+        "failed"
+    );
+    scene.send(&parent, "retry", "second attempt").await;
+    scene.finished_runs(&parent, 2).await;
+    let turns = scene.fake.turns();
+    let retry = &turns.last().unwrap().text;
+    assert!(retry.contains("RETRY MARKER"), "{retry}");
+    assert!(retry.ends_with("User message:\nsecond attempt"), "{retry}");
 }

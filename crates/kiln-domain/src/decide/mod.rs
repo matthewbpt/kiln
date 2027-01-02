@@ -29,7 +29,7 @@ pub(crate) use message::{dispatch as dispatch_message, typed_in_cli};
 pub(crate) use queue::cancel as cancel_queued_run_by_id;
 pub(crate) use queue::{hold_queue, start_next_queued};
 pub(crate) use transfer::deliver as deliver_fork;
-pub use transfer::{NativeFork, fork_head, native_fork, pending_fork};
+pub use transfer::{NativeFork, fork_head, native_fork, pending_fork, pending_merges};
 
 /// Decides one command against the thread it names.
 ///
@@ -49,6 +49,9 @@ pub fn decide(
     // The projection is the source's: the thread a fork makes does not exist yet.
     if let Command::ThreadFork { .. } = command {
         return transfer::fork(command, thread, caps, now, ids);
+    }
+    if let Command::ThreadMergeBack { .. } = command {
+        return transfer::merge_back(command, thread, caps, now, ids);
     }
     if let Command::DelegatedTaskRequest { .. } = command {
         return crate::delegation::request(command, thread, caps, now, ids);

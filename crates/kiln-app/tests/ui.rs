@@ -6140,6 +6140,7 @@ mod composer_f2 {
                 id: ItemId::new("h1"),
                 created_at: Utc::now(),
                 kind: ItemKind::Handoff {
+                    title: None,
                     endpoints: Handoff {
                         from: vec![end(other, "m1")],
                         to: end("codex", "m2"),

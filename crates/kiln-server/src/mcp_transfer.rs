@@ -79,7 +79,7 @@ impl OrchestratorApi {
         let command: Command = serde_json::from_value(command)
             .map_err(|_| McpFailure::orchestration_error(UNAVAILABLE))?;
         // Its user may have raised the source (the caller's own thread too) since the caller
-        // began: a fork starts in the source's modes.
+        // began. The source supplies the context in either action.
         let thread = &self.live_thread(&source_id).await?.thread;
         assert_turn_within_limits(
             caller.limits,

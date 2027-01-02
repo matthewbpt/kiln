@@ -161,6 +161,7 @@ fn start_queued_run(ctx: &mut Ctx, queued: Run) {
             &model_selection,
             boundary,
             message.created_by,
+            false,
         ) {
             Ok(handoff) => handoff,
             Err(_) => return hold_queue(ctx),

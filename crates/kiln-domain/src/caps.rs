@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use kiln_protocol::ids::{ProviderDriverKind, ProviderInstanceId, ProviderSessionId};
-use kiln_protocol::orchestration::{ProviderThreadForkedFrom, TurnCapabilities};
+use kiln_protocol::orchestration::{ProviderThreadForkedFrom, ThreadProjection, TurnCapabilities};
 
 /// Provider capabilities and workspace facts supplied by the caller.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +22,8 @@ pub struct Caps {
     pub session_busy: bool,
     /// The native conversation a fork's first message will branch, when it can do that.
     pub fork_from: Option<ProviderThreadForkedFrom>,
+    /// The fork whose own turns a merge-back records or consumes.
+    pub transfer_source: Option<Box<ThreadProjection>>,
     /// The thread runs in its provider's own CLI (Kiln-only, a Terminal thread).
     pub terminal: bool,
     /// The usable instances a run of this thread may move to. One that is missing is taken to be

@@ -277,6 +277,7 @@ fn commit_as_crashed_process(store: &Store, thread: &str, input: ProviderInput) 
         checkpoint_restore_isolated: false,
         session_busy: false,
         fork_from: None,
+        transfer_source: None,
         terminal: false,
         instances: Default::default(),
     };

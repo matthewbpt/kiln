@@ -527,3 +527,186 @@ fn a_native_fork_that_fails_falls_back_to_the_history() {
         "Could not fork the source conversation natively (gone). Started a fresh session with its history."
     );
 }
+
+#[test]
+fn merge_back_checks_the_source_relationship() {
+    let mut parent = source(1);
+    let command = serde_json::from_value(json!({
+        "type": "thread.merge_back", "commandId": "merge", "sourceThreadId": THREAD,
+        "targetThreadId": THREAD, "sourcePoint": latest_stable(),
+        "createdBy": "user", "creationSource": "web",
+    }))
+    .unwrap();
+    let projection = parent.projection.clone();
+    parent.caps.transfer_source = projection.clone().map(Box::new);
+    assert_eq!(
+        decide(
+            &command,
+            projection.as_ref(),
+            &parent.caps,
+            parent.now(),
+            &mut parent.ids
+        )
+        .unwrap_err()
+        .to_string(),
+        "Thread thread-1 is not a fork of thread-1."
+    );
+}
+
+fn finish_fork_turn(fork: &mut Harness) {
+    let run_id = run_of(fork);
+    let ProviderInput::TurnStarted(mut started) = turn_started(1) else {
+        unreachable!()
+    };
+    started.run_id = run_id.clone();
+    fork.ingest(ProviderInput::TurnStarted(started)).unwrap();
+    let ProviderInput::ItemUpdated { item, .. } =
+        assistant_item(1, "fork-answer", "answer 1", false)
+    else {
+        unreachable!()
+    };
+    let mut item = item.known().unwrap().clone();
+    item.thread_id = fork.projection().thread.id.clone();
+    item.run_id = Some(run_id.clone());
+    item.node_id = Some(kiln_protocol::ids::root_node(&run_id));
+    fork.ingest(ProviderInput::ItemUpdated {
+        run_id: run_id.clone(),
+        item: item.into(),
+        message: None,
+    })
+    .unwrap();
+    fork.ingest(ProviderInput::TurnCompleted {
+        run_id,
+        outcome: TurnOutcome::Completed,
+    })
+    .unwrap();
+}
+
+fn merge_command(fork: &Harness) -> Value {
+    json!({
+        "type": "thread.merge_back", "commandId": "merge", "sourceThreadId": fork.projection().thread.id,
+        "targetThreadId": THREAD, "sourcePoint": {"type": "run", "runId": run_of(fork)},
+        "createdBy": "user", "creationSource": "web",
+    })
+}
+
+#[test]
+fn merge_back_refuses_active_or_queued_targets_including_waiting() {
+    let mut parent = source(1);
+    let mut fork = on_fork_of(&parent);
+    say(&mut fork, "fork-1", json!({})).unwrap();
+    finish_fork_turn(&mut fork);
+    parent.caps.transfer_source = fork.projection.clone().map(Box::new);
+    for status in [
+        RunStatus::Preparing,
+        RunStatus::Starting,
+        RunStatus::Running,
+        RunStatus::Waiting,
+        RunStatus::Queued,
+    ] {
+        parent.projection.as_mut().unwrap().runs[0].status = status;
+        let before = parent.projection.clone();
+        assert_eq!(
+            parent
+                .dispatch(merge_command(&fork))
+                .unwrap_err()
+                .to_string(),
+            "Finish or stop the target thread's active work and clear its queue before merging back."
+        );
+        assert_eq!(parent.projection, before);
+    }
+}
+
+#[test]
+fn a_new_pending_merge_supersedes_the_old_one_and_the_parent_applies_it() {
+    let mut parent = source(1);
+    let mut fork = on_fork_of(&parent);
+    say(&mut fork, "fork-1", json!({"text": "fork   question"})).unwrap();
+    finish_fork_turn(&mut fork);
+    // A provider-finished run can be selected before its checkpoint lands.
+    fork.projection.as_mut().unwrap().runs[0].status = RunStatus::Waiting;
+    parent.caps.transfer_source = fork.projection.clone().map(Box::new);
+    let first = parent.dispatch(merge_command(&fork)).unwrap();
+    assert_eq!(event_types(&first), ["context-transfer.created"]);
+    assert!(first.effects.is_empty());
+    let first = parent.projection().context_transfers[0].clone();
+    assert_eq!(first.source_point.run_id, Some(run_of(&fork)));
+    assert_eq!(first.source_point.checkpoint_id, None);
+    assert_eq!(
+        first.source_point.provider_thread_ref,
+        Some(native_ref("native-thread-1"))
+    );
+    assert_eq!(first.base_point.unwrap().run_id, Some(run_id(1)));
+    assert_eq!(first.error, None);
+
+    let second = parent.dispatch(merge_command(&fork)).unwrap();
+    assert_eq!(
+        event_types(&second),
+        ["context-transfer.updated", "context-transfer.created"]
+    );
+    let transfers = &parent.projection().context_transfers;
+    assert_eq!(transfers[0].status, ContextTransferStatus::Superseded);
+    assert_eq!(transfers[1].status, ContextTransferStatus::Pending);
+    let pending = transfers[1].id.clone();
+    assert_eq!(
+        transfers[0].error,
+        Some(format!("Superseded by merge-back transfer {pending}."))
+    );
+
+    let prompt = dispatch_message(
+        "continue",
+        "use the result",
+        json!({"type": "start_immediately"}),
+    );
+    let before = parent.projection.clone();
+    let mut fresh = prompt.clone();
+    fresh["freshContext"] = json!(true);
+    assert_eq!(
+        parent.dispatch(fresh).unwrap_err().to_string(),
+        "Send a message without /clear to apply the merged context first."
+    );
+    assert_eq!(parent.projection, before);
+
+    let plan = parent.dispatch(prompt).unwrap();
+    let types = event_types(&plan);
+    let handoff_pos = types
+        .iter()
+        .position(|t| *t == "context-handoff.updated")
+        .unwrap();
+    assert_eq!(
+        &types[handoff_pos..handoff_pos + 3],
+        [
+            "context-handoff.updated",
+            "context-transfer.updated",
+            "run.created",
+        ]
+    );
+    let projection = parent.projection();
+    let handoff = &projection.context_handoffs[0];
+    assert_eq!(handoff.thread_id, projection.thread.id);
+    assert_eq!(
+        handoff.summary_text,
+        "Merge-back context from forked conversation.\n\
+         Source thread: mcp:c1:fork\n\
+         Target thread: thread-1\n\
+         Covered fork runs: 1-1\n\n\
+         Fork delta:\n- User: fork question\n- Assistant: answer 1"
+    );
+    assert_eq!(parent.run(2).context_handoff_id.as_ref(), Some(&handoff.id));
+    let transfer = &projection.context_transfers[1];
+    assert_eq!(transfer.status, ContextTransferStatus::Consumed);
+    assert_eq!(
+        transfer.resolution,
+        Some(json!({
+            "strategy": "fork_delta_context", "contextHandoffId": handoff.id,
+        }))
+    );
+    let item = parent.item_of(|body| matches!(body, TurnItemBody::Handoff(_)))[0];
+    assert_eq!(item.title.as_deref(), Some("Merge-back context"));
+    // The oracle normalizes the handoff and message to consecutive run item positions.
+    assert_eq!(item.ordinal, 2_000_001);
+    assert_eq!(
+        parent.item_of(|body| matches!(body, TurnItemBody::UserMessage(_)))[1].ordinal,
+        2_000_002
+    );
+}

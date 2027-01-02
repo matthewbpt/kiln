@@ -53,6 +53,7 @@ impl World {
             checkpoint_restore_isolated: true,
             session_busy: false,
             fork_from: None,
+            transfer_source: None,
             terminal: false,
             instances: Default::default(),
         }

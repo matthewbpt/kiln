@@ -289,6 +289,7 @@ impl Orchestrator {
             can_rollback_thread,
             checkpoint_restore_isolated: false,
             fork_from: None,
+            transfer_source: None,
             session_busy: false,
             terminal,
             instances: self
@@ -651,6 +652,14 @@ impl Orchestrator {
         if matches!(command, Command::ThreadFork { .. }) {
             return self.dispatch_fork(&command, precondition).await;
         }
+        if let Command::ThreadMergeBack {
+            source_thread_id,
+            source_point: kiln_protocol::orchestration::ForkSourcePoint::LatestStable,
+            ..
+        } = &command
+        {
+            self.await_latest_checkpoint(source_thread_id).await?;
+        }
         let wire = serde_json::to_value(&command).unwrap_or(Value::Null);
         let command_id = wire["commandId"].as_str().unwrap_or_default().to_owned();
         // Delegation commands act on the parent thread.
@@ -782,6 +791,26 @@ impl Orchestrator {
                 .await?
                 .and_then(|fork| fork.native)
                 .map(|native| native.forked_from);
+        }
+        let transfer_source = match (&command, &projection) {
+            (
+                Command::ThreadMergeBack {
+                    source_thread_id, ..
+                },
+                _,
+            ) => Some(source_thread_id.clone()),
+            (Command::MessageDispatch(_), Some(projection)) => {
+                kiln_domain::pending_merges(projection)
+                    .next()
+                    .map(|transfer| transfer.source_thread_id.clone())
+            }
+            _ => None,
+        };
+        if let Some(source) = transfer_source {
+            caps.transfer_source = self
+                .blocking(move |store| store.thread_projection(&source))
+                .await?
+                .map(Box::new);
         }
         if let (
             Command::CheckpointRollback {
