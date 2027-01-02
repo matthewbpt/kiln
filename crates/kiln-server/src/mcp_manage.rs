@@ -25,6 +25,7 @@ pub(crate) fn dispatch_failure(error: DispatchError) -> McpFailure {
             McpFailure::orchestration_error(text.chars().take(1000).collect::<String>())
         }
         DispatchError::ProviderBusy(text) => McpFailure::invalid_request(text),
+        DispatchError::McpDenied(failure) => failure,
         _ => McpFailure::orchestration_error(UNAVAILABLE),
     }
 }

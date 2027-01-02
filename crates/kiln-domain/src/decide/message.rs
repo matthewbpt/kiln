@@ -393,6 +393,14 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
 
     let Some(behind) = queue_behind else {
         // Nothing in the way: the run starts now.
+        // The provider already began this turn and will not receive a prompt.
+        let pending_merge = if message.creation_source == CreationSource::Provider
+            && message.notification.is_some()
+        {
+            None
+        } else {
+            transfer::merge_for_message(&ctx.projection, fresh)?
+        };
         let model = message.model_selection.clone().unwrap_or(thread_selection);
         switch::check_background_work(ctx, &model.instance_id)?;
         switch::follow_run(ctx, &model);
@@ -430,6 +438,7 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
                 &model,
                 boundary,
                 message.created_by,
+                pending_merge.is_some(),
             )?
         } else {
             None
@@ -457,13 +466,14 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
             now,
         );
         run.workspace_preparation = deferred.clone().flatten();
-        run.context_handoff_id = handoff.as_ref().map(|handoff| handoff.id().clone());
         let (run_meta, instance) = (Meta::run(&run), run.provider_instance_id.clone());
         let attempt = new_attempt(&run, &ids);
         let scope_id = (deferred.is_none()).then(|| root_scope_id(&ctx.projection));
         let node = new_root_node(&run, &ids, scope_id.clone());
         let chat = new_message(&ctx.projection, &run, message, false, now);
-        let item_ordinal = next_turn_item_ordinal(&ctx.projection, &run);
+        let first_item_ordinal = next_turn_item_ordinal(&ctx.projection, &run);
+        let item_ordinal =
+            first_item_ordinal + u64::from(pending_merge.is_some() && handoff.is_none());
         let item = user_turn_item(
             &chat,
             &ctx.projection.subagents,
@@ -474,6 +484,7 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
             now,
         );
 
+        let provider_thread_id = provider_thread.id.clone();
         ctx.emit(
             Meta {
                 provider_instance_id: Some(instance.clone()),
@@ -485,6 +496,13 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
         if let Some(handoff) = &handoff {
             handoff.emit(ctx, &run);
         }
+        let merge = pending_merge
+            .map(|transfer| transfer::consume_merge(ctx, &run, &provider_thread_id, transfer))
+            .transpose()?;
+        run.context_handoff_id = handoff
+            .as_ref()
+            .map(|handoff| handoff.id().clone())
+            .or_else(|| merge.as_ref().map(|handoff| handoff.id().clone()));
         ctx.emit(
             run_meta.clone(),
             EventBody::RunCreated(Box::new(run.clone())),
@@ -496,6 +514,8 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
         }
         if let Some(handoff) = &handoff {
             handoff.emit_item(ctx, &run);
+        } else if let Some(merge) = &merge {
+            merge.emit_item(ctx, &run, first_item_ordinal);
         }
         ctx.emit(run_meta.clone(), EventBody::MessageUpdated(Box::new(chat)));
         ctx.emit(run_meta.clone(), EventBody::TurnItemUpdated(item));
@@ -514,6 +534,12 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
     };
 
     // Something is in the way: queue behind it.
+    if transfer::pending_merges(&ctx.projection).next().is_some() {
+        return Err(Rejection::Invalid(format!(
+            "Thread {} has a pending merge-back transfer; queued merge-back consumption is not implemented yet.",
+            ctx.projection.thread.id
+        )));
+    }
     if !ctx.caps.turns.supports_queued_messages {
         return Err(Rejection::Unsupported(format!(
             "queued messages for provider {}",

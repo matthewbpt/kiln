@@ -66,6 +66,7 @@ pub fn caps(turns: TurnCaps) -> Caps {
         session_busy: false,
         terminal: false,
         fork_from: None,
+        transfer_source: None,
         instances: Default::default(),
     }
 }

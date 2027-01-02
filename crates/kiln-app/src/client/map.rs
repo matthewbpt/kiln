@@ -1723,6 +1723,9 @@ fn transcript_item(
         B::Handoff(h) => (
             item.id.as_str(),
             ItemKind::Handoff {
+                title: (h.strategy == wire::HandoffStrategy::ForkDeltaSummary)
+                    .then(|| item.title.clone())
+                    .flatten(),
                 endpoints: handoff(item, h, projection),
                 failed: item.status == wire::ItemStatus::Failed,
             },

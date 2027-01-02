@@ -1595,16 +1595,22 @@ impl Workspace {
                     .children(open)
                     .into_any_element()
             }
-            ItemKind::Handoff { endpoints, failed } => {
+            ItemKind::Handoff {
+                title,
+                endpoints,
+                failed,
+            } => {
                 let color = if *failed {
                     tokens.error_foreground
                 } else {
                     tokens.muted_foreground
                 };
-                let label = format!(
-                    "Context handoff {}",
-                    self.state.transcript_catalog().handoff_label(endpoints)
-                );
+                let label = title.clone().unwrap_or_else(|| {
+                    format!(
+                        "Context handoff {}",
+                        self.state.transcript_catalog().handoff_label(endpoints)
+                    )
+                });
                 div()
                     .id(SharedString::from(format!("handoff-{}", item.id.as_str())))
                     .test_support()

@@ -32,7 +32,7 @@ mod shell;
 pub use caps::{Caps, HandoffCaps, InstanceCaps, TurnCaps};
 pub use decide::{
     NativeFork, OTHER_CONVERSATION_MESSAGE, PROVIDER_CHANGED_MESSAGE,
-    SHARED_WORKSPACE_RESTORE_MESSAGE, decide, fork_head, native_fork, pending_fork,
+    SHARED_WORKSPACE_RESTORE_MESSAGE, decide, fork_head, native_fork, pending_fork, pending_merges,
 };
 pub use delegation::{
     RemoteTaskChild, RemoteTaskRequest, TaskSnapshot, TaskStatus, WAKE_INLINE_BYTES, WorkState,

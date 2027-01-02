@@ -105,11 +105,16 @@ fn is_scheduled_fresh_run(projection: &ThreadProjection, run: &Run) -> bool {
 /// Ordinal of the latest started fresh-context run (0: none). Runs before it never reach a
 /// provider again (`contextBoundaryOrdinal`).
 pub fn context_boundary(projection: &ThreadProjection) -> u64 {
+    context_boundary_through(projection, u64::MAX)
+}
+
+pub(crate) fn context_boundary_through(projection: &ThreadProjection, through: u64) -> u64 {
     projection
         .runs
         .iter()
         .filter(|run| {
-            run.fresh_context == Some(true)
+            run.ordinal <= through
+                && run.fresh_context == Some(true)
                 && run.status != RunStatus::Queued
                 && !(run.status == RunStatus::Cancelled && run.started_at.is_none())
                 && !is_scheduled_fresh_run(projection, run)
@@ -252,6 +257,18 @@ pub fn with_message_sender_note(message: &UserMessageItem, text: &str) -> String
     }
 }
 
+/// Keep the tail of long command output, where the exit verdict usually appears.
+fn command_output_tail(output: &str) -> std::borrow::Cow<'_, str> {
+    let mut units = 0;
+    for (index, ch) in output.char_indices().rev() {
+        units += ch.len_utf16();
+        if units > 2_000 {
+            return format!("[truncated]\n{}", &output[index + ch.len_utf8()..]).into();
+        }
+    }
+    output.into()
+}
+
 /// One row as history, or `None` for what is not replayed: reasoning, tool state, markers
 /// (`historicalMessage`).
 fn historical_message(item: &KnownTurnItem) -> Option<HistoricalMessage> {
@@ -267,7 +284,7 @@ fn historical_message(item: &KnownTurnItem) -> Option<HistoricalMessage> {
                 body.input,
                 body.exit_code
                     .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
-                body.output.as_deref().unwrap_or(""),
+                command_output_tail(body.output.as_deref().unwrap_or("")),
             ),
         ),
         TurnItemBody::Error(body) => ("error", body.failure.message.clone()),
@@ -530,6 +547,31 @@ pub fn build_history(items: &[&TurnItem], runs: &[&Run], thread: &ThreadId) -> H
         coverage: coverage(thread, &covered_ordinals(runs), items),
         omitted_items: 0,
         omitted_item_ids: vec![],
+    }
+}
+
+/// A fork delta carries item status, with run ordinals recorded in coverage.
+pub(crate) fn build_fork_delta_history(
+    items: &[&TurnItem],
+    covered: &CoveredRunOrdinals,
+    thread: &ThreadId,
+) -> History {
+    let coverage = coverage(thread, covered, items);
+    let history = History {
+        messages: items
+            .iter()
+            .filter_map(|item| historical_message(item.known()?))
+            .collect(),
+        coverage,
+        omitted_items: 0,
+        omitted_item_ids: vec![],
+    };
+    let selected = select_history(&history, HANDOFF_BYTE_CAP);
+    History {
+        messages: selected.messages,
+        coverage: history.coverage,
+        omitted_items: selected.omitted_items,
+        omitted_item_ids: selected.omitted_item_ids,
     }
 }
 

@@ -392,7 +392,10 @@ fn a_handoff_names_the_models_it_went_between() {
         match &transcript(&projection_with_row(body))[..] {
             [
                 TranscriptItem {
-                    kind: ItemKind::Handoff { endpoints, failed },
+                    kind:
+                        ItemKind::Handoff {
+                            endpoints, failed, ..
+                        },
                     ..
                 },
             ] => (endpoints.clone(), *failed),
@@ -3656,4 +3659,19 @@ fn a_subagent_thread_its_provider_made_is_provider_native() {
     assert!(!thread_shell(&shell, false).lineage.provider_native());
     shell.creation_source = wire::CreationSource::Provider;
     assert!(thread_shell(&shell, false).lineage.provider_native());
+}
+
+#[test]
+fn a_merge_back_uses_the_title_from_its_handoff_item() {
+    let projection = projection_with_row(json!({
+        "type": "handoff", "status": "completed", "title": "Merge-back context",
+        "contextHandoffId": "h", "fromProviderThreadIds": ["fork-provider-thread"],
+        "toProviderThreadId": "pt", "fromProviderInstanceIds": ["codex"],
+        "toProviderInstanceId": "codex", "strategy": "fork_delta_summary",
+    }));
+    assert!(matches!(
+        transcript(&projection).as_slice(),
+        [TranscriptItem { kind: ItemKind::Handoff { title: Some(title), .. }, .. }]
+            if title == "Merge-back context"
+    ));
 }

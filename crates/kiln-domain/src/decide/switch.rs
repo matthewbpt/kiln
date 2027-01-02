@@ -243,11 +243,12 @@ pub(super) fn prepare_handoff(
     selection: &ModelSelection,
     boundary: u64,
     created_by: Actor,
+    requires_full_context: bool,
 ) -> Result<Option<Handoff>, Rejection> {
     let now = ctx.now;
     let thread_id = ctx.projection.thread.id.clone();
     // Without a native conversation the provider remembers nothing.
-    let full = target.native_thread_ref.is_none();
+    let full = requires_full_context || target.native_thread_ref.is_none();
     if covered_runs(&ctx.projection, Some(target), boundary, full).is_empty() {
         return Ok(None);
     }

@@ -130,7 +130,10 @@ impl Orchestrator {
 
     /// Waits for the checkpoint of `thread_id`'s newest finished run, which makes that run the
     /// latest stable one. Gives up once the capture has settled without one.
-    async fn await_latest_checkpoint(&self, thread_id: &ThreadId) -> Result<(), DispatchError> {
+    pub(super) async fn await_latest_checkpoint(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<(), DispatchError> {
         loop {
             let Some(projection) = self.projection(thread_id).await? else {
                 return Ok(());

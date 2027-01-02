@@ -1,4 +1,9 @@
-//! Moving context between threads: `thread.fork` (`ThreadForkService.ts`, `Orchestrator.ts`).
+//! Moving context between threads through forks and merge-back transfers.
+
+mod merge;
+
+pub use merge::pending_merges;
+pub(super) use merge::{consume_merge, merge_back, merge_for_message};
 
 use kiln_protocol::ids::{
     ProviderInstanceId, RunId, context_handoff, context_transfer, run_signal_turn_item,
@@ -55,7 +60,7 @@ pub(super) fn fork(
     if *side_chat == Some(true) {
         return Err(Rejection::Unsupported("side chats".to_owned()));
     }
-    let run = source_run(source, requested)?;
+    let run = source_run(source, requested, "fork")?;
     if !matches!(
         run.status,
         RunStatus::Completed
@@ -166,6 +171,7 @@ pub(super) fn fork(
 fn source_run<'a>(
     source: &'a ThreadProjection,
     point: &ForkSourcePoint,
+    action: &str,
 ) -> Result<&'a Run, Rejection> {
     let by_id = |id| source.runs.iter().find(|run| Some(&run.id) == id);
     let (run, kind) = match point {
@@ -191,7 +197,7 @@ fn source_run<'a>(
     };
     run.ok_or_else(|| {
         Rejection::Invalid(format!(
-            "No stable source run was found for fork source {kind}."
+            "No stable source run was found for {action} source {kind}."
         ))
     })
 }

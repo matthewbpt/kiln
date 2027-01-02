@@ -539,7 +539,7 @@ produces. Mapping simple thread mutations to events is mechanical
 | `thread.user-input.dismiss` | `requestId` | cancels a question |
 | `checkpoint.rollback` | `scopeId`, `checkpointId`, `restoreFiles?` | `thread.metadata-updated` (`rollbackRequestId`), `checkpoint.rollback-requested`, effect `provider-thread.rollback` (§5.4) |
 | `thread.fork` | `createdBy`, `creationSource`, `sourceThreadId`, `targetThreadId`, `sourcePoint` (`latest_stable`, `{run,runId}` or `{checkpoint,checkpointId}`), `title?`, `sideChat?`, `createdAt?` | on the target: `thread.created` (lineage fork), `context-transfer.created` (`pending`). No effect, and no `fork` turn item event: that row is synthesized in `visibleTurnItems` on read (`ProjectionStore.ts:1649`). The context is copied by the fork's first message |
-| `thread.merge_back` | like fork, without `title` and `sideChat` | on the target, which must be the source's direct parent: `context-transfer.updated` (`superseded`) for earlier pending merges of the same fork, then `context-transfer.created` (`pending`). Applied by the target's next message, which consumes it (#48) (defer) |
+| `thread.merge_back` | like fork, without `title` and `sideChat` | on the target, which must be the source's direct parent: `context-transfer.updated` (`superseded`) for earlier pending merges of the same fork, then `context-transfer.created` (`pending`). Applied by the target's next message, which consumes it (#48) |
 | `delegated_task.request` | `parentThreadId`, `parentRunId`, `parentNodeId`, `task`, `title?`, `modelSelection`, `runtimeMode`, `interactionMode`, `workspaceStrategy?`, `completionWake?`, `createdAt?` | child `thread.created` plus its first run, `subagent.updated` and a subagent turn item on the parent (defer) |
 | `delegated_task.wake-policy` / `.completion-delivery.acknowledge` / `.completion-delivery.dispose`, `thread.created.record` | — | delegation bookkeeping (defer) |
 | `thread.pull-request.*`, `thread.issue.*`, `thread.guest-share.close`, `thread.guest-message.dismiss` | — | integrations (defer) |
@@ -733,7 +733,8 @@ Code anchors:
 - `threadDispatch.withLock(commandThreadId)` for every command.
 - `thread.fork` and `thread.merge_back` lock the **target** (`commandThreadId`, `Orchestrator.ts:726`),
   which is also the receipt's aggregate. `thread.fork` takes the source's dispatch lock first; the
-  source thread itself does not change.
+  source thread itself does not change. Merge-back reads the fork under the target's lock.
+  Before taking any lock, a `latest_stable` merge waits for the fork's outstanding checkpoint.
 - `thread.delete`, `thread.archive` and `thread.unarchive` also lock each live side chat;
   `thread.delete` additionally takes a global deletion lock.
 - `message.dispatch` goes through a per-thread `messageIntake` lock first, to keep send order.
@@ -1493,8 +1494,7 @@ t3-rpc (ws)
    `t3.json` scripts.
 8. Checkpoint capture and diff (`getTurnDiff`). Rollback can come in phase 2.
 
-**Can be deferred:** forks and merge-back,
-delegated tasks, subagents and the completion-delivery machinery, remote and linked environments
+**Can be deferred:** delegated tasks, subagents and the completion-delivery machinery, remote and linked environments
 (`linkOrigin` fencing: store and echo the field, enforce nothing), workflows, guest share,
 pull-request and issue sync and watches, scheduled tasks, snooze and limit recovery, title
 regeneration, message search (FTS5), event-log pruning, bounded snapshots, deduped bodies and the
@@ -1631,7 +1631,7 @@ What runs today, and where it differs from upstream.
   its first time. Rejections are not recorded as receipts (so a retry after the cause is fixed works).
 - **Thread locks** (`orchestrator/locks.rs`) are dropped when idle.
 
-**Deferred**: `prepared-run.retry`, steer-restart, merge-back,
+**Deferred**: `prepared-run.retry`, steer-restart,
 `projects.listIgnoredFiles`, `workspace.*` task folders,
 `subscribeWorktreeSetup`, settled-row pruning of the outbox, and re-running a `preparing` run's workspace preparation after a restart (recovery interrupts
 it).

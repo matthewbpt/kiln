@@ -1,0 +1,34 @@
+[
+  {
+    "event": "context-transfer.created",
+    "hasRun": false,
+    "hasNode": false,
+    "status": "pending",
+    "type": "merge_back"
+  },
+  {
+    "event": "context-handoff.updated",
+    "hasRun": true,
+    "hasNode": false,
+    "status": "ready",
+    "strategy": "fork_delta_summary"
+  },
+  {
+    "event": "context-transfer.updated",
+    "hasRun": true,
+    "hasNode": false,
+    "status": "consumed",
+    "type": "merge_back",
+    "resolution": "fork_delta_context"
+  },
+  {
+    "event": "turn-item.updated",
+    "hasRun": true,
+    "hasNode": true,
+    "status": "completed",
+    "type": "handoff",
+    "strategy": "fork_delta_summary",
+    "ordinal": 2000001,
+    "title": "Merge-back context"
+  }
+]
