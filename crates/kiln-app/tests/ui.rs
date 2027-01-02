@@ -6211,11 +6211,9 @@ mod composer_f2 {
         cx.run_until_parked();
         step_in(cx, window, &|window, cx| {
             window.render_frame(cx);
-            assert!(
-                gpui_kit::base::test_support::texts(window)
-                    .iter()
-                    .any(|entry| entry.visible() && entry.text() == "Merge-back context")
-            );
+            let divider = window.find("handoff-merge-handoff");
+            assert!(divider.visible());
+            assert_eq!(divider.label(), Some("Merge-back context"));
         });
     }
 

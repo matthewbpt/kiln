@@ -615,7 +615,7 @@ async fn merge_back_delivers_only_fork_context_and_deduplicates_a_second_merge()
     }
 }
 
-// Event fields captured from an isolated T3 v0.1.14 server with Claude, excluding per-run IDs
+// Event fields captured from an isolated T3 v0.1.18 server with Claude, excluding per-run IDs
 // and timestamps. The stream serializes the handoff's allocated ordinal, before the user item.
 fn assert_matches_t3_merge_back(frames: &[Value]) {
     let events: Vec<Value> = frames
