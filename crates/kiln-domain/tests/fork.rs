@@ -710,3 +710,128 @@ fn a_new_pending_merge_supersedes_the_old_one_and_the_parent_applies_it() {
         2_000_002
     );
 }
+
+#[test]
+fn a_provider_wake_leaves_the_pending_merge_for_the_next_prompt() {
+    let mut parent = source(1);
+    let mut fork = on_fork_of(&parent);
+    say(&mut fork, "fork-1", json!({})).unwrap();
+    finish_fork_turn(&mut fork);
+    parent.caps.transfer_source = fork.projection.clone().map(Box::new);
+    parent.dispatch(merge_command(&fork)).unwrap();
+
+    let mut wake = dispatch_message(
+        "wake",
+        "background work done",
+        json!({"type": "queue_after_active"}),
+    );
+    wake["createdBy"] = json!("agent");
+    wake["creationSource"] = json!("provider");
+    wake["notification"] = json!({
+        "source": {"kind": "background_task"}, "outcome": "completed", "summary": "Background work done.",
+    });
+    parent.dispatch(wake).unwrap();
+    let pending = &parent.projection().context_transfers[0];
+    assert_eq!(pending.status, ContextTransferStatus::Pending);
+    assert!(parent.projection().context_handoffs.is_empty());
+
+    parent.ingest(turn_started(2)).unwrap();
+    let queued = dispatch_message("queued", "apply it", json!({"type": "queue_after_active"}));
+    assert_eq!(
+        parent.dispatch(queued).unwrap_err().to_string(),
+        "Thread thread-1 has a pending merge-back transfer; queued merge-back consumption is not implemented yet."
+    );
+    let steer = dispatch_message(
+        "steer",
+        "while you're here",
+        json!({"type": "steer_active", "targetRunId": run_id(2)}),
+    );
+    parent.dispatch(steer).unwrap();
+    assert_eq!(
+        parent.projection().context_transfers[0].status,
+        ContextTransferStatus::Pending
+    );
+
+    parent
+        .ingest(turn_ended(2, TurnOutcome::Completed))
+        .unwrap();
+    parent.ingest(capture_landed(2)).unwrap();
+    let prompt = dispatch_message(
+        "continue",
+        "apply it now",
+        json!({"type": "start_immediately"}),
+    );
+    parent.dispatch(prompt).unwrap();
+    assert_eq!(
+        parent.projection().context_transfers[0].status,
+        ContextTransferStatus::Consumed
+    );
+    assert!(parent.run(3).context_handoff_id.is_some());
+}
+
+#[test]
+fn merge_back_reports_lineage_deletion_and_source_run_errors_in_order() {
+    let mut parent = source(1);
+    let mut fork = on_fork_of(&parent);
+    say(&mut fork, "fork-1", json!({})).unwrap();
+    finish_fork_turn(&mut fork);
+    let command = merge_command(&fork);
+    let fork_id = fork.projection().thread.id.clone();
+    let fork_run = run_of(&fork);
+    let when = parent.now();
+    let valid_source = fork.projection().clone();
+    let mut source = valid_source.clone();
+    source.thread.lineage.parent_thread_id = Some("sibling".into());
+    source.thread.deleted_at = Some(when);
+    parent.projection.as_mut().unwrap().thread.archived_at = Some(when);
+    parent.caps.transfer_source = Some(Box::new(source.clone()));
+    assert_eq!(
+        parent.dispatch(command.clone()).unwrap_err().to_string(),
+        format!("Thread {fork_id} is not a fork of {THREAD}.")
+    );
+
+    source.thread.lineage.parent_thread_id = Some(THREAD.into());
+    parent.caps.transfer_source = Some(Box::new(source));
+    assert_eq!(
+        parent.dispatch(command.clone()).unwrap_err().to_string(),
+        format!("Thread {fork_id} was deleted.")
+    );
+    parent.caps.transfer_source = Some(Box::new(valid_source.clone()));
+    assert_eq!(
+        parent.dispatch(command.clone()).unwrap_err().to_string(),
+        format!("Thread {THREAD} is archived or deleted.")
+    );
+    let target = &mut parent.projection.as_mut().unwrap().thread;
+    target.archived_at = None;
+    target.deleted_at = Some(when);
+    assert_eq!(
+        parent.dispatch(command.clone()).unwrap_err().to_string(),
+        format!("Thread {THREAD} is archived or deleted.")
+    );
+    parent.projection.as_mut().unwrap().thread.deleted_at = None;
+    let mut latest = command.clone();
+    latest["sourcePoint"] = latest_stable();
+    assert_eq!(
+        parent.dispatch(latest).unwrap_err().to_string(),
+        "No stable source run was found for merge-back source latest_stable."
+    );
+    for (status, name) in [
+        (RunStatus::Running, "running"),
+        (RunStatus::Failed, "failed"),
+    ] {
+        parent.caps.transfer_source.as_mut().unwrap().runs[0].status = status;
+        assert_eq!(
+            parent.dispatch(command.clone()).unwrap_err().to_string(),
+            format!(
+                "Merge-back source run {fork_run} is {name}; only provider-finished runs are supported."
+            )
+        );
+    }
+    let mut source = valid_source;
+    source.context_transfers.clear();
+    parent.caps.transfer_source = Some(Box::new(source));
+    assert_eq!(
+        parent.dispatch(command).unwrap_err().to_string(),
+        format!("No fork transfer exists between {THREAD} and {fork_id}.")
+    );
+}

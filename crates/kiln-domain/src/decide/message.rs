@@ -393,7 +393,14 @@ fn start_or_queue(ctx: &mut Ctx, message: &MessageDispatch) -> Result<(), Reject
 
     let Some(behind) = queue_behind else {
         // Nothing in the way: the run starts now.
-        let pending_merge = transfer::merge_for_message(&ctx.projection, fresh)?;
+        // The provider already began this turn and will not receive a prompt.
+        let pending_merge = if message.creation_source == CreationSource::Provider
+            && message.notification.is_some()
+        {
+            None
+        } else {
+            transfer::merge_for_message(&ctx.projection, fresh)?
+        };
         let model = message.model_selection.clone().unwrap_or(thread_selection);
         switch::check_background_work(ctx, &model.instance_id)?;
         switch::follow_run(ctx, &model);

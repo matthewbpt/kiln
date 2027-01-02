@@ -89,7 +89,12 @@ impl OrchestratorApi {
                 interaction_mode: thread.interaction_mode,
             },
         )?;
-        match self.orchestrator.dispatch(command).await {
+        let dispatched = if input.action == TransferAction::MergeBack {
+            self.orchestrator.dispatch_mcp_merge(command, caller).await
+        } else {
+            self.orchestrator.dispatch(command).await
+        };
+        match dispatched {
             Ok(done) => Ok(json!({"sequence": done.sequence, "targetThreadId": target_id})),
             Err(error) => Err(dispatch_failure(error)),
         }
@@ -104,4 +109,34 @@ impl OrchestratorApi {
             .filter(|projection| projection.thread.deleted_at.is_none())
             .ok_or_else(|| McpFailure::thread_not_found("The thread was not found."))
     }
+}
+
+/// Check the same projections the merge decision reads, after checkpoint waiting and locking.
+pub(crate) fn check_merge_access(
+    caller: &CallerContext,
+    source: Option<&ThreadProjection>,
+    target: Option<&ThreadProjection>,
+) -> Result<(), McpFailure> {
+    let (Some(source), Some(target)) = (
+        source.filter(|p| p.thread.deleted_at.is_none()),
+        target.filter(|p| p.thread.deleted_at.is_none()),
+    ) else {
+        return Err(McpFailure::thread_not_found("The thread was not found."));
+    };
+    let own = caller.thread.as_ref().map(|thread| &thread.thread_id);
+    for projection in [source, target] {
+        let thread = &projection.thread;
+        if Some(&thread.id) != own {
+            within_limits(caller, projection)?;
+        }
+    }
+    let source = &source.thread;
+    assert_turn_within_limits(
+        caller.limits,
+        &source.id,
+        Modes {
+            runtime_mode: source.runtime_mode,
+            interaction_mode: source.interaction_mode,
+        },
+    )
 }

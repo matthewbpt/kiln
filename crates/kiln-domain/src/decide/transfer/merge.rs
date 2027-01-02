@@ -19,7 +19,7 @@ use super::{source_point, source_run};
 use crate::build::run_item;
 use crate::ctx::{Ctx, Meta, Origin};
 use crate::handoff::{
-    build_history, context_boundary_through, covered_ordinals, items_of, stored_history,
+    build_fork_delta_history, context_boundary_through, covered_ordinals, items_of,
 };
 use crate::projection::is_visible;
 use crate::query::{is_active, wire_name};
@@ -249,6 +249,12 @@ pub(in crate::decide) fn consume_merge(
     let (source, source_run) = source_and_run.ok_or_else(|| missing("run"))?;
     let origin =
         provider_thread_of(source, source_run).ok_or_else(|| missing("provider thread"))?;
+    if !ctx.caps.handoff_of(&run.provider_instance_id).delta {
+        return Err(Rejection::Unsupported(format!(
+            "handing fork context to provider instance {}",
+            run.provider_instance_id
+        )));
+    }
     let boundary = context_boundary_through(source, source_run.ordinal);
     let runs: Vec<_> = source
         .runs
@@ -268,7 +274,7 @@ pub(in crate::decide) fn consume_merge(
     let covered = covered_ordinals(&covered_runs);
     let thread_id = run.thread_id.clone();
     let summary = fork_delta_summary(&source.thread.id, &thread_id, &covered, &items);
-    let (history, _) = stored_history(&build_history(&items, &covered_runs, &source.thread.id));
+    let history = build_fork_delta_history(&items, &covered, &source.thread.id);
     let source_instance = source_run.provider_instance_id.clone();
     let source_model = source_run.model_selection.clone();
     let from_provider_thread_ids = vec![origin.id.clone()];

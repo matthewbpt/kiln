@@ -296,7 +296,7 @@ impl Orchestrator {
         }))
         .map_err(|e| fail(e.to_string()))?;
         let mut sequence = match self
-            .dispatch_creating(created, precondition.clone(), input.terminal.clone())
+            .dispatch_creating(created, precondition.clone(), input.terminal.clone(), None)
             .await
         {
             Ok(done) => done.sequence,

@@ -6185,6 +6185,41 @@ mod composer_f2 {
     }
 
     #[gpui_kit::test]
+    fn a_merge_back_handoff_draws_its_title(cx: &mut TestAppContext) {
+        use kiln_app::model::{Handoff, HandoffEndpoint, ItemKind, TranscriptItem, TurnRef};
+        let (window, _, _, tx) = open_composer(cx);
+        tx.try_send(Update::ItemUpserted {
+            thread_id: ThreadId::new("t-relay"),
+            item: Arc::new(TranscriptItem {
+                turn: TurnRef::default(),
+                id: ItemId::new("merge-handoff"),
+                created_at: Utc::now(),
+                kind: ItemKind::Handoff {
+                    title: Some("Merge-back context".into()),
+                    endpoints: Handoff {
+                        from: vec![],
+                        to: HandoffEndpoint {
+                            instance_id: "codex".into(),
+                            model: None,
+                        },
+                    },
+                    failed: false,
+                },
+            }),
+        })
+        .unwrap();
+        cx.run_until_parked();
+        step_in(cx, window, &|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .any(|entry| entry.visible() && entry.text() == "Merge-back context")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_fork_divider_opens_the_source_conversation(cx: &mut TestAppContext) {
         use kiln_app::model::{ItemKind, TranscriptItem, TurnRef};
 

@@ -531,11 +531,11 @@ impl EffectHandler for OrchestratorEffects {
                     .fail_run(&record.thread_id, run_id, error)
                     .await
                 {
-                    Err(DispatchError::Internal(error)) => Err(error),
                     // A replay can find that the run was already settled or removed.
                     Ok(()) | Err(DispatchError::Rejected(_) | DispatchError::ProviderBusy(_)) => {
                         Ok(())
                     }
+                    Err(error) => Err(error.to_string()),
                 }
             }
             // The domain starts the next queued run once a checkpoint lands, so land a failed one.

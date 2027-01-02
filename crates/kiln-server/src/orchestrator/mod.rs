@@ -32,7 +32,7 @@ use kiln_domain::{
     Caps, HandoffCaps, IdSource, InstanceCaps, PendingEffect, Plan, ProviderInput, TurnCaps,
     TurnOutcome,
 };
-use kiln_mcp::McpTokens;
+use kiln_mcp::{CallerContext, McpFailure, McpTokens};
 use kiln_protocol::ids::{ProviderSessionId, RunId, ThreadId, encode_part};
 use kiln_protocol::orchestration::{ChatAttachment, Command, ThreadProjection};
 use kiln_protocol::server_config::ExecutionEnvironmentDescriptor;
@@ -57,6 +57,8 @@ pub enum DispatchError {
     /// ([`kiln_domain::Rejection::ProviderSelectionBusy`]); it can be sent again.
     #[error("{0}")]
     ProviderBusy(String),
+    #[error(transparent)]
+    McpDenied(#[from] McpFailure),
     #[error("{0}")]
     Internal(String),
 }
@@ -638,7 +640,18 @@ impl Orchestrator {
         command: Command,
         precondition: Option<CommitPrecondition>,
     ) -> Result<Dispatched, DispatchError> {
-        self.dispatch_creating(command, precondition, None).await
+        self.dispatch_creating(command, precondition, None, None)
+            .await
+    }
+
+    pub(crate) async fn dispatch_mcp_merge(
+        &self,
+        command: Command,
+        caller: &CallerContext,
+    ) -> Result<Dispatched, DispatchError> {
+        debug_assert!(matches!(command, Command::ThreadMergeBack { .. }));
+        self.dispatch_creating(command, None, None, Some(caller))
+            .await
     }
 
     /// [`Self::dispatch_if`]; with `terminal`, the thread this creates is a Terminal
@@ -648,6 +661,7 @@ impl Orchestrator {
         mut command: Command,
         precondition: Option<CommitPrecondition>,
         terminal: Option<NewTerminal>,
+        merge_caller: Option<&CallerContext>,
     ) -> Result<Dispatched, DispatchError> {
         if matches!(command, Command::ThreadFork { .. }) {
             return self.dispatch_fork(&command, precondition).await;
@@ -716,6 +730,35 @@ impl Orchestrator {
         let projection = self
             .blocking(move |store| store.thread_projection(&id))
             .await?;
+        let transfer_source = match (&command, &projection) {
+            (
+                Command::ThreadMergeBack {
+                    source_thread_id, ..
+                },
+                _,
+            ) => Some(source_thread_id.clone()),
+            (Command::MessageDispatch(_), Some(projection)) => {
+                kiln_domain::pending_merges(projection)
+                    .next()
+                    .map(|transfer| transfer.source_thread_id.clone())
+            }
+            _ => None,
+        };
+        let transfer_source = match transfer_source {
+            Some(source) => {
+                self.blocking(move |store| store.thread_projection(&source))
+                    .await?
+            }
+            None => None,
+        };
+        if let Some(caller) = merge_caller {
+            crate::mcp_transfer::check_merge_access(
+                caller,
+                transfer_source.as_ref(),
+                projection.as_ref(),
+            )?;
+        }
+
         let (instance_id, project_id) = match (&projection, &wire["modelSelection"]) {
             // A delegated child runs on the provider the request names, not its parent's.
             (Some(p), selection) if command.command_type() == "delegated_task.request" => (
@@ -779,6 +822,7 @@ impl Orchestrator {
                 self.workspace_root_of(&project_id).await?,
             )
             .await?;
+        caps.transfer_source = transfer_source.map(Box::new);
         caps.session_busy = projection.as_ref().is_some_and(|p| self.session_busy(p));
         // A fork's first message records the conversation its own will branch from.
         if let (Command::MessageDispatch(_), Some(projection)) = (&command, &projection) {
@@ -791,26 +835,6 @@ impl Orchestrator {
                 .await?
                 .and_then(|fork| fork.native)
                 .map(|native| native.forked_from);
-        }
-        let transfer_source = match (&command, &projection) {
-            (
-                Command::ThreadMergeBack {
-                    source_thread_id, ..
-                },
-                _,
-            ) => Some(source_thread_id.clone()),
-            (Command::MessageDispatch(_), Some(projection)) => {
-                kiln_domain::pending_merges(projection)
-                    .next()
-                    .map(|transfer| transfer.source_thread_id.clone())
-            }
-            _ => None,
-        };
-        if let Some(source) = transfer_source {
-            caps.transfer_source = self
-                .blocking(move |store| store.thread_projection(&source))
-                .await?
-                .map(Box::new);
         }
         if let (
             Command::CheckpointRollback {
