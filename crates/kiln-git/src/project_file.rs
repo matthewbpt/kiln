@@ -210,7 +210,7 @@ fn scripts<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<T3ProjectFileSc
 
 /// `fromLenientJson` (`packages/shared/src/schemaJson.ts`): drop `//` and `/* */` comments and
 /// trailing commas outside string literals.
-fn strip_lenient_json(input: &str) -> String {
+pub fn strip_lenient_json(input: &str) -> String {
     static COMMENTS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"("(?:[^"\\]|\\.)*")|//[^\r\n]*|/\*[\s\S]*?\*/"#).unwrap());
     static TRAILING_COMMAS: LazyLock<Regex> =

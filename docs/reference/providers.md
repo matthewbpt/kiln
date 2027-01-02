@@ -1444,20 +1444,27 @@ defaults to that driver's default instance). The server requires
 `providers:manage` and resolves the CLI from its own provider configuration.
 Kiln supports updating to the latest eligible release.
 
-Kiln initially supports Unix global npm installs of Claude Code
-(`@anthropic-ai/claude-code`) and Codex (`@openai/codex`). The configured
+On Unix, Kiln follows T3's `maintenanceResolver.ts`, including which method
+wins when several seem to apply: mise (`mise upgrade`), a native standalone
+Codex or Claude Code install (the CLI's own `update`), a global npm install,
+then a Homebrew formula or cask (`brew upgrade`). Installs owned by Nix,
+MacPorts, Vite+, Bun, pnpm, Yarn or Volta, and anything unproven, are updated
+by hand. Releases are looked up where each installer would find them; only an
+npm update is refused when that lookup fails.
+
+For global npm installs of Claude Code of Claude Code
+(`@anthropic-ai/claude-code`) and Codex (`@openai/codex`), the configured
 executable must resolve to the package manifest's CLI under
 `<prefix>/lib/node_modules`, and the corresponding global shim in
 `<prefix>/bin` must resolve to the same executable. Kiln verifies npm's own
 launcher and resolves Node before advertising the update. It uses npm from the
 installation prefix when available, or a verified npm and Node on the server's
 PATH, and passes the verified provider prefix explicitly. The updater runs with
-the server's environment. Native installs, Homebrew formulas, other package
-managers, and custom wrappers require manual updates. Linked T3 environments
-advertise their own supported methods.
+the server's environment. Kiln checks releases with `npm outdated -g` against
+the same prefix.
 
-For verified installations, Kiln checks releases with `npm outdated -g` against
-the same prefix and reports the result through T3's `versionAdvisory`. The
+Linked T3 environments advertise their own supported methods. The release is
+reported through T3's `versionAdvisory`. The
 optional Kiln `installationId` on a provider snapshot is an opaque,
 environment-local identifier shared by instances using the same verified
 installation. Compare it within the owning environment when grouping requests.
